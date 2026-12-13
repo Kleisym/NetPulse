@@ -1501,7 +1501,9 @@ namespace NetPulse.Bypass
 
         public static uint NextBadAckDelta()
         {
-            return (uint)NextInt(48000, 92001);
+            // v6.5.1 RFC 5961 fix: 0.5 MB - 2.0 MB (strictly > Windows 11 max initial RWIN 64-256KB and < 2^31)
+            // so Cloudflare/GGC Linux kernels unconditionally drop BadAck fakes while TSPU accepts them.
+            return (uint)NextInt(524288, 2097153);
         }
 
         public static uint NextBadSeqDelta()

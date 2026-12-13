@@ -369,7 +369,6 @@ namespace NetPulse.Bypass
         private static long _lastNetworkResetTicks;
         private static long _backgroundRefreshCount;
         private static long _tlsPoolHits;
-        private static int _dohHttpFailureStreak;
         private static long _lastHttpRecycleTicks;
 
         public static long DiscordAddressVersion => Interlocked.Read(ref _discordAddressVersion);
@@ -480,14 +479,24 @@ namespace NetPulse.Bypass
             return client;
         }
 
+        internal static HttpClient SharedDohHttpClientForTest => _sharedDohHttpClient;
+        internal static bool HasAnyHealthyDohUrlForTest() => HasAnyHealthyDohUrl();
+        internal static int ComputeDohHedgeDelayMs() => (DohTlsPool.IsEmpty || !HasAnyHealthyDohUrl()) ? 0 : 80;
+        internal static void ResetHttpRecycleCooldownForTest() => Interlocked.Exchange(ref _lastHttpRecycleTicks, 0);
+        internal static void TriggerHttpPoolFailureForTest(string url) => RecordHttpPoolFailure(url);
+
         private static void RecordHttpPoolSuccess()
         {
-            Interlocked.Exchange(ref _dohHttpFailureStreak, 0);
+            // Per-endpoint health is updated via RecordEndpointSuccess(url, rttMs); no global streak to clear.
         }
 
-        private static void RecordHttpPoolFailure()
+        private static void RecordHttpPoolFailure(string url = null)
         {
-            if (Interlocked.Increment(ref _dohHttpFailureStreak) < 6)
+            // v6.5.1: Track DoH failure streaks per-endpoint via EndpointHealth rather than tearing down
+            // the entire shared HttpClient pool on a single slow/blocked resolver (e.g. 8.8.8.8 / 94.140.14.14).
+            // Only recycle the shared HttpClient when ALL KnownDohUrls are currently unhealthy,
+            // and never abort pending requests on live pool swap so healthy in-flight queries finish cleanly!
+            if (HasAnyHealthyDohUrl())
                 return;
 
             long nowTicks = DateTime.UtcNow.Ticks;
@@ -497,15 +506,14 @@ namespace NetPulse.Bypass
             if (Interlocked.CompareExchange(ref _lastHttpRecycleTicks, nowTicks, prevTicks) != prevTicks)
                 return;
 
-            Interlocked.Exchange(ref _dohHttpFailureStreak, 0);
             try
             {
                 HttpClient newClient = CreateSharedDohHttpClient();
                 HttpClient oldClient = Interlocked.Exchange(ref _sharedDohHttpClient, newClient);
                 if (oldClient != null && !ReferenceEquals(oldClient, newClient))
                 {
-                    try { oldClient.CancelPendingRequests(); } catch { }
-                    Task.Delay(3000).ContinueWith(_ =>
+                    // Allow in-flight queries (1800ms Timeout) to finish draining before delayed dispose
+                    Task.Delay(5000).ContinueWith(_ =>
                     {
                         try { oldClient.Dispose(); } catch { }
                     });
@@ -1155,7 +1163,6 @@ namespace NetPulse.Bypass
         public static void OnNetworkChanged()
         {
             Interlocked.Increment(ref _networkEpoch);
-            Interlocked.Exchange(ref _dohHttpFailureStreak, 0);
             ResetEndpointHealth();
             Cache.Clear();
             AddressCache.Clear();
@@ -1720,7 +1727,7 @@ namespace NetPulse.Bypass
                 CancellationToken ct = raceTimeout.Token;
                 Task<DohResolveOutcome> dohPoolTask = QueryPersistentDohPoolDetailedAsync(clean, raceBudgetMs, ct);
 
-                int hedgeDelayMs = (DohTlsPool.IsEmpty || Volatile.Read(ref _dohHttpFailureStreak) > 0) ? 0 : 80;
+                int hedgeDelayMs = ComputeDohHedgeDelayMs();
                 Task<DohResolveOutcome> wave1Task = Task.Run(async () =>
                 {
                     if (hedgeDelayMs > 0)
@@ -3435,7 +3442,7 @@ namespace NetPulse.Bypass
             {
                 CancellationToken ct = raceCts.Token;
                 Task<byte[]> poolTask = QueryRawWireDohPoolAsync(normalizedQuery, preferGoogleEcs, raceBudgetMs, ct);
-                int hedgeDelayMs = (DohTlsPool.IsEmpty || Volatile.Read(ref _dohHttpFailureStreak) > 0) ? 0 : 80;
+                int hedgeDelayMs = ComputeDohHedgeDelayMs();
                 Task<byte[]> wave1Task = Task.Run(async () =>
                 {
                     if (hedgeDelayMs > 0)
@@ -3669,7 +3676,7 @@ namespace NetPulse.Bypass
                         if (!resp.IsSuccessStatusCode)
                         {
                             RecordEndpointFailure(url);
-                            RecordHttpPoolFailure();
+                            RecordHttpPoolFailure(url);
                             return null;
                         }
                         byte[] body = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
@@ -3687,7 +3694,7 @@ namespace NetPulse.Bypass
             catch
             {
                 RecordEndpointFailure(url);
-                RecordHttpPoolFailure();
+                RecordHttpPoolFailure(url);
                 return null;
             }
         }
@@ -3763,7 +3770,7 @@ namespace NetPulse.Bypass
                         if (!resp.IsSuccessStatusCode)
                         {
                             RecordEndpointFailure(url);
-                            RecordHttpPoolFailure();
+                            RecordHttpPoolFailure(url);
                             return null;
                         }
                         byte[] body = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
@@ -3808,7 +3815,7 @@ namespace NetPulse.Bypass
             catch
             {
                 RecordEndpointFailure(url);
-                RecordHttpPoolFailure();
+                RecordHttpPoolFailure(url);
                 return null;
             }
         }

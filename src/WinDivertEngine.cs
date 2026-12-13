@@ -292,8 +292,9 @@ namespace NetPulse.Bypass
             "(ipv6 and ipv6.HopLimit != 117 and ipv6.SrcAddr >= 2:: and ipv6.SrcAddr < ff00::)))" +
             ")";
 
-        // v6.5 Zero-Slowdown Kernel Capture Filter:
-        // Captures ONLY genuine TLS ClientHello (0x16 0x03 ... 0x01) on HTTPS ports (0% mid-stream encrypted PSH / bulk traffic!),
+        // v6.5.1 Zero-Slowdown Kernel Capture Filter:
+        // Captures genuine TLS ClientHello (0x16 0x03 ... 0x01) on HTTPS ports, targeted low-overhead PQ ML-KEM Seg-2 continuations
+        // (PSH 16..800B on 443/8443 excluding TLS 0x14..0x17 0x03 records -> 0% TLS 1.3 AppData/WSS heartbeats & 0% 1460B bulk uploads!),
         // HTTP:80, QUIC Initial UDP:443, inbound SYN+ACK/RST/ServerHello, and Discord Voice IP Discovery / STUN / DTLS handshakes (0% SRTP!).
         public const string MainCaptureFilter =
             "!loopback and !impostor and !fragment and (" +
@@ -311,6 +312,7 @@ namespace NetPulse.Bypass
             "(outbound and ((ip and ip.TTL != 117 and " + PublicIpv4DstFilter + " and " + DoHIpv4ExcludeFilter + ") or (ipv6 and ipv6.HopLimit != 117 and " + PublicIpv6DstFilter + " and " + DoHIpv6ExcludeFilter + ")) and (" +
             "(tcp and (tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443 or tcp.DstPort == 8080 or tcp.DstPort == 8880) and " +
              "tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01) or " +
+            "(tcp and (tcp.DstPort == 443 or tcp.DstPort == 8443) and tcp.Psh and tcp.PayloadLength >= 16 and tcp.PayloadLength <= 800 and (tcp.Payload[0] < 0x14 or tcp.Payload[0] > 0x17 or tcp.Payload[1] != 0x03)) or " +
             "(tcp and tcp.DstPort == 80 and tcp.PayloadLength >= 16 and (tcp.Payload[0] == 0x47 or tcp.Payload[0] == 0x50 or tcp.Payload[0] == 0x48 or tcp.Payload[0] == 0x4F or tcp.Payload[0] == 0x44)) or " +
             "(udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and udp.Payload[0] >= 0xC0 and udp.Payload[0] <= 0xDF) or " +
             "(udp and ip and (" +
@@ -332,7 +334,7 @@ namespace NetPulse.Bypass
               "(udp.PayloadLength >= 20 and udp.PayloadLength <= 160 and udp.Payload[4] == 0x21 and udp.Payload[5] == 0x12 and udp.Payload[6] == 0xA4 and udp.Payload[7] == 0x42) or " +
               "(udp.Payload[0] == 0x16 and udp.Payload[1] == 0xFE and (udp.Payload[2] == 0xFD or udp.Payload[2] == 0xFF)))))) or " +
             "(outbound and ((ip and ip.TTL != 117 and " + PublicIpv4DstFilter + " and " + DoHIpv4ExcludeFilter + ") or (ipv6 and ipv6.HopLimit != 117 and " + PublicIpv6DstFilter + " and " + DoHIpv6ExcludeFilter + ")) and (" +
-            "(tcp and (tcp.DstPort == 443 or tcp.DstPort == 8443) and tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01) or " +
+            "(tcp and (tcp.DstPort == 443 or tcp.DstPort == 8443) and ((tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01) or (tcp.Psh and tcp.PayloadLength >= 16 and tcp.PayloadLength <= 800 and (tcp.Payload[0] < 0x14 or tcp.Payload[0] > 0x17 or tcp.Payload[1] != 0x03)))) or " +
             "(tcp and tcp.DstPort == 80 and tcp.PayloadLength >= 16) or " +
             "(udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and udp.Payload[0] >= 0xC0 and udp.Payload[0] <= 0xDF) or " +
             "(udp and ip and (" +
@@ -427,6 +429,7 @@ namespace NetPulse.Bypass
             public KernelTlsStrategy ContStrategyUsed;
             public bool HasContStrategy;
             public bool IsUnescalatedGame;
+            public bool RotatedOnce;
         }
 
         private struct HostTierEntry
@@ -3644,10 +3647,11 @@ namespace NetPulse.Bypass
                 PolymorphicStealthCodec.NotifyExternalPortReuseOrRst(pkt.DstPort, pkt.IPv4SrcAddr, pkt.SrcPort);
             }
             ulong revKey = BuildReverseFlowKey(pkt);
+            bool wasMultiSegFlow = false;
             if (!_multiSegHelloEnds.IsEmpty)
             {
                 MultiSegHelloState ignored;
-                _multiSegHelloEnds.TryRemove(revKey, out ignored);
+                wasMultiSegFlow = _multiSegHelloEnds.TryRemove(revKey, out ignored);
             }
             if (!_lastClientHelloSeqByFlow.IsEmpty)
             {
@@ -3701,8 +3705,17 @@ namespace NetPulse.Bypass
                     KernelTlsStrategy failedStrat = (pending.TierUsed == 0)
                         ? KernelTlsStrategy.FakeLessCompactDisorder
                         : (pending.HasContStrategy ? pending.ContStrategyUsed : pending.StrategyUsed);
-                    KernelTlsStrategy nextStrat = IspStrategyCore.RotateStrategyOnFailure(pending.Host, ipStr, failedStrat);
-                    Interlocked.Increment(ref _strategyRotationsCount);
+                    KernelTlsStrategy nextStrat;
+                    if (!pending.RotatedOnce && (!string.IsNullOrEmpty(pending.Host) || !wasMultiSegFlow))
+                    {
+                        nextStrat = IspStrategyCore.RotateStrategyOnFailure(pending.Host, ipStr, failedStrat);
+                        Interlocked.Increment(ref _strategyRotationsCount);
+                    }
+                    else
+                    {
+                        bool isStrictPending = !string.IsNullOrEmpty(pending.Host) && PacketDesyncCodec.IsStrictTspuTargetHost(pending.Host);
+                        nextStrat = IspStrategyCore.GetStrategyForTarget(pending.Host, ipStr, isStrictPending, _mode == KernelBypassMode.Aggressive);
+                    }
 
                     bool isKnownDoh = !string.IsNullOrEmpty(pending.Host) && DohResolver.NeedsDohOverride(pending.Host);
                     if (!isKnownDoh)
@@ -4211,20 +4224,21 @@ namespace NetPulse.Bypass
                     dstIpStr = FormatFlowIpKey(dstIpKey);
                     GameBypassAutoTriggered = true;
                     KernelTlsStrategy gameStrat = IspStrategyCore.GetStrategyForTarget(sni, dstIpStr, false, true);
+                    bool gameRotatedOnce = hasPrevPending && prevPending.RotatedOnce;
                     if (isRetransmit)
                     {
-                        if (hasPrevPending && prevPending.TierUsed > 0 && !prevPending.IsUnescalatedGame)
+                        KernelTlsStrategy prevGameStrat = (hasPrevPending && prevPending.TierUsed > 0 && !prevPending.IsUnescalatedGame)
+                            ? ((isContRetransmit && prevPending.HasContStrategy) ? prevPending.ContStrategyUsed : prevPending.StrategyUsed)
+                            : KernelTlsStrategy.FakeLessCompactDisorder;
+                        if (!gameRotatedOnce)
                         {
-                            KernelTlsStrategy prevGameStrat = (isContRetransmit && prevPending.HasContStrategy)
-                                ? prevPending.ContStrategyUsed
-                                : prevPending.StrategyUsed;
                             gameStrat = IspStrategyCore.RotateStrategyOnFailure(sni, dstIpStr, prevGameStrat);
                             Interlocked.Increment(ref _strategyRotationsCount);
+                            gameRotatedOnce = true;
                         }
                         else
                         {
-                            gameStrat = IspStrategyCore.RotateStrategyOnFailure(sni, dstIpStr, KernelTlsStrategy.FakeLessCompactDisorder);
-                            Interlocked.Increment(ref _strategyRotationsCount);
+                            gameStrat = IspStrategyCore.PeekNextUntriedStrategy(sni, dstIpStr, prevGameStrat);
                         }
 
                         long learnUntil = nowTicks + TimeSpan.FromMinutes(AutoDpiLearnMinutes).Ticks;
@@ -4254,7 +4268,8 @@ namespace NetPulse.Bypass
                         TierUsed = gameStrat == KernelTlsStrategy.FakeLessCompactDisorder ? 1 : 2,
                         SentTicks = nowTicks,
                         StrategyUsed = gameStrat,
-                        IsUnescalatedGame = false
+                        IsUnescalatedGame = false,
+                        RotatedOnce = gameRotatedOnce
                     };
                     Volatile.Write(ref _lastEvaluatedStrategy, (int)gameStrat);
 
@@ -4318,14 +4333,26 @@ namespace NetPulse.Bypass
                 KernelTlsStrategy strategy = IspStrategyCore.GetStrategyForTarget(
                     effectiveSni, dstIpStr, isKnownStrictHost, _mode == KernelBypassMode.Aggressive);
 
-                // Auto-rotate strategy on TCP retransmit of EITHER Packet 1 (LastSeq) or Packet 2+ continuation (ContSeq)
+                // Auto-rotate persistent strategy AT MOST ONCE per dead TCP 4-tuple (v6.5.1):
+                // Subsequent retransmits on the same blackholed 4-tuple still try ephemeral fallback strategies
+                // without advancing IspStrategyCore 4x or poisoning SNI-less IP keys (i:<ip>) before PQ Seg 2 reveals SNI!
+                bool rotatedOnce = hasPrevPending && prevPending.RotatedOnce;
                 if (isRetransmit)
                 {
                     KernelTlsStrategy failedStrat = (isContRetransmit && hasPrevPending && prevPending.HasContStrategy)
                         ? prevPending.ContStrategyUsed
                         : (hasPrevPending ? prevPending.StrategyUsed : strategy);
-                    strategy = IspStrategyCore.RotateStrategyOnFailure(effectiveSni, dstIpStr, failedStrat);
-                    Interlocked.Increment(ref _strategyRotationsCount);
+                    bool isSniLessPqSeg1 = isClientHello && isMultiSeg && string.IsNullOrEmpty(effectiveSni);
+                    if (!rotatedOnce && !isSniLessPqSeg1)
+                    {
+                        strategy = IspStrategyCore.RotateStrategyOnFailure(effectiveSni, dstIpStr, failedStrat);
+                        Interlocked.Increment(ref _strategyRotationsCount);
+                        rotatedOnce = true;
+                    }
+                    else
+                    {
+                        strategy = IspStrategyCore.PeekNextUntriedStrategy(effectiveSni, dstIpStr, failedStrat);
+                    }
 
                     int prevTierForSeg = (isContRetransmit && prevPending.ContTierUsed > 0)
                         ? prevPending.ContTierUsed
@@ -4344,10 +4371,10 @@ namespace NetPulse.Bypass
                     isKnownBypassIp ||
                     IsAutoLearnedIp(pkt, nowTicks);
 
-                // v6.5 PQ ML-KEM ClientHello full Packet-1 protection (no mid-stream PSH capture needed!):
+                // v6.5.1 PQ ML-KEM ClientHello full Packet-1 + Packet-2 protection:
                 // - Any multi-segment PQ ClientHello (SNI in Seg 1 OR Seg 2) to a known target -> promote S0 to S1 ExactSeqBadAckSplit
                 //   (full benign Fake ClientHello at S0 + full-length preemptive continuation decoy at S0+L1 + clean in-order split of Seg 1).
-                // - In-memory continuation unit path exposing strict TSPU SNI -> also promotes S0 to S1 ExactSeqBadAckSplit.
+                // - Seg 2 continuation exposing strict TSPU SNI -> splits Seg 2 cleanly with RFC-5961-safe S1+ and updates Host to real SNI.
                 if (isMultiSeg && knownTarget && strategy == KernelTlsStrategy.FakeLessCompactDisorder)
                 {
                     strategy = KernelTlsStrategy.ExactSeqBadAckSplit;
@@ -4381,7 +4408,8 @@ namespace NetPulse.Bypass
                     SentTicks = nowTicks,
                     StrategyUsed = preservedHelloStrat,
                     ContStrategyUsed = savedContStrat,
-                    HasContStrategy = hasContStrat
+                    HasContStrategy = hasContStrat,
+                    RotatedOnce = rotatedOnce
                 };
 
                 if (isSniLessMultiSeg && !knownTarget)

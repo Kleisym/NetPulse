@@ -14,8 +14,8 @@ namespace NetPulse.Bypass
     {
         public const string ProductName = "NetPulse";
         public const string ShortVersion = "6.5";
-        public const string Version = "6.5.0.0";
-        public const string SemVer = "6.5.0";
+        public const string Version = "6.5.1.0";
+        public const string SemVer = "6.5.1";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -151,6 +151,29 @@ namespace NetPulse.Bypass
         internal static int TargetCountForTest
         {
             get { lock (SyncLock) { return _targets.Count; } }
+        }
+
+        internal static int GetRotationCountForTest(string hostKey)
+        {
+            string normHost = NormalizeHost(hostKey);
+            if (string.IsNullOrEmpty(normHost)) return 0;
+            lock (SyncLock)
+            {
+                TargetStrategyEntry entry;
+                if (_targets.TryGetValue("h:" + normHost, out entry) && entry != null)
+                    return entry.RotationCount;
+                return 0;
+            }
+        }
+
+        internal static bool ContainsIpTargetForTest(string ipKey)
+        {
+            string normIp = NormalizeIp(ipKey);
+            if (string.IsNullOrEmpty(normIp)) return false;
+            lock (SyncLock)
+            {
+                return _targets.ContainsKey("i:" + normIp);
+            }
         }
 
         internal static int GetThrottledMaskForTest(string hostKey)
@@ -453,7 +476,17 @@ namespace NetPulse.Bypass
 
         private static KernelTlsStrategy GetDefaultStrategy(bool isStrictTarget, bool isAggressiveMode)
         {
-            if (isStrictTarget) return KernelTlsStrategy.FakeLessCompactDisorder;
+            IspTopologyProfile prof = _activeProfile;
+            bool isCleanIsp = prof != null && prof.IsCleanIsp;
+            if (isStrictTarget)
+            {
+                // v6.5.1: On TSPU ISPs (!IsCleanIsp), start strict targets (Discord, YouTube, GGC, X, Meta)
+                // directly on RFC-5961-safe S1 ExactSeqBadAckSplit so cold-start Attempt #1 succeeds cleanly
+                // without burning a 4-tuple on fake-less S0. Preserve 0-fake S0 when IsCleanIsp == true.
+                return isCleanIsp
+                    ? KernelTlsStrategy.FakeLessCompactDisorder
+                    : KernelTlsStrategy.ExactSeqBadAckSplit;
+            }
             if (isAggressiveMode) return KernelTlsStrategy.ExactSeqBadAckSplit;
             return KernelTlsStrategy.FakeLessCompactDisorder;
         }
@@ -931,6 +964,35 @@ namespace NetPulse.Bypass
                 _totalRotations++;
                 return next;
             }
+        }
+
+        /// <summary>
+        /// Non-persisting strategy peek: returns the next untried strategy after <paramref name="failedStrategy"/>
+        /// without mutating persistent target entries or rotation counters (used for ephemeral retries on a dead 4-tuple).
+        /// </summary>
+        public static KernelTlsStrategy PeekNextUntriedStrategy(string hostKey, string ipKey, KernelTlsStrategy failedStrategy)
+        {
+            int curIdx = ((int)failedStrategy >= 0 && (int)failedStrategy < StrategyCount) ? (int)failedStrategy : 0;
+            string normHost = NormalizeHost(hostKey);
+            string parentSld = ExtractFamilyParentDomain(normHost);
+            long now = NowUtcTicks();
+
+            int combinedMask = 0;
+            lock (SyncLock)
+            {
+                TargetStrategyEntry tmp;
+                if (!string.IsNullOrEmpty(normHost) && _targets.TryGetValue("h:" + normHost, out tmp))
+                {
+                    RefreshThrottleEntryLocked(tmp, now);
+                    combinedMask |= tmp.ThrottledMask;
+                }
+                if (!string.IsNullOrEmpty(parentSld) && _targets.TryGetValue("d:" + parentSld, out tmp))
+                {
+                    RefreshThrottleEntryLocked(tmp, now);
+                    combinedMask |= tmp.ThrottledMask;
+                }
+            }
+            return PickNextUntriedStrategy(curIdx, combinedMask);
         }
 
         public static KernelTlsStrategy RotateStrategyOnFailure(string hostKey, string ipKey, KernelTlsStrategy failedStrategy)

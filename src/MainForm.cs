@@ -1707,7 +1707,7 @@ namespace NetPulse.Bypass
                             if (Interlocked.Decrement(ref latchRefs) == 0) { try { latch.Dispose(); } catch { } }
                         }
                     });
-                    latch.Wait(6500);
+                    latch.Wait(directOs ? 9000 : 6500);
                     if (Interlocked.Decrement(ref latchRefs) == 0) { try { latch.Dispose(); } catch { } }
 
                     try { IspStrategyCore.SaveCacheQuietly(); } catch { }

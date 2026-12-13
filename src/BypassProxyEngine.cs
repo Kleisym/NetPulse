@@ -5127,7 +5127,7 @@ namespace NetPulse.Bypass
                     try
                     {
                         ServiceProbeResult res = directOsPath
-                            ? ProbeSingleServiceDirectOs(t.Name, t.Host, 443, t.Path, timeoutMs)
+                            ? ProbeSingleServiceDirectOsWithRetry(t.Name, t.Host, 443, t.Path, timeoutMs)
                             : ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, t.UseSocks, t.Host, t.Host, timeoutMs, t.Path);
                         if (!res.Success && !directOsPath && t.UseSocks)
                         {
@@ -5161,7 +5161,8 @@ namespace NetPulse.Bypass
                 });
             }
 
-            latch.Wait(timeoutMs + 1500);
+            int waitBudgetMs = directOsPath ? Math.Max(timeoutMs + 1500, 7800) : (timeoutMs + 1500);
+            latch.Wait(waitBudgetMs);
             if (Interlocked.Decrement(ref latchRefs) == 0)
             {
                 try { latch.Dispose(); } catch { }
@@ -5208,9 +5209,21 @@ namespace NetPulse.Bypass
                 {
                     try
                     {
-                        results[idx] = directOsPath
-                            ? ProbeSingleServiceDirectOs(t.Name, t.Host, 443, t.Path, timeoutMs)
-                            : ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, false, t.Host, t.Host, timeoutMs, t.Path);
+                        if (directOsPath)
+                        {
+                            results[idx] = ProbeSingleServiceDirectOsWithRetry(t.Name, t.Host, 443, t.Path, timeoutMs);
+                        }
+                        else
+                        {
+                            int proxyAttemptMs = Math.Max(1800, Math.Min(timeoutMs, 3200));
+                            ServiceProbeResult res = ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, false, t.Host, t.Host, proxyAttemptMs, t.Path);
+                            if (!res.Success)
+                            {
+                                Thread.Sleep(150);
+                                res = ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, false, t.Host, t.Host, proxyAttemptMs, t.Path);
+                            }
+                            results[idx] = res;
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -5223,7 +5236,8 @@ namespace NetPulse.Bypass
                     }
                 });
             }
-            latch.Wait(timeoutMs + 1000);
+            int shortsWaitMs = Math.Max(timeoutMs + 1000, 7800);
+            latch.Wait(shortsWaitMs);
             if (Interlocked.Decrement(ref refs) == 0) { try { latch.Dispose(); } catch { } }
             for (int i = 0; i < targets.Length; i++)
             {
@@ -5233,7 +5247,43 @@ namespace NetPulse.Bypass
             return new List<ServiceProbeResult>(results);
         }
 
+        internal static ServiceProbeResult RunDirectOsProbeWithRetries(
+            Func<int, ServiceProbeResult> attemptProbe, int maxRetries = 2, int retryDelayMs = 120)
+        {
+            ServiceProbeResult last = null;
+            int totalAttempts = 1 + Math.Max(0, maxRetries);
+            for (int attempt = 0; attempt < totalAttempts; attempt++)
+            {
+                if (attempt > 0 && retryDelayMs > 0)
+                {
+                    Thread.Sleep(retryDelayMs);
+                }
+                last = attemptProbe(attempt);
+                if (last != null && last.Success)
+                    return last;
+            }
+            return last;
+        }
+
+        public static ServiceProbeResult ProbeSingleServiceDirectOsWithRetry(
+            string serviceName, string host, int port, string path = "/", int timeoutMs = 4500, int maxRetries = 2)
+        {
+            // v6.5.1: When Attempt #1 fails on a TSPU-blackholed 4-tuple (triggering a 1-shot strategy rotation),
+            // perform 1-2 fast retries on fresh sockets (brand-new TCP 4-tuples, 2200ms each) so the rotated strategy
+            // is verified immediately instead of prematurely reporting "Сбой".
+            int perAttemptMs = Math.Max(1500, Math.Min(timeoutMs, 2200));
+            return RunDirectOsProbeWithRetries(
+                attempt => ProbeSingleServiceDirectOs(serviceName, host, port, path, perAttemptMs, attempt),
+                maxRetries,
+                120);
+        }
+
         public static ServiceProbeResult ProbeSingleServiceDirectOs(string serviceName, string host, int port, string path = "/", int timeoutMs = 4500)
+        {
+            return ProbeSingleServiceDirectOs(serviceName, host, port, path, timeoutMs, 0);
+        }
+
+        private static ServiceProbeResult ProbeSingleServiceDirectOs(string serviceName, string host, int port, string path, int timeoutMs, int attemptIndex)
         {
             var sw = Stopwatch.StartNew();
             try
@@ -5247,16 +5297,17 @@ namespace NetPulse.Bypass
                 if (ips == null || ips.Length == 0)
                     throw new IOException("DNS не вернул IP-адрес");
 
-                IPAddress targetIp = null;
+                var validV4s = new List<IPAddress>(ips.Length);
                 foreach (var ip in ips)
                 {
                     if (ip.AddressFamily == AddressFamily.InterNetwork && DohResolver.IsValidPublicUnicastIp(ip))
                     {
-                        targetIp = ip;
-                        break;
+                        validV4s.Add(ip);
                     }
                 }
-                if (targetIp == null) targetIp = ips[0];
+                IPAddress targetIp = validV4s.Count > 0
+                    ? validV4s[attemptIndex % validV4s.Count]
+                    : ips[attemptIndex % ips.Length];
 
                 using (var sock = new Socket(targetIp.AddressFamily, SocketType.Stream, ProtocolType.Tcp))
                 {

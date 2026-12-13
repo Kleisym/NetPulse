@@ -479,7 +479,8 @@ namespace NetPulse.Bypass
                     !mf.Contains("ip.DstAddr != 1.1.1.1") ||
                     !mf.Contains("ipv6.DstAddr != 2606:4700:4700::1111") ||
                     !mf.Contains("tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01") ||
-                    mf.Contains("tcp.Payload[1] != 0x03") ||
+                    !mf.Contains("tcp.Psh and tcp.PayloadLength >= 16 and tcp.PayloadLength <= 800") ||
+                    !mf.Contains("tcp.Payload[1] != 0x03") ||
                     mf.Contains("tcp.PayloadLength >= 16 and tcp.PayloadLength <= 1380") ||
                     !mf.Contains("tcp.DstPort == 8080 or tcp.DstPort == 8880") ||
                     !mf.Contains("tcp.SrcPort == 8080 or tcp.SrcPort == 8880") ||
@@ -869,6 +870,18 @@ namespace NetPulse.Bypass
             catch (Exception ex)
             {
                 log.WriteLine("[FAIL] 33. NetPulse 6.5 Full-Parity, VPN Symbiosis, Accelerator & P0 #1-#4 Suite: " + ex.Message);
+                failed++;
+            }
+
+            // 34. NetPulse 6.5.1 Hotfix Regression Suite (RFC 5961 BadAck >256KB, PQ Seg-2 Filter & Split, RotatedOnce + Strict S1 Default + DirectOs Fresh-Socket Retry, Per-Endpoint DoH Pool No-Cancel)
+            try
+            {
+                RunV651HotfixRegressionTests(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 34. NetPulse 6.5.1 Hotfix Regression Suite: " + ex.Message);
                 failed++;
             }
 
@@ -3959,8 +3972,8 @@ namespace NetPulse.Bypass
                     throw new Exception("Unified v6.4 Tier 2 must apply safe 0-fake FakeLessCompactDisorder on unlisted foreign TLS (got strat=" + stratGame + ", fakes=" + fakes + ", segs=" + segs + ")");
 
                 KernelTlsStrategy stratDc = wde.InspectOutboundTcpStrategyForTest(rawBlocked, rawBlocked.Length, pBlocked, out fakes, out segs);
-                if (segs < 4)
-                    throw new Exception("Discord TLS did not trigger split/disorder in Unified mode (got strat=" + stratDc + ", fakes=" + fakes + ", segs=" + segs + ")");
+                if (stratDc != KernelTlsStrategy.ExactSeqBadAckSplit || fakes < 1 || segs < 3)
+                    throw new Exception("Discord strict TSPU TLS must start at RFC-5961-safe S1 ExactSeqBadAckSplit on !IsCleanIsp (got strat=" + stratDc + ", fakes=" + fakes + ", segs=" + segs + ")");
 
                 // 2. Dynamic v6.4 7-Strategy Adaptive RST Escalation (0-fake S0 -> TSPU RST #1 immediately rotates S0->S1->S2):
                 byte[] customBlockedHello = PacketDesyncCodec.BuildFakeTlsClientHello("custom-isp-blocked.org", 220);
@@ -5487,8 +5500,8 @@ namespace NetPulse.Bypass
                 ParsedPacket.TryParse(rawIg, rawIg.Length, out pIg);
                 int igFakes, igSegs;
                 KernelTlsStrategy igStrat = wdePq.InspectOutboundTcpStrategyForTest(rawIg, rawIg.Length, pIg, out igFakes, out igSegs);
-                if (igStrat != KernelTlsStrategy.FakeLessCompactDisorder || igFakes != 0 || igSegs < 4)
-                    throw new Exception("Strict TSPU host instagram.com did not start at S0 FakeLessCompactDisorder on packet #1 (strat=" + igStrat + ", fakes=" + igFakes + ", segs=" + igSegs + ")");
+                if (igStrat != KernelTlsStrategy.ExactSeqBadAckSplit || igFakes < 1 || igSegs < 3)
+                    throw new Exception("Strict TSPU host instagram.com did not start at S1 ExactSeqBadAckSplit on packet #1 (strat=" + igStrat + ", fakes=" + igFakes + ", segs=" + igSegs + ")");
 
                 // PQ 1780B Multi-Seg ClientHello on custom host: Packet 1 + Packet 2 + Packet 2 retransmit + Packet 1 retransmit!
                 byte[] pqHost = Encoding.ASCII.GetBytes("custom-pq-site.org");
@@ -5610,7 +5623,7 @@ namespace NetPulse.Bypass
             string manualPath = Path.Combine(projRoot, "dist", "HOW_TO_USE_RU.txt");
             if (buildPs1.Contains("Stop-Process"))
                 throw new Exception("build.ps1 still contains unsafe Stop-Process");
-            if (!programCs.Contains("[assembly: AssemblyVersion(\"6.5.0.0\")]") ||
+            if (!programCs.Contains("[assembly: AssemblyVersion(\"6.5.1.0\")]") ||
                 (!mainFormCs.Contains("NetPulse 6.5") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
                 mainFormCs.Contains("ShowBalloonTip") ||
                 !buildPs1.Contains("NetPulse v6.5"))
@@ -5932,10 +5945,10 @@ namespace NetPulse.Bypass
                         throw new Exception("Calibrated voice TTL exceeded serverHops-2 safety cap: " + ct);
                 }
 
-                // Initial non-strict host selects S0 FakeLessCompactDisorder, rotates cleanly on failure, learns on success
+                // v6.5.1: Strict target on TSPU ISP (!IsCleanIsp) starts at RFC-5961-safe S1 ExactSeqBadAckSplit, rotates cleanly on failure, learns on success
                 KernelTlsStrategy sInit = IspStrategyCore.GetStrategyForTarget("redirector.googlevideo.com", "95.181.16.14", true, false);
-                if (sInit != KernelTlsStrategy.FakeLessCompactDisorder)
-                    throw new Exception("Strict target initial default strategy MUST be safe S0 FakeLessCompactDisorder, got " + sInit);
+                if (sInit != KernelTlsStrategy.ExactSeqBadAckSplit)
+                    throw new Exception("Strict target initial default strategy on !IsCleanIsp MUST be S1 ExactSeqBadAckSplit, got " + sInit);
                 KernelTlsStrategy sNext = IspStrategyCore.RotateStrategyOnFailure("redirector.googlevideo.com", "95.181.16.14", sInit);
                 if (sNext == sInit)
                     throw new Exception("RotateStrategyOnFailure did not advance past failed strategy " + sInit);
@@ -6080,11 +6093,11 @@ namespace NetPulse.Bypass
                         int n;
                         while ((n = client.Receive(rx)) > 0) ms.Write(rx, 0, n);
                         string statusResp = Encoding.UTF8.GetString(ms.ToArray());
-                        if (!statusResp.Contains("\"version\":\"6.5.0.0\"") ||
+                        if (!statusResp.Contains("\"version\":\"6.5.1.0\"") ||
                             !statusResp.Contains("\"voiceDecoyTtls\":[") ||
                             !statusResp.Contains("\"strategySummary\":") ||
                             !statusResp.Contains("\"estimatedTspuHop\":"))
-                            throw new Exception("/status JSON missing v6.5 telemetry fields: " + statusResp);
+                            throw new Exception("/status JSON missing v6.5.1 telemetry fields: " + statusResp);
                     }
                 }
                 finally
@@ -6093,9 +6106,9 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (Program.AppVersionString != "6.5.0.0" ||
+            if (Program.AppVersionString != "6.5.1.0" ||
                 string.IsNullOrEmpty(Program.ShutdownForUpgradeEventName))
-                throw new Exception("Program v6.5 upgrade constants missing");
+                throw new Exception("Program v6.5.1 upgrade constants missing");
 
             byte[] stunReq = LiveBenchmarkRunner.BuildStunBindingRequest(new byte[12]);
             if (stunReq.Length != 20 || !PacketDesyncCodec.IsStunPacket(stunReq, 0, stunReq.Length))
@@ -6116,8 +6129,8 @@ namespace NetPulse.Bypass
                     throw new Exception("TryParse failed on instagram.com ClientHello #1");
                 int igF1, igS1;
                 KernelTlsStrategy igStrat1 = wdeIg.InspectOutboundTcpStrategyForTest(rawIg1, rawIg1.Length, pIg1, out igF1, out igS1);
-                if (igStrat1 != KernelTlsStrategy.FakeLessCompactDisorder)
-                    throw new Exception("instagram.com should start at S0 FakeLessCompactDisorder, got " + igStrat1);
+                if (igStrat1 != KernelTlsStrategy.ExactSeqBadAckSplit)
+                    throw new Exception("instagram.com should start at S1 ExactSeqBadAckSplit on !IsCleanIsp, got " + igStrat1);
 
                 byte[] rawIgRst = BuildSyntheticIpv4TcpPacket(
                     igDst, new byte[] { 192, 168, 0, 12 }, 443, 60401,
@@ -6135,8 +6148,8 @@ namespace NetPulse.Bypass
                     throw new Exception("TryParse failed on instagram.com ClientHello #2");
                 int igF2, igS2;
                 KernelTlsStrategy igStrat2 = wdeIg.InspectOutboundTcpStrategyForTest(rawIg2, rawIg2.Length, pIg2, out igF2, out igS2);
-                if (igStrat2 == KernelTlsStrategy.FakeLessCompactDisorder)
-                    throw new Exception("NeedsDohOverride host instagram.com did NOT rotate past S0 after TSPU RST!");
+                if (igStrat2 == igStrat1)
+                    throw new Exception("NeedsDohOverride host instagram.com did NOT rotate past S1 after TSPU RST!");
             }
             IspStrategyCore.ResetForTest();
 
@@ -6347,7 +6360,7 @@ namespace NetPulse.Bypass
 
                     string statusJson = SendLoopbackHttpAndReadHeaders(proxy.HttpPort,
                         "GET /status HTTP/1.1\r\nHost: 127.0.0.1:" + proxy.HttpPort + "\r\nConnection: close\r\n\r\n");
-                    if (!statusJson.Contains("\"version\":\"6.5.0.0\"") ||
+                    if (!statusJson.Contains("\"version\":\"6.5.1.0\"") ||
                         !statusJson.Contains("\"midStreamThrottles\":1") ||
                         !statusJson.Contains("\"sldSharedHits\":") ||
                         statusJson.Contains("\"selfLoopBlocked\":0") ||
@@ -6453,13 +6466,13 @@ namespace NetPulse.Bypass
             }
 
             // 5. Version & Source Integrity Audit (Zero TTL=117, 3-Domain DNS Probe, >=32KB Throttle Probe, Build Manifest)
-            if (Program.AppVersionString != "6.5.0.0" ||
+            if (Program.AppVersionString != "6.5.1.0" ||
                 IspStrategyCore.CacheVersionString != "6.5" ||
                 WinDivertNative.NativeCacheVersion != "v6.5" ||
                 WintunNative.NativeCacheVersion != "v6.5" ||
                 NetPulseBuild.ShortVersion != "6.5" ||
-                NetPulseBuild.Version != "6.5.0.0")
-                throw new Exception("v6.5 version constant mismatch");
+                NetPulseBuild.Version != "6.5.1.0")
+                throw new Exception("v6.5.1 version constant mismatch");
 
             string[] srcCandidates = new string[]
             {
@@ -7824,7 +7837,7 @@ namespace NetPulse.Bypass
                 try
                 {
                     EngineHealthSnapshot snap = healthProxy.GetHealthSnapshot();
-                    if (snap == null || snap.Version != "6.5.0.0" || snap.WorkingSetMb <= 0 ||
+                    if (snap == null || snap.Version != "6.5.1.0" || snap.WorkingSetMb <= 0 ||
                         !snap.YoutubeShortsReady || string.IsNullOrEmpty(snap.ActiveStrategySummary) ||
                         !snap.ActiveStrategySummary.StartsWith("v6.5", StringComparison.Ordinal))
                         throw new Exception("EngineHealthSnapshot v6.5 invariant failed: ver=" +
@@ -7884,24 +7897,25 @@ namespace NetPulse.Bypass
 
         private static void RunV64ZeroDegradationAndUnifiedEngineTests(TextWriter log)
         {
-            // 1. Version & Driver Cache Constants (v6.5)
+            // 1. Version & Driver Cache Constants (v6.5.1)
             if (NetPulseBuild.ShortVersion != "6.5" ||
-                NetPulseBuild.Version != "6.5.0.0" ||
-                NetPulseBuild.SemVer != "6.5.0" ||
+                NetPulseBuild.Version != "6.5.1.0" ||
+                NetPulseBuild.SemVer != "6.5.1" ||
                 IspStrategyCore.CacheVersionString != "6.5" ||
                 WinDivertNative.NativeCacheVersion != "v6.5" ||
                 WintunNative.NativeCacheVersion != "v6.5")
             {
-                throw new Exception("NetPulse v6.5 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
+                throw new Exception("NetPulse v6.5.1 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
                     ", ver=" + NetPulseBuild.Version + ", wd=" + WinDivertNative.NativeCacheVersion + ", wt=" + WintunNative.NativeCacheVersion);
             }
 
             // 2. Native WinDivertHelperCompileFilter & WinDivertHelperEvalFilter:
-            //    (a) Zero-Slowdown P0 #1: random mid-stream encrypted TCP PSH (0xAA 0xBB, 0x17 0x03 AppData, 1460B bulk) MUST NEVER match!
+            //    (a) v6.5.1 Zero-Slowdown + PQ Seg-2 Capture: 1460B bulk encrypted PSH & TLS 0x17 0x03 AppData MUST NOT match,
+            //        while 390B non-TLS-record PQ ML-KEM Seg-2 continuation MUST match!
             //    (b) LAN router DNS (192.168.1.1:53, 10.0.0.1:53, 172.16.0.1:53, fe80::1:53) captured while loopback/multicast/FakeIP/VPN/TTL117 excluded
             string compErr;
             if (!WinDivertEngine.ValidateFilterSyntax(out compErr))
-                throw new Exception("WinDivert v6.5 filter compilation failed: " + compErr);
+                throw new Exception("WinDivert v6.5.1 filter compilation failed: " + compErr);
 
             WinDivertAddress outAddr = new WinDivertAddress { NetworkIfIdx = 1, Flags = 0 };
             outAddr.Outbound = true;
@@ -7910,14 +7924,23 @@ namespace NetPulse.Bypass
 
             byte[] cliIp = { 192, 168, 1, 50 };
             byte[] ytDst = { 142, 250, 74, 46 };
-            byte[] encryptedMidStreamPsh = new byte[390];
-            encryptedMidStreamPsh[0] = 0xAA; encryptedMidStreamPsh[1] = 0xBB; // Random encrypted TLS AppData tail (MUST NEVER trap into userspace!)
-            byte[] pktEncMid = BuildSyntheticIpv4TcpPacket(
+            byte[] bulkMidStreamPsh = new byte[1460];
+            bulkMidStreamPsh[0] = 0xAA; bulkMidStreamPsh[1] = 0xBB; // 1460B bulk upload PSH (MUST NEVER trap into userspace!)
+            byte[] pktBulkMid = BuildSyntheticIpv4TcpPacket(
                 cliIp, ytDst, 58901, 443, 0x100005B4u, 0x20000000u,
-                (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, encryptedMidStreamPsh);
-            if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pktEncMid, (uint)pktEncMid.Length, ref outAddr) ||
-                WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, pktEncMid, (uint)pktEncMid.Length, ref outAddr))
-                throw new Exception("P0 #1 REGRESSION: MainCaptureFilter/CompactFallbackFilter trapped random encrypted mid-stream TCP PSH into userspace!");
+                (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, bulkMidStreamPsh);
+            if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pktBulkMid, (uint)pktBulkMid.Length, ref outAddr) ||
+                WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, pktBulkMid, (uint)pktBulkMid.Length, ref outAddr))
+                throw new Exception("v6.5.1 REGRESSION: MainCaptureFilter/CompactFallbackFilter trapped 1460B bulk TCP PSH into userspace!");
+
+            byte[] pqSeg2Cont = new byte[390];
+            pqSeg2Cont[0] = 0xAA; pqSeg2Cont[1] = 0xBB; // PQ ML-KEM Seg-2 continuation (16..800B, non-0x14..0x17 0x03 -> MUST match!)
+            byte[] pktPqSeg2 = BuildSyntheticIpv4TcpPacket(
+                cliIp, ytDst, 58901, 443, 0x100005B4u, 0x20000000u,
+                (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, pqSeg2Cont);
+            if (!WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pktPqSeg2, (uint)pktPqSeg2.Length, ref outAddr) ||
+                !WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, pktPqSeg2, (uint)pktPqSeg2.Length, ref outAddr))
+                throw new Exception("v6.5.1 REGRESSION: MainCaptureFilter/CompactFallbackFilter missed 390B PQ ML-KEM Seg-2 continuation!");
 
             byte[] appData390 = new byte[390];
             appData390[0] = 0x17; appData390[1] = 0x03; appData390[2] = 0x03;
@@ -8278,15 +8301,15 @@ namespace NetPulse.Bypass
 
         private static void RunV65FullParityAcceleratorVpnAndP0FixTests(TextWriter log)
         {
-            // 1. Version & Build Constants (6.5 / 6.5.0 / 6.5.0.0)
+            // 1. Version & Build Constants (6.5 / 6.5.1 / 6.5.1.0)
             if (NetPulseBuild.ShortVersion != "6.5" ||
-                NetPulseBuild.Version != "6.5.0.0" ||
-                NetPulseBuild.SemVer != "6.5.0" ||
+                NetPulseBuild.Version != "6.5.1.0" ||
+                NetPulseBuild.SemVer != "6.5.1" ||
                 IspStrategyCore.CacheVersionString != "6.5" ||
                 WinDivertNative.NativeCacheVersion != "v6.5" ||
                 WintunNative.NativeCacheVersion != "v6.5")
             {
-                throw new Exception("v6.5 build version constants mismatch");
+                throw new Exception("v6.5.1 build version constants mismatch");
             }
 
             // 2. Packet-1 RFC-Safe 0-Fake Desync + Exact Byte Reassembly for DBD, GameLift, EAC CDN, Roblox, Steam
@@ -8401,25 +8424,45 @@ namespace NetPulse.Bypass
                 try { rfcLoop.Stop(); } catch { }
             }
 
-            // 3. P0 #1 Zero-Slowdown HTTPS Filter Audit: 20 random mid-stream encrypted TCP:443 PSH packets MUST have 0% match!
+            // 3. Zero-Slowdown HTTPS Filter Audit (v6.5.1):
+            //    - 20 TLS 1.3 AppData / Discord WSS PSH records (0x17 0x03 ..., 48B..1460B) MUST have 0% match!
+            //    - Bulk >800B random mid-stream PSH segments (1100B..1460B) MUST have 0% match!
+            //    - Genuine TLS ClientHello AND PQ ML-KEM Seg-2 continuation (340B, non-0x14..0x17 0x03) MUST match!
             WinDivertAddress outAddr = new WinDivertAddress { NetworkIfIdx = 1, Flags = 0 };
             outAddr.Outbound = true;
-            var rng = new Random(6500);
+            var rng = new Random(6510);
             byte[] ytDst = { 142, 250, 74, 46 };
             int[] pshLens = { 48, 96, 200, 390, 512, 800, 1100, 1380, 1420, 1460 };
             for (int k = 0; k < 20; k++)
             {
-                byte[] encPayload = new byte[pshLens[k % pshLens.Length]];
-                rng.NextBytes(encPayload);
-                // Ensure it is NOT an accidental TLS ClientHello header
-                if (encPayload[0] == 0x16 && encPayload[1] == 0x03) encPayload[0] = 0xA5;
-                byte[] pktEnc = BuildSyntheticIpv4TcpPacket(
+                int len = pshLens[k % pshLens.Length];
+                byte[] appPayload = new byte[len];
+                rng.NextBytes(appPayload);
+                // TLS 1.3 Application Data / Discord WSS heartbeat record header (0x17 0x03 0x03)
+                appPayload[0] = 0x17;
+                appPayload[1] = 0x03;
+                appPayload[2] = 0x03;
+                byte[] pktApp = BuildSyntheticIpv4TcpPacket(
                     cliIp, ytDst, (ushort)(58000 + k), 443,
                     0x10000000u + (uint)(k * 1500), 0x20000000u,
-                    (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, encPayload);
-                if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pktEnc, (uint)pktEnc.Length, ref outAddr) ||
-                    WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, pktEnc, (uint)pktEnc.Length, ref outAddr))
-                    throw new Exception("P0 #1 REGRESSION: Encrypted mid-stream TCP:443 PSH len=" + encPayload.Length + " matched capture filter!");
+                    (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, appPayload);
+                if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pktApp, (uint)pktApp.Length, ref outAddr) ||
+                    WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, pktApp, (uint)pktApp.Length, ref outAddr))
+                    throw new Exception("v6.5.1 REGRESSION: TLS 1.3 AppData/WSS TCP:443 PSH len=" + len + " matched capture filter!");
+
+                if (len > 800)
+                {
+                    byte[] bulkPayload = new byte[len];
+                    rng.NextBytes(bulkPayload);
+                    if (bulkPayload[0] == 0x16 && bulkPayload[1] == 0x03) bulkPayload[0] = 0xA5;
+                    byte[] pktBulk = BuildSyntheticIpv4TcpPacket(
+                        cliIp, ytDst, (ushort)(58040 + k), 443,
+                        0x11000000u + (uint)(k * 1500), 0x20000000u,
+                        (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, bulkPayload);
+                    if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pktBulk, (uint)pktBulk.Length, ref outAddr) ||
+                        WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, pktBulk, (uint)pktBulk.Length, ref outAddr))
+                        throw new Exception("v6.5.1 REGRESSION: Bulk >800B TCP:443 PSH len=" + len + " matched capture filter!");
+                }
             }
             byte[] ytCh = BuildSampleTlsClientHello("www.youtube.com");
             byte[] pktYtCh = BuildSyntheticIpv4TcpPacket(
@@ -8427,6 +8470,14 @@ namespace NetPulse.Bypass
                 (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, ytCh);
             if (!WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pktYtCh, (uint)pktYtCh.Length, ref outAddr))
                 throw new Exception("MainCaptureFilter failed to capture genuine TLS ClientHello");
+            byte[] pqSeg2Check = new byte[340];
+            pqSeg2Check[0] = 0x42; pqSeg2Check[1] = 0x99;
+            byte[] pktPqSeg2Check = BuildSyntheticIpv4TcpPacket(
+                cliIp, ytDst, 58099, 443, 0x100005A0u, 0x20000000u,
+                (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, pqSeg2Check);
+            if (!WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pktPqSeg2Check, (uint)pktPqSeg2Check.Length, ref outAddr) ||
+                !WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, pktPqSeg2Check, (uint)pktPqSeg2Check.Length, ref outAddr))
+                throw new Exception("MainCaptureFilter/CompactFallbackFilter failed to capture PQ ML-KEM Seg-2 continuation");
 
             // 4. P0 #2 Discord Voice Pipeline Audit (74B IP Discovery across >=1024 + 320B DTLS matched, SRTP rejected, burst decoys verified)
             byte[] disc74 = new byte[74];
@@ -8925,6 +8976,310 @@ namespace NetPulse.Bypass
                 throw new Exception("P0 #3/#4 WinForms UI stress test failed: " + uiStressEx.Message, uiStressEx);
 
             log.WriteLine("[PASS] 33. NetPulse 6.5 Full-Parity Suite (Packet-1 0-Fake DBD/AC Split + Zero-Bulk P0#1 + Discord Voice P0#2 + SWR DoH/OnForeignIpsResolved + Full-Parity Wintun/LRU + Split/Full VPN Sync + AFD/MMCSS/NoDelay + P0#3 Tray Stress + P0#4 Telegram) verified");
+        }
+
+        private static void RunV651HotfixRegressionTests(TextWriter log)
+        {
+            // 1. RFC 5961 BadAck Delta fix: 100 samples strictly in [524288, 2097152] (> 262144 Win11 max initial RWIN, < 2^31)
+            for (int i = 0; i < 100; i++)
+            {
+                uint delta = PolymorphicStealthCodec.NextBadAckDelta();
+                if (delta < 524288u || delta > 2097152u || delta <= 262144u || delta >= 0x80000000u)
+                    throw new Exception("NextBadAckDelta() RFC 5961 violation at sample " + i + ": got " + delta);
+            }
+
+            // Verify S1, S3 fallback, and S6 emit RFC-5961-safe BadAck AND S6 preserves independent BadSum + BadSeq+MD5Sig fakes
+            byte[] cliIp = { 192, 168, 0, 3 };
+            byte[] ggcIp = { 95, 181, 16, 12 };
+            byte[] ytSample = BuildSampleTlsClientHello("rr1---sn-xapbiu-ov1e.googlevideo.com");
+            byte[] rawGgc = BuildSyntheticIpv4TcpPacket(
+                cliIp, ggcIp, 61101, 443, 0x44000000u, 0x55000000u,
+                (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 128, ytSample);
+            ParsedPacket pGgc;
+            if (!ParsedPacket.TryParse(rawGgc, rawGgc.Length, out pGgc))
+                throw new Exception("TryParse failed on GGC S1/S6 packet");
+
+            foreach (KernelTlsStrategy st in new[] { KernelTlsStrategy.ExactSeqBadAckSplit, KernelTlsStrategy.ExactSeqTspuTtlSplit, KernelTlsStrategy.SeqOverlapAndMultiFooling })
+            {
+                List<DesyncPacketAction> acts = PacketDesyncCodec.BuildDesyncTlsPacketsForStrategy(
+                    rawGgc, rawGgc.Length, pGgc, 8, 10, st, false);
+                bool sawSafeBadAck = false;
+                bool sawBadSum = false;
+                bool sawBadSeqMd5 = false;
+                foreach (var act in acts)
+                {
+                    if (!act.IsFake) continue;
+                    int alen = act.PacketLength > 0 ? act.PacketLength : act.PacketBytes.Length;
+                    ParsedPacket fp;
+                    if (!ParsedPacket.TryParse(act.PacketBytes, alen, out fp)) continue;
+                    uint ackDelta = unchecked(pGgc.TcpAck - fp.TcpAck);
+                    if (ackDelta != 0u)
+                    {
+                        if (ackDelta < 524288u || ackDelta > 2097152u)
+                            throw new Exception("Strategy " + st + " emitted unsafe RFC 5961 BadAck delta=" + ackDelta);
+                        sawSafeBadAck = true;
+                    }
+                    if (!PacketDesyncCodec.HasValidTcpChecksum(act.PacketBytes, alen))
+                        sawBadSum = true;
+                    if (fp.TcpSeq != pGgc.TcpSeq && fp.L4HeaderLength > 20)
+                        sawBadSeqMd5 = true;
+                }
+                if (!sawSafeBadAck)
+                    throw new Exception("Strategy " + st + " did not emit RFC-5961-safe BadAck fake");
+                if (st == KernelTlsStrategy.SeqOverlapAndMultiFooling && (!sawBadSum || !sawBadSeqMd5))
+                    throw new Exception("Strategy S6 lost independent BadSum=" + sawBadSum + " or BadSeq+MD5=" + sawBadSeqMd5);
+            }
+
+            // 2. Low-overhead PQ ML-KEM Seg-2 filter + clean Seg-2 SNI split + zero i:<ip> poisoning
+            string filtErr;
+            if (!WinDivertEngine.ValidateFilterSyntax(out filtErr))
+                throw new Exception("v6.5.1 WinDivert filter compile failed: " + filtErr);
+            WinDivertAddress outAddr = new WinDivertAddress { NetworkIfIdx = 1, Flags = 0 };
+            outAddr.Outbound = true;
+
+            byte[] wss64 = new byte[64];
+            wss64[0] = 0x17; wss64[1] = 0x03; wss64[2] = 0x03;
+            byte[] bulk1460 = new byte[1460];
+            bulk1460[0] = 0x99; bulk1460[1] = 0xAA;
+            byte[] pqHostBytes = Encoding.ASCII.GetBytes("www.youtube.com");
+            byte[] pqSeg2Payload = new byte[360];
+            pqSeg2Payload[0] = 0x7A; pqSeg2Payload[1] = 0x3C;
+            int sniOff = 265;
+            pqSeg2Payload[sniOff] = 0x00; pqSeg2Payload[sniOff + 1] = 0x00;
+            PacketDesyncCodec.WriteUInt16Be(pqSeg2Payload, sniOff + 2, (ushort)(5 + pqHostBytes.Length));
+            PacketDesyncCodec.WriteUInt16Be(pqSeg2Payload, sniOff + 4, (ushort)(3 + pqHostBytes.Length));
+            pqSeg2Payload[sniOff + 6] = 0x00;
+            PacketDesyncCodec.WriteUInt16Be(pqSeg2Payload, sniOff + 7, (ushort)pqHostBytes.Length);
+            Buffer.BlockCopy(pqHostBytes, 0, pqSeg2Payload, sniOff + 9, pqHostBytes.Length);
+
+            byte[] rawWss64 = BuildSyntheticIpv4TcpPacket(cliIp, new byte[] { 162, 159, 137, 232 }, 61110, 443,
+                0x1000u, 0x2000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, wss64);
+            byte[] rawBulk1460 = BuildSyntheticIpv4TcpPacket(cliIp, new byte[] { 142, 250, 74, 46 }, 61111, 443,
+                0x1000u, 0x2000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, bulk1460);
+            byte[] rawPqSeg2 = BuildSyntheticIpv4TcpPacket(cliIp, new byte[] { 142, 250, 74, 46 }, 61112, 443,
+                0x30000000u + 1440u, 0x40000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, pqSeg2Payload);
+
+            if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawWss64, (uint)rawWss64.Length, ref outAddr) ||
+                WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, rawWss64, (uint)rawWss64.Length, ref outAddr))
+                throw new Exception("v6.5.1 filter captured 64B TLS 1.3 AppData / Discord WSS heartbeat!");
+            if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawBulk1460, (uint)rawBulk1460.Length, ref outAddr) ||
+                WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, rawBulk1460, (uint)rawBulk1460.Length, ref outAddr))
+                throw new Exception("v6.5.1 filter captured 1460B bulk TCP PSH!");
+            if (!WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawPqSeg2, (uint)rawPqSeg2.Length, ref outAddr) ||
+                !WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, rawPqSeg2, (uint)rawPqSeg2.Length, ref outAddr))
+                throw new Exception("v6.5.1 filter missed 360B PQ ML-KEM Seg-2 continuation!");
+
+            // End-to-end PQ Seg-1 + Seg-2 extraction, clean SLD split on Seg-2, and zero SNI-less i:<ip> poisoning
+            IspStrategyCore.ResetForTest();
+            using (var wde651 = new WinDivertEngine())
+            {
+                wde651.ResetSyncStateForTest();
+                byte[] pqSeg1Payload = new byte[1440];
+                pqSeg1Payload[0] = 0x16; pqSeg1Payload[1] = 0x03; pqSeg1Payload[2] = 0x01;
+                PacketDesyncCodec.WriteUInt16Be(pqSeg1Payload, 3, (ushort)(1440 + pqSeg2Payload.Length - 5));
+                pqSeg1Payload[5] = 0x01; pqSeg1Payload[9] = 0x03; pqSeg1Payload[10] = 0x03;
+
+                byte[] unknownPqIp = { 198, 51, 100, 77 };
+                byte[] rawSeg1Unk = BuildSyntheticIpv4TcpPacket(cliIp, unknownPqIp, 61120, 443,
+                    0x30000000u, 0x40000000u, PacketDesyncCodec.TcpFlagAck, 64, pqSeg1Payload);
+                ParsedPacket pSeg1Unk;
+                ParsedPacket.TryParse(rawSeg1Unk, rawSeg1Unk.Length, out pSeg1Unk);
+                wde651.InspectOutboundTcpActionsForTest(rawSeg1Unk, rawSeg1Unk.Length, pSeg1Unk);
+                // Retransmitting SNI-less Seg 1 before Seg 2 arrives MUST NOT poison i:198.51.100.77!
+                wde651.InspectOutboundTcpActionsForTest(rawSeg1Unk, rawSeg1Unk.Length, pSeg1Unk);
+                if (IspStrategyCore.ContainsIpTargetForTest("198.51.100.77"))
+                    throw new Exception("SNI-less PQ Seg-1 retransmit poisoned IspStrategyCore i:198.51.100.77!");
+
+                // Now Seg 2 arrives with plaintext SNI www.youtube.com -> MUST extract SNI, apply S1, and cleanly split Seg 2!
+                byte[] rawSeg2Unk = BuildSyntheticIpv4TcpPacket(cliIp, unknownPqIp, 61120, 443,
+                    0x30000000u + 1440u, 0x40000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, pqSeg2Payload);
+                ParsedPacket pSeg2Unk;
+                ParsedPacket.TryParse(rawSeg2Unk, rawSeg2Unk.Length, out pSeg2Unk);
+                List<DesyncPacketAction> seg2Acts = wde651.InspectOutboundTcpActionsForTest(rawSeg2Unk, rawSeg2Unk.Length, pSeg2Unk);
+                int seg2Fakes = 0, seg2Real = 0;
+                uint expSeq = pSeg2Unk.TcpSeq;
+                using (var seg2Reasm = new MemoryStream(pqSeg2Payload.Length))
+                {
+                    foreach (var act in seg2Acts)
+                    {
+                        if (act.IsFake) { seg2Fakes++; continue; }
+                        seg2Real++;
+                        ParsedPacket sp;
+                        ParsedPacket.TryParse(act.PacketBytes, act.PacketLength, out sp);
+                        if (sp.TcpSeq != expSeq)
+                            throw new Exception("PQ Seg-2 S1 real segment sequence mismatch: got " + sp.TcpSeq + ", expected " + expSeq);
+                        seg2Reasm.Write(act.PacketBytes, sp.PayloadOffset, sp.PayloadLength);
+                        expSeq = unchecked(expSeq + (uint)sp.PayloadLength);
+                    }
+                    byte[] rebuiltSeg2 = seg2Reasm.ToArray();
+                    if (seg2Fakes < 1 || seg2Real < 3 || rebuiltSeg2.Length != pqSeg2Payload.Length)
+                        throw new Exception("PQ Seg-2 split failed (fakes=" + seg2Fakes + ", real=" + seg2Real + ", len=" + rebuiltSeg2.Length + ")");
+                    for (int b = 0; b < pqSeg2Payload.Length; b++)
+                    {
+                        if (rebuiltSeg2[b] != pqSeg2Payload[b])
+                            throw new Exception("PQ Seg-2 reassembled byte mismatch at offset " + b);
+                    }
+                }
+            }
+
+            // 3. Discord Cold-Start Cascade fixes:
+            //    (a) PendingUnknownHello.RotatedOnce caps persistent rotation to 1 per dead 4-tuple across 4 retransmits + RST!
+            //    (b) Strict targets start at S1 when !IsCleanIsp, S0 when IsCleanIsp == true
+            //    (c) DirectOs probe fresh-socket retry contract
+            IspStrategyCore.ResetForTest();
+            try
+            {
+                // (b) Strict target default on !IsCleanIsp vs IsCleanIsp == true
+                if (IspStrategyCore.GetStrategyForTarget("discord.com", "162.159.137.232", true, false) != KernelTlsStrategy.ExactSeqBadAckSplit ||
+                    IspStrategyCore.GetStrategyForTarget("gateway.discord.gg", "162.159.130.234", true, false) != KernelTlsStrategy.ExactSeqBadAckSplit ||
+                    IspStrategyCore.GetStrategyForTarget("www.youtube.com", "142.250.74.46", true, false) != KernelTlsStrategy.ExactSeqBadAckSplit)
+                    throw new Exception("Strict targets did not start on S1 ExactSeqBadAckSplit when !IsCleanIsp");
+
+                IspStrategyCore.UpdateTopologyProfile(new IspTopologyProfile { NetworkFingerprint = "clean-test", IsCleanIsp = true }, saveToDisk: false);
+                if (IspStrategyCore.GetStrategyForTarget("discord.com", "162.159.137.232", true, false) != KernelTlsStrategy.FakeLessCompactDisorder)
+                    throw new Exception("Strict target did not preserve S0 FakeLessCompactDisorder when IsCleanIsp == true");
+
+                // (a) Multi-retransmit over-rotation guard on 1 dead 4-tuple
+                IspStrategyCore.ResetForTest();
+                using (var wdeRot = new WinDivertEngine())
+                {
+                    wdeRot.ResetSyncStateForTest();
+                    byte[] dcCh = BuildSampleTlsClientHello("discord.com");
+                    byte[] dcIp = { 162, 159, 137, 232 };
+                    byte[] rawDcDead = BuildSyntheticIpv4TcpPacket(cliIp, dcIp, 61201, 443,
+                        0x71000000u, 0x81000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, dcCh);
+                    ParsedPacket pDcDead;
+                    ParsedPacket.TryParse(rawDcDead, rawDcDead.Length, out pDcDead);
+
+                    int df, ds;
+                    KernelTlsStrategy initStrat = wdeRot.InspectOutboundTcpStrategyForTest(rawDcDead, rawDcDead.Length, pDcDead, out df, out ds);
+                    if (initStrat != KernelTlsStrategy.ExactSeqBadAckSplit)
+                        throw new Exception("discord.com initial strategy expected S1, got " + initStrat);
+
+                    // 4 TCP retransmits on the EXACT same dead 4-tuple
+                    KernelTlsStrategy r1 = wdeRot.InspectOutboundTcpStrategyForTest(rawDcDead, rawDcDead.Length, pDcDead, out df, out ds);
+                    KernelTlsStrategy r2 = wdeRot.InspectOutboundTcpStrategyForTest(rawDcDead, rawDcDead.Length, pDcDead, out df, out ds);
+                    KernelTlsStrategy r3 = wdeRot.InspectOutboundTcpStrategyForTest(rawDcDead, rawDcDead.Length, pDcDead, out df, out ds);
+                    KernelTlsStrategy r4 = wdeRot.InspectOutboundTcpStrategyForTest(rawDcDead, rawDcDead.Length, pDcDead, out df, out ds);
+
+                    int rotCountAfterRetx = IspStrategyCore.GetRotationCountForTest("discord.com");
+                    if (rotCountAfterRetx != 1)
+                        throw new Exception("Dead 4-tuple over-rotated IspStrategyCore: expected RotationCount=1 after 4 retransmits, got " + rotCountAfterRetx);
+                    if (r1 != KernelTlsStrategy.ExactSeqBadSumDisorder || r2 == r1 || r3 == r2 || r4 == r3)
+                        throw new Exception("Dead 4-tuple ephemeral retransmit progression failed: " + r1 + "," + r2 + "," + r3 + "," + r4);
+
+                    // Delayed TSPU RST on the SAME already-rotated dead 4-tuple must NOT double-rotate persistent state!
+                    byte[] rawDcRst = BuildSyntheticIpv4TcpPacket(dcIp, cliIp, 443, 61201,
+                        0x81000000u, 0x71000000u + (uint)dcCh.Length, PacketDesyncCodec.TcpFlagRst, 55, new byte[0]);
+                    ParsedPacket pDcRst;
+                    ParsedPacket.TryParse(rawDcRst, rawDcRst.Length, out pDcRst);
+                    wdeRot.ObserveInboundTcpRstForTest(pDcRst, DateTime.UtcNow.Ticks);
+                    if (IspStrategyCore.GetRotationCountForTest("discord.com") != 1)
+                        throw new Exception("Delayed RST on already-rotated 4-tuple double-rotated IspStrategyCore!");
+
+                    // Brand-new socket (fresh 4-tuple, port 61202) MUST receive S2 (not S5!)
+                    byte[] rawDcFresh = BuildSyntheticIpv4TcpPacket(cliIp, dcIp, 61202, 443,
+                        0x72000000u, 0x82000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, dcCh);
+                    ParsedPacket pDcFresh;
+                    ParsedPacket.TryParse(rawDcFresh, rawDcFresh.Length, out pDcFresh);
+                    KernelTlsStrategy freshStrat = wdeRot.InspectOutboundTcpStrategyForTest(rawDcFresh, rawDcFresh.Length, pDcFresh, out df, out ds);
+                    if (freshStrat != KernelTlsStrategy.ExactSeqBadSumDisorder)
+                        throw new Exception("Fresh 4-tuple after dead-flow rotation expected S2 ExactSeqBadSumDisorder, got " + freshStrat);
+                }
+            }
+            finally
+            {
+                IspStrategyCore.ResetForTest();
+            }
+
+            // (c) DirectOs fresh-socket retry helper contract (retries on failure up to maxRetries=2, stops immediately on success)
+            int retryAttempts = 0;
+            ServiceProbeResult retryOk = BypassProxyEngine.RunDirectOsProbeWithRetries(attempt =>
+            {
+                retryAttempts++;
+                return new ServiceProbeResult
+                {
+                    ServiceName = "Discord",
+                    Host = "discord.com",
+                    Success = attempt == 1,
+                    LatencyMs = attempt == 1 ? 75 : -1,
+                    Detail = attempt == 1 ? "75 мс · WinDivert OK" : "Timeout"
+                };
+            }, maxRetries: 2, retryDelayMs: 0);
+            if (retryOk == null || !retryOk.Success || retryAttempts != 2)
+                throw new Exception("RunDirectOsProbeWithRetries did not recover on fresh-socket retry #1 (ok=" + (retryOk != null && retryOk.Success) + ", attempts=" + retryAttempts + ")");
+
+            int allFailAttempts = 0;
+            ServiceProbeResult retryFail = BypassProxyEngine.RunDirectOsProbeWithRetries(attempt =>
+            {
+                allFailAttempts++;
+                return new ServiceProbeResult { ServiceName = "Discord", Host = "discord.com", Success = false, LatencyMs = -1, Detail = "Timeout" };
+            }, maxRetries: 2, retryDelayMs: 0);
+            if (retryFail == null || retryFail.Success || allFailAttempts != 3)
+                throw new Exception("RunDirectOsProbeWithRetries expected 3 total attempts on persistent failure, got " + allFailAttempts);
+
+            // 4. DohResolver.RecordHttpPoolFailure: no CancelPendingRequests(), per-endpoint health isolation, no premature pool swap
+            string[] dohSrcCands =
+            {
+                Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"..\src\DohResolver.cs")),
+                Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), @"src\DohResolver.cs")),
+                Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), @"BypassPC\src\DohResolver.cs"))
+            };
+            foreach (string dc in dohSrcCands)
+            {
+                if (File.Exists(dc))
+                {
+                    string dohSrc = File.ReadAllText(dc, Encoding.UTF8);
+                    int fnIdx = dohSrc.IndexOf("private static void RecordHttpPoolFailure", StringComparison.Ordinal);
+                    if (fnIdx < 0)
+                        throw new Exception("DohResolver.cs missing RecordHttpPoolFailure method");
+                    int fnEnd = dohSrc.IndexOf("public static bool IsIpLiteral", fnIdx, StringComparison.Ordinal);
+                    string fnBody = fnEnd > fnIdx ? dohSrc.Substring(fnIdx, fnEnd - fnIdx) : dohSrc.Substring(fnIdx, Math.Min(1500, dohSrc.Length - fnIdx));
+                    if (fnBody.Contains("CancelPendingRequests"))
+                        throw new Exception("DohResolver.RecordHttpPoolFailure still calls CancelPendingRequests() on live pool swap!");
+                    break;
+                }
+            }
+
+            DohResolver.ResetEndpointHealth();
+            DohResolver.ResetHttpRecycleCooldownForTest();
+            try
+            {
+                var clientBefore = DohResolver.SharedDohHttpClientForTest;
+                // 6 consecutive failures on a SINGLE slow/blocked URL (8.8.8.8) must cool down ONLY 8.8.8.8, NOT swap the shared pool!
+                for (int i = 0; i < 6; i++)
+                {
+                    DohResolver.RecordEndpointFailure("https://8.8.8.8/dns-query");
+                    DohResolver.TriggerHttpPoolFailureForTest("https://8.8.8.8/dns-query");
+                }
+                if (DohResolver.IsEndpointHealthy("https://8.8.8.8/dns-query"))
+                    throw new Exception("8.8.8.8 was not placed into per-endpoint cooldown after 6 failures");
+                if (!DohResolver.IsEndpointHealthy("https://1.1.1.1/dns-query") ||
+                    !DohResolver.IsEndpointHealthy("https://9.9.9.9/dns-query") ||
+                    !DohResolver.HasAnyHealthyDohUrlForTest())
+                    throw new Exception("Single-URL failures poisoned healthy DoH endpoints (1.1.1.1/9.9.9.9)!");
+                if (!ReferenceEquals(clientBefore, DohResolver.SharedDohHttpClientForTest))
+                    throw new Exception("Single-URL failures tore down shared DoH HttpClient while healthy resolvers remained!");
+
+                // Only when ALL 4 KnownDohUrls degrade does pool swap occur (without CancelPendingRequests)
+                string[] allUrls = { "https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "https://94.140.14.14/dns-query", "https://9.9.9.9/dns-query" };
+                foreach (string u in allUrls)
+                {
+                    for (int f = 0; f < 3; f++) DohResolver.RecordEndpointFailure(u);
+                }
+                if (DohResolver.HasAnyHealthyDohUrlForTest())
+                    throw new Exception("HasAnyHealthyDohUrlForTest remained true after all 4 DoH URLs failed");
+                DohResolver.TriggerHttpPoolFailureForTest("https://1.1.1.1/dns-query");
+                if (ReferenceEquals(clientBefore, DohResolver.SharedDohHttpClientForTest))
+                    throw new Exception("Shared DoH HttpClient did not recycle when ALL KnownDohUrls became unhealthy");
+            }
+            finally
+            {
+                DohResolver.ResetEndpointHealth();
+                DohResolver.ResetHttpRecycleCooldownForTest();
+            }
+
+            log.WriteLine("[PASS] 34. NetPulse 6.5.1 Hotfix Regression Suite (RFC 5961 BadAck 0.5-2MB + S6 markers, PQ Seg-2 Filter/Split/Zero-IP-Poison, RotatedOnce + Strict S1 Default + DirectOs Fresh-Socket Retry, Per-Endpoint DoH Pool No-Cancel) verified");
         }
     }
 }
