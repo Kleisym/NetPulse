@@ -9908,6 +9908,7 @@ namespace NetPulse.Bypass
                 throw new Exception("Loopback test override should still allow client WS Ping");
 
             // 2. api.telegram.org prioritizes clean .220 edge ahead of slower/throttled IPs, while cdn*.telesco.pe keeps host IP first
+            TelegramWssFront.OnNetworkChanged();
             DohResolver.SeedCacheWithAgeForTest("api.telegram.org", new[] { IPAddress.Parse("149.154.166.110") }, 120, 0);
             List<string> apiEdges = TelegramWssFront.ResolveHttpsEdgeCandidates("api.telegram.org", "149.154.166.110");
             if (apiEdges.Count == 0 || apiEdges[0] != "149.154.167.220")
