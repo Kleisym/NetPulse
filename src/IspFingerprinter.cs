@@ -615,70 +615,133 @@ namespace NetPulse.Bypass
             StartBackgroundDiscovery(log);
         }
 
+        private static readonly string[] QuicProbeTargets = new string[]
+        {
+            "redirector.googlevideo.com",
+            "discord.com",
+            "www.youtube.com"
+        };
+
+        // Minimum QUIC Initial ServerHello/Handshake response size (rejects tiny 72B Retry/stub/noise replies
+        // observed on TSPU ISPs where www.youtube.com echoes 72B while googlevideo/discord QUIC is 100% blackholed).
+        internal const int MinRealQuicHandshakeReplyBytes = 120;
+
+        /// <summary>
+        /// Multi-target QUIC blocking consensus: returns true (QUIC blocked -> keep &lt;0.2ms VN+ICMP fallback armed)
+        /// if ANY reachable target timed out or returned &lt;120 bytes; returns false ONLY when &gt;=2 targets
+        /// completed a real QUIC Initial handshake reply (&gt;=120B) with zero failures.
+        /// </summary>
+        internal static bool EvaluateMultiTargetQuicBlocked(int[] responseSizes, bool[] timedOut)
+        {
+            if (responseSizes == null || timedOut == null || responseSizes.Length == 0 || responseSizes.Length != timedOut.Length)
+                return true;
+
+            int validHandshakeCount = 0;
+            int confirmedTargets = 0;
+            for (int i = 0; i < responseSizes.Length; i++)
+            {
+                if (timedOut[i])
+                {
+                    confirmedTargets++;
+                    return true;
+                }
+                if (responseSizes[i] < 0)
+                    continue; // Target DNS/route unreachable — inconclusive
+
+                confirmedTargets++;
+                if (responseSizes[i] < MinRealQuicHandshakeReplyBytes)
+                    return true;
+                validHandshakeCount++;
+            }
+
+            return confirmedTargets < 2 || validHandshakeCount < 2;
+        }
+
         internal static bool ProbeDirectQuicBlocked(int timeoutMs, out bool networkConfirmed)
         {
             networkConfirmed = false;
-            ushort trackedPort = 0;
-            try
+            int count = QuicProbeTargets.Length;
+            int[] respSizes = new int[count];
+            bool[] timedOut = new bool[count];
+            for (int i = 0; i < count; i++) respSizes[i] = -1;
+
+            int confirmedCounter = 0;
+            using (var countdown = new CountdownEvent(count))
             {
-                IPAddress[] targets = DohResolver.ResolveForProxy("www.youtube.com", 1200);
-                IPAddress targetIp = null;
-                if (targets != null)
+                for (int idx = 0; idx < count; idx++)
                 {
-                    foreach (IPAddress ip in targets)
+                    int targetIdx = idx;
+                    string host = QuicProbeTargets[targetIdx];
+                    ThreadPool.QueueUserWorkItem(_ =>
                     {
-                        if (ip != null && ip.AddressFamily == AddressFamily.InterNetwork &&
-                            DohResolver.IsValidPublicUnicastIp(ip))
+                        ushort trackedPort = 0;
+                        try
                         {
-                            targetIp = ip;
-                            break;
+                            IPAddress[] targets = DohResolver.ResolveForProxy(host, 1000);
+                            IPAddress targetIp = null;
+                            if (targets != null)
+                            {
+                                foreach (IPAddress ip in targets)
+                                {
+                                    if (ip != null && ip.AddressFamily == AddressFamily.InterNetwork &&
+                                        DohResolver.IsValidPublicUnicastIp(ip))
+                                    {
+                                        targetIp = ip;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (targetIp == null)
+                                return;
+
+                            byte[] quicInit = PolymorphicStealthCodec.BuildPolymorphicQuicInitial(host);
+                            using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
+                            {
+                                sock.ReceiveTimeout = timeoutMs;
+                                sock.SendTimeout = timeoutMs;
+                                if (WinDivertEngine.IsAnyInstanceRunning)
+                                {
+                                    PolymorphicStealthCodec.BindAndTrackBypassPort(sock, out trackedPort);
+                                }
+                                PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, targetIp);
+
+                                var ep = new IPEndPoint(targetIp, 443);
+                                sock.Connect(ep);
+                                sock.Send(quicInit);
+                                Interlocked.Increment(ref confirmedCounter);
+
+                                byte[] recv = new byte[1500];
+                                int n = sock.Receive(recv);
+                                respSizes[targetIdx] = n;
+                            }
                         }
-                    }
+                        catch (SocketException se)
+                        {
+                            if (se.SocketErrorCode == SocketError.TimedOut || se.SocketErrorCode == SocketError.ConnectionReset)
+                            {
+                                Interlocked.Increment(ref confirmedCounter);
+                                timedOut[targetIdx] = true;
+                                respSizes[targetIdx] = 0;
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            if (trackedPort != 0)
+                            {
+                                PolymorphicStealthCodec.ReleaseBypassOwnedPort(trackedPort);
+                            }
+                            try { countdown.Signal(); } catch { }
+                        }
+                    });
                 }
 
-                if (targetIp == null)
-                    return true;
-
-                byte[] quicInit = PolymorphicStealthCodec.BuildPolymorphicQuicInitial("www.youtube.com");
-                using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
-                {
-                    sock.ReceiveTimeout = timeoutMs;
-                    sock.SendTimeout = timeoutMs;
-                    if (WinDivertEngine.IsAnyInstanceRunning)
-                    {
-                        PolymorphicStealthCodec.BindAndTrackBypassPort(sock, out trackedPort);
-                    }
-                    PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, targetIp);
-
-                    var ep = new IPEndPoint(targetIp, 443);
-                    sock.Connect(ep);
-                    sock.Send(quicInit);
-                    networkConfirmed = true;
-
-                    byte[] recv = new byte[1500];
-                    int n = sock.Receive(recv);
-                    if (n > 0)
-                        return false; // QUIC Server responded -> UDP:443 not blocked
-                }
-            }
-            catch (SocketException se)
-            {
-                if (se.SocketErrorCode == SocketError.TimedOut || se.SocketErrorCode == SocketError.ConnectionReset)
-                {
-                    networkConfirmed = true;
-                    return true;
-                }
-            }
-            catch { }
-            finally
-            {
-                if (trackedPort != 0)
-                {
-                    PolymorphicStealthCodec.ReleaseBypassOwnedPort(trackedPort);
-                }
+                try { countdown.Wait(Math.Max(1400, timeoutMs + 1000)); } catch { }
             }
 
-            return true;
+            networkConfirmed = Volatile.Read(ref confirmedCounter) > 0;
+            return EvaluateMultiTargetQuicBlocked(respSizes, timedOut);
         }
 
         private static readonly string[] DnsPoisoningProbeDomains = new string[]

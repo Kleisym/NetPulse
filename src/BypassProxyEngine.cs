@@ -2133,7 +2133,7 @@ namespace NetPulse.Bypass
             private static bool ShouldFastFallbackQuicInUdpRelay(string dstHost, IPAddress dstIp)
             {
                 IspTopologyProfile topo = IspStrategyCore.ActiveProfile;
-                if (topo != null && !topo.DirectQuicBlocked) return false;
+                if (topo != null && topo.IsCleanIsp && !topo.DirectQuicBlocked) return false;
                 if (!string.IsNullOrEmpty(dstHost))
                 {
                     if (PacketDesyncCodec.IsPureDomesticDomain(dstHost) ||
@@ -3261,7 +3261,7 @@ namespace NetPulse.Bypass
                 return;
             }
             TlsDpiSplitter.SendAllSocket(socket, buf, 0, splitPos);
-            if (pauseMs > 0) Thread.Sleep(pauseMs); else Thread.Yield();
+            if (pauseMs > 0) TlsDpiSplitter.WaitMicroFlush(Math.Min(pauseMs * 1000, 500)); else Thread.Yield();
             TlsDpiSplitter.SendAllSocket(socket, buf, splitPos, len - splitPos);
         }
 

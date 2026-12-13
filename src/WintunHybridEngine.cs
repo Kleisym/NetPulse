@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -437,6 +438,8 @@ namespace NetPulse.Bypass
         private readonly object _dynamicRouteLock = new object();
         private readonly byte[] _rstScratch = new byte[128];
         private readonly byte[] _quicVnScratch = new byte[256];
+        private ProcessPriorityClass _savedProcessPriority = ProcessPriorityClass.Normal;
+        private bool _elevatedProcessPriority;
 
         private readonly ConcurrentDictionary<UdpNatKey, UdpRelaySession> _udpSessions =
             new ConcurrentDictionary<UdpNatKey, UdpRelaySession>();
@@ -729,10 +732,25 @@ namespace NetPulse.Bypass
                     Interlocked.Exchange(ref _cleanupTimerArmed, 0);
                     _cleanupTimer = new Timer(_ => { try { SweepUdpAndVoiceState(); } catch { } }, null, Timeout.Infinite, Timeout.Infinite);
                     if (DynamicForeignRouteCount > 0) EnsureCleanupTimerArmed();
+                    try
+                    {
+                        using (var proc = Process.GetCurrentProcess())
+                        {
+                            ProcessPriorityClass curPrio = proc.PriorityClass;
+                            if (curPrio != ProcessPriorityClass.High && curPrio != ProcessPriorityClass.RealTime)
+                            {
+                                _savedProcessPriority = curPrio;
+                                proc.PriorityClass = ProcessPriorityClass.High;
+                                _elevatedProcessPriority = true;
+                            }
+                        }
+                    }
+                    catch { }
+
                     _rxThread = new Thread(RxLoop)
                     {
                         IsBackground = true,
-                        Priority = ThreadPriority.AboveNormal,
+                        Priority = ThreadPriority.Highest,
                         Name = "NetPulse-Wintun-Rx"
                     };
                     _rxThread.Start();
@@ -781,6 +799,20 @@ namespace NetPulse.Bypass
                     try { _rxThread.Join(1500); } catch { }
                     _rxThread = null;
                 }
+
+                try
+                {
+                    if (_elevatedProcessPriority)
+                    {
+                        using (var proc = Process.GetCurrentProcess())
+                        {
+                            if (proc.PriorityClass == ProcessPriorityClass.High)
+                                proc.PriorityClass = _savedProcessPriority;
+                        }
+                        _elevatedProcessPriority = false;
+                    }
+                }
+                catch { }
 
                 try { _cleanupTimer?.Dispose(); } catch { }
                 _cleanupTimer = null;
@@ -1415,7 +1447,7 @@ namespace NetPulse.Bypass
             if (!ParsedPacket.TryParse(rxBuf, len, out pkt) || pkt.IsIPv6 || pkt.Protocol != 17)
                 return false;
             if (pkt.DstPort != 443 ||
-                (IspStrategyCore.ActiveProfile != null && !IspStrategyCore.ActiveProfile.DirectQuicBlocked) ||
+                (IspStrategyCore.ActiveProfile != null && IspStrategyCore.ActiveProfile.IsCleanIsp && !IspStrategyCore.ActiveProfile.DirectQuicBlocked) ||
                 WinDivertEngine.IsExcludedDoHIpv4(pkt.IPv4DstAddr) ||
                 !PacketDesyncCodec.IsQuicInitial(rxBuf, pkt.PayloadOffset, pkt.PayloadLength))
             {
@@ -1432,9 +1464,9 @@ namespace NetPulse.Bypass
 
             bool fullVpn = NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive;
 
-            // <0.5ms polymorphic QUIC Version Negotiation + ICMP fallback when UDP:443 hits TUN (skipped on Full-Tunnel VPN or domestic/DoH)
+            // <0.2ms polymorphic QUIC Version Negotiation + ICMP fallback when UDP:443 hits TUN (skipped ONLY on clean ISP, Full-Tunnel VPN, or domestic/DoH)
             if (!fullVpn && pkt.DstPort == 443 &&
-                (IspStrategyCore.ActiveProfile == null || IspStrategyCore.ActiveProfile.DirectQuicBlocked) &&
+                (IspStrategyCore.ActiveProfile == null || !IspStrategyCore.ActiveProfile.IsCleanIsp || IspStrategyCore.ActiveProfile.DirectQuicBlocked) &&
                 !WinDivertEngine.IsExcludedDoHIpv4(pkt.IPv4DstAddr) &&
                 !IsDomesticRussianKnownIpv4(pkt.IPv4DstAddr) &&
                 PacketDesyncCodec.IsQuicInitial(rxBuf, pkt.PayloadOffset, pkt.PayloadLength))

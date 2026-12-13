@@ -49,33 +49,41 @@ namespace NetPulse.Bypass
             }
         }
 
-        // Primary diverse wave (Comss + AdGuard + Cloudflare + Google + Yandex DoT) + resilient backups
+        // Primary diverse wave ordered by lowest live RTT (Cloudflare 1.1.1.1 + Google 8.8.8.8 ECS + AdGuard + Comss + Yandex DoT[4]) + backups
         public static readonly Endpoint[] Endpoints = new Endpoint[]
         {
-            new Endpoint("Comss DoH", "141.133.184.24", 443, "dns.comss.one", "dns.comss.one", false, true),
-            new Endpoint("AdGuard DoH", "94.140.14.14", 443, "dns.adguard-dns.com", "adguard-dns.com", false, false),
             new Endpoint("Cloudflare DoH", "1.1.1.1", 443, "cloudflare-dns.com", "cloudflare-dns.com", false, true),
             new Endpoint("Google DoH", "8.8.8.8", 443, "dns.google", "dns.google", false, true),
+            new Endpoint("AdGuard DoH", "94.140.14.14", 443, "dns.adguard-dns.com", "adguard-dns.com", false, false),
+            new Endpoint("Comss DoH", "141.133.184.24", 443, "dns.comss.one", "dns.comss.one", false, true),
             new Endpoint("Yandex DoT", "77.88.8.8", 853, "common.dot.dns.yandex.net", "dot.dns.yandex.net", true, true),
-            new Endpoint("Comss DoH Backup", "141.133.183.77", 443, "dns.comss.one", "dns.comss.one", false, true),
-            new Endpoint("AdGuard DoH Backup", "94.140.15.15", 443, "dns.adguard-dns.com", "adguard-dns.com", false, false),
             new Endpoint("Cloudflare Backup", "1.0.0.1", 443, "cloudflare-dns.com", "cloudflare-dns.com", false, true),
             new Endpoint("Google Backup", "8.8.4.4", 443, "dns.google", "dns.google", false, true),
+            new Endpoint("AdGuard DoH Backup", "94.140.15.15", 443, "dns.adguard-dns.com", "adguard-dns.com", false, false),
+            new Endpoint("Comss DoH Backup", "141.133.183.77", 443, "dns.comss.one", "dns.comss.one", false, true),
             new Endpoint("Yandex DoT Backup", "77.88.8.1", 853, "common.dot.dns.yandex.net", "dot.dns.yandex.net", true, true),
             new Endpoint("Quad9 DoH", "9.9.9.9", 443, "dns.quad9.net", "quad9.net", false, false)
         };
 
-        // Top domains pre-warmed on engine startup for 0ms instant lookups
+        // Top domains pre-warmed on engine startup for 0ms instant lookups (incl. YouTube Shorts, ytimg shards, GGC manifest, Discord & TG media)
         public static readonly string[] TopPreWarmDomains = new string[]
         {
             "www.youtube.com",
+            "m.youtube.com",
+            "music.youtube.com",
             "youtube.com",
             "youtu.be",
             "i.ytimg.com",
+            "i1.ytimg.com",
+            "i2.ytimg.com",
+            "i3.ytimg.com",
+            "i4.ytimg.com",
             "s.ytimg.com",
             "yt3.ggpht.com",
+            "yt4.ggpht.com",
             "googlevideo.com",
             "redirector.googlevideo.com",
+            "manifest.googlevideo.com",
             "youtubei.googleapis.com",
             "jnn-pa.googleapis.com",
             "yt3.googleusercontent.com",
@@ -96,18 +104,23 @@ namespace NetPulse.Bypass
             "cdn.discordapp.com",
             "media.discordapp.net",
             "images-ext-1.discordapp.net",
+            "images-ext-2.discordapp.net",
             "gateway.discord.gg",
             "discordapp.net",
             "discord.media",
             "discord.gg",
+            "status.discord.com",
             "telegram.org",
             "api.telegram.org",
             "web.telegram.org",
             "t.me",
             "core.telegram.org",
             "kws1.web.telegram.org",
+            "kws1-1.web.telegram.org",
             "kws2.web.telegram.org",
+            "kws2-1.web.telegram.org",
             "kws4.web.telegram.org",
+            "kws4-1.web.telegram.org",
             "x.com",
             "abs.twimg.com",
             "pbs.twimg.com",
@@ -344,6 +357,10 @@ namespace NetPulse.Bypass
         private static readonly ConcurrentDictionary<string, byte> TcpProbeInFlight =
             new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
 
+        private static readonly ConcurrentDictionary<string, long> PreWarmedGgcClusters =
+            new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        private const int MaxPreWarmedGgcClusters = 128;
+
         private static readonly Timer DohTlsPoolReaperTimer =
             new Timer(_ => PruneAllCachesPeriodic(), null, 30000, 30000);
 
@@ -387,8 +404,8 @@ namespace NetPulse.Bypass
             try
             {
                 ServicePoint sp = ServicePointManager.FindServicePoint(new Uri(url));
-                sp.ConnectionLeaseTimeout = 45000;
-                sp.MaxIdleTime = 20000;
+                sp.ConnectionLeaseTimeout = 120000;
+                sp.MaxIdleTime = 60000;
                 sp.Expect100Continue = false;
                 sp.UseNagleAlgorithm = false;
                 sp.SetTcpKeepAlive(true, 15000, 3000);
@@ -459,6 +476,10 @@ namespace NetPulse.Bypass
                 {
                     ConfigureDohServicePoint(KnownDohUrls[i]);
                 }
+                for (int i = 0; i < GoogleEcsDohUrls.Length; i++)
+                {
+                    ConfigureDohServicePoint(GoogleEcsDohUrls[i]);
+                }
             }
             catch { }
 
@@ -479,9 +500,10 @@ namespace NetPulse.Bypass
             return client;
         }
 
+        internal const int FastDohHedgeDelayMs = 30;
         internal static HttpClient SharedDohHttpClientForTest => _sharedDohHttpClient;
         internal static bool HasAnyHealthyDohUrlForTest() => HasAnyHealthyDohUrl();
-        internal static int ComputeDohHedgeDelayMs() => (DohTlsPool.IsEmpty || !HasAnyHealthyDohUrl()) ? 0 : 80;
+        internal static int ComputeDohHedgeDelayMs() => (DohTlsPool.IsEmpty || !HasAnyHealthyDohUrl()) ? 0 : FastDohHedgeDelayMs;
         internal static void ResetHttpRecycleCooldownForTest() => Interlocked.Exchange(ref _lastHttpRecycleTicks, 0);
         internal static void TriggerHttpPoolFailureForTest(string url) => RecordHttpPoolFailure(url);
 
@@ -558,7 +580,23 @@ namespace NetPulse.Bypass
                 if (Interlocked.Read(ref _networkEpoch) != epoch)
                     return;
 
-                Parallel.ForEach(TopPreWarmDomains, new ParallelOptions { MaxDegreeOfParallelism = 6 }, domain =>
+                // Prime keep-alive TLS sockets to primary fast resolvers (1.1.1.1, 8.8.8.8, 8.8.4.4) before full domain sweep
+                try
+                {
+                    byte[] probeQ = BuildDnsQueryWire("www.youtube.com", 1);
+                    using (var primeCts = new CancellationTokenSource(1200))
+                    {
+                        Task.WaitAll(new Task[]
+                        {
+                            QuerySingleDohRawWireAsync("https://1.1.1.1/dns-query", probeQ, primeCts.Token),
+                            QuerySingleDohRawWireAsync("https://8.8.8.8/dns-query", probeQ, primeCts.Token),
+                            QuerySingleDohRawWireAsync("https://8.8.4.4/dns-query", probeQ, primeCts.Token)
+                        }, 1000);
+                    }
+                }
+                catch { }
+
+                Parallel.ForEach(TopPreWarmDomains, new ParallelOptions { MaxDegreeOfParallelism = 12 }, domain =>
                 {
                     if (Interlocked.Read(ref _networkEpoch) != epoch)
                         return;
@@ -1180,8 +1218,10 @@ namespace NetPulse.Bypass
             CachedPassthroughGameIpv6s.Clear();
             TcpReachableRttV4.Clear();
             TcpProbeInFlight.Clear();
+            PreWarmedGgcClusters.Clear();
             InFlightWireQueries.Clear();
             WireCache.Clear();
+            PreWarmedGgcClusters.Clear();
             MetaEnrichedCache.Clear();
             MetaEnrichInFlight.Clear();
             ClearDohTlsPool();
@@ -1324,6 +1364,7 @@ namespace NetPulse.Bypass
             CachedAntiCheatIpv6s.Clear();
             CachedPassthroughGameIpv6s.Clear();
             WireCache.Clear();
+            PreWarmedGgcClusters.Clear();
             MetaEnrichedCache.Clear();
             MetaEnrichInFlight.Clear();
             ClearDohTlsPool();
@@ -1432,11 +1473,105 @@ namespace NetPulse.Bypass
             };
         }
 
+        internal static string FastNormalizeHost(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return string.Empty;
+            int start = 0;
+            int end = host.Length;
+            while (start < end && host[start] <= ' ') start++;
+            while (end > start && (host[end - 1] <= ' ' || host[end - 1] == '.')) end--;
+            if (start >= end) return string.Empty;
+            bool needsLower = false;
+            for (int i = start; i < end; i++)
+            {
+                char c = host[i];
+                if (c >= 'A' && c <= 'Z') { needsLower = true; break; }
+            }
+            if (start == 0 && end == host.Length && !needsLower)
+                return host;
+            string slice = (start == 0 && end == host.Length) ? host : host.Substring(start, end - start);
+            return needsLower ? slice.ToLowerInvariant() : slice;
+        }
+
+        /// <summary>
+        /// Zero-regex parser for cluster-pinned YouTube/Shorts GGC hostnames (e.g. rr1---sn-xapbiu-ov1e.googlevideo.com).
+        /// Because the cluster ID is embedded directly in the hostname, Cloudflare 1.1.1.1 and Google 8.8.8.8 resolve
+        /// the exact same local ISP GGC node (e.g. 5ms), enabling zero-grace DoH return AND predictive sibling rr1..rr4 pre-warming.
+        /// </summary>
+        internal static bool TryParseGgcSiblingCluster(string host, out int nodeIndex, out string clusterSuffix)
+        {
+            nodeIndex = 0;
+            clusterSuffix = null;
+            if (string.IsNullOrEmpty(host) || host.Length < 26) return false;
+            string h = FastNormalizeHost(host);
+            if (!h.StartsWith("rr", StringComparison.Ordinal) || !h.EndsWith(".googlevideo.com", StringComparison.Ordinal))
+                return false;
+            int pos = 2;
+            int num = 0;
+            int digits = 0;
+            while (pos < h.Length && h[pos] >= '0' && h[pos] <= '9' && digits < 2)
+            {
+                num = num * 10 + (h[pos] - '0');
+                pos++;
+                digits++;
+            }
+            if (digits == 0 || num < 1 || num > 16) return false;
+            if (pos + 6 >= h.Length ||
+                h[pos] != '-' || h[pos + 1] != '-' || h[pos + 2] != '-' ||
+                h[pos + 3] != 's' || h[pos + 4] != 'n' || h[pos + 5] != '-')
+                return false;
+            nodeIndex = num;
+            clusterSuffix = h.Substring(pos);
+            return true;
+        }
+
+        internal static bool IsClusterPinnedGgcHost(string host)
+        {
+            int ignoredIdx;
+            string ignoredSuffix;
+            return TryParseGgcSiblingCluster(host, out ignoredIdx, out ignoredSuffix);
+        }
+
+        private static void TriggerGgcSiblingPreWarm(string cleanHost, long expectedEpoch)
+        {
+            int nodeIdx;
+            string clusterSuffix;
+            if (!TryParseGgcSiblingCluster(cleanHost, out nodeIdx, out clusterSuffix))
+                return;
+
+            long nowTicks = DateTime.UtcNow.Ticks;
+            long prev;
+            if (PreWarmedGgcClusters.TryGetValue(clusterSuffix, out prev) && prev > nowTicks)
+                return;
+            if (PreWarmedGgcClusters.Count >= MaxPreWarmedGgcClusters)
+                EvictHalfEntries(PreWarmedGgcClusters);
+            PreWarmedGgcClusters[clusterSuffix] = nowTicks + TimeSpan.FromSeconds(90).Ticks;
+
+            long epoch = expectedEpoch >= 0 ? expectedEpoch : Interlocked.Read(ref _networkEpoch);
+            Task.Run(async () =>
+            {
+                try
+                {
+                    for (int n = 1; n <= 4; n++)
+                    {
+                        if (n == nodeIdx) continue;
+                        if (Interlocked.Read(ref _networkEpoch) != epoch) return;
+                        string sibling = "rr" + n + clusterSuffix;
+                        byte[] existing;
+                        if (TryGetCachedDnsWire(sibling, 1, out existing)) continue;
+                        byte[] q = BuildDnsQueryWire(sibling, 1);
+                        await ResolveWireUncachedCoalescedAsync(q, sibling, 1, 900, epoch).ConfigureAwait(false);
+                    }
+                }
+                catch { }
+            });
+        }
+
         public static bool TryGetCachedAddresses(string hostname, out IPAddress[] ips)
         {
             ips = null;
             if (string.IsNullOrWhiteSpace(hostname)) return false;
-            string clean = hostname.Trim().TrimEnd('.').ToLowerInvariant();
+            string clean = FastNormalizeHost(hostname);
             if (clean.StartsWith("[") && clean.EndsWith("]") && clean.Length > 2)
             {
                 clean = clean.Substring(1, clean.Length - 2);
@@ -1745,11 +1880,11 @@ namespace NetPulse.Bypass
 
                 Task<DohResolveOutcome> publicUdpFallbackTask = Task.Run(async () =>
                 {
-                    try { await Task.Delay(350, ct).ConfigureAwait(false); }
+                    try { await Task.Delay(180, ct).ConfigureAwait(false); }
                     catch { return null; }
                     if (ct.IsCancellationRequested) return null;
                     byte[] wireQ = BuildDnsQueryWire(clean, 1);
-                    byte[] rawReply = await QueryPublicUdpDnsWireAsync(wireQ, Math.Max(400, raceBudgetMs - 350), ct).ConfigureAwait(false);
+                    byte[] rawReply = await QueryPublicUdpDnsWireAsync(wireQ, Math.Max(400, raceBudgetMs - 180), ct).ConfigureAwait(false);
                     if (rawReply == null || rawReply.Length < 12) return null;
                     IPAddress[] rawIps;
                     int rcode;
@@ -2937,7 +3072,8 @@ namespace NetPulse.Bypass
 
                     string hedgedGoogleUrl = gRanked.Length > 1 ? gRanked[1] : null;
                     bool hedgeLaunched = hedgedGoogleUrl == null;
-                    Task hedgeDeadline = !hedgeLaunched ? Task.Delay(80, cts.Token) : null;
+                    bool clusterPinnedGgc = IsClusterPinnedGgcHost(domain);
+                    Task hedgeDeadline = !hedgeLaunched ? Task.Delay(FastDohHedgeDelayMs, cts.Token) : null;
                     DohResolveOutcome fallbackWinner = null;
                     Task graceDeadline = null;
 
@@ -2976,7 +3112,7 @@ namespace NetPulse.Bypass
 
                         if (outcome != null && (outcome.Rcode == 3 || (outcome.Addresses != null && outcome.Addresses.Length > 0)))
                         {
-                            if (isGoogle || googleTasks.Count == 0)
+                            if (isGoogle || clusterPinnedGgc || googleTasks.Count == 0)
                             {
                                 cts.Cancel();
                                 return outcome;
@@ -2984,7 +3120,7 @@ namespace NetPulse.Bypass
                             if (fallbackWinner == null)
                             {
                                 fallbackWinner = outcome;
-                                int graceMs = Math.Min(80, Math.Max(35, timeoutMs / 4));
+                                int graceMs = Math.Min(25, Math.Max(15, timeoutMs / 10));
                                 graceDeadline = Task.Delay(graceMs, cts.Token);
                             }
                         }
@@ -3005,7 +3141,7 @@ namespace NetPulse.Bypass
                 {
                     active.Add(QuerySingleDohUrlDetailedAsync(ranked[i], GetDohPoolLabel(ranked[i]), wireQuery, cts.Token));
                 }
-                Task backupHedge = ranked.Length > 2 ? Task.Delay(80, cts.Token) : null;
+                Task backupHedge = ranked.Length > 2 ? Task.Delay(FastDohHedgeDelayMs, cts.Token) : null;
 
                 while (active.Count > 0)
                 {
@@ -3195,8 +3331,8 @@ namespace NetPulse.Bypass
         {
             wireResponse = null;
             if (string.IsNullOrEmpty(qname)) return false;
-            string clean = qname.Trim().TrimEnd('.').ToLowerInvariant();
-            string key = clean + "|" + qtype;
+            string clean = FastNormalizeHost(qname);
+            string key = qtype == 1 ? (clean + "|1") : (clean + "|" + qtype);
             long nowTicks = DateTime.UtcNow.Ticks;
             WireCacheEntry entry;
             if (WireCache.TryGetValue(key, out entry) && entry.ExpiresAtTicks > nowTicks)
@@ -3261,8 +3397,8 @@ namespace NetPulse.Bypass
         {
             if (expectedEpoch >= 0 && Interlocked.Read(ref _networkEpoch) != expectedEpoch) return;
             if (string.IsNullOrEmpty(qname) || wireResponse == null || wireResponse.Length < 12) return;
-            string clean = qname.Trim().TrimEnd('.').ToLowerInvariant();
-            string key = clean + "|" + qtype;
+            string clean = FastNormalizeHost(qname);
+            string key = qtype == 1 ? (clean + "|1") : (clean + "|" + qtype);
             long nowTicks = DateTime.UtcNow.Ticks;
             if (WireCache.Count > MaxWireCacheEntries) PruneWireCache(nowTicks);
 
@@ -3277,6 +3413,10 @@ namespace NetPulse.Bypass
                 ExpiresAtTicks = nowTicks + TimeSpan.FromSeconds(ttlSec).Ticks,
                 RefreshStarted = 0
             };
+            if (rcode == 0 && qtype == 1)
+            {
+                TriggerGgcSiblingPreWarm(clean, expectedEpoch);
+            }
         }
 
         /// <summary>
@@ -3434,6 +3574,7 @@ namespace NetPulse.Bypass
             normalizedQuery[1] = 0;
 
             bool preferGoogleEcs = ShouldPreferGoogleEcs(qname);
+            bool clusterPinnedGgc = IsClusterPinnedGgcHost(qname);
             var sw = Stopwatch.StartNew();
             int raceBudgetMs = Math.Min(timeoutMs, 1300);
             byte[] rawReply = null;
@@ -3441,7 +3582,7 @@ namespace NetPulse.Bypass
             using (var raceCts = new CancellationTokenSource(raceBudgetMs))
             {
                 CancellationToken ct = raceCts.Token;
-                Task<byte[]> poolTask = QueryRawWireDohPoolAsync(normalizedQuery, preferGoogleEcs, raceBudgetMs, ct);
+                Task<byte[]> poolTask = QueryRawWireDohPoolAsync(normalizedQuery, preferGoogleEcs, clusterPinnedGgc, raceBudgetMs, ct);
                 int hedgeDelayMs = ComputeDohHedgeDelayMs();
                 Task<byte[]> wave1Task = Task.Run(async () =>
                 {
@@ -3460,10 +3601,10 @@ namespace NetPulse.Bypass
 
                 Task<byte[]> publicUdpTask = Task.Run(async () =>
                 {
-                    try { await Task.Delay(350, ct).ConfigureAwait(false); }
+                    try { await Task.Delay(180, ct).ConfigureAwait(false); }
                     catch { return null; }
                     if (ct.IsCancellationRequested) return null;
-                    return await QueryPublicUdpDnsWireAsync(normalizedQuery, Math.Max(400, raceBudgetMs - 350), ct).ConfigureAwait(false);
+                    return await QueryPublicUdpDnsWireAsync(normalizedQuery, Math.Max(400, raceBudgetMs - 180), ct).ConfigureAwait(false);
                 });
 
                 var tasks = new List<Task<byte[]>>(3) { poolTask, wave1Task, publicUdpTask };
@@ -3531,7 +3672,7 @@ namespace NetPulse.Bypass
             return rcode == 0 || rcode == 3; // NOERROR (0) or authoritative NXDOMAIN (3)
         }
 
-        private static async Task<byte[]> QueryRawWireDohPoolAsync(byte[] normalizedQuery, bool preferGoogleEcs, int timeoutMs, CancellationToken outerCt)
+        private static async Task<byte[]> QueryRawWireDohPoolAsync(byte[] normalizedQuery, bool preferGoogleEcs, bool clusterPinnedGgc, int timeoutMs, CancellationToken outerCt)
         {
             try
             {
@@ -3550,7 +3691,7 @@ namespace NetPulse.Bypass
                         if (f1 != null) pending.Add(f1);
                         string hedgedGoogle = gRanked.Length > 1 ? gRanked[1] : null;
                         bool hedgeLaunched = hedgedGoogle == null;
-                        Task hedgeDeadline = !hedgeLaunched ? Task.Delay(80, cts.Token) : null;
+                        Task hedgeDeadline = !hedgeLaunched ? Task.Delay(FastDohHedgeDelayMs, cts.Token) : null;
                         byte[] fallbackReply = null;
                         Task graceDeadline = null;
 
@@ -3588,7 +3729,7 @@ namespace NetPulse.Bypass
 
                             if (IsAcceptableDnsWireReply(body))
                             {
-                                if (isGoogle || googleTasks.Count == 0)
+                                if (isGoogle || clusterPinnedGgc || googleTasks.Count == 0)
                                 {
                                     cts.Cancel();
                                     return body;
@@ -3596,7 +3737,7 @@ namespace NetPulse.Bypass
                                 if (fallbackReply == null)
                                 {
                                     fallbackReply = body;
-                                    int graceMs = Math.Min(80, Math.Max(35, timeoutMs / 4));
+                                    int graceMs = Math.Min(25, Math.Max(15, timeoutMs / 10));
                                     graceDeadline = Task.Delay(graceMs, cts.Token);
                                 }
                             }
@@ -3616,7 +3757,7 @@ namespace NetPulse.Bypass
                     {
                         tasks.Add(QuerySingleDohRawWireAsync(ranked[i], normalizedQuery, cts.Token));
                     }
-                    Task backupHedge = ranked.Length > 2 ? Task.Delay(80, cts.Token) : null;
+                    Task backupHedge = ranked.Length > 2 ? Task.Delay(FastDohHedgeDelayMs, cts.Token) : null;
 
                     while (tasks.Count > 0)
                     {
@@ -3958,12 +4099,12 @@ namespace NetPulse.Bypass
                     Endpoint ep = wave[i];
                     bool delayAsBackup = i >= primaryCount;
                     int realSniCap = ep.SupportsSpoofedSni ? Math.Min(timeoutMs, 650) : timeoutMs;
-                    int d1 = delayAsBackup ? 80 : 0;
+                    int d1 = delayAsBackup ? 35 : 0;
                     tasks.Add(RunWireCandidateAsync(ep, domain, normalizedQuery, false, realSniCap, d1, cts.Token));
 
                     if (ep.SupportsSpoofedSni)
                     {
-                        int d2 = delayAsBackup ? 160 : 80;
+                        int d2 = delayAsBackup ? 90 : 35;
                         tasks.Add(RunWireCandidateAsync(ep, domain, normalizedQuery, true, timeoutMs, d2, cts.Token));
                     }
                 }
@@ -4012,12 +4153,12 @@ namespace NetPulse.Bypass
                     Endpoint ep = wave[i];
                     bool delayAsBackup = i >= primaryCount;
                     int realSniCap = ep.SupportsSpoofedSni ? Math.Min(timeoutMs, 650) : timeoutMs;
-                    int d1 = delayAsBackup ? 80 : 0;
+                    int d1 = delayAsBackup ? 35 : 0;
                     tasks.Add(RunWireCandidateAsync(ep, domain, wireQuery, false, realSniCap, d1, cts.Token));
 
                     if (ep.SupportsSpoofedSni)
                     {
-                        int d2 = delayAsBackup ? 160 : 80;
+                        int d2 = delayAsBackup ? 90 : 35;
                         tasks.Add(RunWireCandidateAsync(ep, domain, wireQuery, true, timeoutMs, d2, cts.Token));
                     }
                 }

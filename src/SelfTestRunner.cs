@@ -24,7 +24,7 @@ namespace NetPulse.Bypass
             {
 
             log.WriteLine("==================================================================");
-            log.WriteLine(" NetPulse 6.5 (Windows PC) — Automated Self-Test Suite v6.5");
+            log.WriteLine(" NetPulse 6.6 (Windows PC) — Automated Self-Test Suite v6.6");
             log.WriteLine("==================================================================");
 
             // 1. TLS ClientHello SNI Multi-Splitter Test (Zero-Sleep 2-Record SNI Midpoint Split + 3-Record Aggressive)
@@ -448,11 +448,11 @@ namespace NetPulse.Bypass
                 string expectedRoot = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "NetPulse", "drivers", WinDivertNative.NativeCacheVersion);
-                if (WinDivertNative.NativeCacheVersion != "v6.5" ||
+                if (WinDivertNative.NativeCacheVersion != "v6.6" ||
                     string.IsNullOrEmpty(activeDir) ||
                     !activeDir.StartsWith(expectedRoot, StringComparison.OrdinalIgnoreCase))
                 {
-                    throw new Exception("Expected WinDivert v6.5 extraction inside " + expectedRoot + ", got " + activeDir);
+                    throw new Exception("Expected WinDivert v6.6 extraction inside " + expectedRoot + ", got " + activeDir);
                 }
 
                 string exeDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
@@ -514,7 +514,7 @@ namespace NetPulse.Bypass
                     !WinDivertEngine.DnsCaptureFilter.Contains("ip.DstAddr < 198.18.0.0 or ip.DstAddr > 198.19.255.255"))
                     throw new Exception("TelegramCaptureFilter or DnsCaptureFilter missing v6.5 NAT/LAN-DNS/FakeIP/VPN/TTL117 rules");
 
-                log.WriteLine("[PASS] 9. Single-File v6.5 Extraction + SHA-256 + IPv4/IPv6 Kernel Filters (Zero-Bulk-PSH / TG-NAT / LAN-DNS / Full-Discord-Voice / FakeIP+VPN+DoH+TTL117 Exclusions) verified (" +
+                log.WriteLine("[PASS] 9. Single-File v6.6 Extraction + SHA-256 + IPv4/IPv6 Kernel Filters (Zero-Bulk-PSH / TG-NAT / LAN-DNS / Full-Discord-Voice / FakeIP+VPN+DoH+TTL117 Exclusions) verified (" +
                               (IntPtr.Size == 8 ? "x64" : "x86") + ", " + activeDir + ")");
                 passed++;
             }
@@ -882,6 +882,18 @@ namespace NetPulse.Bypass
             catch (Exception ex)
             {
                 log.WriteLine("[FAIL] 34. NetPulse 6.5.1 Hotfix Regression Suite: " + ex.Message);
+                failed++;
+            }
+
+            // 35. NetPulse 6.6 Ultra-Low-Latency & Turbo Speed Overhaul Suite (<1ms Desync Pipeline, <0.5ms QUIC VN+ICMP Pair, Multi-Target QUIC Probe, <0.5ms RAM SWR DoH + Predictive GGC Pre-Warm, Zero-Sleep Hot Path & Priority)
+            try
+            {
+                RunV66UltraLowLatencyTests(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 35. NetPulse 6.6 Ultra-Low-Latency & Turbo Speed Suite: " + ex.Message);
                 failed++;
             }
 
@@ -5623,14 +5635,14 @@ namespace NetPulse.Bypass
             string manualPath = Path.Combine(projRoot, "dist", "HOW_TO_USE_RU.txt");
             if (buildPs1.Contains("Stop-Process"))
                 throw new Exception("build.ps1 still contains unsafe Stop-Process");
-            if (!programCs.Contains("[assembly: AssemblyVersion(\"6.5.1.0\")]") ||
-                (!mainFormCs.Contains("NetPulse 6.5") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
+            if (!programCs.Contains("[assembly: AssemblyVersion(\"6.6.0.0\")]") ||
+                (!mainFormCs.Contains("NetPulse 6.6") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
                 mainFormCs.Contains("ShowBalloonTip") ||
-                !buildPs1.Contains("NetPulse v6.5"))
-                throw new Exception("v6.5 AssemblyVersion / MainForm title / build.ps1 / zero-ShowBalloonTip check failed");
+                !buildPs1.Contains("NetPulse v6.6"))
+                throw new Exception("v6.6 AssemblyVersion / MainForm title / build.ps1 / zero-ShowBalloonTip check failed");
             bool runningUnderProjectTree = AppDomain.CurrentDomain.BaseDirectory.StartsWith(projRoot, StringComparison.OrdinalIgnoreCase);
-            if (runningUnderProjectTree && File.Exists(manualPath) && !File.ReadAllText(manualPath, Encoding.UTF8).Contains("v6.5"))
-                throw new Exception("dist\\HOW_TO_USE_RU.txt missing v6.5 notes");
+            if (runningUnderProjectTree && File.Exists(manualPath) && !File.ReadAllText(manualPath, Encoding.UTF8).Contains("v6.6"))
+                throw new Exception("dist\\HOW_TO_USE_RU.txt missing v6.6 notes");
 
             // 6. v6.4 LAN Router DNS capture + Fake-IP/VPN exclusion in DnsCaptureFilter, CompactFallbackFilter Discord voice,
             //    dynamic multi-ISP GGC IP tracking (DohResolver.IsStrictTspuDestination), PPPoE/L2TP MTU<=1260, and SHA256SUMS.txt
@@ -6093,11 +6105,11 @@ namespace NetPulse.Bypass
                         int n;
                         while ((n = client.Receive(rx)) > 0) ms.Write(rx, 0, n);
                         string statusResp = Encoding.UTF8.GetString(ms.ToArray());
-                        if (!statusResp.Contains("\"version\":\"6.5.1.0\"") ||
+                        if (!statusResp.Contains("\"version\":\"6.6.0.0\"") ||
                             !statusResp.Contains("\"voiceDecoyTtls\":[") ||
                             !statusResp.Contains("\"strategySummary\":") ||
                             !statusResp.Contains("\"estimatedTspuHop\":"))
-                            throw new Exception("/status JSON missing v6.5.1 telemetry fields: " + statusResp);
+                            throw new Exception("/status JSON missing v6.6.0 telemetry fields: " + statusResp);
                     }
                 }
                 finally
@@ -6106,9 +6118,9 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (Program.AppVersionString != "6.5.1.0" ||
+            if (Program.AppVersionString != "6.6.0.0" ||
                 string.IsNullOrEmpty(Program.ShutdownForUpgradeEventName))
-                throw new Exception("Program v6.5.1 upgrade constants missing");
+                throw new Exception("Program v6.6.0 upgrade constants missing");
 
             byte[] stunReq = LiveBenchmarkRunner.BuildStunBindingRequest(new byte[12]);
             if (stunReq.Length != 20 || !PacketDesyncCodec.IsStunPacket(stunReq, 0, stunReq.Length))
@@ -6360,7 +6372,7 @@ namespace NetPulse.Bypass
 
                     string statusJson = SendLoopbackHttpAndReadHeaders(proxy.HttpPort,
                         "GET /status HTTP/1.1\r\nHost: 127.0.0.1:" + proxy.HttpPort + "\r\nConnection: close\r\n\r\n");
-                    if (!statusJson.Contains("\"version\":\"6.5.1.0\"") ||
+                    if (!statusJson.Contains("\"version\":\"6.6.0.0\"") ||
                         !statusJson.Contains("\"midStreamThrottles\":1") ||
                         !statusJson.Contains("\"sldSharedHits\":") ||
                         statusJson.Contains("\"selfLoopBlocked\":0") ||
@@ -6466,13 +6478,13 @@ namespace NetPulse.Bypass
             }
 
             // 5. Version & Source Integrity Audit (Zero TTL=117, 3-Domain DNS Probe, >=32KB Throttle Probe, Build Manifest)
-            if (Program.AppVersionString != "6.5.1.0" ||
-                IspStrategyCore.CacheVersionString != "6.5" ||
-                WinDivertNative.NativeCacheVersion != "v6.5" ||
-                WintunNative.NativeCacheVersion != "v6.5" ||
-                NetPulseBuild.ShortVersion != "6.5" ||
-                NetPulseBuild.Version != "6.5.1.0")
-                throw new Exception("v6.5.1 version constant mismatch");
+            if (Program.AppVersionString != "6.6.0.0" ||
+                IspStrategyCore.CacheVersionString != "6.6" ||
+                WinDivertNative.NativeCacheVersion != "v6.6" ||
+                WintunNative.NativeCacheVersion != "v6.6" ||
+                NetPulseBuild.ShortVersion != "6.6" ||
+                NetPulseBuild.Version != "6.6.0.0")
+                throw new Exception("v6.6.0 version constant mismatch");
 
             string[] srcCandidates = new string[]
             {
@@ -7837,10 +7849,10 @@ namespace NetPulse.Bypass
                 try
                 {
                     EngineHealthSnapshot snap = healthProxy.GetHealthSnapshot();
-                    if (snap == null || snap.Version != "6.5.1.0" || snap.WorkingSetMb <= 0 ||
+                    if (snap == null || snap.Version != "6.6.0.0" || snap.WorkingSetMb <= 0 ||
                         !snap.YoutubeShortsReady || string.IsNullOrEmpty(snap.ActiveStrategySummary) ||
-                        !snap.ActiveStrategySummary.StartsWith("v6.5", StringComparison.Ordinal))
-                        throw new Exception("EngineHealthSnapshot v6.5 invariant failed: ver=" +
+                        !snap.ActiveStrategySummary.StartsWith("v6.6", StringComparison.Ordinal))
+                        throw new Exception("EngineHealthSnapshot v6.6 invariant failed: ver=" +
                             (snap != null ? snap.Version : "null") + ", sum=" + (snap != null ? snap.ActiveStrategySummary : "null"));
 
                     List<ServiceProbeResult> shortsRes = healthProxy.ProbeYouTubeShorts(4500, false);
@@ -7897,15 +7909,15 @@ namespace NetPulse.Bypass
 
         private static void RunV64ZeroDegradationAndUnifiedEngineTests(TextWriter log)
         {
-            // 1. Version & Driver Cache Constants (v6.5.1)
-            if (NetPulseBuild.ShortVersion != "6.5" ||
-                NetPulseBuild.Version != "6.5.1.0" ||
-                NetPulseBuild.SemVer != "6.5.1" ||
-                IspStrategyCore.CacheVersionString != "6.5" ||
-                WinDivertNative.NativeCacheVersion != "v6.5" ||
-                WintunNative.NativeCacheVersion != "v6.5")
+            // 1. Version & Driver Cache Constants (v6.6.0)
+            if (NetPulseBuild.ShortVersion != "6.6" ||
+                NetPulseBuild.Version != "6.6.0.0" ||
+                NetPulseBuild.SemVer != "6.6.0" ||
+                IspStrategyCore.CacheVersionString != "6.6" ||
+                WinDivertNative.NativeCacheVersion != "v6.6" ||
+                WintunNative.NativeCacheVersion != "v6.6")
             {
-                throw new Exception("NetPulse v6.5.1 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
+                throw new Exception("NetPulse v6.6.0 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
                     ", ver=" + NetPulseBuild.Version + ", wd=" + WinDivertNative.NativeCacheVersion + ", wt=" + WintunNative.NativeCacheVersion);
             }
 
@@ -8301,15 +8313,15 @@ namespace NetPulse.Bypass
 
         private static void RunV65FullParityAcceleratorVpnAndP0FixTests(TextWriter log)
         {
-            // 1. Version & Build Constants (6.5 / 6.5.1 / 6.5.1.0)
-            if (NetPulseBuild.ShortVersion != "6.5" ||
-                NetPulseBuild.Version != "6.5.1.0" ||
-                NetPulseBuild.SemVer != "6.5.1" ||
-                IspStrategyCore.CacheVersionString != "6.5" ||
-                WinDivertNative.NativeCacheVersion != "v6.5" ||
-                WintunNative.NativeCacheVersion != "v6.5")
+            // 1. Version & Build Constants (6.6 / 6.6.0 / 6.6.0.0)
+            if (NetPulseBuild.ShortVersion != "6.6" ||
+                NetPulseBuild.Version != "6.6.0.0" ||
+                NetPulseBuild.SemVer != "6.6.0" ||
+                IspStrategyCore.CacheVersionString != "6.6" ||
+                WinDivertNative.NativeCacheVersion != "v6.6" ||
+                WintunNative.NativeCacheVersion != "v6.6")
             {
-                throw new Exception("v6.5.1 build version constants mismatch");
+                throw new Exception("v6.6.0 build version constants mismatch");
             }
 
             // 2. Packet-1 RFC-Safe 0-Fake Desync + Exact Byte Reassembly for DBD, GameLift, EAC CDN, Roblox, Steam
@@ -9280,6 +9292,274 @@ namespace NetPulse.Bypass
             }
 
             log.WriteLine("[PASS] 34. NetPulse 6.5.1 Hotfix Regression Suite (RFC 5961 BadAck 0.5-2MB + S6 markers, PQ Seg-2 Filter/Split/Zero-IP-Poison, RotatedOnce + Strict S1 Default + DirectOs Fresh-Socket Retry, Per-Endpoint DoH Pool No-Cancel) verified");
+        }
+
+        private static void RunV66UltraLowLatencyTests(TextWriter log)
+        {
+            // 1. Internal Packet Desync + PQ Seg-2 Pipeline Overhead Benchmark (< 1.0 ms/packet)
+            byte[] cliIp = { 192, 168, 0, 3 };
+            byte[] ggcIp = { 95, 181, 16, 12 }; // Local ISP GGC node
+            byte[] ytCh = BuildSampleTlsClientHello("rr1---sn-xapbiu-ov1e.googlevideo.com");
+            byte[] rawYt = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, 54321, 443,
+                0x31000000u, 0x41000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, ytCh);
+            ParsedPacket pYt;
+            if (!ParsedPacket.TryParse(rawYt, rawYt.Length, out pYt))
+                throw new Exception("v6.6 TryParse failed for GGC ClientHello benchmark");
+
+            var benchPool = new ThreadBufferPool(32, 2048);
+            int[] preSni = TlsDpiSplitter.FindTlsSniSpan(rawYt, pYt.PayloadOffset, pYt.PayloadLength);
+            // Warmup JIT
+            for (int w = 0; w < 20; w++)
+            {
+                PacketDesyncCodec.BuildDesyncTlsPacketsForStrategyInto(
+                    rawYt, rawYt.Length, pYt, 10, 8, KernelTlsStrategy.ExactSeqBadAckSplit, false, preSni, "rr1---sn-xapbiu-ov1e.googlevideo.com", benchPool);
+            }
+            const int desyncIters = 1000;
+            var swDesync = Stopwatch.StartNew();
+            for (int i = 0; i < desyncIters; i++)
+            {
+                PacketDesyncCodec.BuildDesyncTlsPacketsForStrategyInto(
+                    rawYt, rawYt.Length, pYt, 10, 8, KernelTlsStrategy.ExactSeqBadAckSplit, false, preSni, "rr1---sn-xapbiu-ov1e.googlevideo.com", benchPool);
+                if (benchPool.ActionList.Count < 3)
+                    throw new Exception("v6.6 S1 desync produced too few packets: " + benchPool.ActionList.Count);
+            }
+            swDesync.Stop();
+            double avgDesyncMs = swDesync.Elapsed.TotalMilliseconds / desyncIters;
+            if (avgDesyncMs >= 1.0)
+                throw new Exception("v6.6 internal TCP desync overhead exceeded 1.0 ms: avg=" + avgDesyncMs.ToString("F4") + " ms");
+
+            // 2. Instant Synthetic QUIC Rejection (< 0.5 ms avg) + Valid Checksums + Zero Interference on STUN/Discord Voice
+            //    CRITICAL v6.6 FIX: Must remain ARMED on TSPU ISPs (IsCleanIsp == false) even if DirectQuicBlocked == false!
+            byte[] quicInitPayload = new byte[1200];
+            quicInitPayload[0] = 0xC3; // QUIC v1 Initial
+            quicInitPayload[4] = 0x01;
+            quicInitPayload[5] = 8; // DCID len
+            for (int i = 0; i < 8; i++) quicInitPayload[6 + i] = (byte)(0xA1 + i);
+            quicInitPayload[14] = 8; // SCID len
+            for (int i = 0; i < 8; i++) quicInitPayload[15 + i] = (byte)(0xB1 + i);
+
+            byte[] rawQuicGgc = BuildSyntheticIpv4UdpPacket(cliIp, ggcIp, 55100, 443, quicInitPayload);
+            ParsedPacket pQuicGgc;
+            if (!ParsedPacket.TryParse(rawQuicGgc, rawQuicGgc.Length, out pQuicGgc))
+                throw new Exception("v6.6 TryParse failed for QUIC GGC packet");
+
+            IspStrategyCore.ResetForTest();
+            try
+            {
+                // Simulate the exact v6.5.1 bug condition: TSPU ISP (IsCleanIsp=false, HasDnsPoisoning=true) with stale DirectQuicBlocked=false
+                IspStrategyCore.UpdateTopologyProfile(new IspTopologyProfile
+                {
+                    NetworkFingerprint = "v66-tspu-quic-test",
+                    DirectQuicBlocked = false,
+                    HasDnsPoisoning = true,
+                    IsCleanIsp = false
+                }, saveToDisk: false);
+
+                using (var wdeQuic = new WinDivertEngine())
+                {
+                    wdeQuic.ResetSyncStateForTest();
+                    byte[] vnPkt, icmpPkt;
+                    // Warmup
+                    int built0 = wdeQuic.BuildQuicRejectPairForTest(rawQuicGgc, rawQuicGgc.Length, pQuicGgc, out vnPkt, out icmpPkt);
+                    if (built0 != 2 || vnPkt == null || icmpPkt == null)
+                        throw new Exception("v6.6 QUIC VN+ICMP reject pair did NOT fire on TSPU ISP (!IsCleanIsp && !DirectQuicBlocked)!");
+
+                    // Validate QUIC VN RFC 9000 structure (Version == 0x00000000, swapped DCID/SCID, valid IPv4 + UDP checksums)
+                    ParsedPacket pVn;
+                    if (!ParsedPacket.TryParse(vnPkt, vnPkt.Length, out pVn) || pVn.Protocol != 17 || pVn.SrcPort != 443 || pVn.DstPort != 55100)
+                        throw new Exception("v6.6 QUIC VN packet header invalid");
+                    int vOff = pVn.PayloadOffset;
+                    if ((vnPkt[vOff] & 0x80) == 0 ||
+                        vnPkt[vOff + 1] != 0 || vnPkt[vOff + 2] != 0 || vnPkt[vOff + 3] != 0 || vnPkt[vOff + 4] != 0 ||
+                        vnPkt[vOff + 5] != 8 || vnPkt[vOff + 6] != 0xB1 || vnPkt[vOff + 14] != 8 || vnPkt[vOff + 15] != 0xA1)
+                        throw new Exception("v6.6 QUIC VN version/CID swap mismatch");
+                    ushort vnIpSum = ComputeOnesComplement16(vnPkt, 0, 20);
+                    if (vnIpSum != 0)
+                        throw new Exception("v6.6 QUIC VN IPv4 header checksum invalid: 0x" + vnIpSum.ToString("X4"));
+
+                    // Validate ICMPv4 Type 3 Code 3 Port Unreachable + valid IPv4 & ICMP checksums
+                    if (icmpPkt.Length < 56 || icmpPkt[9] != 1 || icmpPkt[20] != 3 || icmpPkt[21] != 3)
+                        throw new Exception("v6.6 ICMPv4 Port Unreachable header/type/code invalid");
+                    ushort icmpIpSum = ComputeOnesComplement16(icmpPkt, 0, 20);
+                    ushort icmpPaySum = ComputeOnesComplement16(icmpPkt, 20, icmpPkt.Length - 20);
+                    if (icmpIpSum != 0 || icmpPaySum != 0)
+                        throw new Exception("v6.6 ICMPv4 checksum invalid (ip=0x" + icmpIpSum.ToString("X4") + ", icmp=0x" + icmpPaySum.ToString("X4") + ")");
+
+                    // Benchmark 1000 iterations of QUIC VN + ICMP pair build (< 0.5 ms avg)
+                    const int quicIters = 1000;
+                    var swQuic = Stopwatch.StartNew();
+                    for (int i = 0; i < quicIters; i++)
+                    {
+                        wdeQuic.BuildQuicRejectPairForTest(rawQuicGgc, rawQuicGgc.Length, pQuicGgc, out vnPkt, out icmpPkt);
+                    }
+                    swQuic.Stop();
+                    double avgQuicMs = swQuic.Elapsed.TotalMilliseconds / quicIters;
+                    if (avgQuicMs >= 0.5)
+                        throw new Exception("v6.6 synthetic QUIC rejection exceeded 0.5 ms: avg=" + avgQuicMs.ToString("F4") + " ms");
+
+                    // Verify STUN & Discord Voice UDP are NEVER rejected by QUIC handler
+                    byte[] stunPayload = LiveBenchmarkRunner.BuildStunBindingRequest(new byte[12]);
+                    byte[] rawStun443 = BuildSyntheticIpv4UdpPacket(cliIp, new byte[] { 66, 22, 200, 10 }, 55101, 443, stunPayload);
+                    ParsedPacket pStun443;
+                    ParsedPacket.TryParse(rawStun443, rawStun443.Length, out pStun443);
+                    if (wdeQuic.BuildQuicRejectPairForTest(rawStun443, rawStun443.Length, pStun443, out vnPkt, out icmpPkt) != 0)
+                        throw new Exception("v6.6 QUIC handler interfered with STUN packet!");
+
+                    byte[] voiceStun = BuildSyntheticIpv4UdpPacket(cliIp, new byte[] { 66, 22, 200, 10 }, 55102, 50005, stunPayload);
+                    ParsedPacket pVoiceStun;
+                    ParsedPacket.TryParse(voiceStun, voiceStun.Length, out pVoiceStun);
+                    if (wdeQuic.BuildQuicRejectPairForTest(voiceStun, voiceStun.Length, pVoiceStun, out vnPkt, out icmpPkt) != 0)
+                        throw new Exception("v6.6 QUIC handler interfered with Discord Voice UDP!");
+
+                    // Verify proven Clean ISP (IsCleanIsp == true && DirectQuicBlocked == false) DOES skip QUIC rejection
+                    IspStrategyCore.UpdateTopologyProfile(new IspTopologyProfile
+                    {
+                        NetworkFingerprint = "v66-clean-isp",
+                        DirectQuicBlocked = false,
+                        HasDnsPoisoning = false,
+                        Has16KbThrottle = false,
+                        IsCleanIsp = true
+                    }, saveToDisk: false);
+                    if (wdeQuic.BuildQuicRejectPairForTest(rawQuicGgc, rawQuicGgc.Length, pQuicGgc, out vnPkt, out icmpPkt) != 0)
+                        throw new Exception("v6.6 QUIC handler did not pass through on proven clean ISP!");
+
+                    // 3. Multi-target QUIC probe consensus (72B stub / single-target timeout -> blocked; >=2 full >=120B handshakes -> unblocked)
+                    if (!IspFingerprinter.EvaluateMultiTargetQuicBlocked(new[] { 0, 0, 72 }, new[] { true, true, false }) ||
+                        !IspFingerprinter.EvaluateMultiTargetQuicBlocked(new[] { 72, 72, 72 }, new[] { false, false, false }) ||
+                        !IspFingerprinter.EvaluateMultiTargetQuicBlocked(new[] { 1200, 0, 1200 }, new[] { false, true, false }) ||
+                        IspFingerprinter.EvaluateMultiTargetQuicBlocked(new[] { 1200, 1200, 1200 }, new[] { false, false, false }) ||
+                        IspFingerprinter.EvaluateMultiTargetQuicBlocked(new[] { 1200, -1, 1200 }, new[] { false, false, false }))
+                    {
+                        throw new Exception("v6.6 IspFingerprinter.EvaluateMultiTargetQuicBlocked consensus invariant failed!");
+                    }
+
+                    // 4. RAM SWR DoH hit (< 0.5 ms), fast hedge <= 35ms, optimal endpoint order, predictive GGC sibling parser & NetworkAccelerator TcpDelAckTicks=0
+                    if (DohResolver.Endpoints[0].Ip != "1.1.1.1" ||
+                        DohResolver.Endpoints[1].Ip != "8.8.8.8" ||
+                        DohResolver.Endpoints[4].Ip != "77.88.8.8")
+                        throw new Exception("v6.6 DohResolver.Endpoints fastest-first ordering mismatch (0=" + DohResolver.Endpoints[0].Ip +
+                            ", 1=" + DohResolver.Endpoints[1].Ip + ", 4=" + DohResolver.Endpoints[4].Ip + ")");
+
+                    if (DohResolver.FastDohHedgeDelayMs > 35 || DohResolver.ComputeDohHedgeDelayMs() > 35)
+                        throw new Exception("v6.6 DoH hedge delay exceeded 35ms: " + DohResolver.ComputeDohHedgeDelayMs());
+
+                    int ggcIdx;
+                    string ggcSuffix;
+                    if (!DohResolver.TryParseGgcSiblingCluster("rr2---sn-xapbiu-ov1e.googlevideo.com", out ggcIdx, out ggcSuffix) ||
+                        ggcIdx != 2 || ggcSuffix != "---sn-xapbiu-ov1e.googlevideo.com" ||
+                        !DohResolver.IsClusterPinnedGgcHost("rr1---sn-xapbiu-ov1e.googlevideo.com") ||
+                        DohResolver.IsClusterPinnedGgcHost("redirector.googlevideo.com") ||
+                        DohResolver.IsClusterPinnedGgcHost("www.youtube.com"))
+                        throw new Exception("v6.6 GGC sibling cluster parser mismatch");
+
+                    byte[] fakeWireA = DohResolver.BuildDnsARecordWire(
+                        BuildMinimalDnsQueryForTest("rr1---sn-xapbiu-ov1e.googlevideo.com", 1),
+                        "rr1---sn-xapbiu-ov1e.googlevideo.com",
+                        new[] { IPAddress.Parse("95.181.16.12") }, 120);
+                    DohResolver.SeedWireCacheWithAgeForTest("rr1---sn-xapbiu-ov1e.googlevideo.com", 1, fakeWireA, 120, 0);
+                    byte[] wireOut;
+                    // Warmup
+                    for (int w = 0; w < 20; w++) DohResolver.TryGetCachedDnsWire("rr1---sn-xapbiu-ov1e.googlevideo.com", 1, out wireOut);
+                    const int dnsIters = 1000;
+                    var swDns = Stopwatch.StartNew();
+                    for (int i = 0; i < dnsIters; i++)
+                    {
+                        if (!DohResolver.TryGetCachedDnsWire("rr1---sn-xapbiu-ov1e.googlevideo.com", 1, out wireOut) || wireOut == null)
+                            throw new Exception("v6.6 RAM WireCache miss during benchmark");
+                    }
+                    swDns.Stop();
+                    double avgDnsMs = swDns.Elapsed.TotalMilliseconds / dnsIters;
+                    if (avgDnsMs >= 0.5)
+                        throw new Exception("v6.6 RAM SWR DoH hit exceeded 0.5 ms: avg=" + avgDnsMs.ToString("F4") + " ms");
+
+                    string accelErr;
+                    if (!NetworkAccelerator.VerifyRegistryBackupRestoreContractForTest(out accelErr))
+                        throw new Exception("v6.6 NetworkAccelerator backup/restore contract failed: " + accelErr);
+
+                    // 5. Static Hot-Path Zero-Sleep & Priority Audit on WinDivertEngine.cs
+                    string[] wdeSrcCands =
+                    {
+                        Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"..\src\WinDivertEngine.cs")),
+                        Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), @"src\WinDivertEngine.cs")),
+                        Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), @"BypassPC\src\WinDivertEngine.cs"))
+                    };
+                    foreach (string wc in wdeSrcCands)
+                    {
+                        if (!File.Exists(wc)) continue;
+                        string wdeSrc = File.ReadAllText(wc, Encoding.UTF8);
+                        if (!wdeSrc.Contains("ThreadPriority.Highest") || !wdeSrc.Contains("ProcessPriorityClass.High"))
+                            throw new Exception("v6.6 WinDivertEngine missing Highest thread / High process priority elevation");
+                        if (!wdeSrc.Contains("InjectInboundPairBatch"))
+                            throw new Exception("v6.6 WinDivertEngine missing batched single-syscall QUIC VN+ICMP injection");
+
+                        int hTcp = wdeSrc.IndexOf("private bool HandleOutboundTcp(", StringComparison.Ordinal);
+                        int hUdp = wdeSrc.IndexOf("private bool HandleOutboundUdpCore(", StringComparison.Ordinal);
+                        int hSend = wdeSrc.IndexOf("private void SendBatch(", StringComparison.Ordinal);
+                        if (hTcp > 0 && hUdp > hTcp)
+                        {
+                            string tcpBody = wdeSrc.Substring(hTcp, hUdp - hTcp);
+                            if (tcpBody.Contains("Thread.Sleep") || tcpBody.Contains("Task.Delay"))
+                                throw new Exception("v6.6 artificial sleep/delay found on HandleOutboundTcp hot path!");
+                        }
+                        if (hSend > 0)
+                        {
+                            string sendBody = wdeSrc.Substring(hSend, Math.Min(3500, wdeSrc.Length - hSend));
+                            if (sendBody.Contains("Thread.Sleep") || sendBody.Contains("Task.Delay"))
+                                throw new Exception("v6.6 artificial sleep/delay found on SendBatch hot path!");
+                        }
+                        break;
+                    }
+
+                    log.WriteLine(string.Format(
+                        "[PASS] 35. NetPulse 6.6 Ultra-Low-Latency Suite (Desync={0:F3}ms <1ms, QUIC VN+ICMP={1:F3}ms <0.5ms, RAM DoH={2:F4}ms <0.5ms, Hedge={3}ms, MultiTargetQUIC, GGC Sibling PreWarm, TcpDelAckTicks=0 & Highest Priority) verified",
+                        avgDesyncMs, avgQuicMs, avgDnsMs, DohResolver.FastDohHedgeDelayMs));
+                }
+            }
+            finally
+            {
+                IspStrategyCore.ResetForTest();
+            }
+        }
+
+        private static byte[] BuildMinimalDnsQueryForTest(string domain, ushort qtype)
+        {
+            using (var ms = new MemoryStream(64))
+            {
+                ms.Write(new byte[] { 0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 12);
+                foreach (string lbl in domain.Split('.'))
+                {
+                    byte[] b = Encoding.ASCII.GetBytes(lbl);
+                    ms.WriteByte((byte)b.Length);
+                    ms.Write(b, 0, b.Length);
+                }
+                ms.WriteByte(0);
+                ms.WriteByte((byte)(qtype >> 8));
+                ms.WriteByte((byte)(qtype & 0xFF));
+                ms.WriteByte(0);
+                ms.WriteByte(1);
+                return ms.ToArray();
+            }
+        }
+
+        private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)
+        {
+            uint sum = 0;
+            int i = offset;
+            int end = offset + length;
+            while (i + 1 < end)
+            {
+                sum += (uint)((buf[i] << 8) | buf[i + 1]);
+                i += 2;
+            }
+            if (i < end)
+            {
+                sum += (uint)(buf[i] << 8);
+            }
+            while ((sum >> 16) != 0)
+            {
+                sum = (sum & 0xFFFFu) + (sum >> 16);
+            }
+            return (ushort)(~sum & 0xFFFFu);
         }
     }
 }

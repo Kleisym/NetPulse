@@ -933,6 +933,7 @@ namespace NetPulse.Bypass
                                 {
                                     RestoreDwordValue(nicKey, nb, "TcpAckFrequency");
                                     RestoreDwordValue(nicKey, nb, "TCPNoDelay");
+                                    RestoreDwordValue(nicKey, nb, "TcpDelAckTicks");
                                 }
                             }
                         }
@@ -996,8 +997,10 @@ namespace NetPulse.Bypass
         {
             BackupIfUnset(nicBackup, nicKey, "TcpAckFrequency");
             BackupIfUnset(nicBackup, nicKey, "TCPNoDelay");
+            BackupIfUnset(nicBackup, nicKey, "TcpDelAckTicks");
             nicKey.SetValue("TcpAckFrequency", 1, RegistryValueKind.DWord);
             nicKey.SetValue("TCPNoDelay", 1, RegistryValueKind.DWord);
+            nicKey.SetValue("TcpDelAckTicks", 0, RegistryValueKind.DWord);
         }
 
         private static bool ApplyMmcssLowLatency()
@@ -1121,9 +1124,10 @@ namespace NetPulse.Bypass
                         return false;
                     }
                     if (Convert.ToInt32(nic1.GetValue("TcpAckFrequency")) != 1 ||
-                        Convert.ToInt32(nic1.GetValue("TCPNoDelay")) != 1)
+                        Convert.ToInt32(nic1.GetValue("TCPNoDelay")) != 1 ||
+                        Convert.ToInt32(nic1.GetValue("TcpDelAckTicks")) != 0)
                     {
-                        error = "Per-NIC TcpAckFrequency=1 / TCPNoDelay=1 not applied";
+                        error = "Per-NIC TcpAckFrequency=1 / TCPNoDelay=1 / TcpDelAckTicks=0 not applied";
                         return false;
                     }
 
@@ -1142,7 +1146,8 @@ namespace NetPulse.Bypass
                         return false;
                     }
                     if (Convert.ToInt32(nic1.GetValue("TcpAckFrequency")) != 2 ||
-                        nic1.GetValue("TCPNoDelay") != null)
+                        nic1.GetValue("TCPNoDelay") != null ||
+                        nic1.GetValue("TcpDelAckTicks") != null)
                     {
                         error = "Per-NIC original/absent values not restored cleanly";
                         return false;

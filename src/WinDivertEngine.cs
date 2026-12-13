@@ -788,6 +788,11 @@ namespace NetPulse.Bypass
         private readonly byte[] _mainBatchBuf = new byte[65536];
         private readonly WinDivertAddress[] _mainBatchAddrs = new WinDivertAddress[48];
         private readonly byte[] _mainScratchPkt = new byte[2048];
+        private readonly byte[] _mainQuicIcmpScratch = new byte[512];
+        private readonly byte[] _mainQuicBatchBuf = new byte[1024];
+        private readonly WinDivertAddress[] _mainQuicBatchAddrs = new WinDivertAddress[2];
+        private ProcessPriorityClass _savedProcessPriority = ProcessPriorityClass.Normal;
+        private bool _elevatedProcessPriority;
 
         private readonly ThreadBufferPool _tgPool = new ThreadBufferPool(64, 2048);
         private readonly byte[] _tgBatchBuf = new byte[131072];
@@ -999,6 +1004,21 @@ namespace NetPulse.Bypass
             }
             catch { }
 
+            try
+            {
+                using (var proc = Process.GetCurrentProcess())
+                {
+                    ProcessPriorityClass curPrio = proc.PriorityClass;
+                    if (curPrio != ProcessPriorityClass.High && curPrio != ProcessPriorityClass.RealTime)
+                    {
+                        _savedProcessPriority = curPrio;
+                        proc.PriorityClass = ProcessPriorityClass.High;
+                        _elevatedProcessPriority = true;
+                    }
+                }
+            }
+            catch { }
+
             bool wasServiceRunningBefore = IsServiceRunning("WinDivert");
             TryRepairStaleWinDivertService(activeDir);
             bool runningAfterRepair = IsServiceRunning("WinDivert");
@@ -1189,7 +1209,7 @@ namespace NetPulse.Bypass
                 _workerThread = new Thread(PacketCaptureLoop)
                 {
                     IsBackground = true,
-                    Priority = ThreadPriority.AboveNormal,
+                    Priority = ThreadPriority.Highest,
                     Name = "NetPulse-WinDivert-Data"
                 };
                 _workerThread.Start();
@@ -1200,7 +1220,7 @@ namespace NetPulse.Bypass
                 _tgThread = new Thread(TelegramCaptureLoop)
                 {
                     IsBackground = true,
-                    Priority = ThreadPriority.AboveNormal,
+                    Priority = ThreadPriority.Highest,
                     Name = "NetPulse-WinDivert-TG"
                 };
                 _tgThread.Start();
@@ -1211,7 +1231,7 @@ namespace NetPulse.Bypass
                 _dnsThread = new Thread(DnsCaptureLoop)
                 {
                     IsBackground = true,
-                    Priority = ThreadPriority.AboveNormal,
+                    Priority = ThreadPriority.Highest,
                     Name = "NetPulse-WinDivert-DNS"
                 };
                 _dnsThread.Start();
@@ -1359,7 +1379,7 @@ namespace NetPulse.Bypass
                         _workerThread = new Thread(PacketCaptureLoop)
                         {
                             IsBackground = true,
-                            Priority = ThreadPriority.AboveNormal,
+                            Priority = ThreadPriority.Highest,
                             Name = "NetPulse-WinDivert-Data"
                         };
                         _workerThread.Start();
@@ -1371,7 +1391,7 @@ namespace NetPulse.Bypass
                         _tgThread = new Thread(TelegramCaptureLoop)
                         {
                             IsBackground = true,
-                            Priority = ThreadPriority.AboveNormal,
+                            Priority = ThreadPriority.Highest,
                             Name = "NetPulse-WinDivert-TG"
                         };
                         _tgThread.Start();
@@ -1383,7 +1403,7 @@ namespace NetPulse.Bypass
                         _dnsThread = new Thread(DnsCaptureLoop)
                         {
                             IsBackground = true,
-                            Priority = ThreadPriority.AboveNormal,
+                            Priority = ThreadPriority.Highest,
                             Name = "NetPulse-WinDivert-DNS"
                         };
                         _dnsThread.Start();
@@ -1473,9 +1493,10 @@ namespace NetPulse.Bypass
             {
                 using (var proc = Process.GetCurrentProcess())
                 {
-                    if (proc.PriorityClass == ProcessPriorityClass.High)
+                    if (_elevatedProcessPriority || proc.PriorityClass == ProcessPriorityClass.High)
                     {
-                        proc.PriorityClass = ProcessPriorityClass.Normal;
+                        proc.PriorityClass = _elevatedProcessPriority ? _savedProcessPriority : ProcessPriorityClass.Normal;
+                        _elevatedProcessPriority = false;
                     }
                 }
             }
@@ -3268,7 +3289,7 @@ namespace NetPulse.Bypass
                 pkt[isIPv6 ? 7 : 8] = 117; // Exclude from inbound DnsCaptureFilter to guarantee zero re-capture
                 PacketDesyncCodec.UpdateChecksums(pkt, len);
             }
-            InjectInboundPacket(h, sendLock, pkt, len, isIPv6, 17, ref baseAddr);
+            InjectInboundPacket(h, sendLock, pkt, len, isIPv6, 17, ref baseAddr, checksumsAlreadyValid: true);
         }
 
         private bool IsKnownDiscordVoiceDestination(in ParsedPacket pkt, long nowTicks)
@@ -3969,10 +3990,10 @@ namespace NetPulse.Bypass
             if (pkt.IsIPv6 && IsKnownGoogleOrDiscordQuicIpv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo))
                 return true;
 
-            // v6.4 Unified Always-On Engine: block QUIC Initial (<1ms VN + ICMP fallback to TCP)
-            // for ALL non-domestic, non-anti-cheat, non-game foreign destinations whenever ISP blocks direct QUIC!
+            // v6.6 Ultra-Low-Latency QUIC Fast-Fallback: block QUIC Initial (<0.2ms batched VN + ICMP fallback to TCP)
+            // for ALL non-domestic, non-anti-cheat, non-game foreign destinations on any non-clean TSPU ISP!
             IspTopologyProfile prof = IspStrategyCore.ActiveProfile;
-            if (prof == null || prof.DirectQuicBlocked)
+            if (prof == null || prof.DirectQuicBlocked || !prof.IsCleanIsp)
             {
                 if (IsCachedDomesticOrGameAddress(pkt, nowTicks))
                     return false;
@@ -4519,13 +4540,14 @@ namespace NetPulse.Bypass
             if (plen <= 0 || off + plen > recvLen) return false;
 
             // 1. Verified QUIC Initial Long Header on UDP:443 for bypass targets ->
-            //    Respect IspStrategyCore.ActiveProfile.DirectQuicBlocked on proven clean ISPs; otherwise
-            //    inject inbound polymorphic QUIC Version Negotiation (realistic server TTL) + fixed ICMP Port Unreachable fallback
-            //    so Chrome/Yandex/msquic switch to desynced TCP HTTP/2 in <1ms without breaking non-blocked QUIC.
+            //    Skip ONLY on genuinely clean ISPs (IsCleanIsp == true && !DirectQuicBlocked). On any TSPU ISP,
+            //    inject batched inbound RFC 9000 QUIC Version Negotiation (0x00000000) + ICMP Port Unreachable in a
+            //    SINGLE WinDivertSendEx syscall (<0.2ms, zero redundant checksum pass) so Chrome/Yandex/msquic
+            //    switch to desynced TCP HTTP/2 immediately instead of hanging 250-600ms on QUIC Happy Eyeballs!
             if (pkt.DstPort == 443)
             {
                 IspTopologyProfile activeProfile = IspStrategyCore.ActiveProfile;
-                if ((activeProfile != null && !activeProfile.DirectQuicBlocked) ||
+                if ((activeProfile != null && activeProfile.IsCleanIsp && !activeProfile.DirectQuicBlocked) ||
                     IsExcludedDohDest(pkt) ||
                     !PacketDesyncCodec.IsQuicInitial(buf, off, plen) ||
                     !ShouldBlockQuicForDestination(buf, recvLen, pkt))
@@ -4534,17 +4556,15 @@ namespace NetPulse.Bypass
                 }
 
                 int vnLen = PacketDesyncCodec.BuildInboundQuicVersionNegotiationInto(buf, recvLen, pkt, _mainScratchPkt);
-                if (vnLen > 0)
-                {
-                    FlushMainPassthroughBatch();
-                    InjectInboundPacket(_handle, null, _mainScratchPkt, vnLen, pkt.IsIPv6, 17, ref addr);
-                }
+                int icmpLen = PacketDesyncCodec.BuildInboundIcmpPortUnreachableInto(buf, recvLen, pkt, _mainQuicIcmpScratch);
 
-                int icmpLen = PacketDesyncCodec.BuildInboundIcmpPortUnreachableInto(buf, recvLen, pkt, _mainScratchPkt);
-                if (icmpLen > 0)
+                if (vnLen > 0 || icmpLen > 0)
                 {
                     FlushMainPassthroughBatch();
-                    InjectInboundPacket(_handle, null, _mainScratchPkt, icmpLen, pkt.IsIPv6, (byte)(pkt.IsIPv6 ? 58 : 1), ref addr);
+                    InjectInboundPairBatch(_handle, null,
+                        _mainScratchPkt, vnLen,
+                        _mainQuicIcmpScratch, icmpLen,
+                        ref addr, _mainQuicBatchBuf, _mainQuicBatchAddrs);
                 }
 
                 Interlocked.Increment(ref _quicFastFallbacksCount);
@@ -5463,6 +5483,94 @@ namespace NetPulse.Bypass
             finally
             {
                 if (lockedFb) Monitor.Exit(sendLock);
+            }
+        }
+
+        internal int BuildQuicRejectPairForTest(byte[] buf, int recvLen, in ParsedPacket pkt, out byte[] vnPacket, out byte[] icmpPacket)
+        {
+            vnPacket = null;
+            icmpPacket = null;
+            if (buf == null || pkt.Protocol != 17 || pkt.DstPort != 443) return 0;
+            IspTopologyProfile activeProfile = IspStrategyCore.ActiveProfile;
+            if ((activeProfile != null && activeProfile.IsCleanIsp && !activeProfile.DirectQuicBlocked) ||
+                IsExcludedDohDest(pkt) ||
+                !PacketDesyncCodec.IsQuicInitial(buf, pkt.PayloadOffset, pkt.PayloadLength) ||
+                !ShouldBlockQuicForDestination(buf, recvLen, pkt))
+            {
+                return 0;
+            }
+            int vnLen = PacketDesyncCodec.BuildInboundQuicVersionNegotiationInto(buf, recvLen, pkt, _mainScratchPkt);
+            int icmpLen = PacketDesyncCodec.BuildInboundIcmpPortUnreachableInto(buf, recvLen, pkt, _mainQuicIcmpScratch);
+            int count = 0;
+            if (vnLen > 0)
+            {
+                vnPacket = new byte[vnLen];
+                Buffer.BlockCopy(_mainScratchPkt, 0, vnPacket, 0, vnLen);
+                count++;
+            }
+            if (icmpLen > 0)
+            {
+                icmpPacket = new byte[icmpLen];
+                Buffer.BlockCopy(_mainQuicIcmpScratch, 0, icmpPacket, 0, icmpLen);
+                count++;
+            }
+            return count;
+        }
+
+        private void InjectInboundPairBatch(
+            IntPtr h, object sendLock,
+            byte[] pkt1, int len1,
+            byte[] pkt2, int len2,
+            ref WinDivertAddress baseAddr,
+            byte[] batchBuf, WinDivertAddress[] batchAddrs)
+        {
+            if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue || !_running) return;
+            if (len1 <= 0 && len2 <= 0) return;
+
+            WinDivertAddress inAddr = baseAddr;
+            inAddr.Outbound = false;
+            inAddr.Impostor = true;
+            inAddr.Sniffed = false;
+            inAddr.Loopback = false;
+            inAddr.IPChecksum = false;
+            inAddr.TCPChecksum = false;
+            inAddr.UDPChecksum = false;
+
+            if (len1 > 0 && len2 > 0 && len1 + len2 <= batchBuf.Length && batchAddrs.Length >= 2)
+            {
+                Buffer.BlockCopy(pkt1, 0, batchBuf, 0, len1);
+                Buffer.BlockCopy(pkt2, 0, batchBuf, len1, len2);
+                batchAddrs[0] = inAddr;
+                batchAddrs[1] = inAddr;
+
+                uint sentBatch;
+                bool lockedBatch = false;
+                bool ok = false;
+                try
+                {
+                    if (sendLock != null) Monitor.Enter(sendLock, ref lockedBatch);
+                    ok = WinDivertNative.WinDivertSendEx(
+                        h, batchBuf, (uint)(len1 + len2), out sentBatch, 0,
+                        batchAddrs, (uint)(2 * WinDivertNative.AddressSizeBytes), IntPtr.Zero);
+                }
+                finally
+                {
+                    if (lockedBatch) Monitor.Exit(sendLock);
+                }
+                if (ok) return;
+            }
+
+            uint sent;
+            bool locked = false;
+            try
+            {
+                if (sendLock != null) Monitor.Enter(sendLock, ref locked);
+                if (len1 > 0) WinDivertNative.WinDivertSend(h, pkt1, (uint)len1, out sent, ref inAddr);
+                if (len2 > 0) WinDivertNative.WinDivertSend(h, pkt2, (uint)len2, out sent, ref inAddr);
+            }
+            finally
+            {
+                if (locked) Monitor.Exit(sendLock);
             }
         }
 

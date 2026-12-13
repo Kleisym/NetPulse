@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "6.5";
-        public const string Version = "6.5.1.0";
-        public const string SemVer = "6.5.1";
+        public const string ShortVersion = "6.6";
+        public const string Version = "6.6.0.0";
+        public const string SemVer = "6.6.0";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -71,11 +71,11 @@ namespace NetPulse.Bypass
     }
 
     /// <summary>
-    /// Thread-safe, lock-free hot-path strategy matrix and per-network ISP topology cache (v6.5).
+    /// Thread-safe, lock-free hot-path strategy matrix and per-network ISP topology cache (v6.6).
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "6.5";
+        public const string CacheVersionString = "6.6";
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
 
