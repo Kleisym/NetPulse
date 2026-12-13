@@ -227,10 +227,44 @@ namespace NetPulse.Bypass
             return r.IsDiscordVoice && r.NetworkHostOrder == 0x23D80000u && r.PrefixLength == 14;
         }
 
+        /// <summary>
+        /// v6.7 Zero-Jitter Gaming: AWS EC2/GameLift match-server CIDR blocks (Dead by Daylight EU-Central-1 / EU-West-1 / US-East-1).
+        /// Deferred on boot when the ISP does NOT throttle game traffic so DBD Unreal Engine UDP (7777-7999) flows 100%
+        /// through the direct Windows kernel NIC with zero TUN overhead or jitter, while bhvrdbd.com HTTPS API still gets
+        /// dynamic /32 routes via OnForeignDomainResolved and full AWS CIDRs activate automatically if ISP game throttling is detected.
+        /// </summary>
+        public static bool IsAwsGameLiftPrefix(SplitRoutePrefix r)
+        {
+            if (r.IsDiscordVoice) return false;
+            uint n = r.NetworkHostOrder;
+            byte p = r.PrefixLength;
+            if (n == ((3u << 24) | (64u << 16)) && p == 12) return true;
+            if (n == ((3u << 24) | (120u << 16)) && p == 13) return true;
+            if (n == ((18u << 24) | (184u << 16)) && p == 15) return true;
+            if (n == ((18u << 24) | (192u << 16)) && p == 13) return true;
+            if (n == ((35u << 24) | (156u << 16)) && p == 14) return true;
+            if (n == ((52u << 24) | (28u << 16)) && p == 15) return true;
+            if (n == ((52u << 24) | (57u << 16)) && p == 16) return true;
+            if (n == ((52u << 24) | (58u << 16)) && p == 15) return true;
+            if (n == ((54u << 24) | (93u << 16)) && p == 16) return true;
+            if (n == ((52u << 24) | (16u << 16)) && p == 14) return true;
+            if (n == ((54u << 24) | (72u << 16)) && p == 13) return true;
+            if (n == ((3u << 24) | (208u << 16)) && p == 12) return true;
+            if (n == ((52u << 24) | (0u << 16)) && p == 13) return true;
+            return false;
+        }
+
         public static bool ShouldInstallStaticRouteOnBoot(SplitRoutePrefix r, bool discordVoiceActive)
         {
-            // Blanket 35.216.0.0/14 is NEVER installed in v6.2; dynamic /32 *.discord.media routes are added instead
+            return ShouldInstallStaticRouteOnBoot(r, discordVoiceActive, WinDivertEngine.IspGameThrottlingDetected);
+        }
+
+        public static bool ShouldInstallStaticRouteOnBoot(SplitRoutePrefix r, bool discordVoiceActive, bool ispGameThrottlingDetected)
+        {
+            // Blanket 35.216.0.0/14 is NEVER installed in v6.2+; dynamic /32 *.discord.media routes are added instead
             if (IsDeferredGcpVoicePrefix(r)) return false;
+            // v6.7: Keep AWS GameLift match-server CIDRs off TUN on clean game ISPs so DBD UDP runs 100% direct kernel NIC
+            if (!ispGameThrottlingDetected && IsAwsGameLiftPrefix(r)) return false;
             return true;
         }
 
@@ -291,8 +325,26 @@ namespace NetPulse.Bypass
             public readonly object SendLock = new object();
             public long LastActivityTicks;
             private readonly byte[] _rxBuf = new byte[4096];
+            private EndPoint _recvScratchEp = new IPEndPoint(IPAddress.Any, 0);
+            private uint _lastDstIp;
+            private ushort _lastDstPort;
+            private IPEndPoint _lastDstEp;
             private int _rxErrors;
             private int _disposed;
+
+            public IPEndPoint GetOrCreateDstEndpointLocked(uint dstIpHostOrder, ushort dstPort)
+            {
+                if (_lastDstEp != null && _lastDstIp == dstIpHostOrder && _lastDstPort == dstPort)
+                    return _lastDstEp;
+                uint netOrderIp = ((dstIpHostOrder & 0xFFu) << 24) |
+                                  ((dstIpHostOrder & 0xFF00u) << 8) |
+                                  ((dstIpHostOrder >> 8) & 0xFF00u) |
+                                  (dstIpHostOrder >> 24);
+                _lastDstIp = dstIpHostOrder;
+                _lastDstPort = dstPort;
+                _lastDstEp = new IPEndPoint(new IPAddress(netOrderIp), dstPort);
+                return _lastDstEp;
+            }
 
             public UdpRelaySession(WintunHybridEngine owner, UdpNatKey key)
             {
@@ -315,7 +367,7 @@ namespace NetPulse.Bypass
             {
                 if (Volatile.Read(ref _disposed) != 0 || !_owner._running) return;
                 byte[] buf = _rxBuf;
-                EndPoint remoteEp = new IPEndPoint(IPAddress.Any, 0);
+                EndPoint remoteEp = _recvScratchEp;
                 try
                 {
                     OutSocket.BeginReceiveFrom(buf, 28, buf.Length - 28, SocketFlags.None, ref remoteEp, ar =>
@@ -324,7 +376,7 @@ namespace NetPulse.Bypass
                         try
                         {
                             if (Volatile.Read(ref _disposed) != 0 || !_owner._running) return;
-                            EndPoint srcEp = new IPEndPoint(IPAddress.Any, 0);
+                            EndPoint srcEp = _recvScratchEp;
                             int n = OutSocket.EndReceiveFrom(ar, ref srcEp);
                             _rxErrors = 0;
                             var peer = srcEp as IPEndPoint;
@@ -440,6 +492,7 @@ namespace NetPulse.Bypass
         private readonly byte[] _quicVnScratch = new byte[256];
         private ProcessPriorityClass _savedProcessPriority = ProcessPriorityClass.Normal;
         private bool _elevatedProcessPriority;
+        private volatile bool _awsGameLiftRoutesInstalled;
 
         private readonly ConcurrentDictionary<UdpNatKey, UdpRelaySession> _udpSessions =
             new ConcurrentDictionary<UdpNatKey, UdpRelaySession>();
@@ -573,6 +626,21 @@ namespace NetPulse.Bypass
             if (IsDomesticRussianKnownIpv4(ipHostOrder)) return false;
             if (DohResolver.IsCachedDomesticOrGameIpv4Fast(ipHostOrder, false)) return false;
             return true;
+        }
+
+        private bool IsCoveredByActiveStaticSplitRoute(uint ipHostOrder)
+        {
+            bool includeAwsGame = _awsGameLiftRoutesInstalled;
+            for (int i = 0; i < StaticSplitRoutesV4.Length; i++)
+            {
+                SplitRoutePrefix r = StaticSplitRoutesV4[i];
+                if (!ShouldInstallStaticRouteOnBoot(r, true, includeAwsGame)) continue;
+                if (r.PrefixLength == 0 || r.PrefixLength > 32) continue;
+                uint mask = r.PrefixLength == 32 ? 0xFFFFFFFFu : (0xFFFFFFFFu << (32 - r.PrefixLength));
+                if ((ipHostOrder & mask) == (r.NetworkHostOrder & mask))
+                    return true;
+            }
+            return false;
         }
 
         public static bool IsCoveredByStaticSplitRoute(uint ipHostOrder)
@@ -746,6 +814,7 @@ namespace NetPulse.Bypass
                         }
                     }
                     catch { }
+                    NetworkAccelerator.ApplyProcessAntiThrottle();
 
                     _rxThread = new Thread(RxLoop)
                     {
@@ -813,6 +882,11 @@ namespace NetPulse.Bypass
                     }
                 }
                 catch { }
+                if (!WinDivertEngine.IsAnyInstanceRunning)
+                {
+                    NetworkAccelerator.RestoreProcessAntiThrottle();
+                }
+                _awsGameLiftRoutesInstalled = false;
 
                 try { _cleanupTimer?.Dispose(); } catch { }
                 _cleanupTimer = null;
@@ -912,10 +986,12 @@ namespace NetPulse.Bypass
                 return false;
             }
 
+            bool gameThrottleNow = WinDivertEngine.IspGameThrottlingDetected;
+            _awsGameLiftRoutesInstalled = gameThrottleNow;
             for (int i = 0; i < StaticSplitRoutesV4.Length; i++)
             {
                 SplitRoutePrefix r = StaticSplitRoutesV4[i];
-                if (!ShouldInstallStaticRouteOnBoot(r, discordActiveNow))
+                if (!ShouldInstallStaticRouteOnBoot(r, discordActiveNow, gameThrottleNow))
                     continue;
                 if (!AddSplitRouteV4(luid, ifIdx, r.NetworkHostOrder, r.PrefixLength, PoliteRouteMetric, out rc))
                 {
@@ -1077,6 +1153,17 @@ namespace NetPulse.Bypass
             if (!_running) return;
             try
             {
+                if (WinDivertEngine.IspGameThrottlingDetected && !_awsGameLiftRoutesInstalled && _adapterLuid != 0 && _adapterIfIndex != 0)
+                {
+                    _awsGameLiftRoutesInstalled = true;
+                    for (int i = 0; i < StaticSplitRoutesV4.Length; i++)
+                    {
+                        SplitRoutePrefix r = StaticSplitRoutesV4[i];
+                        if (!IsAwsGameLiftPrefix(r)) continue;
+                        uint ignoredRc;
+                        AddSplitRouteV4(_adapterLuid, _adapterIfIndex, r.NetworkHostOrder, r.PrefixLength, PoliteRouteMetric, out ignoredRc);
+                    }
+                }
                 foreach (var kv in DohResolver.AddressCache)
                 {
                     if (kv.Value != null && kv.Value.Length > 0 && IsEligibleBlockedGameRouteHost(kv.Key))
@@ -1173,8 +1260,8 @@ namespace NetPulse.Bypass
                     _dynamicRescuedGameIps[hostIp] = 1;
                 }
 
-                // Skip installing redundant /32 route if already covered by StaticSplitRoutesV4
-                if (IsCoveredByStaticSplitRoute(hostIp))
+                // Skip installing redundant /32 route if already covered by an ACTIVE static split route
+                if (IsCoveredByActiveStaticSplitRoute(hostIp))
                     continue;
 
                 List<uint> toDelete = null;
@@ -1514,6 +1601,20 @@ namespace NetPulse.Bypass
 
             int off = pkt.PayloadOffset;
             int plen = pkt.PayloadLength;
+
+            // v6.7 Zero-Jitter Fast-Path: standard game UDP ports (DBD 7777-7999, Valve, Riot, etc.) bypass all
+            // Discord/STUN/DTLS inspection and per-packet IPEndPoint allocation when ISP game throttling is not active.
+            if (!WinDivertEngine.IspGameThrottlingDetected && WinDivertEngine.IsStandardNonDiscordGameUdpPort(pkt.DstPort))
+            {
+                lock (session.SendLock)
+                {
+                    if (!_running) return;
+                    IPEndPoint fastEp = session.GetOrCreateDstEndpointLocked(pkt.IPv4DstAddr, pkt.DstPort);
+                    session.OutSocket.SendTo(rxBuf, off, plen, SocketFlags.None, fastEp);
+                }
+                return;
+            }
+
             bool isRtpMedia = (rxBuf[off] & 0xFF) >= 0x80;
             bool isDiscordDisc = !isRtpMedia && PacketDesyncCodec.IsDiscordIpDiscovery(rxBuf, off, plen, pkt.DstPort);
             long dynExp;
@@ -1592,15 +1693,10 @@ namespace NetPulse.Bypass
                 }
             }
 
-            uint netOrderIp = ((pkt.IPv4DstAddr & 0xFFu) << 24) |
-                              ((pkt.IPv4DstAddr & 0xFF00u) << 8) |
-                              ((pkt.IPv4DstAddr >> 8) & 0xFF00u) |
-                              (pkt.IPv4DstAddr >> 24);
-            var dstEp = new IPEndPoint(new IPAddress(netOrderIp), pkt.DstPort);
-
             lock (session.SendLock)
             {
                 if (!_running) return;
+                IPEndPoint dstEp = session.GetOrCreateDstEndpointLocked(pkt.IPv4DstAddr, pkt.DstPort);
                 if (emitDecoy)
                 {
                     try

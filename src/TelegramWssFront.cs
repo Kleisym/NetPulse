@@ -4171,6 +4171,7 @@ namespace NetPulse.Bypass
     public sealed class TelegramTransparentBridge : IDisposable
     {
         public const int DefaultTransparentPort = 10810;
+        internal const ThreadPriority AcceptThreadPriority = ThreadPriority.Highest;
 
         private TcpListener _listener;
         private Thread _acceptThread;
@@ -4206,7 +4207,7 @@ namespace NetPulse.Bypass
                     _acceptThread = new Thread(AcceptLoop)
                     {
                         IsBackground = true,
-                        Priority = ThreadPriority.AboveNormal,
+                        Priority = AcceptThreadPriority,
                         Name = "NetPulse-TG-TransparentBridge"
                     };
                     _acceptThread.Start();

@@ -5,6 +5,7 @@ using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -46,11 +47,39 @@ namespace NetPulse.Bypass
         [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
         private static extern uint NativeTimeEndPeriod(uint uPeriod);
 
+        // Windows 10/11 EcoQoS / Efficiency Mode & Timer-Resolution-Coalescing opt-out (prevents 200-500ms tray spikes!)
+        private const int ProcessPowerThrottlingInfoClass = 4;
+        private const uint PowerThrottlingCurrentVersion = 1;
+        private const uint PowerThrottlingExecutionSpeed = 0x1u;
+        private const uint PowerThrottlingIgnoreTimerResolution = 0x4u;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROCESS_POWER_THROTTLING_STATE
+        {
+            public uint Version;
+            public uint ControlMask;
+            public uint StateMask;
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetProcessInformation(
+            IntPtr hProcess,
+            int ProcessInformationClass,
+            ref PROCESS_POWER_THROTTLING_STATE ProcessInformation,
+            uint ProcessInformationSize);
+
         private static readonly object SyncLock = new object();
         private static int _timerRefCount;
         private static int _processExitHooked;
         private static bool _applyOwnsTimer;
         private static bool _kernelTweaksApplied;
+        private static bool _ecoQosDisabled;
+        private static bool _lowLatencyGcActive;
+        private static GCLatencyMode _savedGcLatencyMode = GCLatencyMode.Interactive;
         private static int _lastDetectedMtu = 1500;
         private static string _lastSummary = "Готов к ускорению";
 
@@ -58,6 +87,112 @@ namespace NetPulse.Bypass
         public static string LastSummary => _lastSummary;
         public static bool IsTimerBoostActive => Volatile.Read(ref _timerRefCount) > 0;
         public static bool AreKernelTweaksApplied => _kernelTweaksApplied;
+        public static bool IsEcoQoSDisabled => _ecoQosDisabled;
+        public static bool IsLowLatencyGcActive => _lowLatencyGcActive;
+
+        /// <summary>
+        /// Opts this process out of Windows 11 Efficiency Mode (EcoQoS) and background timer-resolution ignoring
+        /// when minimized to tray, AND enables GCSettings.SustainedLowLatency to eliminate 200-500ms packet stalls.
+        /// Pure Win32 API (zero CLI spawns), 100% reversible via RestoreProcessAntiThrottle().
+        /// </summary>
+        public static bool ApplyProcessAntiThrottle()
+        {
+            EnsureProcessExitCleanupHooked();
+            lock (SyncLock)
+            {
+                bool ecoOk = DisableProcessEcoQoSLocked();
+                EnableSustainedLowLatencyGcLocked();
+                return ecoOk || _lowLatencyGcActive;
+            }
+        }
+
+        public static void RestoreProcessAntiThrottle()
+        {
+            lock (SyncLock)
+            {
+                RestoreProcessEcoQoSLocked();
+                RestoreGcLatencyModeLocked();
+            }
+        }
+
+        private static bool DisableProcessEcoQoSLocked()
+        {
+            try
+            {
+                IntPtr hProc = GetCurrentProcess();
+                uint sz = (uint)Marshal.SizeOf(typeof(PROCESS_POWER_THROTTLING_STATE));
+                var stateWin11 = new PROCESS_POWER_THROTTLING_STATE
+                {
+                    Version = PowerThrottlingCurrentVersion,
+                    ControlMask = PowerThrottlingExecutionSpeed | PowerThrottlingIgnoreTimerResolution,
+                    StateMask = 0u
+                };
+                if (SetProcessInformation(hProc, ProcessPowerThrottlingInfoClass, ref stateWin11, sz))
+                {
+                    _ecoQosDisabled = true;
+                    return true;
+                }
+                // Fallback for Windows 10 (< Win11 22H2 where IGNORE_TIMER_RESOLUTION 0x4 flag is unsupported)
+                var stateWin10 = new PROCESS_POWER_THROTTLING_STATE
+                {
+                    Version = PowerThrottlingCurrentVersion,
+                    ControlMask = PowerThrottlingExecutionSpeed,
+                    StateMask = 0u
+                };
+                if (SetProcessInformation(hProc, ProcessPowerThrottlingInfoClass, ref stateWin10, sz))
+                {
+                    _ecoQosDisabled = true;
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static void RestoreProcessEcoQoSLocked()
+        {
+            if (!_ecoQosDisabled) return;
+            try
+            {
+                IntPtr hProc = GetCurrentProcess();
+                uint sz = (uint)Marshal.SizeOf(typeof(PROCESS_POWER_THROTTLING_STATE));
+                var resetState = new PROCESS_POWER_THROTTLING_STATE
+                {
+                    Version = PowerThrottlingCurrentVersion,
+                    ControlMask = 0u,
+                    StateMask = 0u
+                };
+                SetProcessInformation(hProc, ProcessPowerThrottlingInfoClass, ref resetState, sz);
+            }
+            catch { }
+            _ecoQosDisabled = false;
+        }
+
+        private static void EnableSustainedLowLatencyGcLocked()
+        {
+            if (_lowLatencyGcActive) return;
+            try
+            {
+                _savedGcLatencyMode = GCSettings.LatencyMode;
+                if (_savedGcLatencyMode != GCLatencyMode.SustainedLowLatency)
+                {
+                    GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
+                }
+                _lowLatencyGcActive = true;
+            }
+            catch { }
+        }
+
+        private static void RestoreGcLatencyModeLocked()
+        {
+            if (!_lowLatencyGcActive) return;
+            try
+            {
+                GCSettings.LatencyMode = _savedGcLatencyMode;
+            }
+            catch { }
+            _lowLatencyGcActive = false;
+        }
 
         private static void EnsureProcessExitCleanupHooked()
         {
@@ -68,6 +203,7 @@ namespace NetPulse.Bypass
                     AppDomain.CurrentDomain.ProcessExit += (_, __) =>
                     {
                         try { ReleaseAllTimerResolution(); } catch { }
+                        try { RestoreProcessAntiThrottle(); } catch { }
                     };
                 }
                 catch { }
@@ -819,6 +955,9 @@ namespace NetPulse.Bypass
                     AcquireTimerResolution();
                 }
 
+                DisableProcessEcoQoSLocked();
+                EnableSustainedLowLatencyGcLocked();
+
                 bool isAdmin = WinDivertNative.IsAdministrator();
                 int tunedNics = 0;
                 bool mmcssOk = false;
@@ -850,6 +989,8 @@ namespace NetPulse.Bypass
             {
                 _applyOwnsTimer = false;
                 ReleaseAllTimerResolution();
+                RestoreProcessEcoQoSLocked();
+                RestoreGcLatencyModeLocked();
             }
         }
 
@@ -862,6 +1003,8 @@ namespace NetPulse.Bypass
             {
                 _applyOwnsTimer = false;
                 ReleaseAllTimerResolution();
+                RestoreProcessEcoQoSLocked();
+                RestoreGcLatencyModeLocked();
                 if (!WinDivertNative.IsAdministrator())
                 {
                     _kernelTweaksApplied = false;

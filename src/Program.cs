@@ -19,9 +19,9 @@ using Microsoft.Win32;
 [assembly: AssemblyCopyright("Copyright © 2026 NetPulse")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
-[assembly: AssemblyVersion("6.6.0.0")]
-[assembly: AssemblyFileVersion("6.6.0.0")]
-[assembly: AssemblyInformationalVersion("6.6.0")]
+[assembly: AssemblyVersion("6.7.0.0")]
+[assembly: AssemblyFileVersion("6.7.0.0")]
+[assembly: AssemblyInformationalVersion("6.7.0")]
 
 namespace NetPulse.Bypass
 {
@@ -600,6 +600,7 @@ namespace NetPulse.Bypass
                 }
 
                 WriteRunningInstanceMetadata();
+                try { NetworkAccelerator.ApplyProcessAntiThrottle(); } catch { }
                 try
                 {
                     IspStrategyCore.LoadCacheForNetwork(IspFingerprinter.GetCurrentNetworkFingerprint());

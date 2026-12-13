@@ -21,6 +21,7 @@ namespace NetPulse.Bypass
         public string Host { get; set; }
         public bool Success { get; set; }
         public int LatencyMs { get; set; }
+        public int TcpRttMs { get; set; }
         public string Detail { get; set; }
     }
 
@@ -4223,6 +4224,7 @@ namespace NetPulse.Bypass
                 PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, ip);
                 using (ct.Register(() => { try { sock?.Close(); } catch { } }))
                 {
+                    var sw = Stopwatch.StartNew();
                     IAsyncResult ar = sock.BeginConnect(ip, targetPort, null, null);
                     bool signaled;
                     using (WaitHandle wh = ar.AsyncWaitHandle)
@@ -4231,10 +4233,23 @@ namespace NetPulse.Bypass
                     }
                     if (!signaled || ct.IsCancellationRequested)
                     {
+                        if (!ct.IsCancellationRequested && ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
+                        {
+                            byte[] b = ip.GetAddressBytes();
+                            uint v4 = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+                            DohResolver.RecordPopHealthFeedback(v4, -1, true);
+                        }
                         SafeCloseOutboundSocket(sock, trackedPort);
                         return null;
                     }
                     sock.EndConnect(ar);
+                    sw.Stop();
+                    if (ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
+                    {
+                        byte[] b = ip.GetAddressBytes();
+                        uint v4 = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+                        DohResolver.RecordPopHealthFeedback(v4, Math.Max(1, (int)sw.ElapsedMilliseconds), false);
+                    }
                     return sock;
                 }
             }
@@ -5107,7 +5122,7 @@ namespace NetPulse.Bypass
             {
                 new { Name = "Discord", Host = "discord.com", Path = "/api/v10/gateway", UseSocks = false },
                 new { Name = "Discord GW", Host = "gateway.discord.gg", Path = "/", UseSocks = false },
-                new { Name = "YouTube", Host = "www.youtube.com", Path = "/", UseSocks = false },
+                new { Name = "YouTube", Host = "www.youtube.com", Path = "/generate_204", UseSocks = false },
                 new { Name = "Instagram", Host = "instagram.com", Path = "/", UseSocks = false },
                 new { Name = "X", Host = "x.com", Path = "/", UseSocks = false },
                 new { Name = "Telegram", Host = "api.telegram.org", Path = "/", UseSocks = true }
@@ -5193,9 +5208,9 @@ namespace NetPulse.Bypass
         {
             var targets = new[]
             {
-                new { Name = "Shorts API", Host = "youtubei.googleapis.com", Path = "/" },
-                new { Name = "Shorts Thumbs", Host = "i.ytimg.com", Path = "/" },
-                new { Name = "Shorts Video", Host = "redirector.googlevideo.com", Path = "/" }
+                new { Name = "Shorts API", Host = "youtubei.googleapis.com", Path = "/generate_204" },
+                new { Name = "Shorts Thumbs", Host = "i.ytimg.com", Path = "/generate_204" },
+                new { Name = "Shorts Video", Host = "redirector.googlevideo.com", Path = "/generate_204" }
             };
             var results = new ServiceProbeResult[targets.Length];
             var latch = new ManualResetEventSlim(false);
@@ -5283,13 +5298,31 @@ namespace NetPulse.Bypass
             return ProbeSingleServiceDirectOs(serviceName, host, port, path, timeoutMs, 0);
         }
 
+        internal static string GetProbePathForServiceTest(string serviceName)
+        {
+            if (string.Equals(serviceName, "YouTube", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(serviceName, "Shorts API", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(serviceName, "Shorts Thumbs", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(serviceName, "Shorts Video", StringComparison.OrdinalIgnoreCase))
+                return "/generate_204";
+            if (string.Equals(serviceName, "Discord", StringComparison.OrdinalIgnoreCase))
+                return "/api/v10/gateway";
+            return "/";
+        }
+
         private static ServiceProbeResult ProbeSingleServiceDirectOs(string serviceName, string host, int port, string path, int timeoutMs, int attemptIndex)
         {
-            var sw = Stopwatch.StartNew();
+            var sw = new Stopwatch();
+            IPAddress targetIp = null;
+            int tcpRttMs = -1;
             try
             {
+                // v6.7: Prefer zero-RTT RAM DoH cache first so cold OS DNS does not inflate reported HTTPS RTT.
                 IPAddress[] ips = null;
-                try { ips = Dns.GetHostAddresses(host); } catch { }
+                if (!DohResolver.TryGetCachedAddresses(host, out ips) || ips == null || ips.Length == 0)
+                {
+                    try { ips = Dns.GetHostAddresses(host); } catch { }
+                }
                 if (ips == null || ips.Length == 0)
                 {
                     ips = DohResolver.Resolve(host, timeoutMs);
@@ -5305,7 +5338,7 @@ namespace NetPulse.Bypass
                         validV4s.Add(ip);
                     }
                 }
-                IPAddress targetIp = validV4s.Count > 0
+                targetIp = validV4s.Count > 0
                     ? validV4s[attemptIndex % validV4s.Count]
                     : ips[attemptIndex % ips.Length];
 
@@ -5316,16 +5349,31 @@ namespace NetPulse.Bypass
                     sock.SendTimeout = timeoutMs;
                     PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, targetIp);
 
+                    // Start honest end-to-end TCP+TLS+HTTP timer right at SYN (excludes cold DNS, never fakes/subtracts wire RTT)
+                    sw.Start();
                     IAsyncResult ar = sock.BeginConnect(targetIp, port, null, null);
                     using (WaitHandle wh = ar.AsyncWaitHandle)
                     {
                         if (!wh.WaitOne(timeoutMs))
                         {
                             try { sock.Close(); } catch { }
+                            if (targetIp.AddressFamily == AddressFamily.InterNetwork)
+                            {
+                                byte[] fb = targetIp.GetAddressBytes();
+                                uint fv4 = ((uint)fb[0] << 24) | ((uint)fb[1] << 16) | ((uint)fb[2] << 8) | fb[3];
+                                DohResolver.RecordPopHealthFeedback(fv4, -1, true);
+                            }
                             throw new TimeoutException("TCP таймаут (" + targetIp + ")");
                         }
                     }
                     sock.EndConnect(ar);
+                    tcpRttMs = Math.Max(1, (int)sw.ElapsedMilliseconds);
+                    if (targetIp.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        byte[] hb = targetIp.GetAddressBytes();
+                        uint hv4 = ((uint)hb[0] << 24) | ((uint)hb[1] << 16) | ((uint)hb[2] << 8) | hb[3];
+                        DohResolver.RecordPopHealthFeedback(hv4, tcpRttMs, false);
+                    }
 
                     using (var ns = new NetworkStream(sock, false))
                     using (var ssl = new SslStream(ns, false))
@@ -5340,13 +5388,15 @@ namespace NetPulse.Bypass
                         sw.Stop();
 
                         bool ok = !string.IsNullOrEmpty(statusLine) && statusLine.StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase);
+                        int totalMs = Math.Max(tcpRttMs, (int)sw.ElapsedMilliseconds);
                         return new ServiceProbeResult
                         {
                             ServiceName = serviceName,
                             Host = host,
                             Success = ok,
-                            LatencyMs = (int)sw.ElapsedMilliseconds,
-                            Detail = ok ? ((int)sw.ElapsedMilliseconds + " мс · WinDivert OK") : "Нет HTTP-ответа"
+                            LatencyMs = totalMs,
+                            TcpRttMs = tcpRttMs,
+                            Detail = ok ? (totalMs + " мс (TCP " + tcpRttMs + " мс) · WinDivert OK") : "Нет HTTP-ответа"
                         };
                     }
                 }
@@ -5361,6 +5411,7 @@ namespace NetPulse.Bypass
                     Host = host,
                     Success = false,
                     LatencyMs = -1,
+                    TcpRttMs = tcpRttMs,
                     Detail = "Ошибка (" + ex.GetType().Name + ": " + msg + ")"
                 };
             }

@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $OutExe = Join-Path $DistDir "NetPulse.exe"
-$OutZip = Join-Path $DistDir "NetPulse-v6.6.0-Portable.zip"
+$OutZip = Join-Path $DistDir "NetPulse-v6.7.0-Portable.zip"
 $GuideTxt = Join-Path $DistDir "HOW_TO_USE_RU.txt"
 $Manifest = Join-Path $SrcDir "app.manifest"
 $AppIcon = Join-Path $SrcDir "netpulse.ico"
@@ -54,7 +54,7 @@ if (Test-Path $LegacyLockedDir) {
     }
 }
 
-foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip")) {
+foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip", "NetPulse-v6.6.0-Portable.zip")) {
     $p = Join-Path $DistDir $oldArtifact
     if (Test-Path $p) {
         try {
@@ -188,7 +188,7 @@ function Invoke-NetPulseCompile {
 $StageExe = Join-Path $DistDir "NetPulse.stage.exe"
 if (Test-Path $StageExe) { Remove-Item -Force $StageExe -ErrorAction SilentlyContinue }
 
-Write-Host "Compiling clean standalone single-file NetPulse.exe v6.6.0.0 (requireAdministrator, zero UPX/obfuscation)..."
+Write-Host "Compiling clean standalone single-file NetPulse.exe v6.7.0.0 (requireAdministrator, zero UPX/obfuscation)..."
 Invoke-NetPulseCompile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe"
 
 if (Test-Path $OutExe) {
@@ -222,46 +222,45 @@ $FileInfo = Get-Item $OutExe
 $Sha256 = Get-Sha256Hex $OutExe
 Write-Host "Successfully built: $($FileInfo.FullName) ($($FileInfo.Length) bytes, SHA256=$Sha256)"
 
-# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v6.6.0
+# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v6.7.0
 $GuideLines = @(
     "======================================================================",
-    "  NetPulse v6.6.0 — Мгновенный отклик и полный обход блокировок",
+    "  NetPulse v6.7.0 — Стабильный пинг, полная скорость и мгновенный отклик",
     "  (1 файл .exe · YouTube и Shorts · Discord · Telegram · Игры · Все сайты)",
     "======================================================================",
     "",
-    "NetPulse 6.6 (NetPulse.exe) — простая программа в одном файле для Windows,",
-    "которая убирает блокировки и делает загрузку видео, Shorts, звонков и",
-    "сайтов максимально быстрой: YouTube и Shorts, Discord (включая голос),",
-    "Telegram, любые зарубежные сайты и онлайн-игры (Dead by Daylight,",
-    "Roblox, Steam, Valorant и др.).",
+    "NetPulse 6.7 (NetPulse.exe) — простая программа в одном файле для Windows,",
+    "которая убирает блокировки и держит стабильный пинг и полную скорость",
+    "интернета: YouTube и Shorts, Discord (включая голос), Telegram, любые",
+    "зарубежные сайты и онлайн-игры (Dead by Daylight, Roblox, Steam, Valorant и др.).",
     "",
-    "Главное в NetPulse 6.6:",
-    "  • Мгновенный запуск YouTube, Shorts и сайтов без пауз и зависаний:",
-    "    - Убрана скрытая 250–600 мс пауза при открытии видео и Shorts;",
-    "    - Быстрый подбор ближайших видеосерверов и моментальный кэш адресов;",
-    "    - Высокий приоритет обработки сетевых пакетов без лагов под нагрузкой.",
-    "  • Полная защита сразу из коробки без выбора режимов:",
+    "Главное в NetPulse 6.7:",
+    "  • Без замедления в фоне и скачков пинга:",
+    "    - Windows 11 больше не усыпляет программу при сворачивании в трей;",
+    "    - Пропали редкие подтормаживания и скачки задержки при просмотре",
+    "      видео, звонках и в играх.",
+    "  • Автоматический выбор самых быстрых серверов в реальном времени:",
+    "    - Программа сама замечает медленные или зависающие узлы и сразу",
+    "      переключает трафик на ближайший быстрый сервер;",
+    "    - YouTube, Shorts, Discord и Telegram открываются быстрее и ровнее.",
+    "  • Максимально стабильный пинг в играх (включая Dead by Daylight):",
+    "    - Игровой трафик идёт напрямую без лишних задержек и рывков,",
+    "      полностью совместим с античитами.",
+    "  • Полная защита и умная синхронизация с любым VPN:",
     "    - Работает сразу для всех браузеров, мессенджеров и онлайн-игр;",
-    "    - Привычные российские сайты и банки открываются как обычно.",
-    "  • Полная совместимость с античитами и любым VPN:",
-    "    - Спокойно работает рядом с античитами без ошибок и конфликтов;",
-    "    - При включении вашего VPN автоматически переходит в режим",
-    "      «Синхронизация с VPN», а после отключения VPN сразу возвращает",
-    "      полную защиту.",
-    "  • Тёмное меню в системном трее и минимальная нагрузка на ПК:",
-    "    - По правому клику на значке в трее доступны статус, проверка связи,",
-    "      обновление сети, кнопка Telegram, автозапуск и чистый выход.",
+    "    - Российские сайты и банки открываются напрямую, как обычно;",
+    "    - При включении VPN автоматически переходит в режим синхронизации,",
+    "      а после отключения VPN сразу возвращает полную защиту.",
     "",
     "----------------------------------------------------------------------",
     "БЫСТРЫЙ СТАРТ (3 ШАГА)",
     "----------------------------------------------------------------------",
     "1. Запустите NetPulse.exe от имени администратора.",
-    "2. Ничего настраивать не нужно — полная защита и ускоритель включатся",
-    "   автоматически.",
+    "2. Ничего настраивать не нужно — защита и ускорение включатся сами.",
     "3. Сверните окно в системный трей возле часов:",
     "   - Левый клик — открыть окно NetPulse;",
     "   - Правый клик — тёмное меню управления (вкл/выкл, проверка связи,",
-    "     обновление сети, автозапуск и безопасный выход).",
+    "     обновление сети, Telegram, автозапуск и безопасный выход).",
     "",
     "При выходе из программы все сетевые настройки Windows полностью",
     "возвращаются в исходное состояние.",
@@ -270,7 +269,7 @@ $GuideLines = @(
 [System.IO.File]::WriteAllText($GuideTxt, ($GuideLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Successfully generated guide: $GuideTxt"
 
-# Package NetPulse-v6.6.0-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
+# Package NetPulse-v6.7.0-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
 if (Test-Path $OutZip) {
     Remove-Item -Force $OutZip
 }

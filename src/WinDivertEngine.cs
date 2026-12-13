@@ -1018,6 +1018,7 @@ namespace NetPulse.Bypass
                 }
             }
             catch { }
+            NetworkAccelerator.ApplyProcessAntiThrottle();
 
             bool wasServiceRunningBefore = IsServiceRunning("WinDivert");
             TryRepairStaleWinDivertService(activeDir);
@@ -1501,6 +1502,10 @@ namespace NetPulse.Bypass
                 }
             }
             catch { }
+            if (!WintunHybridEngine.IsAnyInstanceRunning)
+            {
+                NetworkAccelerator.RestoreProcessAntiThrottle();
+            }
 
             CloseHandle(_handle);
             CloseHandle(_tgHandle);
@@ -3710,6 +3715,13 @@ namespace NetPulse.Bypass
                     if (!confirmedDpiRst && rstCountInWindow < 2)
                     {
                         return;
+                    }
+
+                    // v6.7: Immediately penalize RST-dropping/throttled edge IPv4 POP in DohResolver
+                    // so subsequent DNS queries rank the fastest healthy POP first.
+                    if (!pkt.IsIPv6 && pkt.IPv4SrcAddr != 0)
+                    {
+                        DohResolver.RecordPopHealthFeedback(pkt.IPv4SrcAddr, -1, true);
                     }
 
                     int nextTier = Math.Min(3, Math.Max(1, pending.TierUsed) + 1);

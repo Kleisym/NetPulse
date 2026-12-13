@@ -351,6 +351,12 @@ namespace NetPulse.Bypass
         private static readonly ConcurrentDictionary<uint, RttCacheEntry> TcpReachableRttV4 =
             new ConcurrentDictionary<uint, RttCacheEntry>();
 
+        private static readonly ConcurrentDictionary<uint, RttCacheEntry> TcpSubnetRttV4 =
+            new ConcurrentDictionary<uint, RttCacheEntry>();
+
+        private static readonly ConcurrentDictionary<uint, int> PopPenaltyCounts =
+            new ConcurrentDictionary<uint, int>();
+
         private static readonly ConcurrentDictionary<string, long> DiscordAddressExpiresAt =
             new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
@@ -1217,10 +1223,14 @@ namespace NetPulse.Bypass
             CachedAntiCheatIpv6s.Clear();
             CachedPassthroughGameIpv6s.Clear();
             TcpReachableRttV4.Clear();
+            TcpSubnetRttV4.Clear();
+            PopPenaltyCounts.Clear();
             TcpProbeInFlight.Clear();
             PreWarmedGgcClusters.Clear();
             InFlightWireQueries.Clear();
             WireCache.Clear();
+            TcpSubnetRttV4.Clear();
+            PopPenaltyCounts.Clear();
             PreWarmedGgcClusters.Clear();
             MetaEnrichedCache.Clear();
             MetaEnrichInFlight.Clear();
@@ -1364,6 +1374,8 @@ namespace NetPulse.Bypass
             CachedAntiCheatIpv6s.Clear();
             CachedPassthroughGameIpv6s.Clear();
             WireCache.Clear();
+            TcpSubnetRttV4.Clear();
+            PopPenaltyCounts.Clear();
             PreWarmedGgcClusters.Clear();
             MetaEnrichedCache.Clear();
             MetaEnrichInFlight.Clear();
@@ -2474,18 +2486,36 @@ namespace NetPulse.Bypass
                     }
                 }
 
-                // Prune expired & excess TcpReachableRttV4 (both 60s negative -1 entries & 15m positive entries)
+                // Prune expired & excess TcpReachableRttV4 / TcpSubnetRttV4 / PopPenaltyCounts
                 foreach (var kv in TcpReachableRttV4)
                 {
                     if (kv.Value == null || kv.Value.ExpiresAtUtcTicks <= nowTicks)
                     {
                         RttCacheEntry ignoredRtt;
                         TcpReachableRttV4.TryRemove(kv.Key, out ignoredRtt);
+                        int ignoredPen;
+                        PopPenaltyCounts.TryRemove(kv.Key, out ignoredPen);
                     }
                 }
                 if (TcpReachableRttV4.Count > MaxTcpReachableEntries)
                 {
                     EvictHalfEntries(TcpReachableRttV4);
+                }
+                foreach (var kv in TcpSubnetRttV4)
+                {
+                    if (kv.Value == null || kv.Value.ExpiresAtUtcTicks <= nowTicks)
+                    {
+                        RttCacheEntry ignoredSub;
+                        TcpSubnetRttV4.TryRemove(kv.Key, out ignoredSub);
+                    }
+                }
+                if (TcpSubnetRttV4.Count > MaxTcpReachableEntries)
+                {
+                    EvictHalfEntries(TcpSubnetRttV4);
+                }
+                if (PopPenaltyCounts.Count > MaxTcpReachableEntries)
+                {
+                    EvictHalfEntries(PopPenaltyCounts);
                 }
 
                 // Prune MetaEnrichedCache (TTL 30m + cap 1024) & stale MetaEnrichInFlight
@@ -2778,6 +2808,16 @@ namespace NetPulse.Bypass
                 return PrioritizeTcpReachableIpsAsyncNonBlocking(clean, candidates, 443, 350);
             }
 
+            // v6.7 Real-Time Edge / GGC POP RTT & Health Ranker:
+            // For ALL multi-IP foreign/CDN/video/game hosts (YouTube, GGC, ytimg, Discord, AWS GameLift/DBD, Cloudflare),
+            // immediately place lowest-RTT healthy IP first using cached RTT/health scores and probe asynchronously (0ms hot-path cost!).
+            if (resolved != null && resolved.Length > 1 &&
+                !PacketDesyncCodec.IsPureDomesticDomain(clean) &&
+                !PacketDesyncCodec.IsAntiCheatDomain(clean))
+            {
+                return PrioritizeTcpReachableIpsAsyncNonBlocking(clean, new List<IPAddress>(resolved), 443, 320);
+            }
+
             return resolved ?? new IPAddress[0];
         }
 
@@ -2841,14 +2881,58 @@ namespace NetPulse.Bypass
             });
         }
 
+        /// <summary>
+        /// Live POP RTT &amp; health feedback (called from WinDivert RST observer, BypassProxy TCP connects, and background SYN probes).
+        /// Healthy POPs update exact-IP + /24 subnet EMA RTT (15m TTL); RST/timeout/slow POPs receive a 60s penalty so
+        /// browsers and games immediately steer to the fastest healthy edge IP.
+        /// </summary>
+        public static void RecordPopHealthFeedback(uint ipv4HostOrder, int rttMs, bool failedOrSlow)
+        {
+            if (ipv4HostOrder == 0) return;
+            long now = NowUtcTicks();
+            if (TcpReachableRttV4.Count >= MaxTcpReachableEntries) EvictHalfEntries(TcpReachableRttV4);
+            if (failedOrSlow || rttMs <= 0)
+            {
+                int pen = PopPenaltyCounts.AddOrUpdate(ipv4HostOrder, 1, (_, prev) => Math.Min(5, prev + 1));
+                TcpReachableRttV4[ipv4HostOrder] = new RttCacheEntry
+                {
+                    RttMs = -pen,
+                    ExpiresAtUtcTicks = now + TcpReachableNegativeTtlTicks
+                };
+                return;
+            }
+
+            int ignoredPen;
+            PopPenaltyCounts.TryRemove(ipv4HostOrder, out ignoredPen);
+            int clampedRtt = Math.Max(1, Math.Min(10000, rttMs));
+            RttCacheEntry existing;
+            int emaRtt = (TcpReachableRttV4.TryGetValue(ipv4HostOrder, out existing) && existing != null && existing.RttMs > 0 && existing.ExpiresAtUtcTicks > now)
+                ? ((existing.RttMs * 3 + clampedRtt) / 4)
+                : clampedRtt;
+            TcpReachableRttV4[ipv4HostOrder] = new RttCacheEntry
+            {
+                RttMs = Math.Max(1, emaRtt),
+                ExpiresAtUtcTicks = now + TcpReachablePositiveTtlTicks
+            };
+
+            uint subnet24 = ipv4HostOrder & 0xFFFFFF00u;
+            if (TcpSubnetRttV4.Count >= MaxTcpReachableEntries) EvictHalfEntries(TcpSubnetRttV4);
+            RttCacheEntry subEx;
+            int subEma = (TcpSubnetRttV4.TryGetValue(subnet24, out subEx) && subEx != null && subEx.RttMs > 0 && subEx.ExpiresAtUtcTicks > now)
+                ? ((subEx.RttMs * 3 + clampedRtt) / 4)
+                : clampedRtt;
+            TcpSubnetRttV4[subnet24] = new RttCacheEntry
+            {
+                RttMs = Math.Max(1, subEma),
+                ExpiresAtUtcTicks = now + TcpReachablePositiveTtlTicks
+            };
+        }
+
         internal static void RecordTcpReachabilityForTest(IPAddress ip, int rttMs)
         {
             if (ip == null || ip.AddressFamily != AddressFamily.InterNetwork) return;
             uint v4 = ReadBigEndianIpv4(ip.GetAddressBytes());
-            long now = NowUtcTicks();
-            long ttl = rttMs > 0 ? TcpReachablePositiveTtlTicks : TcpReachableNegativeTtlTicks;
-            if (TcpReachableRttV4.Count >= MaxTcpReachableEntries) EvictHalfEntries(TcpReachableRttV4);
-            TcpReachableRttV4[v4] = new RttCacheEntry { RttMs = rttMs, ExpiresAtUtcTicks = now + ttl };
+            RecordPopHealthFeedback(v4, rttMs, rttMs <= 0);
         }
 
         internal static int GetCachedReachabilityRankForTest(IPAddress ip) => GetCachedReachabilityRank(ip);
@@ -2884,19 +2968,185 @@ namespace NetPulse.Bypass
             return ordered.ToArray();
         }
 
+        private static int GetCachedReachabilityRankV4(uint v4)
+        {
+            long now = NowUtcTicks();
+            RttCacheEntry entry;
+            if (TcpReachableRttV4.TryGetValue(v4, out entry) && entry != null)
+            {
+                if (now < entry.ExpiresAtUtcTicks)
+                {
+                    if (entry.RttMs > 0) return entry.RttMs;
+                    int pen = Math.Max(1, -entry.RttMs);
+                    return 100000 + (pen - 1) * 10000;
+                }
+                RttCacheEntry ignored;
+                TcpReachableRttV4.TryRemove(v4, out ignored);
+                // Freshly un-quarantined IP returns neutral rank (5000) instead of inheriting a healthy /24 neighbor's prior
+                if (entry.RttMs <= 0)
+                {
+                    int ignoredPen;
+                    PopPenaltyCounts.TryRemove(v4, out ignoredPen);
+                    return 5000;
+                }
+            }
+            if (PopPenaltyCounts.ContainsKey(v4))
+            {
+                return 5000;
+            }
+            RttCacheEntry subEntry;
+            uint subnet24 = v4 & 0xFFFFFF00u;
+            if (TcpSubnetRttV4.TryGetValue(subnet24, out subEntry) && subEntry != null &&
+                now < subEntry.ExpiresAtUtcTicks && subEntry.RttMs > 0)
+            {
+                return subEntry.RttMs + 10;
+            }
+            return 5000;
+        }
+
         private static int GetCachedReachabilityRank(IPAddress ip)
         {
             if (ip == null || ip.AddressFamily != AddressFamily.InterNetwork) return 5000;
-            uint v4 = ReadBigEndianIpv4(ip.GetAddressBytes());
-            RttCacheEntry entry;
-            if (!TcpReachableRttV4.TryGetValue(v4, out entry) || entry == null) return 5000;
-            if (NowUtcTicks() >= entry.ExpiresAtUtcTicks)
+            return GetCachedReachabilityRankV4(ReadBigEndianIpv4(ip.GetAddressBytes()));
+        }
+
+        /// <summary>
+        /// In-place safe RFC 1035 DNS wire A-record reorder: locates all TYPE=A (1) CLASS=IN (1) RDLENGTH=4
+        /// answer RDATA offsets and sorts ONLY their 4-byte IPv4 values by lowest cached RTT / health rank,
+        /// preserving every DNS compression pointer, TTL, and section byte intact (0ms hot-path cost!).
+        /// </summary>
+        internal static byte[] ReorderDnsWireARecordsByRtt(byte[] wireResp)
+        {
+            if (wireResp == null || wireResp.Length < 28) return wireResp;
+            int rcode = wireResp[3] & 0x0F;
+            if (rcode != 0) return wireResp;
+            int qdCount = (wireResp[4] << 8) | wireResp[5];
+            int anCount = (wireResp[6] << 8) | wireResp[7];
+            if (anCount < 2 || anCount > 64) return wireResp;
+
+            int p = 12;
+            for (int i = 0; i < qdCount; i++)
             {
-                RttCacheEntry ignored;
-                TcpReachableRttV4.TryRemove(v4, out ignored);
-                return 5000;
+                p = SkipDnsNameForRanker(wireResp, p);
+                if (p < 0 || p + 4 > wireResp.Length) return wireResp;
+                p += 4;
             }
-            return entry.RttMs > 0 ? entry.RttMs : 100000;
+
+            var offsets = new List<int>(Math.Min(anCount, 16));
+            var ips = new List<uint>(Math.Min(anCount, 16));
+            var ranks = new List<int>(Math.Min(anCount, 16));
+
+            for (int i = 0; i < anCount; i++)
+            {
+                p = SkipDnsNameForRanker(wireResp, p);
+                if (p < 0 || p + 10 > wireResp.Length) break;
+                int rtype = (wireResp[p] << 8) | wireResp[p + 1];
+                int rclass = (wireResp[p + 2] << 8) | wireResp[p + 3];
+                int rdlen = (wireResp[p + 8] << 8) | wireResp[p + 9];
+                p += 10;
+                if (p + rdlen > wireResp.Length) break;
+                if (rtype == 1 && rclass == 1 && rdlen == 4)
+                {
+                    uint ipV4 = ((uint)wireResp[p] << 24) |
+                                ((uint)wireResp[p + 1] << 16) |
+                                ((uint)wireResp[p + 2] << 8) |
+                                wireResp[p + 3];
+                    offsets.Add(p);
+                    ips.Add(ipV4);
+                    ranks.Add(GetCachedReachabilityRankV4(ipV4));
+                }
+                p += rdlen;
+            }
+
+            int n = ips.Count;
+            if (n < 2) return wireResp;
+
+            bool alreadySorted = true;
+            for (int i = 1; i < n; i++)
+            {
+                if (ranks[i] < ranks[i - 1]) { alreadySorted = false; break; }
+            }
+            if (alreadySorted) return wireResp;
+
+            int[] order = new int[n];
+            for (int i = 0; i < n; i++) order[i] = i;
+            Array.Sort(order, (a, b) =>
+            {
+                int cmp = ranks[a].CompareTo(ranks[b]);
+                return cmp != 0 ? cmp : a.CompareTo(b);
+            });
+
+            byte[] reordered = new byte[wireResp.Length];
+            Buffer.BlockCopy(wireResp, 0, reordered, 0, wireResp.Length);
+            for (int i = 0; i < n; i++)
+            {
+                uint sortedIp = ips[order[i]];
+                int dstOff = offsets[i];
+                reordered[dstOff] = (byte)((sortedIp >> 24) & 0xFF);
+                reordered[dstOff + 1] = (byte)((sortedIp >> 16) & 0xFF);
+                reordered[dstOff + 2] = (byte)((sortedIp >> 8) & 0xFF);
+                reordered[dstOff + 3] = (byte)(sortedIp & 0xFF);
+            }
+            return reordered;
+        }
+
+        private static int SkipDnsNameForRanker(byte[] msg, int offset)
+        {
+            int p = offset;
+            int hops = 0;
+            while (p < msg.Length && hops++ < 128)
+            {
+                byte l = msg[p];
+                if (l == 0) return p + 1;
+                if ((l & 0xC0) == 0xC0) return (p + 2 <= msg.Length) ? (p + 2) : -1;
+                p += 1 + l;
+            }
+            return -1;
+        }
+
+        private static void TriggerAsyncPopRttProbeForWire(string cleanHost, IPAddress[] parsedIps)
+        {
+            if (string.IsNullOrEmpty(cleanHost) || parsedIps == null || parsedIps.Length < 2) return;
+            if (PacketDesyncCodec.IsPureDomesticDomain(cleanHost) || PacketDesyncCodec.IsAntiCheatDomain(cleanHost)) return;
+            if (!TcpProbeInFlight.TryAdd("wire:" + cleanHost, 1)) return;
+
+            var snapshot = new List<IPAddress>(Math.Min(parsedIps.Length, 4));
+            for (int i = 0; i < parsedIps.Length && snapshot.Count < 4; i++)
+            {
+                if (parsedIps[i] != null && parsedIps[i].AddressFamily == AddressFamily.InterNetwork)
+                    snapshot.Add(parsedIps[i]);
+            }
+            if (snapshot.Count < 2)
+            {
+                byte ign;
+                TcpProbeInFlight.TryRemove("wire:" + cleanHost, out ign);
+                return;
+            }
+
+            Task.Run(async () =>
+            {
+                try
+                {
+                    await ProbeTcpReachableIpsAsync(snapshot, 443, 350, waitForAll: true).ConfigureAwait(false);
+                    CacheEntry ce;
+                    if (Cache.TryGetValue(cleanHost, out ce) && ce != null && ce.Addresses != null && ce.Addresses.Length > 1)
+                    {
+                        ce.Addresses = SortCandidatesByReachabilityCache(new List<IPAddress>(ce.Addresses));
+                        AddressCache[cleanHost] = ce.Addresses;
+                    }
+                    WireCacheEntry wce;
+                    if (WireCache.TryGetValue(cleanHost + "|1", out wce) && wce != null && wce.WireResponse != null)
+                    {
+                        wce.WireResponse = ReorderDnsWireARecordsByRtt(wce.WireResponse);
+                    }
+                }
+                catch { }
+                finally
+                {
+                    byte ignored;
+                    TcpProbeInFlight.TryRemove("wire:" + cleanHost, out ignored);
+                }
+            });
         }
 
         private static IPAddress[] PrioritizeTcpReachableIpsAsyncNonBlocking(string hostKey, List<IPAddress> candidates, int port, int timeoutMs)
@@ -2931,7 +3181,7 @@ namespace NetPulse.Bypass
             return immediate;
         }
 
-        private static async Task ProbeTcpReachableIpsAsync(List<IPAddress> candidates, int port, int timeoutMs)
+        private static async Task ProbeTcpReachableIpsAsync(List<IPAddress> candidates, int port, int timeoutMs, bool waitForAll = false)
         {
             if (candidates == null || candidates.Count == 0) return;
             if (TcpReachableRttV4.Count >= MaxTcpReachableEntries) EvictHalfEntries(TcpReachableRttV4);
@@ -2951,7 +3201,7 @@ namespace NetPulse.Bypass
                     tasks.Remove(done);
                     try
                     {
-                        if (await done.ConfigureAwait(false))
+                        if (await done.ConfigureAwait(false) && !waitForAll)
                         {
                             cts.Cancel();
                             break;
@@ -2999,12 +3249,7 @@ namespace NetPulse.Bypass
                         await connTask.ConfigureAwait(false);
                         if (ip.AddressFamily == AddressFamily.InterNetwork)
                         {
-                            long now = NowUtcTicks();
-                            TcpReachableRttV4[ReadBigEndianIpv4(ip.GetAddressBytes())] = new RttCacheEntry
-                            {
-                                RttMs = Math.Max(1, (int)sw.ElapsedMilliseconds),
-                                ExpiresAtUtcTicks = now + TcpReachablePositiveTtlTicks
-                            };
+                            RecordPopHealthFeedback(ReadBigEndianIpv4(ip.GetAddressBytes()), Math.Max(1, (int)sw.ElapsedMilliseconds), false);
                         }
                         return true;
                     }
@@ -3644,17 +3889,27 @@ namespace NetPulse.Bypass
 
                 if (rcode == 0)
                 {
+                    if (qtype == 1)
+                    {
+                        rawReply = ReorderDnsWireARecordsByRtt(rawReply);
+                    }
                     IPAddress[] parsed = FilterPublicUnicastIps(wireIps);
                     if (parsed.Length > 0)
                     {
+                        string cleanNorm = FastNormalizeHost(qname);
                         if (qtype == 1)
                         {
-                            StoreInCache(qname.Trim().TrimEnd('.').ToLowerInvariant(), parsed,
+                            IPAddress[] rankedIps = SortCandidatesByReachabilityCache(new List<IPAddress>(parsed));
+                            StoreInCache(cleanNorm, rankedIps,
                                 preferGoogleEcs ? "Google DoH ECS (8.8.8.8)" : "WinDivert UDP:53 DoH", (int)sw.ElapsedMilliseconds, recordTtl, reqEpoch);
+                            if (parsed.Length > 1)
+                            {
+                                TriggerAsyncPopRttProbeForWire(cleanNorm, parsed);
+                            }
                         }
                         else if (qtype == 28)
                         {
-                            TrackBypassTargetIps(qname.Trim().TrimEnd('.').ToLowerInvariant(), parsed);
+                            TrackBypassTargetIps(cleanNorm, parsed);
                         }
                     }
                 }
