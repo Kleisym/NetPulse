@@ -1,0 +1,296 @@
+﻿param(
+    [switch]$RunSelfTest
+)
+
+$ErrorActionPreference = "Stop"
+
+$RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$SrcDir = Join-Path $RootDir "src"
+$NativeDir = Join-Path $RootDir "native"
+$DistDir = Join-Path $RootDir "dist"
+
+New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
+
+$FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
+$OutExe = Join-Path $DistDir "NetPulse.exe"
+$OutZip = Join-Path $DistDir "NetPulse-v6.3.0-Portable.zip"
+$GuideTxt = Join-Path $DistDir "КАК_ПОЛЬЗОВАТЬСЯ.txt"
+$Manifest = Join-Path $SrcDir "app.manifest"
+$AppIcon = Join-Path $SrcDir "netpulse.ico"
+
+# Dynamically locate the newest installed Roslyn csc.dll so builds work on any Windows/CI runner
+$RoslynCsc = $null
+$sdkRoot = "C:\Program Files\dotnet\sdk"
+if (Test-Path $sdkRoot) {
+    $RoslynCsc = Get-ChildItem -Path $sdkRoot -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        ForEach-Object { Join-Path $_.FullName "Roslyn\bincore\csc.dll" } |
+        Where-Object { Test-Path $_ } |
+        Select-Object -First 1
+}
+
+$ResX64Dll = Join-Path $NativeDir "x64\WinDivert.dll"
+$ResX64Sys = Join-Path $NativeDir "x64\WinDivert64.sys"
+$ResX86Dll = Join-Path $NativeDir "x86\WinDivert.dll"
+$ResX86Sys = Join-Path $NativeDir "x86\WinDivert32.sys"
+$ResWintunX64Dll = Join-Path $NativeDir "wintun\x64\wintun.dll"
+$ResWintunX86Dll = Join-Path $NativeDir "wintun\x86\wintun.dll"
+$ResWintunArm64Dll = Join-Path $NativeDir "wintun\arm64\wintun.dll"
+
+foreach ($f in @($Manifest, $AppIcon, $ResX64Dll, $ResX64Sys, $ResX86Dll, $ResX86Sys, $ResWintunX64Dll, $ResWintunX86Dll, $ResWintunArm64Dll)) {
+    if (-not (Test-Path $f)) {
+        throw "Missing required build/driver asset: $f"
+    }
+}
+
+# Remove legacy NetBypass artifacts and loose native files from dist\ so dist\NetPulse.exe is 100% standalone
+$LegacyLockedDir = Join-Path $RootDir ".legacy_locked"
+if (Test-Path $LegacyLockedDir) {
+    Get-ChildItem -Path $LegacyLockedDir -File -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue
+    }
+    if ((Get-ChildItem -Path $LegacyLockedDir -ErrorAction SilentlyContinue).Count -eq 0) {
+        Remove-Item -Force $LegacyLockedDir -ErrorAction SilentlyContinue
+    }
+}
+
+foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe")) {
+    $p = Join-Path $DistDir $oldArtifact
+    if (Test-Path $p) {
+        try {
+            Remove-Item -Force $p -ErrorAction Stop
+        } catch {
+            New-Item -ItemType Directory -Force -Path $LegacyLockedDir | Out-Null
+            Move-Item -Force $p (Join-Path $LegacyLockedDir ($oldArtifact + "." + (Get-Date -Format "yyyyMMddHHmmss") + ".bak")) -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Get-ChildItem -Path $DistDir -Filter "*.old.*.bak" -ErrorAction SilentlyContinue | ForEach-Object {
+    $item = $_
+    try {
+        Remove-Item -Force $item.FullName -ErrorAction Stop
+    } catch {
+        New-Item -ItemType Directory -Force -Path $LegacyLockedDir | Out-Null
+        Move-Item -Force $item.FullName (Join-Path $LegacyLockedDir $item.Name) -ErrorAction SilentlyContinue
+    }
+}
+
+foreach ($loose in @("WinDivert.dll", "WinDivert64.sys", "WinDivert32.sys", "wintun.dll")) {
+    $loosePath = Join-Path $DistDir $loose
+    if (Test-Path $loosePath) {
+        try {
+            Remove-Item -Force $loosePath -ErrorAction Stop
+        } catch {
+            try {
+                New-Item -ItemType Directory -Force -Path $LegacyLockedDir | Out-Null
+                Move-Item -Force $loosePath (Join-Path $LegacyLockedDir ($loose + "." + (Get-Date -Format "yyyyMMddHHmmss") + ".bak")) -ErrorAction Stop
+            } catch {
+                Write-Warning "Could not remove or move locked sibling file $loosePath : $($_.Exception.Message)"
+            }
+        }
+    }
+}
+
+$SrcFiles = @(
+    (Join-Path $SrcDir "PolymorphicStealthCodec.cs"),
+    (Join-Path $SrcDir "IspStrategyCore.cs"),
+    (Join-Path $SrcDir "IspFingerprinter.cs"),
+    (Join-Path $SrcDir "TlsDpiSplitter.cs"),
+    (Join-Path $SrcDir "DohResolver.cs"),
+    (Join-Path $SrcDir "TelegramWssFront.cs"),
+    (Join-Path $SrcDir "L3RelayManager.cs"),
+    (Join-Path $SrcDir "BypassProxyEngine.cs"),
+    (Join-Path $SrcDir "WinDivertNative.cs"),
+    (Join-Path $SrcDir "WintunNative.cs"),
+    (Join-Path $SrcDir "PacketDesyncCodec.cs"),
+    (Join-Path $SrcDir "NetworkAccelerator.cs"),
+    (Join-Path $SrcDir "UserspaceTcpStack.cs"),
+    (Join-Path $SrcDir "WinDivertEngine.cs"),
+    (Join-Path $SrcDir "WintunHybridEngine.cs"),
+    (Join-Path $SrcDir "SystemProxyManager.cs"),
+    (Join-Path $SrcDir "LiveBenchmarkRunner.cs"),
+    (Join-Path $SrcDir "SelfTestRunner.cs"),
+    (Join-Path $SrcDir "MainForm.cs"),
+    (Join-Path $SrcDir "Program.cs")
+)
+
+function Invoke-NetPulseCompile {
+    param(
+        [string]$OutputPath,
+        [string]$ManifestPath,
+        [string]$TargetKind = "winexe"
+    )
+
+    if ($RoslynCsc) {
+        & dotnet $RoslynCsc `
+            -nologo `
+            -warn:4 `
+            "-target:$TargetKind" `
+            -optimize+ `
+            -debug- `
+            -deterministic `
+            -platform:anycpu `
+            -langversion:latest `
+            -nostdlib `
+            "-win32manifest:$ManifestPath" `
+            "-win32icon:$AppIcon" `
+            "-resource:$AppIcon,NetPulse.App.ico" `
+            "-resource:$ResX64Dll,WinDivert.x64.dll" `
+            "-resource:$ResX64Sys,WinDivert.WinDivert64.sys" `
+            "-resource:$ResX86Dll,WinDivert.x86.dll" `
+            "-resource:$ResX86Sys,WinDivert.WinDivert32.sys" `
+            "-resource:$ResWintunX64Dll,Wintun.x64.dll" `
+            "-resource:$ResWintunX86Dll,Wintun.x86.dll" `
+            "-resource:$ResWintunArm64Dll,Wintun.arm64.dll" `
+            "-r:$FwDir\mscorlib.dll" `
+            "-r:$FwDir\System.dll" `
+            "-r:$FwDir\System.Core.dll" `
+            "-r:$FwDir\System.Drawing.dll" `
+            "-r:$FwDir\System.Windows.Forms.dll" `
+            "-r:$FwDir\System.Security.dll" `
+            "-r:$FwDir\System.Net.Http.dll" `
+            "-out:$OutputPath" `
+            @SrcFiles
+    } else {
+        & "$FwDir\csc.exe" `
+            /nologo `
+            /warn:4 `
+            "/target:$TargetKind" `
+            /optimize+ `
+            /debug- `
+            /platform:anycpu `
+            "/win32manifest:$ManifestPath" `
+            "/win32icon:$AppIcon" `
+            "/resource:$AppIcon,NetPulse.App.ico" `
+            "/resource:$ResX64Dll,WinDivert.x64.dll" `
+            "/resource:$ResX64Sys,WinDivert.WinDivert64.sys" `
+            "/resource:$ResX86Dll,WinDivert.x86.dll" `
+            "/resource:$ResX86Sys,WinDivert.WinDivert32.sys" `
+            "/resource:$ResWintunX64Dll,Wintun.x64.dll" `
+            "/resource:$ResWintunX86Dll,Wintun.x86.dll" `
+            "/resource:$ResWintunArm64Dll,Wintun.arm64.dll" `
+            "/r:$FwDir\System.dll" `
+            "/r:$FwDir\System.Core.dll" `
+            "/r:$FwDir\System.Drawing.dll" `
+            "/r:$FwDir\System.Windows.Forms.dll" `
+            "/r:$FwDir\System.Security.dll" `
+            "/r:$FwDir\System.Net.Http.dll" `
+            "/out:$OutputPath" `
+            @SrcFiles
+    }
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "Compilation failed for $OutputPath with exit code $LASTEXITCODE"
+    }
+}
+
+$StageExe = Join-Path $DistDir "NetPulse.stage.exe"
+if (Test-Path $StageExe) { Remove-Item -Force $StageExe -ErrorAction SilentlyContinue }
+
+Write-Host "Compiling clean standalone single-file NetPulse.exe v6.3.0.0 (requireAdministrator, zero UPX/obfuscation)..."
+Invoke-NetPulseCompile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe"
+
+if (Test-Path $OutExe) {
+    try {
+        Remove-Item -Force $OutExe -ErrorAction Stop
+    } catch {
+        New-Item -ItemType Directory -Force -Path $LegacyLockedDir | Out-Null
+        $oldBak = Join-Path $LegacyLockedDir ("NetPulse.old." + (Get-Date -Format "yyyyMMddHHmmss") + ".bak")
+        Move-Item -Force $OutExe $oldBak -ErrorAction Stop
+        Write-Host "Previous running NetPulse.exe moved out of dist\ to $oldBak (can be deleted after restart)."
+    }
+}
+Move-Item -Force $StageExe $OutExe
+
+function Get-Sha256Hex([string]$Path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $fs = [System.IO.File]::OpenRead($Path)
+        try {
+            $hash = $sha.ComputeHash($fs)
+            return ([System.BitConverter]::ToString($hash)).Replace("-", "")
+        } finally {
+            $fs.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+$FileInfo = Get-Item $OutExe
+$Sha256 = Get-Sha256Hex $OutExe
+Write-Host "Successfully built: $($FileInfo.FullName) ($($FileInfo.Length) bytes, SHA256=$Sha256)"
+
+# Package NetPulse-v6.3.0-Portable.zip with ONLY NetPulse.exe + КАК_ПОЛЬЗОВАТЬСЯ.txt
+if (Test-Path $OutZip) {
+    Remove-Item -Force $OutZip
+}
+$ZipItems = @($OutExe)
+if (Test-Path $GuideTxt) {
+    $ZipItems += $GuideTxt
+}
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$zipStream = [System.IO.File]::Create($OutZip)
+try {
+    $archive = New-Object System.IO.Compression.ZipArchive($zipStream, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+    try {
+        foreach ($itemPath in $ZipItems) {
+            if (Test-Path $itemPath) {
+                $entryName = [System.IO.Path]::GetFileName($itemPath)
+                [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $itemPath, $entryName, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+} finally {
+    $zipStream.Dispose()
+}
+$ZipInfo = Get-Item $OutZip
+Write-Host "Successfully packaged: $($ZipInfo.FullName) ($($ZipInfo.Length) bytes)"
+
+# Emit UTF-8 (no BOM) dist\SHA256SUMS.txt covering released artifacts
+$SumsPath = Join-Path $DistDir "SHA256SUMS.txt"
+$SumLines = New-Object System.Collections.Generic.List[string]
+foreach ($itemPath in @($OutExe, $OutZip, $GuideTxt)) {
+    if (Test-Path $itemPath) {
+        $h = (Get-Sha256Hex $itemPath).ToLowerInvariant()
+        $name = [System.IO.Path]::GetFileName($itemPath)
+        $SumLines.Add("$h *$name")
+    }
+}
+[System.IO.File]::WriteAllText($SumsPath, ($SumLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "Successfully generated checksums: $SumsPath"
+
+if ($RunSelfTest) {
+    $ObjDir = Join-Path $RootDir "obj"
+    New-Item -ItemType Directory -Force -Path $ObjDir | Out-Null
+    $SelfTestManifest = Join-Path $ObjDir "selftest.manifest"
+    $SelfTestExe = Join-Path $ObjDir "NetPulse.SelfTest.exe"
+
+    $manifestText = [System.IO.File]::ReadAllText($Manifest, [System.Text.Encoding]::UTF8)
+    $asInvokerManifest = $manifestText.Replace('level="requireAdministrator"', 'level="asInvoker"')
+    [System.IO.File]::WriteAllText($SelfTestManifest, $asInvokerManifest, (New-Object System.Text.UTF8Encoding($false)))
+
+    Write-Host "Compiling temporary asInvoker test runner in obj\ for --selftest..."
+    Invoke-NetPulseCompile -OutputPath $SelfTestExe -ManifestPath $SelfTestManifest -TargetKind "exe"
+
+    Write-Host "Running NetPulse.SelfTest.exe --selftest..."
+    & $SelfTestExe --selftest
+    $stCode = $LASTEXITCODE
+
+    $objReport = Join-Path $ObjDir "selftest-report.txt"
+    if (Test-Path $objReport) {
+        Copy-Item -Force $objReport (Join-Path $DistDir "selftest-report.txt")
+    }
+
+    if ($stCode -ne 0) {
+        throw "SelfTest failed with exit code $stCode"
+    }
+
+    if (Test-Path $ObjDir) {
+        Remove-Item -Recurse -Force $ObjDir
+    }
+    Write-Host "SelfTest passed and temporary obj\ cleaned up."
+}

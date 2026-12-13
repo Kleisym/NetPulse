@@ -1,0 +1,1672 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+
+namespace NetPulse.Bypass
+{
+    /// <summary>
+    /// Single source of truth for NetPulse product/version strings (engine + UI + packaging).
+    /// </summary>
+    public static class NetPulseBuild
+    {
+        public const string ProductName = "NetPulse";
+        public const string ShortVersion = "6.3";
+        public const string Version = "6.3.0.0";
+        public const string SemVer = "6.3.0";
+        public const string DisplayName = ProductName + " " + ShortVersion;
+        /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
+        public const string DataFolderName = "NetPulse";
+        /// <summary>Legacy (&lt;= v6.2) data folder kept only for migration/cleanup.</summary>
+        public const string LegacyDataFolderName = "NetPulseBypass";
+    }
+
+    public enum KernelTlsStrategy : int
+    {
+        FakeLessCompactDisorder = 0,
+        ExactSeqBadAckSplit = 1,
+        ExactSeqBadSumDisorder = 2,
+        ExactSeqTspuTtlSplit = 3,
+        ExactSeqNoAckFlagSplit = 4,
+        FakeLessMicroInOrder = 5,
+        SeqOverlapAndMultiFooling = 6
+    }
+
+    public sealed class IspTopologyProfile
+    {
+        public string NetworkFingerprint { get; set; }
+        public int IspCoreMaxHop { get; set; }
+        public int EstimatedTspuHop { get; set; }
+        public int ActiveMtu { get; set; }
+        public bool DirectQuicBlocked { get; set; }
+        public bool Has16KbThrottle { get; set; }
+        public bool HasDnsPoisoning { get; set; }
+        public bool IsCleanIsp { get; set; }
+        public long UpdatedAtUtcTicks { get; set; }
+
+        public IspTopologyProfile()
+        {
+            NetworkFingerprint = "default";
+            ActiveMtu = 1500;
+            DirectQuicBlocked = true;
+        }
+
+        public IspTopologyProfile Clone()
+        {
+            return new IspTopologyProfile
+            {
+                NetworkFingerprint = this.NetworkFingerprint ?? "default",
+                IspCoreMaxHop = this.IspCoreMaxHop,
+                EstimatedTspuHop = this.EstimatedTspuHop,
+                ActiveMtu = this.ActiveMtu > 0 ? this.ActiveMtu : 1500,
+                DirectQuicBlocked = this.DirectQuicBlocked,
+                Has16KbThrottle = this.Has16KbThrottle,
+                HasDnsPoisoning = this.HasDnsPoisoning,
+                IsCleanIsp = this.IsCleanIsp,
+                UpdatedAtUtcTicks = this.UpdatedAtUtcTicks
+            };
+        }
+    }
+
+    /// <summary>
+    /// Thread-safe, lock-free hot-path strategy matrix and per-network ISP topology cache (v6.3).
+    /// </summary>
+    public static class IspStrategyCore
+    {
+        public const string CacheVersionString = "6.3";
+        public const int StrategyCount = 7;
+        private const int AllStrategiesMask = (1 << StrategyCount) - 1;
+
+        private const int MaxTargetEntries = 1024;
+        private const int MaxPersistedTargetsPerNetwork = 128;
+        private const int MaxSavedNetworks = 16;
+        private const int MaxCachedServerHops = 64;
+        private static readonly long ThrottledMaskTtlTicks = TimeSpan.FromMinutes(15).Ticks;
+        private static readonly long LockedEntryTtlTicks = TimeSpan.FromMinutes(45).Ticks;
+        private static readonly long StallWindowTicks = TimeSpan.FromSeconds(30).Ticks;
+        private static readonly long FailureRotateReuseWindowTicks = TimeSpan.FromSeconds(20).Ticks;
+
+        internal static Func<long> UtcNowTicksOverrideForTest;
+        private static long NowUtcTicks()
+        {
+            Func<long> hook = UtcNowTicksOverrideForTest;
+            return hook != null ? hook() : DateTime.UtcNow.Ticks;
+        }
+
+        private static readonly byte[] EmptyVoiceTtls = new byte[0];
+        private static readonly byte[] DefaultFallbackVoiceTtls = new byte[] { 3, 4, 5, 6 };
+
+        private sealed class TargetStrategyEntry
+        {
+            public KernelTlsStrategy Strategy;
+            public bool Locked;
+            public long LockedUntilUtcTicks;
+            public int SuccessCount;
+            public int ProvisionalWins;
+            public int RotationCount;
+            public int ThrottledMask;
+            public long ThrottledUntilUtcTicks;
+            public int PendingStallMask;
+            public long StallWindowStartUtcTicks;
+            public long LastUsedTicks;
+        }
+
+        private sealed class StrategySnapshot
+        {
+            public readonly KernelTlsStrategy Strategy;
+            public readonly bool Locked;
+            public readonly long LockedUntilUtcTicks;
+            public readonly int SuccessCount;
+            public readonly int ProvisionalWins;
+            public readonly int RotationCount;
+            public readonly long LastUsedTicks;
+
+            public StrategySnapshot(TargetStrategyEntry e)
+            {
+                Strategy = e.Strategy;
+                Locked = e.Locked;
+                LockedUntilUtcTicks = e.LockedUntilUtcTicks;
+                SuccessCount = e.SuccessCount;
+                ProvisionalWins = e.ProvisionalWins;
+                RotationCount = e.RotationCount;
+                LastUsedTicks = e.LastUsedTicks;
+            }
+        }
+
+        internal static bool IsTargetLockedForTest(string hostKey)
+        {
+            string normHost = NormalizeHost(hostKey);
+            if (string.IsNullOrEmpty(normHost)) return false;
+            long now = NowUtcTicks();
+            StrategySnapshot snap;
+            if (_hotSnapshots.TryGetValue("h:" + normHost, out snap) && snap != null)
+            {
+                return snap.Locked && (snap.LockedUntilUtcTicks <= 0 || now < snap.LockedUntilUtcTicks);
+            }
+            return false;
+        }
+
+        internal static int TargetCountForTest
+        {
+            get { lock (SyncLock) { return _targets.Count; } }
+        }
+
+        internal static int GetThrottledMaskForTest(string hostKey)
+        {
+            string normHost = NormalizeHost(hostKey);
+            if (string.IsNullOrEmpty(normHost)) return 0;
+            long now = NowUtcTicks();
+            lock (SyncLock)
+            {
+                TargetStrategyEntry entry;
+                if (_targets.TryGetValue("h:" + normHost, out entry))
+                {
+                    RefreshThrottleEntryLocked(entry, now);
+                    return entry.ThrottledMask;
+                }
+                return 0;
+            }
+        }
+
+        private sealed class NetworkCacheRecord
+        {
+            public IspTopologyProfile Profile;
+            public Dictionary<string, TargetStrategyEntry> Targets;
+            public long SavedAtUtcTicks;
+        }
+
+        private static readonly object SyncLock = new object();
+        private static volatile IspTopologyProfile _activeProfile = CreateDefaultProfile();
+        private static volatile byte[][] _voiceTtlTable = BuildVoiceTtlTable(_activeProfile.EstimatedTspuHop);
+        private static readonly Dictionary<string, TargetStrategyEntry> _targets =
+            new Dictionary<string, TargetStrategyEntry>(StringComparer.Ordinal);
+        private static readonly ConcurrentDictionary<string, StrategySnapshot> _hotSnapshots =
+            new ConcurrentDictionary<string, StrategySnapshot>(StringComparer.Ordinal);
+        private static long _totalRotations;
+        private static long _totalLocks;
+        private static int _midStreamThrottlesDetected;
+        private static int _sldSharedHits;
+
+        public static int MidStreamThrottlesDetected => System.Threading.Volatile.Read(ref _midStreamThrottlesDetected);
+        public static int SldSharedHits => System.Threading.Volatile.Read(ref _sldSharedHits);
+
+        private static IspTopologyProfile CreateDefaultProfile(string fingerprint = "default")
+        {
+            return new IspTopologyProfile
+            {
+                NetworkFingerprint = string.IsNullOrWhiteSpace(fingerprint) ? "default" : fingerprint.Trim(),
+                IspCoreMaxHop = 0,
+                EstimatedTspuHop = 0,
+                ActiveMtu = 1500,
+                DirectQuicBlocked = true,
+                Has16KbThrottle = false,
+                HasDnsPoisoning = false,
+                IsCleanIsp = false,
+                UpdatedAtUtcTicks = 0
+            };
+        }
+
+        private static int ClampInt(int value, int min, int max)
+        {
+            if (value < min) return min;
+            if (value > max) return max;
+            return value;
+        }
+
+        private static IspTopologyProfile SanitizeProfile(IspTopologyProfile src, string fallbackFingerprint)
+        {
+            string fp = src != null && !string.IsNullOrWhiteSpace(src.NetworkFingerprint)
+                ? src.NetworkFingerprint.Trim()
+                : (!string.IsNullOrWhiteSpace(fallbackFingerprint) ? fallbackFingerprint.Trim() : "default");
+
+            int coreMax = src != null && src.IspCoreMaxHop > 0 ? ClampInt(src.IspCoreMaxHop, 1, 32) : 0;
+            int tspuHop = 0;
+            if (src != null && src.EstimatedTspuHop > 0)
+            {
+                tspuHop = ClampInt(src.EstimatedTspuHop, 3, 14);
+            }
+            else if (coreMax > 0)
+            {
+                tspuHop = ClampInt(coreMax + 1, 3, 14);
+            }
+
+            int mtu = (src != null && src.ActiveMtu >= 576) ? Math.Min(src.ActiveMtu, 1500) : 1500;
+            long ticks = (src != null && src.UpdatedAtUtcTicks > 0) ? src.UpdatedAtUtcTicks : DateTime.UtcNow.Ticks;
+
+            return new IspTopologyProfile
+            {
+                NetworkFingerprint = fp,
+                IspCoreMaxHop = coreMax,
+                EstimatedTspuHop = tspuHop,
+                ActiveMtu = mtu,
+                DirectQuicBlocked = src != null ? src.DirectQuicBlocked : true,
+                Has16KbThrottle = src != null && src.Has16KbThrottle,
+                HasDnsPoisoning = src != null && src.HasDnsPoisoning,
+                IsCleanIsp = src != null && src.IsCleanIsp,
+                UpdatedAtUtcTicks = ticks
+            };
+        }
+
+        private static byte[][] BuildVoiceTtlTable(int estimatedTspuHop)
+        {
+            byte[][] table = new byte[MaxCachedServerHops + 1][];
+            byte[] baseBand;
+            if (estimatedTspuHop > 0)
+            {
+                int t = ClampInt(estimatedTspuHop, 3, 14);
+                int low = Math.Max(2, t - 2);
+                baseBand = new byte[]
+                {
+                    (byte)low,
+                    (byte)Math.Min(12, low + 1),
+                    (byte)Math.Min(12, low + 2),
+                    (byte)Math.Min(12, low + 3)
+                };
+
+                // When server hops are unknown (index 0), ALWAYS cap strictly at <= 6 (never 13..16)
+                int uLow = Math.Min(3, low);
+                table[0] = new byte[]
+                {
+                    (byte)uLow,
+                    (byte)Math.Min(6, uLow + 1),
+                    (byte)Math.Min(6, uLow + 2),
+                    (byte)Math.Min(6, uLow + 3)
+                };
+            }
+            else
+            {
+                baseBand = DefaultFallbackVoiceTtls;
+                table[0] = baseBand;
+            }
+
+            for (int serverHops = 1; serverHops <= MaxCachedServerHops; serverHops++)
+            {
+                int maxSafe = serverHops - 2;
+                if (maxSafe < 2)
+                {
+                    table[serverHops] = EmptyVoiceTtls;
+                    continue;
+                }
+
+                bool allFit = true;
+                for (int i = 0; i < baseBand.Length; i++)
+                {
+                    if (baseBand[i] > maxSafe)
+                    {
+                        allFit = false;
+                        break;
+                    }
+                }
+
+                if (allFit)
+                {
+                    table[serverHops] = baseBand;
+                    continue;
+                }
+
+                if (maxSafe <= 5)
+                {
+                    int count = maxSafe - 1;
+                    byte[] smallBand = new byte[count];
+                    for (int i = 0; i < count; i++)
+                    {
+                        smallBand[i] = (byte)(2 + i);
+                    }
+                    table[serverHops] = smallBand;
+                }
+                else
+                {
+                    int top = Math.Min((int)baseBand[baseBand.Length - 1], maxSafe);
+                    int low = Math.Max(2, top - 3);
+                    table[serverHops] = new byte[]
+                    {
+                        (byte)low,
+                        (byte)(low + 1),
+                        (byte)(low + 2),
+                        (byte)top
+                    };
+                }
+            }
+
+            return table;
+        }
+
+        public static IspTopologyProfile ActiveProfile
+        {
+            get { return _activeProfile; }
+        }
+
+        public static void UpdateTopologyProfile(IspTopologyProfile profile, bool saveToDisk = true)
+        {
+            if (profile == null) return;
+
+            lock (SyncLock)
+            {
+                IspTopologyProfile current = _activeProfile;
+                IspTopologyProfile sanitized = SanitizeProfile(profile, current != null ? current.NetworkFingerprint : "default");
+                _activeProfile = sanitized;
+                _voiceTtlTable = BuildVoiceTtlTable(sanitized.EstimatedTspuHop);
+                if (sanitized.ActiveMtu >= 576 && sanitized.ActiveMtu < 1500)
+                {
+                    PacketDesyncCodec.SetActiveInterfaceMtu(sanitized.ActiveMtu);
+                }
+            }
+
+            if (saveToDisk)
+            {
+                SaveCacheQuietly();
+            }
+        }
+
+        public static byte[] GetCalibratedVoiceDecoyTtls(byte measuredServerHops = 0)
+        {
+            byte[][] table = _voiceTtlTable;
+            if (measuredServerHops == 0) return table[0];
+            if (measuredServerHops <= MaxCachedServerHops) return table[measuredServerHops];
+            return table[0];
+        }
+
+        private static string NormalizeHost(string hostKey)
+        {
+            if (string.IsNullOrWhiteSpace(hostKey)) return null;
+            string s = hostKey.Trim().TrimEnd('.').ToLowerInvariant();
+            if (s.Length == 0 || s.Length > 253) return null;
+
+            bool allDigitsOrDots = true;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if ((c < '0' || c > '9') && c != '.')
+                {
+                    allDigitsOrDots = false;
+                    break;
+                }
+            }
+            if (allDigitsOrDots || s.IndexOf(':') >= 0) return null;
+            return s;
+        }
+
+        private static string NormalizeIp(string ipKey)
+        {
+            if (string.IsNullOrWhiteSpace(ipKey)) return null;
+            return ipKey.Trim().ToLowerInvariant();
+        }
+
+        private static string ExtractFamilyParentDomain(string normHost)
+        {
+            if (string.IsNullOrEmpty(normHost)) return null;
+            int lastDot = normHost.LastIndexOf('.');
+            if (lastDot <= 0) return null;
+            int prevDot = normHost.LastIndexOf('.', lastDot - 1);
+            if (prevDot < 0) return null;
+
+            string sld = normHost.Substring(prevDot + 1);
+            if (IsMultiTenantSharedDomain(sld)) return null;
+            return sld;
+        }
+
+        private static bool IsMultiTenantSharedDomain(string sld)
+        {
+            return sld == "cloudfront.net" ||
+                   sld == "akamaiedge.net" ||
+                   sld == "akamaihd.net" ||
+                   sld == "fastly.net" ||
+                   sld == "cloudflare.net" ||
+                   sld == "workers.dev" ||
+                   sld == "pages.dev" ||
+                   sld == "amazonaws.com" ||
+                   sld == "googleusercontent.com" ||
+                   sld == "azureedge.net";
+        }
+
+        private static bool ShouldPropagateIpCache(string normHost)
+        {
+            if (string.IsNullOrEmpty(normHost)) return true;
+            return normHost.EndsWith(".googlevideo.com", StringComparison.Ordinal) ||
+                   normHost == "googlevideo.com" ||
+                   normHost.EndsWith(".youtube.com", StringComparison.Ordinal) ||
+                   normHost == "youtube.com" ||
+                   normHost.EndsWith(".youtube-nocookie.com", StringComparison.Ordinal) ||
+                   normHost == "youtube-nocookie.com" ||
+                   normHost == "youtubei.googleapis.com" ||
+                   normHost == "jnn-pa.googleapis.com" ||
+                   normHost.EndsWith(".ytimg.com", StringComparison.Ordinal) ||
+                   normHost == "ytimg.com" ||
+                   normHost.EndsWith(".ggpht.com", StringComparison.Ordinal) ||
+                   normHost == "ggpht.com" ||
+                   normHost == "yt3.googleusercontent.com" ||
+                   normHost == "lh3.googleusercontent.com" ||
+                   normHost.EndsWith(".youtu.be", StringComparison.Ordinal) ||
+                   normHost == "youtu.be" ||
+                   normHost.EndsWith(".instagram.com", StringComparison.Ordinal) ||
+                   normHost == "instagram.com" ||
+                   normHost.EndsWith(".cdninstagram.com", StringComparison.Ordinal) ||
+                   normHost.EndsWith(".discord.media", StringComparison.Ordinal) ||
+                   normHost.EndsWith(".discord.com", StringComparison.Ordinal) ||
+                   normHost.EndsWith(".discordapp.com", StringComparison.Ordinal) ||
+                   normHost.EndsWith(".discord.gg", StringComparison.Ordinal) ||
+                   normHost.EndsWith(".soundcloud.com", StringComparison.Ordinal) ||
+                   normHost.EndsWith(".sndcdn.com", StringComparison.Ordinal);
+        }
+
+        private static KernelTlsStrategy GetDefaultStrategy(bool isStrictTarget, bool isAggressiveMode)
+        {
+            if (isStrictTarget) return KernelTlsStrategy.FakeLessCompactDisorder;
+            if (isAggressiveMode) return KernelTlsStrategy.ExactSeqBadAckSplit;
+            return KernelTlsStrategy.FakeLessCompactDisorder;
+        }
+
+        private static bool IsSnapshotLockActive(StrategySnapshot snap, long now)
+        {
+            return snap != null && snap.Locked && (snap.LockedUntilUtcTicks <= 0 || now < snap.LockedUntilUtcTicks);
+        }
+
+        private static bool IsSnapshotLockExpired(StrategySnapshot snap, long now)
+        {
+            return snap != null && snap.Locked && snap.LockedUntilUtcTicks > 0 && now >= snap.LockedUntilUtcTicks;
+        }
+
+        private static void SyncHotSnapshotLocked(string key, TargetStrategyEntry entry)
+        {
+            if (string.IsNullOrEmpty(key) || entry == null) return;
+            _hotSnapshots[key] = new StrategySnapshot(entry);
+        }
+
+        public static KernelTlsStrategy GetStrategyForTarget(string hostKey, string ipKey, bool isStrictTarget, bool isAggressiveMode)
+        {
+            string normHost = NormalizeHost(hostKey);
+            string normIp = NormalizeIp(ipKey);
+            string parentSld = ExtractFamilyParentDomain(normHost);
+            long now = NowUtcTicks();
+
+            // Pure lock-free ConcurrentDictionary read (<20 ns) — never contends with SyncLock or disk saves
+            StrategySnapshot snap;
+            if (!string.IsNullOrEmpty(normHost))
+            {
+                if (_hotSnapshots.TryGetValue("h:" + normHost, out snap) && snap != null)
+                {
+                    if (!IsSnapshotLockExpired(snap, now))
+                        return snap.Strategy;
+                }
+                if (!string.IsNullOrEmpty(parentSld) &&
+                    _hotSnapshots.TryGetValue("d:" + parentSld, out snap) && snap != null &&
+                    !IsSnapshotLockExpired(snap, now) &&
+                    (snap.Locked || snap.RotationCount > 0 || snap.ProvisionalWins > 0 || snap.SuccessCount > 0))
+                {
+                    System.Threading.Interlocked.Increment(ref _sldSharedHits);
+                    return snap.Strategy;
+                }
+                if (!string.IsNullOrEmpty(normIp) &&
+                    ShouldPropagateIpCache(normHost) &&
+                    _hotSnapshots.TryGetValue("i:" + normIp, out snap) && snap != null &&
+                    IsSnapshotLockActive(snap, now))
+                {
+                    return snap.Strategy;
+                }
+            }
+            else if (!string.IsNullOrEmpty(normIp))
+            {
+                if (_hotSnapshots.TryGetValue("i:" + normIp, out snap) && snap != null &&
+                    !IsSnapshotLockExpired(snap, now))
+                {
+                    return snap.Strategy;
+                }
+            }
+
+            return GetDefaultStrategy(isStrictTarget, isAggressiveMode);
+        }
+
+        private static void RefreshThrottleEntryLocked(TargetStrategyEntry entry, long now)
+        {
+            if (entry == null) return;
+            if (entry.ThrottledMask != 0 &&
+                ((entry.ThrottledUntilUtcTicks > 0 && now >= entry.ThrottledUntilUtcTicks) ||
+                 ((entry.ThrottledMask & AllStrategiesMask) == AllStrategiesMask)))
+            {
+                entry.ThrottledMask = 0;
+                entry.ThrottledUntilUtcTicks = 0;
+            }
+            if (entry.PendingStallMask != 0 &&
+                (entry.StallWindowStartUtcTicks <= 0 || (now - entry.StallWindowStartUtcTicks) > StallWindowTicks))
+            {
+                entry.PendingStallMask = 0;
+                entry.StallWindowStartUtcTicks = 0;
+            }
+        }
+
+        private static TargetStrategyEntry UpsertTargetLocked(
+            string key, KernelTlsStrategy strategy, bool locked,
+            bool incrementSuccess, bool incrementRotation, long now,
+            int clearThrottleBit = -1, int addThrottleBit = -1, bool incrementProvisional = false)
+        {
+            if (string.IsNullOrEmpty(key)) return null;
+
+            TargetStrategyEntry existing;
+            if (_targets.TryGetValue(key, out existing))
+            {
+                RefreshThrottleEntryLocked(existing, now);
+                existing.Strategy = strategy;
+                existing.Locked = locked;
+                existing.LockedUntilUtcTicks = locked ? (now + LockedEntryTtlTicks) : 0L;
+                if (incrementSuccess) existing.SuccessCount++;
+                if (incrementProvisional) existing.ProvisionalWins++;
+                if (incrementRotation) existing.RotationCount++;
+                if (clearThrottleBit >= 0 && clearThrottleBit < StrategyCount)
+                {
+                    int clr = 1 << clearThrottleBit;
+                    existing.ThrottledMask &= ~clr;
+                    existing.PendingStallMask &= ~clr;
+                    if (existing.ThrottledMask == 0) existing.ThrottledUntilUtcTicks = 0;
+                }
+                if (addThrottleBit >= 0 && addThrottleBit < StrategyCount)
+                {
+                    int bit = 1 << addThrottleBit;
+                    if (existing.StallWindowStartUtcTicks <= 0 || (now - existing.StallWindowStartUtcTicks) > StallWindowTicks)
+                    {
+                        existing.StallWindowStartUtcTicks = now;
+                        existing.PendingStallMask = bit;
+                    }
+                    else if ((existing.PendingStallMask & bit) == 0)
+                    {
+                        existing.PendingStallMask |= bit;
+                    }
+                    else
+                    {
+                        existing.ThrottledMask |= bit;
+                        existing.ThrottledUntilUtcTicks = now + ThrottledMaskTtlTicks;
+                        existing.PendingStallMask &= ~bit;
+                        if ((existing.ThrottledMask & AllStrategiesMask) == AllStrategiesMask)
+                        {
+                            existing.ThrottledMask = 0;
+                            existing.ThrottledUntilUtcTicks = 0;
+                        }
+                    }
+                }
+                existing.LastUsedTicks = now;
+                SyncHotSnapshotLocked(key, existing);
+                return existing;
+            }
+
+            if (_targets.Count >= MaxTargetEntries)
+            {
+                EvictBatchTargetsLocked(now);
+            }
+
+            int pendingMask = 0;
+            long windowStart = 0;
+            if (addThrottleBit >= 0 && addThrottleBit < StrategyCount)
+            {
+                pendingMask = 1 << addThrottleBit;
+                windowStart = now;
+            }
+
+            var created = new TargetStrategyEntry
+            {
+                Strategy = strategy,
+                Locked = locked,
+                LockedUntilUtcTicks = locked ? (now + LockedEntryTtlTicks) : 0L,
+                SuccessCount = incrementSuccess ? 1 : 0,
+                ProvisionalWins = incrementProvisional ? 1 : 0,
+                RotationCount = incrementRotation ? 1 : 0,
+                ThrottledMask = 0,
+                ThrottledUntilUtcTicks = 0,
+                PendingStallMask = pendingMask,
+                StallWindowStartUtcTicks = windowStart,
+                LastUsedTicks = now
+            };
+            _targets[key] = created;
+            SyncHotSnapshotLocked(key, created);
+            return created;
+        }
+
+        private static void EvictBatchTargetsLocked(long now)
+        {
+            // First demote any expired 45-min locks so stale entries become eligible for fast FIFO/LRU eviction
+            var items = new List<KeyValuePair<string, TargetStrategyEntry>>(_targets.Count);
+            foreach (var kv in _targets)
+            {
+                TargetStrategyEntry e = kv.Value;
+                if (e != null && e.Locked && e.LockedUntilUtcTicks > 0 && now >= e.LockedUntilUtcTicks)
+                {
+                    e.Locked = false;
+                    e.ProvisionalWins = 0;
+                    e.LockedUntilUtcTicks = 0;
+                    SyncHotSnapshotLocked(kv.Key, e);
+                }
+                items.Add(kv);
+            }
+
+            // Sort unlocked/oldest first and evict 64 slots at once so subsequent inserts are O(1)
+            items.Sort(delegate(KeyValuePair<string, TargetStrategyEntry> a, KeyValuePair<string, TargetStrategyEntry> b)
+            {
+                bool aLocked = a.Value != null && a.Value.Locked;
+                bool bLocked = b.Value != null && b.Value.Locked;
+                int lockCmp = aLocked.CompareTo(bLocked);
+                if (lockCmp != 0) return lockCmp;
+                long aTicks = a.Value != null ? a.Value.LastUsedTicks : 0L;
+                long bTicks = b.Value != null ? b.Value.LastUsedTicks : 0L;
+                return aTicks.CompareTo(bTicks);
+            });
+
+            int removeCount = Math.Min(64, Math.Max(1, _targets.Count - (MaxTargetEntries - 64)));
+            if (removeCount > items.Count) removeCount = items.Count;
+            StrategySnapshot ignored;
+            for (int i = 0; i < removeCount; i++)
+            {
+                string key = items[i].Key;
+                _targets.Remove(key);
+                _hotSnapshots.TryRemove(key, out ignored);
+            }
+        }
+
+        public static int PruneStaleEntries()
+        {
+            long now = NowUtcTicks();
+            int changed = 0;
+            lock (SyncLock)
+            {
+                var toRemove = new List<string>();
+                foreach (var kv in _targets)
+                {
+                    TargetStrategyEntry e = kv.Value;
+                    if (e == null)
+                    {
+                        toRemove.Add(kv.Key);
+                        continue;
+                    }
+                    RefreshThrottleEntryLocked(e, now);
+                    if (e.Locked && e.LockedUntilUtcTicks > 0 && now >= e.LockedUntilUtcTicks)
+                    {
+                        e.Locked = false;
+                        e.ProvisionalWins = 0;
+                        e.LockedUntilUtcTicks = 0;
+                        SyncHotSnapshotLocked(kv.Key, e);
+                        changed++;
+                    }
+                    if (!e.Locked && e.LastUsedTicks > 0 && (now - e.LastUsedTicks) > LockedEntryTtlTicks)
+                    {
+                        toRemove.Add(kv.Key);
+                    }
+                }
+                StrategySnapshot ignored;
+                for (int i = 0; i < toRemove.Count; i++)
+                {
+                    _targets.Remove(toRemove[i]);
+                    _hotSnapshots.TryRemove(toRemove[i], out ignored);
+                    changed++;
+                }
+            }
+            return changed;
+        }
+
+        public static void RecordStrategySuccess(string hostKey, string ipKey, KernelTlsStrategy strategy)
+        {
+            if ((int)strategy < 0 || (int)strategy >= StrategyCount) return;
+
+            string normHost = NormalizeHost(hostKey);
+            string normIp = NormalizeIp(ipKey);
+            string parentSld = ExtractFamilyParentDomain(normHost);
+            long now = NowUtcTicks();
+
+            lock (SyncLock)
+            {
+                if (!string.IsNullOrEmpty(normHost))
+                {
+                    var e = UpsertTargetLocked("h:" + normHost, strategy, true, true, false, now, (int)strategy);
+                    if (e != null && e.ProvisionalWins < 2) e.ProvisionalWins = 2;
+                    if (e != null) SyncHotSnapshotLocked("h:" + normHost, e);
+                }
+                if (!string.IsNullOrEmpty(parentSld))
+                {
+                    var e = UpsertTargetLocked("d:" + parentSld, strategy, true, true, false, now, (int)strategy);
+                    if (e != null && e.ProvisionalWins < 2) e.ProvisionalWins = 2;
+                    if (e != null) SyncHotSnapshotLocked("d:" + parentSld, e);
+                }
+                if (!string.IsNullOrEmpty(normIp) && (string.IsNullOrEmpty(normHost) || ShouldPropagateIpCache(normHost)))
+                {
+                    var e = UpsertTargetLocked("i:" + normIp, strategy, true, true, false, now, (int)strategy);
+                    if (e != null && e.ProvisionalWins < 2) e.ProvisionalWins = 2;
+                    if (e != null) SyncHotSnapshotLocked("i:" + normIp, e);
+                }
+                _totalLocks++;
+            }
+        }
+
+        public static void RecordProvisionalSuccess(string hostKey, string ipKey, KernelTlsStrategy strategy)
+        {
+            if ((int)strategy < 0 || (int)strategy >= StrategyCount) return;
+
+            string normHost = NormalizeHost(hostKey);
+            string normIp = NormalizeIp(ipKey);
+            string parentSld = ExtractFamilyParentDomain(normHost);
+            long now = NowUtcTicks();
+            int sBit = 1 << (int)strategy;
+
+            lock (SyncLock)
+            {
+                bool newlyLocked = false;
+                if (!string.IsNullOrEmpty(normHost))
+                {
+                    TargetStrategyEntry cur;
+                    if (_targets.TryGetValue("h:" + normHost, out cur))
+                    {
+                        RefreshThrottleEntryLocked(cur, now);
+                        if (cur.Locked && cur.LockedUntilUtcTicks > 0 && now >= cur.LockedUntilUtcTicks)
+                        {
+                            cur.Locked = false;
+                            cur.ProvisionalWins = 0;
+                            cur.LockedUntilUtcTicks = 0;
+                        }
+                    }
+                    bool throttled = cur != null && (cur.ThrottledMask & sBit) != 0;
+                    if (!throttled)
+                    {
+                        bool wasLocked = cur != null && cur.Locked;
+                        int nextProv = (cur != null && cur.Strategy == strategy) ? cur.ProvisionalWins + 1 : 1;
+                        bool shouldLock = wasLocked || nextProv >= 2;
+                        var updated = UpsertTargetLocked("h:" + normHost, strategy, shouldLock, true, false, now, -1, -1, true);
+                        if (updated != null)
+                        {
+                            updated.ProvisionalWins = nextProv;
+                            SyncHotSnapshotLocked("h:" + normHost, updated);
+                        }
+                        if (shouldLock && !wasLocked) newlyLocked = true;
+                    }
+                }
+                if (!string.IsNullOrEmpty(parentSld))
+                {
+                    TargetStrategyEntry cur;
+                    if (_targets.TryGetValue("d:" + parentSld, out cur))
+                    {
+                        RefreshThrottleEntryLocked(cur, now);
+                        if (cur.Locked && cur.LockedUntilUtcTicks > 0 && now >= cur.LockedUntilUtcTicks)
+                        {
+                            cur.Locked = false;
+                            cur.ProvisionalWins = 0;
+                            cur.LockedUntilUtcTicks = 0;
+                        }
+                    }
+                    bool throttled = cur != null && (cur.ThrottledMask & sBit) != 0;
+                    if (!throttled)
+                    {
+                        bool wasLocked = cur != null && cur.Locked;
+                        int nextProv = (cur != null && cur.Strategy == strategy) ? cur.ProvisionalWins + 1 : 1;
+                        bool shouldLock = wasLocked || nextProv >= 2;
+                        var updated = UpsertTargetLocked("d:" + parentSld, strategy, shouldLock, true, false, now, -1, -1, true);
+                        if (updated != null)
+                        {
+                            updated.ProvisionalWins = nextProv;
+                            SyncHotSnapshotLocked("d:" + parentSld, updated);
+                        }
+                        if (shouldLock && !wasLocked) newlyLocked = true;
+                    }
+                }
+                if (!string.IsNullOrEmpty(normIp) && (string.IsNullOrEmpty(normHost) || ShouldPropagateIpCache(normHost)))
+                {
+                    TargetStrategyEntry cur;
+                    if (_targets.TryGetValue("i:" + normIp, out cur))
+                    {
+                        RefreshThrottleEntryLocked(cur, now);
+                        if (cur.Locked && cur.LockedUntilUtcTicks > 0 && now >= cur.LockedUntilUtcTicks)
+                        {
+                            cur.Locked = false;
+                            cur.ProvisionalWins = 0;
+                            cur.LockedUntilUtcTicks = 0;
+                        }
+                    }
+                    bool throttled = cur != null && (cur.ThrottledMask & sBit) != 0;
+                    if (!throttled)
+                    {
+                        bool wasLocked = cur != null && cur.Locked;
+                        int nextProv = (cur != null && cur.Strategy == strategy) ? cur.ProvisionalWins + 1 : 1;
+                        bool shouldLock = wasLocked || nextProv >= 2;
+                        var updated = UpsertTargetLocked("i:" + normIp, strategy, shouldLock, true, false, now, -1, -1, true);
+                        if (updated != null)
+                        {
+                            updated.ProvisionalWins = nextProv;
+                            SyncHotSnapshotLocked("i:" + normIp, updated);
+                        }
+                    }
+                }
+                if (newlyLocked) _totalLocks++;
+            }
+        }
+
+        private static KernelTlsStrategy PickNextUntriedStrategy(int curIdx, int combinedThrottledMask)
+        {
+            for (int step = 1; step < StrategyCount; step++)
+            {
+                int cand = (curIdx + step) % StrategyCount;
+                if ((combinedThrottledMask & (1 << cand)) == 0)
+                {
+                    return (KernelTlsStrategy)cand;
+                }
+            }
+            return (KernelTlsStrategy)((curIdx + 1) % StrategyCount);
+        }
+
+        public static KernelTlsStrategy RecordMidStreamThrottle(string hostKey, string ipKey, KernelTlsStrategy throttledStrategy)
+        {
+            int curIdx = ((int)throttledStrategy >= 0 && (int)throttledStrategy < StrategyCount) ? (int)throttledStrategy : 0;
+            string normHost = NormalizeHost(hostKey);
+            string normIp = NormalizeIp(ipKey);
+            string parentSld = ExtractFamilyParentDomain(normHost);
+            long now = NowUtcTicks();
+            System.Threading.Interlocked.Increment(ref _midStreamThrottlesDetected);
+
+            lock (SyncLock)
+            {
+                IspTopologyProfile prof = _activeProfile;
+                if (prof != null && !prof.Has16KbThrottle)
+                {
+                    IspTopologyProfile clone = prof.Clone();
+                    clone.Has16KbThrottle = true;
+                    clone.UpdatedAtUtcTicks = now;
+                    _activeProfile = clone;
+                }
+
+                int combinedMask = 1 << curIdx;
+                TargetStrategyEntry tmp;
+                if (!string.IsNullOrEmpty(normHost) && _targets.TryGetValue("h:" + normHost, out tmp))
+                {
+                    RefreshThrottleEntryLocked(tmp, now);
+                    combinedMask |= tmp.ThrottledMask;
+                }
+                if (!string.IsNullOrEmpty(parentSld) && _targets.TryGetValue("d:" + parentSld, out tmp))
+                {
+                    RefreshThrottleEntryLocked(tmp, now);
+                    combinedMask |= tmp.ThrottledMask;
+                }
+                if (!string.IsNullOrEmpty(normIp) && _targets.TryGetValue("i:" + normIp, out tmp))
+                {
+                    RefreshThrottleEntryLocked(tmp, now);
+                    combinedMask |= tmp.ThrottledMask;
+                }
+
+                if ((combinedMask & AllStrategiesMask) == AllStrategiesMask)
+                    combinedMask = 1 << curIdx;
+
+                KernelTlsStrategy next = PickNextUntriedStrategy(curIdx, combinedMask);
+
+                if (!string.IsNullOrEmpty(normHost))
+                {
+                    var he = UpsertTargetLocked("h:" + normHost, next, false, false, true, now, -1, curIdx);
+                    if (he != null) he.ProvisionalWins = 0;
+                }
+                if (!string.IsNullOrEmpty(parentSld))
+                {
+                    var de = UpsertTargetLocked("d:" + parentSld, next, false, false, true, now, -1, curIdx);
+                    if (de != null) de.ProvisionalWins = 0;
+                }
+                if (!string.IsNullOrEmpty(normIp) && (string.IsNullOrEmpty(normHost) || ShouldPropagateIpCache(normHost)))
+                {
+                    var ie = UpsertTargetLocked("i:" + normIp, next, false, false, true, now, -1, curIdx);
+                    if (ie != null) ie.ProvisionalWins = 0;
+                }
+
+                _totalRotations++;
+                return next;
+            }
+        }
+
+        public static KernelTlsStrategy RotateStrategyOnFailure(string hostKey, string ipKey, KernelTlsStrategy failedStrategy)
+        {
+            int curIdx = ((int)failedStrategy >= 0 && (int)failedStrategy < StrategyCount) ? (int)failedStrategy : 0;
+            string normHost = NormalizeHost(hostKey);
+            string normIp = NormalizeIp(ipKey);
+            string parentSld = ExtractFamilyParentDomain(normHost);
+            long now = NowUtcTicks();
+
+            lock (SyncLock)
+            {
+                int combinedMask = 0;
+                TargetStrategyEntry tmp;
+                if (!string.IsNullOrEmpty(normHost) && _targets.TryGetValue("h:" + normHost, out tmp))
+                {
+                    RefreshThrottleEntryLocked(tmp, now);
+                    combinedMask |= tmp.ThrottledMask;
+                }
+                if (!string.IsNullOrEmpty(parentSld) && _targets.TryGetValue("d:" + parentSld, out tmp))
+                {
+                    RefreshThrottleEntryLocked(tmp, now);
+                    combinedMask |= tmp.ThrottledMask;
+                }
+
+                KernelTlsStrategy next = PickNextUntriedStrategy(curIdx, combinedMask);
+
+                if (!string.IsNullOrEmpty(normHost))
+                {
+                    string hKey = "h:" + normHost;
+                    TargetStrategyEntry existing;
+                    if (_targets.TryGetValue(hKey, out existing) &&
+                        !existing.Locked &&
+                        existing.RotationCount > 0 &&
+                        existing.LastUsedTicks > 0 &&
+                        (now - existing.LastUsedTicks) < FailureRotateReuseWindowTicks &&
+                        existing.Strategy != (KernelTlsStrategy)curIdx)
+                    {
+                        existing.LastUsedTicks = now;
+                        return existing.Strategy;
+                    }
+
+                    TargetStrategyEntry dExisting;
+                    if (!string.IsNullOrEmpty(parentSld) &&
+                        _targets.TryGetValue("d:" + parentSld, out dExisting) &&
+                        !dExisting.Locked &&
+                        dExisting.RotationCount > 0 &&
+                        dExisting.LastUsedTicks > 0 &&
+                        (now - dExisting.LastUsedTicks) < FailureRotateReuseWindowTicks &&
+                        dExisting.Strategy != (KernelTlsStrategy)curIdx &&
+                        (combinedMask & (1 << (int)dExisting.Strategy)) == 0)
+                    {
+                        UpsertTargetLocked(hKey, dExisting.Strategy, false, false, true, now);
+                        dExisting.LastUsedTicks = now;
+                        return dExisting.Strategy;
+                    }
+
+                    var he = UpsertTargetLocked(hKey, next, false, false, true, now);
+                    if (he != null) he.ProvisionalWins = 0;
+
+                    if (!string.IsNullOrEmpty(parentSld))
+                    {
+                        var de = UpsertTargetLocked("d:" + parentSld, next, false, false, true, now);
+                        if (de != null) de.ProvisionalWins = 0;
+                    }
+
+                    TargetStrategyEntry iEntry;
+                    if (!string.IsNullOrEmpty(normIp) &&
+                        ShouldPropagateIpCache(normHost) &&
+                        _targets.TryGetValue("i:" + normIp, out iEntry) &&
+                        iEntry.Strategy == (KernelTlsStrategy)curIdx)
+                    {
+                        iEntry.Locked = false;
+                        iEntry.LockedUntilUtcTicks = 0;
+                        iEntry.ProvisionalWins = 0;
+                        iEntry.Strategy = next;
+                        iEntry.LastUsedTicks = now;
+                        SyncHotSnapshotLocked("i:" + normIp, iEntry);
+                    }
+                }
+                else if (!string.IsNullOrEmpty(normIp))
+                {
+                    string iKey = "i:" + normIp;
+                    TargetStrategyEntry existingIp;
+                    if (_targets.TryGetValue(iKey, out existingIp) &&
+                        !existingIp.Locked &&
+                        existingIp.RotationCount > 0 &&
+                        existingIp.LastUsedTicks > 0 &&
+                        (now - existingIp.LastUsedTicks) < FailureRotateReuseWindowTicks &&
+                        existingIp.Strategy != (KernelTlsStrategy)curIdx)
+                    {
+                        existingIp.LastUsedTicks = now;
+                        return existingIp.Strategy;
+                    }
+
+                    var ie = UpsertTargetLocked(iKey, next, false, false, true, now);
+                    if (ie != null) ie.ProvisionalWins = 0;
+                }
+
+                _totalRotations++;
+                return next;
+            }
+        }
+
+        public static string GetActiveStrategySummary()
+        {
+            IspTopologyProfile p = _activeProfile;
+            int totalEntries;
+            int lockedEntries = 0;
+            long locks;
+            long rotations;
+
+            lock (SyncLock)
+            {
+                totalEntries = _targets.Count;
+                foreach (var kv in _targets)
+                {
+                    if (kv.Value.Locked) lockedEntries++;
+                }
+                locks = _totalLocks;
+                rotations = _totalRotations;
+            }
+
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "v6.3 Net={0} CoreHop={1} TspuHop={2} MTU={3} QuicBlk={4} Cap16K={5} DnsPoison={6} Clean={7} Locked={8}/{9} Wins={10} Rot={11} SldHits={12} Cap16KDet={13}",
+                p.NetworkFingerprint ?? "default",
+                p.IspCoreMaxHop,
+                p.EstimatedTspuHop,
+                p.ActiveMtu,
+                p.DirectQuicBlocked ? 1 : 0,
+                p.Has16KbThrottle ? 1 : 0,
+                p.HasDnsPoisoning ? 1 : 0,
+                p.IsCleanIsp ? 1 : 0,
+                lockedEntries,
+                totalEntries,
+                locks,
+                rotations,
+                MidStreamThrottlesDetected > 0 || SldSharedHits >= 0 ? SldSharedHits : 0,
+                MidStreamThrottlesDetected);
+        }
+
+        private static string GetCacheFilePath()
+        {
+            string baseDir = null;
+            try
+            {
+                baseDir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            }
+            catch { }
+
+            if (string.IsNullOrWhiteSpace(baseDir))
+            {
+                try { baseDir = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData); } catch { }
+            }
+            if (string.IsNullOrWhiteSpace(baseDir))
+            {
+                baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            }
+            if (string.IsNullOrWhiteSpace(baseDir)) return null;
+
+            return Path.Combine(baseDir, NetPulseBuild.DataFolderName, "isp-cache.v63.json");
+        }
+
+        private static string GetLegacyCacheFilePath()
+        {
+            try
+            {
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrWhiteSpace(localAppData))
+                    return Path.Combine(localAppData, NetPulseBuild.LegacyDataFolderName, "isp-cache.v6.json");
+            }
+            catch { }
+            return null;
+        }
+
+        public static void LoadCacheForNetwork(string networkFingerprint)
+        {
+            string fp = string.IsNullOrWhiteSpace(networkFingerprint) ? "default" : networkFingerprint.Trim();
+            string path = GetCacheFilePath();
+            Dictionary<string, NetworkCacheRecord> allRecords = null;
+
+            if (!string.IsNullOrEmpty(path) && File.Exists(path))
+            {
+                try
+                {
+                    string json = File.ReadAllText(path, Encoding.UTF8);
+                    allRecords = ParseCacheFileJson(json);
+                }
+                catch { }
+            }
+
+            if (allRecords == null)
+            {
+                string legacyPath = GetLegacyCacheFilePath();
+                if (!string.IsNullOrEmpty(legacyPath) && File.Exists(legacyPath))
+                {
+                    try
+                    {
+                        string legacyJson = File.ReadAllText(legacyPath, Encoding.UTF8);
+                        allRecords = ParseCacheFileJson(legacyJson);
+                    }
+                    catch { }
+                }
+            }
+
+            lock (SyncLock)
+            {
+                _targets.Clear();
+                _hotSnapshots.Clear();
+                long now = NowUtcTicks();
+                NetworkCacheRecord match;
+                if (allRecords != null && allRecords.TryGetValue(fp, out match) && match != null)
+                {
+                    IspTopologyProfile sanitized = SanitizeProfile(match.Profile, fp);
+                    _activeProfile = sanitized;
+                    _voiceTtlTable = BuildVoiceTtlTable(sanitized.EstimatedTspuHop);
+                    if (match.Targets != null)
+                    {
+                        foreach (var kv in match.Targets)
+                        {
+                            if (_targets.Count >= MaxTargetEntries) break;
+                            if (kv.Value != null && kv.Value.Locked && kv.Value.LockedUntilUtcTicks <= 0)
+                                kv.Value.LockedUntilUtcTicks = now + LockedEntryTtlTicks;
+                            _targets[kv.Key] = kv.Value;
+                            SyncHotSnapshotLocked(kv.Key, kv.Value);
+                        }
+                    }
+                    if (sanitized.ActiveMtu >= 576 && sanitized.ActiveMtu < 1500)
+                    {
+                        PacketDesyncCodec.SetActiveInterfaceMtu(sanitized.ActiveMtu);
+                    }
+                }
+                else
+                {
+                    IspTopologyProfile def = CreateDefaultProfile(fp);
+                    _activeProfile = def;
+                    _voiceTtlTable = BuildVoiceTtlTable(0);
+                }
+            }
+        }
+
+        public static void SaveCacheQuietly()
+        {
+            try
+            {
+                string path = GetCacheFilePath();
+                if (string.IsNullOrEmpty(path)) return;
+
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                Dictionary<string, NetworkCacheRecord> records = null;
+                if (File.Exists(path))
+                {
+                    try
+                    {
+                        string existingJson = File.ReadAllText(path, Encoding.UTF8);
+                        records = ParseCacheFileJson(existingJson);
+                    }
+                    catch { }
+                }
+                if (records == null)
+                {
+                    records = new Dictionary<string, NetworkCacheRecord>(StringComparer.Ordinal);
+                }
+
+                // Snapshot inside lock briefly (<0.1ms), then clone/sort/write completely OUTSIDE SyncLock!
+                IspTopologyProfile snapProfile;
+                string fp;
+                List<KeyValuePair<string, TargetStrategyEntry>> candidates;
+                lock (SyncLock)
+                {
+                    snapProfile = _activeProfile.Clone();
+                    fp = string.IsNullOrWhiteSpace(snapProfile.NetworkFingerprint) ? "default" : snapProfile.NetworkFingerprint;
+                    snapProfile.NetworkFingerprint = fp;
+
+                    candidates = new List<KeyValuePair<string, TargetStrategyEntry>>(_targets.Count);
+                    foreach (var kv in _targets)
+                    {
+                        if (kv.Value == null) continue;
+                        candidates.Add(new KeyValuePair<string, TargetStrategyEntry>(kv.Key, new TargetStrategyEntry
+                        {
+                            Strategy = kv.Value.Strategy,
+                            Locked = kv.Value.Locked,
+                            LockedUntilUtcTicks = kv.Value.LockedUntilUtcTicks,
+                            SuccessCount = kv.Value.SuccessCount,
+                            ProvisionalWins = kv.Value.ProvisionalWins,
+                            RotationCount = kv.Value.RotationCount,
+                            ThrottledMask = kv.Value.ThrottledMask,
+                            ThrottledUntilUtcTicks = kv.Value.ThrottledUntilUtcTicks,
+                            LastUsedTicks = kv.Value.LastUsedTicks
+                        }));
+                    }
+                }
+
+                var snapTargets = new Dictionary<string, TargetStrategyEntry>(StringComparer.Ordinal);
+                candidates.Sort(delegate(KeyValuePair<string, TargetStrategyEntry> a, KeyValuePair<string, TargetStrategyEntry> b)
+                {
+                    int lockCmp = b.Value.Locked.CompareTo(a.Value.Locked);
+                    if (lockCmp != 0) return lockCmp;
+                    int succCmp = b.Value.SuccessCount.CompareTo(a.Value.SuccessCount);
+                    if (succCmp != 0) return succCmp;
+                    return b.Value.LastUsedTicks.CompareTo(a.Value.LastUsedTicks);
+                });
+
+                int count = Math.Min(candidates.Count, MaxPersistedTargetsPerNetwork);
+                for (int i = 0; i < count; i++)
+                {
+                    var kv = candidates[i];
+                    snapTargets[kv.Key] = kv.Value;
+                }
+
+                records[fp] = new NetworkCacheRecord
+                {
+                    Profile = snapProfile,
+                    Targets = snapTargets,
+                    SavedAtUtcTicks = DateTime.UtcNow.Ticks
+                };
+
+                while (records.Count > MaxSavedNetworks)
+                {
+                    string oldestKey = null;
+                    long oldestTime = long.MaxValue;
+                    foreach (var kv in records)
+                    {
+                        if (kv.Key == fp) continue;
+                        long t = kv.Value != null ? kv.Value.SavedAtUtcTicks : 0L;
+                        if (oldestKey == null || t < oldestTime)
+                        {
+                            oldestKey = kv.Key;
+                            oldestTime = t;
+                        }
+                    }
+                    if (oldestKey == null) break;
+                    records.Remove(oldestKey);
+                }
+
+                string serialized = SerializeCacheFileJson(records);
+                string tmpPath = path + "." + System.Diagnostics.Process.GetCurrentProcess().Id + ".tmp";
+                File.WriteAllText(tmpPath, serialized, new UTF8Encoding(false));
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+                File.Move(tmpPath, path);
+            }
+            catch { }
+        }
+
+        public static void HandleNetworkChanged(string newNetworkFingerprint)
+        {
+            string fp = string.IsNullOrWhiteSpace(newNetworkFingerprint) ? "default" : newNetworkFingerprint.Trim();
+            string curFp = _activeProfile != null ? _activeProfile.NetworkFingerprint : null;
+            if (string.Equals(curFp, fp, StringComparison.Ordinal))
+            {
+                return;
+            }
+            SaveCacheQuietly();
+            LoadCacheForNetwork(fp);
+        }
+
+        public static void OnPowerResume(string currentNetworkFingerprint = null)
+        {
+            string fp = string.IsNullOrWhiteSpace(currentNetworkFingerprint)
+                ? (_activeProfile != null ? _activeProfile.NetworkFingerprint : "default")
+                : currentNetworkFingerprint.Trim();
+            string curFp = _activeProfile != null ? _activeProfile.NetworkFingerprint : null;
+            if (!string.IsNullOrEmpty(currentNetworkFingerprint) && !string.Equals(curFp, fp, StringComparison.Ordinal))
+            {
+                SaveCacheQuietly();
+                LoadCacheForNetwork(fp);
+                return;
+            }
+
+            long now = NowUtcTicks();
+            lock (SyncLock)
+            {
+                var toRemove = new List<string>();
+                foreach (var kv in _targets)
+                {
+                    if (kv.Key.StartsWith("i:", StringComparison.Ordinal) ||
+                        kv.Value == null ||
+                        !kv.Value.Locked ||
+                        (kv.Value.LockedUntilUtcTicks > 0 && now >= kv.Value.LockedUntilUtcTicks))
+                    {
+                        toRemove.Add(kv.Key);
+                    }
+                }
+                StrategySnapshot ignored;
+                for (int i = 0; i < toRemove.Count; i++)
+                {
+                    _targets.Remove(toRemove[i]);
+                    _hotSnapshots.TryRemove(toRemove[i], out ignored);
+                }
+            }
+        }
+
+        public static void ResetForTest()
+        {
+            lock (SyncLock)
+            {
+                _activeProfile = CreateDefaultProfile("default");
+                _voiceTtlTable = BuildVoiceTtlTable(0);
+                _targets.Clear();
+                _hotSnapshots.Clear();
+                _totalRotations = 0;
+                _totalLocks = 0;
+                System.Threading.Volatile.Write(ref _midStreamThrottlesDetected, 0);
+                System.Threading.Volatile.Write(ref _sldSharedHits, 0);
+            }
+            PacketDesyncCodec.SetActiveInterfaceMtu(1500);
+        }
+
+        // --- Pure stdlib JSON serializer & parser (zero extra assembly references) ---
+
+        private static string SerializeCacheFileJson(Dictionary<string, NetworkCacheRecord> records)
+        {
+            var sb = new StringBuilder(4096);
+            sb.Append("{\n  \"version\": 6,\n  \"networks\": {");
+            bool firstNet = true;
+            foreach (var netKv in records)
+            {
+                if (netKv.Value == null || netKv.Value.Profile == null) continue;
+                if (!firstNet) sb.Append(",");
+                firstNet = false;
+
+                IspTopologyProfile p = netKv.Value.Profile;
+                sb.Append("\n    \"");
+                AppendJsonEscaped(sb, netKv.Key);
+                sb.Append("\": {\n      \"savedAtUtcTicks\": ");
+                sb.Append(netKv.Value.SavedAtUtcTicks.ToString(CultureInfo.InvariantCulture));
+                sb.Append(",\n      \"profile\": {");
+                sb.Append("\"networkFingerprint\": \"");
+                AppendJsonEscaped(sb, p.NetworkFingerprint ?? netKv.Key);
+                sb.Append("\", \"ispCoreMaxHop\": ").Append(p.IspCoreMaxHop.ToString(CultureInfo.InvariantCulture));
+                sb.Append(", \"estimatedTspuHop\": ").Append(p.EstimatedTspuHop.ToString(CultureInfo.InvariantCulture));
+                sb.Append(", \"activeMtu\": ").Append(p.ActiveMtu.ToString(CultureInfo.InvariantCulture));
+                sb.Append(", \"directQuicBlocked\": ").Append(p.DirectQuicBlocked ? "true" : "false");
+                sb.Append(", \"has16KbThrottle\": ").Append(p.Has16KbThrottle ? "true" : "false");
+                sb.Append(", \"hasDnsPoisoning\": ").Append(p.HasDnsPoisoning ? "true" : "false");
+                sb.Append(", \"isCleanIsp\": ").Append(p.IsCleanIsp ? "true" : "false");
+                sb.Append(", \"updatedAtUtcTicks\": ").Append(p.UpdatedAtUtcTicks.ToString(CultureInfo.InvariantCulture));
+                sb.Append("},\n      \"targets\": [");
+
+                if (netKv.Value.Targets != null)
+                {
+                    bool firstTgt = true;
+                    foreach (var tkv in netKv.Value.Targets)
+                    {
+                        if (tkv.Value == null) continue;
+                        if (!firstTgt) sb.Append(",");
+                        firstTgt = false;
+                        sb.Append("\n        {\"key\": \"");
+                        AppendJsonEscaped(sb, tkv.Key);
+                        sb.Append("\", \"strategy\": ").Append(((int)tkv.Value.Strategy).ToString(CultureInfo.InvariantCulture));
+                        sb.Append(", \"locked\": ").Append(tkv.Value.Locked ? "true" : "false");
+                        sb.Append(", \"successCount\": ").Append(tkv.Value.SuccessCount.ToString(CultureInfo.InvariantCulture));
+                        sb.Append(", \"provisionalWins\": ").Append(tkv.Value.ProvisionalWins.ToString(CultureInfo.InvariantCulture));
+                        sb.Append(", \"rotationCount\": ").Append(tkv.Value.RotationCount.ToString(CultureInfo.InvariantCulture));
+                        sb.Append(", \"throttledMask\": ").Append(tkv.Value.ThrottledMask.ToString(CultureInfo.InvariantCulture));
+                        sb.Append(", \"throttledUntilUtcTicks\": ").Append(tkv.Value.ThrottledUntilUtcTicks.ToString(CultureInfo.InvariantCulture));
+                        sb.Append(", \"lastUsedTicks\": ").Append(tkv.Value.LastUsedTicks.ToString(CultureInfo.InvariantCulture));
+                        sb.Append("}");
+                    }
+                }
+                sb.Append("\n      ]\n    }");
+            }
+            sb.Append("\n  }\n}\n");
+            return sb.ToString();
+        }
+
+        private static void AppendJsonEscaped(StringBuilder sb, string s)
+        {
+            if (string.IsNullOrEmpty(s)) return;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                switch (c)
+                {
+                    case '\\': sb.Append("\\\\"); break;
+                    case '"': sb.Append("\\\""); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < 0x20)
+                        {
+                            sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                        }
+                        else
+                        {
+                            sb.Append(c);
+                        }
+                        break;
+                }
+            }
+        }
+
+        private static Dictionary<string, NetworkCacheRecord> ParseCacheFileJson(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            int idx = 0;
+            object rootObj = JsonParseValue(json, ref idx);
+            var root = rootObj as Dictionary<string, object>;
+            if (root == null) return null;
+
+            object networksObj;
+            if (!root.TryGetValue("networks", out networksObj)) return null;
+            var networksDict = networksObj as Dictionary<string, object>;
+            if (networksDict == null) return null;
+
+            var result = new Dictionary<string, NetworkCacheRecord>(StringComparer.Ordinal);
+            foreach (var netKv in networksDict)
+            {
+                var recDict = netKv.Value as Dictionary<string, object>;
+                if (recDict == null) continue;
+
+                var p = new IspTopologyProfile { NetworkFingerprint = netKv.Key };
+                object profObj;
+                if (recDict.TryGetValue("profile", out profObj) && profObj is Dictionary<string, object>)
+                {
+                    var pDict = (Dictionary<string, object>)profObj;
+                    p.NetworkFingerprint = GetJsonString(pDict, "networkFingerprint", netKv.Key);
+                    p.IspCoreMaxHop = (int)GetJsonLong(pDict, "ispCoreMaxHop", 0);
+                    p.EstimatedTspuHop = (int)GetJsonLong(pDict, "estimatedTspuHop", 0);
+                    p.ActiveMtu = (int)GetJsonLong(pDict, "activeMtu", 1500);
+                    p.DirectQuicBlocked = GetJsonBool(pDict, "directQuicBlocked", true);
+                    p.Has16KbThrottle = GetJsonBool(pDict, "has16KbThrottle", false);
+                    p.HasDnsPoisoning = GetJsonBool(pDict, "hasDnsPoisoning", false);
+                    p.IsCleanIsp = GetJsonBool(pDict, "isCleanIsp", false);
+                    p.UpdatedAtUtcTicks = GetJsonLong(pDict, "updatedAtUtcTicks", 0);
+                }
+
+                var targets = new Dictionary<string, TargetStrategyEntry>(StringComparer.Ordinal);
+                object tgtsObj;
+                if (recDict.TryGetValue("targets", out tgtsObj) && tgtsObj is List<object>)
+                {
+                    var list = (List<object>)tgtsObj;
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var td = list[i] as Dictionary<string, object>;
+                        if (td == null) continue;
+                        string key = GetJsonString(td, "key", null);
+                        if (string.IsNullOrEmpty(key)) continue;
+                        int strat = (int)GetJsonLong(td, "strategy", 0);
+                        if (strat < 0 || strat >= StrategyCount) strat = 0;
+
+                        long thrUntil = GetJsonLong(td, "throttledUntilUtcTicks", 0);
+                        int thrMask = (int)GetJsonLong(td, "throttledMask", 0);
+                        long loadNow = NowUtcTicks();
+                        if (thrMask != 0 && (thrUntil <= 0 || loadNow >= thrUntil || ((thrMask & AllStrategiesMask) == AllStrategiesMask)))
+                        {
+                            thrMask = 0;
+                            thrUntil = 0;
+                        }
+                        targets[key] = new TargetStrategyEntry
+                        {
+                            Strategy = (KernelTlsStrategy)strat,
+                            Locked = GetJsonBool(td, "locked", false),
+                            SuccessCount = (int)GetJsonLong(td, "successCount", 0),
+                            ProvisionalWins = (int)GetJsonLong(td, "provisionalWins", 0),
+                            RotationCount = (int)GetJsonLong(td, "rotationCount", 0),
+                            ThrottledMask = thrMask,
+                            ThrottledUntilUtcTicks = thrUntil,
+                            LastUsedTicks = GetJsonLong(td, "lastUsedTicks", 0)
+                        };
+                    }
+                }
+
+                result[netKv.Key] = new NetworkCacheRecord
+                {
+                    Profile = p,
+                    Targets = targets,
+                    SavedAtUtcTicks = GetJsonLong(recDict, "savedAtUtcTicks", 0)
+                };
+            }
+
+            return result;
+        }
+
+        private static string GetJsonString(Dictionary<string, object> dict, string key, string defVal)
+        {
+            object v;
+            return (dict.TryGetValue(key, out v) && v is string) ? (string)v : defVal;
+        }
+
+        private static bool GetJsonBool(Dictionary<string, object> dict, string key, bool defVal)
+        {
+            object v;
+            if (!dict.TryGetValue(key, out v)) return defVal;
+            if (v is bool) return (bool)v;
+            return defVal;
+        }
+
+        private static long GetJsonLong(Dictionary<string, object> dict, string key, long defVal)
+        {
+            object v;
+            if (!dict.TryGetValue(key, out v)) return defVal;
+            if (v is long) return (long)v;
+            if (v is int) return (int)v;
+            if (v is double) return (long)(double)v;
+            return defVal;
+        }
+
+        private static void SkipWs(string s, ref int idx)
+        {
+            while (idx < s.Length && char.IsWhiteSpace(s[idx])) idx++;
+        }
+
+        private static object JsonParseValue(string s, ref int idx)
+        {
+            SkipWs(s, ref idx);
+            if (idx >= s.Length) return null;
+            char c = s[idx];
+            if (c == '{') return JsonParseObject(s, ref idx);
+            if (c == '[') return JsonParseArray(s, ref idx);
+            if (c == '"') return JsonParseString(s, ref idx);
+            if (c == 't' && idx + 4 <= s.Length && string.CompareOrdinal(s, idx, "true", 0, 4) == 0)
+            {
+                idx += 4;
+                return true;
+            }
+            if (c == 'f' && idx + 5 <= s.Length && string.CompareOrdinal(s, idx, "false", 0, 5) == 0)
+            {
+                idx += 5;
+                return false;
+            }
+            if (c == 'n' && idx + 4 <= s.Length && string.CompareOrdinal(s, idx, "null", 0, 4) == 0)
+            {
+                idx += 4;
+                return null;
+            }
+            return JsonParseNumber(s, ref idx);
+        }
+
+        private static Dictionary<string, object> JsonParseObject(string s, ref int idx)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal);
+            idx++; // '{'
+            SkipWs(s, ref idx);
+            if (idx < s.Length && s[idx] == '}') { idx++; return dict; }
+
+            while (idx < s.Length)
+            {
+                SkipWs(s, ref idx);
+                if (idx >= s.Length || s[idx] != '"') break;
+                string key = JsonParseString(s, ref idx);
+                SkipWs(s, ref idx);
+                if (idx >= s.Length || s[idx] != ':') break;
+                idx++;
+                object val = JsonParseValue(s, ref idx);
+                dict[key] = val;
+                SkipWs(s, ref idx);
+                if (idx < s.Length && s[idx] == ',') { idx++; continue; }
+                if (idx < s.Length && s[idx] == '}') { idx++; break; }
+                break;
+            }
+            return dict;
+        }
+
+        private static List<object> JsonParseArray(string s, ref int idx)
+        {
+            var list = new List<object>();
+            idx++; // '['
+            SkipWs(s, ref idx);
+            if (idx < s.Length && s[idx] == ']') { idx++; return list; }
+
+            while (idx < s.Length)
+            {
+                list.Add(JsonParseValue(s, ref idx));
+                SkipWs(s, ref idx);
+                if (idx < s.Length && s[idx] == ',') { idx++; continue; }
+                if (idx < s.Length && s[idx] == ']') { idx++; break; }
+                break;
+            }
+            return list;
+        }
+
+        private static string JsonParseString(string s, ref int idx)
+        {
+            idx++; // '"'
+            var sb = new StringBuilder();
+            while (idx < s.Length)
+            {
+                char c = s[idx++];
+                if (c == '"') return sb.ToString();
+                if (c == '\\' && idx < s.Length)
+                {
+                    char esc = s[idx++];
+                    switch (esc)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case '/': sb.Append('/'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'u':
+                            if (idx + 4 <= s.Length)
+                            {
+                                int code;
+                                if (int.TryParse(s.Substring(idx, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                                {
+                                    sb.Append((char)code);
+                                    idx += 4;
+                                }
+                            }
+                            break;
+                        default:
+                            sb.Append(esc);
+                            break;
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static object JsonParseNumber(string s, ref int idx)
+        {
+            int start = idx;
+            bool isFloat = false;
+            while (idx < s.Length)
+            {
+                char c = s[idx];
+                if ((c >= '0' && c <= '9') || c == '-' || c == '+')
+                {
+                    idx++;
+                }
+                else if (c == '.' || c == 'e' || c == 'E')
+                {
+                    isFloat = true;
+                    idx++;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            if (idx == start) return 0L;
+            string token = s.Substring(start, idx - start);
+            if (!isFloat)
+            {
+                long lv;
+                if (long.TryParse(token, NumberStyles.Integer, CultureInfo.InvariantCulture, out lv)) return lv;
+            }
+            double dv;
+            if (double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out dv)) return dv;
+            return 0L;
+        }
+    }
+}

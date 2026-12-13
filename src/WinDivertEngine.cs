@@ -1,0 +1,5302 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32;
+
+namespace NetPulse.Bypass
+{
+    public enum KernelBypassMode
+    {
+        Standard = 0,   // Conservative AutoTTL + Hop-Independent BadSeq/BadAck/MD5Sig + SLD MultiDisorder + QUIC Initial Fallback + Voice Handshake + DoH + TG Auto-WSS
+        Aggressive = 1  // Multi-Fake (AutoTTL + BadSeq/BadAck/MD5Sig + BadSum) + MultiDisorder + QUIC Initial Fallback + Voice Handshake + DoH + TG Auto-WSS
+    }
+
+    public sealed class AutoTtlLruCache
+    {
+        private readonly IpLruTable<byte> _table;
+
+        public AutoTtlLruCache(int capacity = 4096)
+        {
+            _table = new IpLruTable<byte>(capacity);
+        }
+
+        public int Capacity => _table.Capacity;
+        public int Count => _table.Count;
+
+        public void PutIPv4(uint addrHostOrder, byte autoTtl)
+        {
+            _table.Put(IpAddrKey.FromIPv4(addrHostOrder), autoTtl, 0);
+        }
+
+        public bool TryGetIPv4(uint addrHostOrder, out byte autoTtl)
+        {
+            long ignored;
+            return _table.TryGet(IpAddrKey.FromIPv4(addrHostOrder), out autoTtl, out ignored);
+        }
+
+        public void PutIPv6(ulong hi, ulong lo, byte autoTtl)
+        {
+            _table.Put(IpAddrKey.FromIPv6(hi, lo), autoTtl, 0);
+        }
+
+        public bool TryGetIPv6(ulong hi, ulong lo, out byte autoTtl)
+        {
+            long ignored;
+            return _table.TryGet(IpAddrKey.FromIPv6(hi, lo), out autoTtl, out ignored);
+        }
+
+        public void Clear() => _table.Clear();
+    }
+
+    internal struct IpAddrKey : IEquatable<IpAddrKey>
+    {
+        public readonly ulong Hi;
+        public readonly ulong Lo;
+        public readonly bool IsIPv6;
+
+        private IpAddrKey(ulong hi, ulong lo, bool isIPv6)
+        {
+            Hi = hi;
+            Lo = lo;
+            IsIPv6 = isIPv6;
+        }
+
+        public static IpAddrKey FromIPv4(uint addr) => new IpAddrKey(0, addr, false);
+        public static IpAddrKey FromIPv6(ulong hi, ulong lo) => new IpAddrKey(hi, lo, true);
+
+        public bool Equals(IpAddrKey other) => IsIPv6 == other.IsIPv6 && Hi == other.Hi && Lo == other.Lo;
+
+        public override bool Equals(object obj) => obj is IpAddrKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                ulong h = Hi ^ (Lo * 0x9E3779B97F4A7C15UL) ^ (IsIPv6 ? 0x517CC1B727220A95UL : 0UL);
+                return (int)(h ^ (h >> 32));
+            }
+        }
+    }
+
+    internal sealed class IpLruTable<TValue>
+    {
+        private readonly object _lock = new object();
+        private readonly int _capacity;
+        private readonly Dictionary<IpAddrKey, int> _index;
+        private readonly IpAddrKey[] _keys;
+        private readonly TValue[] _values;
+        private readonly long[] _timestamps;
+        private readonly int[] _prev;
+        private readonly int[] _next;
+        private int _head = -1;
+        private int _tail = -1;
+        private int _count;
+
+        public IpLruTable(int capacity)
+        {
+            _capacity = Math.Max(4, capacity);
+            _index = new Dictionary<IpAddrKey, int>(_capacity);
+            _keys = new IpAddrKey[_capacity];
+            _values = new TValue[_capacity];
+            _timestamps = new long[_capacity];
+            _prev = new int[_capacity];
+            _next = new int[_capacity];
+            for (int i = 0; i < _capacity; i++)
+            {
+                _prev[i] = -1;
+                _next[i] = -1;
+            }
+        }
+
+        public int Capacity => _capacity;
+        public int Count { get { lock (_lock) { return _count; } } }
+
+        public void Put(in IpAddrKey key, TValue value, long timestampTicks)
+        {
+            lock (_lock)
+            {
+                int slot;
+                if (_index.TryGetValue(key, out slot))
+                {
+                    _values[slot] = value;
+                    _timestamps[slot] = timestampTicks;
+                    MoveToHead(slot);
+                    return;
+                }
+
+                if (_count < _capacity)
+                {
+                    slot = _count++;
+                }
+                else
+                {
+                    slot = _tail;
+                    _index.Remove(_keys[slot]);
+                    Unlink(slot);
+                }
+
+                _keys[slot] = key;
+                _values[slot] = value;
+                _timestamps[slot] = timestampTicks;
+                _index[key] = slot;
+                LinkAtHead(slot);
+            }
+        }
+
+        public bool TryGet(in IpAddrKey key, out TValue value, out long timestampTicks)
+        {
+            lock (_lock)
+            {
+                int slot;
+                if (_index.TryGetValue(key, out slot))
+                {
+                    value = _values[slot];
+                    timestampTicks = _timestamps[slot];
+                    MoveToHead(slot);
+                    return true;
+                }
+                value = default(TValue);
+                timestampTicks = 0;
+                return false;
+            }
+        }
+
+        public void Clear()
+        {
+            lock (_lock)
+            {
+                _index.Clear();
+                _head = -1;
+                _tail = -1;
+                _count = 0;
+            }
+        }
+
+        private void MoveToHead(int slot)
+        {
+            if (slot == _head) return;
+            Unlink(slot);
+            LinkAtHead(slot);
+        }
+
+        private void LinkAtHead(int slot)
+        {
+            _prev[slot] = -1;
+            _next[slot] = _head;
+            if (_head != -1) _prev[_head] = slot;
+            _head = slot;
+            if (_tail == -1) _tail = slot;
+        }
+
+        private void Unlink(int slot)
+        {
+            int p = _prev[slot];
+            int n = _next[slot];
+            if (p != -1) _next[p] = n;
+            else _head = n;
+            if (n != -1) _prev[n] = p;
+            else _tail = p;
+            _prev[slot] = -1;
+            _next[slot] = -1;
+        }
+    }
+
+    /// <summary>
+    /// Triple-Handle Kernel-Level DPI Desync + Dedicated Telegram Auto-WSS NAT + Non-Blocking DNS Engine (WinDivert 2.2.2):
+    /// - Handle 1 (Main Data Plane, Priority 0): Excludes RFC1918/LAN/link-local, DoH IPs, and NetBypass WSS sockets in kernel;
+    ///   captures IPv4+IPv6 SYN+ACK for bounded-LRU AutoTTL, TLS ClientHello + strictly tracked PQ continuations (&lt;=1460B w/ FIN/RST + 2s expiry),
+    ///   plain HTTP:80, verified QUIC Initials (ver != 0), and Discord Voice IP Discovery / STUN / DTLS (never polluting game P2P STUN).
+    /// - Handle 2 (Dedicated Telegram NAT Plane, Priority 10): Isolated handle/queue/thread for Telegram DC IPv4 NAT
+    ///   (port 10810) + IPv6 fail-fast RST with WinDivertSendEx zero-alloc LSOv2 segmentation.
+    /// - Handle 3 (Dedicated DNS Plane, Priority -10): Async non-blocking UDP:53 DoH interception on IPv4 &amp; IPv6.
+    /// </summary>
+    public sealed class WinDivertEngine : IDisposable
+    {
+        public const string PublicIpv4DstFilter =
+            "((ip.DstAddr >= 1.0.0.0 and ip.DstAddr <= 9.255.255.255) or " +
+            "(ip.DstAddr >= 11.0.0.0 and ip.DstAddr <= 24.255.255.255) or " +
+            "(ip.DstAddr >= 27.0.0.0 and ip.DstAddr <= 100.63.255.255) or " +
+            "(ip.DstAddr >= 100.128.0.0 and ip.DstAddr <= 126.255.255.255) or " +
+            "(ip.DstAddr >= 128.0.0.0 and ip.DstAddr <= 169.253.255.255) or " +
+            "(ip.DstAddr >= 169.255.0.0 and ip.DstAddr <= 172.15.255.255) or " +
+            "(ip.DstAddr >= 172.32.0.0 and ip.DstAddr <= 192.167.255.255) or " +
+            "(ip.DstAddr >= 192.169.0.0 and ip.DstAddr <= 198.17.255.255) or " +
+            "(ip.DstAddr >= 198.20.0.0 and ip.DstAddr <= 223.255.255.255))";
+
+        public const string PublicIpv4SrcFilter =
+            "((ip.SrcAddr >= 1.0.0.0 and ip.SrcAddr <= 9.255.255.255) or " +
+            "(ip.SrcAddr >= 11.0.0.0 and ip.SrcAddr <= 24.255.255.255) or " +
+            "(ip.SrcAddr >= 27.0.0.0 and ip.SrcAddr <= 100.63.255.255) or " +
+            "(ip.SrcAddr >= 100.128.0.0 and ip.SrcAddr <= 126.255.255.255) or " +
+            "(ip.SrcAddr >= 128.0.0.0 and ip.SrcAddr <= 169.253.255.255) or " +
+            "(ip.SrcAddr >= 169.255.0.0 and ip.SrcAddr <= 172.15.255.255) or " +
+            "(ip.SrcAddr >= 172.32.0.0 and ip.SrcAddr <= 192.167.255.255) or " +
+            "(ip.SrcAddr >= 192.169.0.0 and ip.SrcAddr <= 198.17.255.255) or " +
+            "(ip.SrcAddr >= 198.20.0.0 and ip.SrcAddr <= 223.255.255.255))";
+
+        private const string DoHIpv4ExcludeFilter =
+            "ip.DstAddr != 1.1.1.1 and ip.DstAddr != 1.0.0.1 and " +
+            "ip.DstAddr != 1.1.1.2 and ip.DstAddr != 1.1.1.3 and " +
+            "ip.DstAddr != 8.8.8.8 and ip.DstAddr != 8.8.4.4 and " +
+            "ip.DstAddr != 9.9.9.9 and ip.DstAddr != 149.112.112.112 and " +
+            "ip.DstAddr != 77.88.8.8 and ip.DstAddr != 77.88.8.1 and " +
+            "ip.DstAddr != 77.88.8.88 and ip.DstAddr != 77.88.8.2 and " +
+            "ip.DstAddr != 94.140.14.14 and ip.DstAddr != 94.140.15.15 and " +
+            "ip.DstAddr != 141.133.184.24 and ip.DstAddr != 141.133.183.77 and " +
+            "ip.DstAddr != 104.16.248.249 and ip.DstAddr != 104.16.249.249";
+
+        private const string DoHIpv6ExcludeFilter =
+            "ipv6.DstAddr != 2606:4700:4700::1111 and ipv6.DstAddr != 2606:4700:4700::1001 and " +
+            "ipv6.DstAddr != 2001:4860:4860::8888 and ipv6.DstAddr != 2001:4860:4860::8844 and " +
+            "ipv6.DstAddr != 2620:fe::fe and ipv6.DstAddr != 2620:fe::9 and " +
+            "ipv6.DstAddr != 2a02:6b8::feed:0ff and " +
+            "ipv6.DstAddr != 2a10:50c0::ad1:ff and ipv6.DstAddr != 2a10:50c0::ad2:ff";
+
+        // STUN, DTLS & RakNet game/voice handshakes only (high-rate ongoing game ticks stay 100% in kernel!)
+        private const string BypassTcpSrcPortFilter =
+            "(tcp.SrcPort == 80 or tcp.SrcPort == 443 or tcp.SrcPort == 2053 or tcp.SrcPort == 2083 or " +
+            "tcp.SrcPort == 2087 or tcp.SrcPort == 2096 or tcp.SrcPort == 8443 or tcp.SrcPort == 8080 or tcp.SrcPort == 8880)";
+
+        private const string PublicIpv6DstFilter =
+            "(ipv6.DstAddr >= 2000:: and ipv6.DstAddr <= 3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff)";
+
+        private const string PublicIpv6SrcFilter =
+            "(ipv6.SrcAddr >= 2000:: and ipv6.SrcAddr <= 3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff)";
+
+        // Excludes 10.0.0.0/8, Hamachi 25.0.0.0/8, Radmin 26.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, Fake-IP 198.18.0.0/15
+        public const string DnsCaptureFilter =
+            "!loopback and !impostor and !fragment and (" +
+            "(outbound and udp and udp.DstPort == 53 and udp.PayloadLength >= 17 and " +
+            "((ip and ip.TTL != 117 and (" +
+             "(ip.DstAddr >= 1.0.0.0 and ip.DstAddr <= 9.255.255.255) or " +
+             "(ip.DstAddr >= 11.0.0.0 and ip.DstAddr <= 24.255.255.255) or " +
+             "(ip.DstAddr >= 27.0.0.0 and ip.DstAddr <= 100.63.255.255) or " +
+             "(ip.DstAddr >= 100.128.0.0 and ip.DstAddr <= 126.255.255.255) or " +
+             "(ip.DstAddr >= 128.0.0.0 and ip.DstAddr <= 172.15.255.255) or " +
+             "(ip.DstAddr >= 172.32.0.0 and ip.DstAddr <= 192.167.255.255) or " +
+             "(ip.DstAddr >= 192.169.0.0 and ip.DstAddr <= 198.17.255.255) or " +
+             "(ip.DstAddr >= 198.20.0.0 and ip.DstAddr <= 223.255.255.255))) or " +
+            "(ipv6 and ipv6.HopLimit != 117 and ipv6.DstAddr >= 2:: and ipv6.DstAddr <= feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff)))" +
+            " or " +
+            "(inbound and udp and udp.SrcPort == 53 and udp.PayloadLength >= 12 and " +
+            "((ip and ip.TTL != 117 and (" +
+             "(ip.SrcAddr >= 1.0.0.0 and ip.SrcAddr <= 9.255.255.255) or " +
+             "(ip.SrcAddr >= 11.0.0.0 and ip.SrcAddr <= 24.255.255.255) or " +
+             "(ip.SrcAddr >= 27.0.0.0 and ip.SrcAddr <= 100.63.255.255) or " +
+             "(ip.SrcAddr >= 100.128.0.0 and ip.SrcAddr <= 126.255.255.255) or " +
+             "(ip.SrcAddr >= 128.0.0.0 and ip.SrcAddr <= 172.15.255.255) or " +
+             "(ip.SrcAddr >= 172.32.0.0 and ip.SrcAddr <= 192.167.255.255) or " +
+             "(ip.SrcAddr >= 192.169.0.0 and ip.SrcAddr <= 198.17.255.255) or " +
+             "(ip.SrcAddr >= 198.20.0.0 and ip.SrcAddr <= 223.255.255.255))) or " +
+            "(ipv6 and ipv6.HopLimit != 117 and ipv6.SrcAddr >= 2:: and ipv6.SrcAddr <= feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff)))" +
+            ")";
+
+        public const string MainCaptureFilter =
+            "!loopback and !impostor and !fragment and (" +
+            "(inbound and tcp and " + BypassTcpSrcPortFilter + " and (" +
+             "(tcp.Syn and tcp.Ack) or tcp.Rst or " +
+             "(tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x02)) and " +
+             "((ip and " + PublicIpv4SrcFilter + ") or (ipv6 and " + PublicIpv6SrcFilter + ")))" +
+            " or " +
+            "(inbound and ip and udp and udp.PayloadLength >= 17 and udp.PayloadLength <= 160 and udp.Payload[0] < 0x80 and " + PublicIpv4SrcFilter + " and (" +
+             "(ip.SrcAddr >= 66.22.192.0 and ip.SrcAddr <= 66.22.255.255) or " +
+             "(udp.SrcPort >= 50000 and udp.SrcPort <= 65535 and (" +
+              "(udp.PayloadLength == 74 and udp.Payload[0] == 0x00 and udp.Payload[1] == 0x02) or " +
+              "(udp.PayloadLength >= 20 and udp.Payload[4] == 0x21 and udp.Payload[5] == 0x12 and udp.Payload[6] == 0xA4 and udp.Payload[7] == 0x42) or " +
+              "(udp.Payload[0] == 0x16 and udp.Payload[1] == 0xFE and (udp.Payload[2] == 0xFD or udp.Payload[2] == 0xFF))))))" +
+            " or " +
+            "(outbound and ((ip and ip.TTL != 117 and " + PublicIpv4DstFilter + " and " + DoHIpv4ExcludeFilter + ") or (ipv6 and ipv6.HopLimit != 117 and " + PublicIpv6DstFilter + " and " + DoHIpv6ExcludeFilter + ")) and (" +
+            "(tcp and ((tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443 or tcp.DstPort == 8080 or tcp.DstPort == 8880) and " +
+             "(tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01))) or " +
+            "(tcp and tcp.DstPort == 80 and tcp.PayloadLength >= 16 and (tcp.Payload[0] == 0x47 or tcp.Payload[0] == 0x50 or tcp.Payload[0] == 0x48 or tcp.Payload[0] == 0x4F or tcp.Payload[0] == 0x44)) or " +
+            "(udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and udp.Payload[0] >= 0xC0 and udp.Payload[0] <= 0xDF) or " +
+            "(udp and ip and ((ip.DstAddr >= 66.22.192.0 and ip.DstAddr <= 66.22.255.255 and udp.DstPort >= 1024) or (udp.DstPort >= 50000 and udp.DstPort <= 65535)) and (" +
+             "(udp.PayloadLength == 74 and udp.Payload[0] == 0x00 and udp.Payload[1] == 0x01 and udp.Payload[2] == 0x00 and udp.Payload[3] == 0x46 and (udp.Payload[4] != 0x21 or udp.Payload[5] != 0x12 or udp.Payload[6] != 0xA4 or udp.Payload[7] != 0x42)) or " +
+             "(udp.PayloadLength >= 20 and udp.PayloadLength <= 160 and udp.Payload[0] < 0x80 and udp.Payload[4] == 0x21 and udp.Payload[5] == 0x12 and udp.Payload[6] == 0xA4 and udp.Payload[7] == 0x42) or " +
+             "(udp.PayloadLength >= 17 and udp.PayloadLength <= 220 and udp.Payload[0] == 0x16 and udp.Payload[1] == 0xFE and (udp.Payload[2] == 0xFD or udp.Payload[2] == 0xFF))))" +
+            "))" +
+            ")";
+
+        public const string CaptureFilter = MainCaptureFilter;
+
+        public const string CompactFallbackFilter =
+            "!loopback and !impostor and !fragment and (" +
+            "(inbound and (ip or ipv6) and tcp and ((tcp.Syn and tcp.Ack) or tcp.Rst or (tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x02)) and " + BypassTcpSrcPortFilter + ") or " +
+            "(inbound and ip and udp and udp.PayloadLength >= 17 and udp.PayloadLength <= 160 and udp.Payload[0] < 0x80 and " + PublicIpv4SrcFilter + " and (" +
+             "(ip.SrcAddr >= 66.22.192.0 and ip.SrcAddr <= 66.22.255.255) or " +
+             "(udp.SrcPort >= 50000 and udp.SrcPort <= 65535 and (" +
+              "(udp.PayloadLength == 74 and udp.Payload[0] == 0x00 and udp.Payload[1] == 0x02) or " +
+              "(udp.PayloadLength >= 20 and udp.Payload[4] == 0x21 and udp.Payload[5] == 0x12 and udp.Payload[6] == 0xA4 and udp.Payload[7] == 0x42) or " +
+              "(udp.Payload[0] == 0x16 and udp.Payload[1] == 0xFE and (udp.Payload[2] == 0xFD or udp.Payload[2] == 0xFF)))))) or " +
+            "(outbound and ((ip and ip.TTL != 117 and " + PublicIpv4DstFilter + " and " + DoHIpv4ExcludeFilter + ") or (ipv6 and ipv6.HopLimit != 117 and " + PublicIpv6DstFilter + " and " + DoHIpv6ExcludeFilter + ")) and (" +
+            "(tcp and tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and (tcp.DstPort == 443 or tcp.DstPort == 8443)) or " +
+            "(tcp and tcp.DstPort == 80 and tcp.PayloadLength >= 16) or " +
+            "(udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and udp.Payload[0] >= 0xC0 and udp.Payload[0] <= 0xDF) or " +
+            "(udp and ip and ((ip.DstAddr >= 66.22.192.0 and ip.DstAddr <= 66.22.255.255 and udp.DstPort >= 1024) or (udp.DstPort >= 50000 and udp.DstPort <= 65535)) and (" +
+             "(udp.PayloadLength == 74 and udp.Payload[0] == 0x00 and udp.Payload[1] == 0x01 and udp.Payload[2] == 0x00 and udp.Payload[3] == 0x46 and (udp.Payload[4] != 0x21 or udp.Payload[5] != 0x12 or udp.Payload[6] != 0xA4 or udp.Payload[7] != 0x42)) or " +
+             "(udp.PayloadLength >= 20 and udp.PayloadLength <= 160 and udp.Payload[0] < 0x80 and udp.Payload[4] == 0x21 and udp.Payload[5] == 0x12 and udp.Payload[6] == 0xA4 and udp.Payload[7] == 0x42) or " +
+             "(udp.PayloadLength >= 17 and udp.PayloadLength <= 220 and udp.Payload[0] == 0x16 and udp.Payload[1] == 0xFE and (udp.Payload[2] == 0xFD or udp.Payload[2] == 0xFF))))" +
+            ")))";
+
+        public const string TelegramCaptureFilter =
+            "!loopback and !impostor and !fragment and (" +
+            "(outbound and ip and ip.TTL != 117 and tcp and (tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 5222) and (" +
+            "(ip.DstAddr >= 149.154.160.0 and ip.DstAddr <= 149.154.175.255) or " +
+            "(ip.DstAddr >= 91.108.4.0 and ip.DstAddr <= 91.108.23.255) or " +
+            "(ip.DstAddr >= 91.108.56.0 and ip.DstAddr <= 91.108.59.255) or " +
+            "(ip.DstAddr >= 91.105.192.0 and ip.DstAddr <= 91.105.193.255) or " +
+            "(ip.DstAddr >= 185.76.151.0 and ip.DstAddr <= 185.76.151.255) or " +
+            "(ip.DstAddr >= 95.161.64.0 and ip.DstAddr <= 95.161.79.255) or " +
+            "(ip.DstAddr >= 194.221.250.0 and ip.DstAddr <= 194.221.250.255)" +
+            "))" +
+            " or " +
+            "(outbound and ip and tcp and tcp.SrcPort == 10810)" +
+            " or " +
+            "(outbound and ipv6 and ipv6.HopLimit != 117 and tcp and tcp.Syn and !tcp.Ack and (tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 5222) and (" +
+            "(ipv6.DstAddr >= 2001:b28:f23c:: and ipv6.DstAddr <= 2001:b28:f23f:ffff:ffff:ffff:ffff:ffff) or " +
+            "(ipv6.DstAddr >= 2001:67c:4e8:: and ipv6.DstAddr <= 2001:67c:4e8:ffff:ffff:ffff:ffff:ffff) or " +
+            "(ipv6.DstAddr >= 2a0a:f280:: and ipv6.DstAddr <= 2a0a:f280:ffff:ffff:ffff:ffff:ffff:ffff)" +
+            "))" +
+            ")";
+
+        private static readonly HashSet<uint> DnsResolverExcludeIPv4 = new HashSet<uint>
+        {
+            0x01010101u, // 1.1.1.1
+            0x01000001u, // 1.0.0.1
+            0x01010102u, // 1.1.1.2
+            0x01010103u, // 1.1.1.3
+            0x08080808u, // 8.8.8.8
+            0x08080404u, // 8.8.4.4
+            0x09090909u, // 9.9.9.9
+            0x95707070u, // 149.112.112.112
+            0x4D580808u, // 77.88.8.8
+            0x4D580801u, // 77.88.8.1
+            0x4D580858u, // 77.88.8.88
+            0x4D580802u, // 77.88.8.2
+            0x5E8C0E0Eu, // 94.140.14.14
+            0x5E8C0F0Fu, // 94.140.15.15
+            0x8D85B818u, // 141.133.184.24 (Comss)
+            0x8D85B74Du, // 141.133.183.77 (Comss Backup)
+            0x6810F8F9u, // 104.16.248.249 (Cloudflare DoH)
+            0x6810F9F9u  // 104.16.249.249 (Cloudflare DoH)
+        };
+
+        public const int TelegramNatIdleEvictionMinutes = 45; // >= 30 min so idle Telegram chat sockets are NEVER evicted!
+        public const int TelegramNatFinGraceSeconds = 15;     // Keep half-closed NAT entries alive 15s after FIN
+        private const int MaxInboundNatTcpPayload = 1440;     // MTU-safe LSOv2 segmentation bound for inbound NAT injection
+        private const ulong KernelQueueLength = 8192;
+        internal const ulong KernelQueueTimeMs = 600;
+        private const ulong KernelQueueSizeBytes = 16777216;  // 16 MB Main ring buffer (28 MB total across planes)
+        private const int MultiSegHelloExpirySeconds = 5;
+        private const int AutoDpiLearnMinutes = 60;
+        private const int HostStrategyTierTtlMinutes = 15;
+        private const int AutoDpiRstWindowMs = 600;
+        public const int FwpErrorInUse = unchecked((int)0x8032000A);
+
+        private sealed class TelegramNatEntry
+        {
+            public uint OrigSrcIp;
+            public uint OrigDstIp;
+            public ushort OrigDstPort;
+            public long LastActivityTicks;
+            public long FinSeenTicks;
+        }
+
+        private struct MultiSegHelloState
+        {
+            public uint StartSeq;
+            public uint EndSeq;
+            public long ExpiresAtTicks;
+        }
+
+        private struct PendingUnknownHello
+        {
+            public string Host;
+            public string HostKey;
+            public IpAddrKey DstIp;
+            public uint LastSeq;
+            public int TierUsed;
+            public uint ContSeq;
+            public int ContTierUsed;
+            public long SentTicks;
+            public KernelTlsStrategy StrategyUsed;
+            public KernelTlsStrategy ContStrategyUsed;
+            public bool HasContStrategy;
+        }
+
+        private struct HostTierEntry
+        {
+            public int Tier;
+            public long ExpiresAtTicks;
+        }
+
+        private IntPtr _handle = IntPtr.Zero;
+        private IntPtr _tgHandle = IntPtr.Zero;
+        private IntPtr _dnsHandle = IntPtr.Zero;
+        private Thread _workerThread;
+        private Thread _tgThread;
+        private Thread _dnsThread;
+        private Thread _supervisorThread;
+        private volatile bool _running;
+        private volatile bool _fatalWorkerExit;
+        private volatile bool _workerNeedsSelfHeal;
+        private volatile bool _weLoadedWinDivert;
+        private volatile KernelBypassMode _mode = KernelBypassMode.Standard;
+        private volatile bool _dnsInterceptEnabled = true;
+        private volatile bool _telegramNatEnabled = true;
+        private string _activeNativeDir;
+        private long _selfHealCount;
+        private static long _globalSelfHealCount;
+        private int _selfHealInFlight;
+        private long _lastSelfHealTicks;
+        private int _consecutiveSelfHealFails;
+
+        private readonly TelegramTransparentBridge _tgBridge = new TelegramTransparentBridge();
+        private readonly object _dnsSendLock = new object();
+        private volatile uint[] _excludedVpnIfIndices = new uint[0];
+        private volatile bool _vpnSymbiosisActive;
+        private readonly ConcurrentQueue<string> _logQueue = new ConcurrentQueue<string>();
+        private int _logQueueCount;
+        private int _droppedLogCountForTest;
+        private Timer _logFlushTimer;
+        private readonly object _logTimerLock = new object();
+        private readonly byte[] _mainPassBuf = new byte[65536];
+        private readonly byte[] _mainPassFallbackScratch = new byte[65536];
+        private readonly WinDivertAddress[] _mainPassAddrs = new WinDivertAddress[32];
+        private int _mainPassBytes;
+        private int _mainPassCount;
+        private int _lastReaperRunCountForTest;
+        private long _ispGameThrottlingSetUtcTicks;
+        private sealed class RstBurstState
+        {
+            public long WindowStartTicks;
+            public int Count;
+        }
+        private readonly ConcurrentDictionary<string, RstBurstState> _recentRstHostWindows =
+            new ConcurrentDictionary<string, RstBurstState>(StringComparer.OrdinalIgnoreCase);
+
+        internal int LastReaperRunCountForTest => Volatile.Read(ref _lastReaperRunCountForTest);
+        internal int DroppedLogCountForTest => Volatile.Read(ref _droppedLogCountForTest);
+        internal bool HasActiveReaperTimerForTest => Volatile.Read(ref _reaperTimer) != null;
+        private volatile string _vpnSymbiosisName = "";
+        private long _lastVpnRefreshTicks;
+        public bool VpnSymbiosisActive => _vpnSymbiosisActive;
+        public string VpnSymbiosisName => _vpnSymbiosisName;
+
+        private void RefreshVpnSymbiosisIfNeeded(bool force)
+        {
+            if (force)
+            {
+                NetworkAccelerator.RefreshVpnSymbiosisSnapshotNow();
+            }
+            else
+            {
+                long nowTicks = Environment.TickCount & 0x7FFFFFFFL;
+                long prevTicks = Volatile.Read(ref _lastVpnRefreshTicks);
+                if (prevTicks != 0 && unchecked((uint)(nowTicks - prevTicks)) < 1500u)
+                    return;
+                Volatile.Write(ref _lastVpnRefreshTicks, nowTicks == 0 ? 1 : nowTicks);
+            }
+
+            bool prevFull = _vpnSymbiosisActive;
+            string prevName = _vpnSymbiosisName;
+            bool full;
+            uint[] excluded;
+            string vpnName, vpnFp;
+            NetworkAccelerator.GetVpnSymbiosisState(out full, out excluded, out vpnName, out vpnFp);
+            _excludedVpnIfIndices = excluded ?? new uint[0];
+            _vpnSymbiosisName = vpnName ?? "";
+            _vpnSymbiosisActive = full;
+
+            if (prevFull != full)
+            {
+                if (full)
+                    Log("VPN симбиоз: активен (" + (string.IsNullOrEmpty(vpnName) ? "VPN" : vpnName) + ") — DPI-модификация временно переведена в режим passthrough.");
+                else if (!string.IsNullOrEmpty(prevName))
+                    Log("VPN (" + prevName + ") отключён — DPI-обход автоматически возобновлён.");
+            }
+        }
+
+        internal bool ShouldPassthroughForVpn(uint networkIfIdx)
+        {
+            if (_vpnSymbiosisActive) return true;
+            uint[] ex = _excludedVpnIfIndices;
+            if (ex != null && networkIfIdx > 0)
+            {
+                for (int i = 0; i < ex.Length; i++)
+                {
+                    if (ex[i] == networkIfIdx) return true;
+                }
+            }
+            return false;
+        }
+
+        internal void RefreshVpnSymbiosisForTest() => RefreshVpnSymbiosisIfNeeded(true);
+        internal void RefreshVpnSymbiosisFastForTest() => RefreshVpnSymbiosisIfNeeded(false);
+
+        internal void SetRunningForTest(bool running)
+        {
+            _running = running;
+            if (!running)
+            {
+                try { _reaperTimer?.Dispose(); } catch { }
+                _reaperTimer = null;
+                FlushPendingLogsAndStopTimer();
+            }
+        }
+
+        internal void SeedStaleEntriesAndVerifyReaperForTest(
+            out int seqBefore, out int seqAfterEvictHalf,
+            out int voiceAfter, out int gameAfter, out int segAfter, out int dnsAfter, out int helloAfter)
+        {
+            long staleTicks = DateTime.UtcNow.AddHours(-2).Ticks;
+            long freshTicks = DateTime.UtcNow.Ticks;
+
+            _voiceFlowStates[99001] = new VoiceFlowState { LastSeenTicks = staleTicks };
+            _gameUdpHandshakeStates[99002] = new GameUdpFlowState { LastSeenTicks = staleTicks };
+            _multiSegHelloEnds[99003] = new MultiSegHelloState { ExpiresAtTicks = staleTicks };
+            _pendingGameDnsQueries[59001] = new PendingGameDnsQuery { SentTicks = staleTicks };
+            _recentUnknownHellos[99004] = new PendingUnknownHello { SentTicks = staleTicks };
+
+            _lastClientHelloSeqByFlow.Clear();
+            for (int i = 0; i < MaxLastHelloSeqEntries + 10; i++)
+            {
+                TrackLastClientHelloSeq((ulong)(100000 + i), (uint)(i + 1), staleTicks + i * 1000L);
+            }
+            seqBefore = _lastClientHelloSeqByFlow.Count;
+            seqAfterEvictHalf = _lastClientHelloSeqByFlow.Count;
+
+            _lastClientHelloSeqByFlow[888888UL] = new LastHelloSeqEntry { Seq = 777u, SeenTicks = freshTicks };
+            RunBackgroundReaper();
+
+            voiceAfter = _voiceFlowStates.Count;
+            gameAfter = _gameUdpHandshakeStates.Count;
+            segAfter = _multiSegHelloEnds.Count;
+            dnsAfter = _pendingGameDnsQueries.Count;
+            helloAfter = _recentUnknownHellos.Count;
+        }
+
+        internal bool InspectLastHelloSeqContainsForTest(ulong flowKey) => _lastClientHelloSeqByFlow.ContainsKey(flowKey);
+        internal int LastHelloSeqCountForTest => _lastClientHelloSeqByFlow.Count;
+        internal int QueueLogForTest(string line)
+        {
+            Log(line);
+            return Volatile.Read(ref _logQueueCount);
+        }
+        private sealed class VoiceFlowState
+        {
+            public int HandshakeCount;
+            public int NonStunCount;
+            public int SetupBurstsSent;
+            public int TotalVoicePackets;
+            public bool SawHandshake;
+            public bool SetupSent;
+            public byte MeasuredServerHops;
+            public long FirstSeenTicks;
+            public long WindowStartTicks;
+            public long LastSeenTicks;
+            public long LastBurstTicks;
+            public long LastSteadyBurstTicks;
+            public long LastInboundReplyTicks;
+            public long LastRepunchTicks;
+        }
+
+        public static volatile bool IspGameThrottlingDetected;
+        public static event Action OnIspGameThrottlingDetected;
+        public volatile bool GameBypassAutoTriggered;
+
+        private static int _gameIspProbeRunning;
+        private static long _lastGameIspProbeTicks;
+        private static int _gameProbeLogEmitted;
+
+        private sealed class GameUdpFlowState
+        {
+            public int HandshakeCount;
+            public bool BurstSent;
+            public long FirstSeenTicks;
+            public long LastSeenTicks;
+        }
+
+        private sealed class PendingGameDnsQuery
+        {
+            public byte[] OrigQueryPacket;
+            public byte[] QuerySlice;
+            public ParsedPacket OrigQueryParsed;
+            public WinDivertAddress Addr;
+            public string Qname;
+            public ushort Qtype;
+            public long SentTicks;
+        }
+
+        private const int VoiceFlowIdleEvictionMinutes = 240;
+        private const int VoiceFlowWindowResetSeconds = 15;
+        private const int VoiceFlowMaxBurstsPerWindow = 32;
+        private const int VoiceFlowDiscoveryCooldownMs = 30;
+        private const int VoiceFlowMaxNonStunControlPackets = 12;
+        private const int VoiceFlowSetupStunBursts = 8;
+        private const int VoiceFlowSetupMaxAgeSeconds = 15;
+        private const int VoiceFlowSteadyStateCooldownSeconds = 10;
+        private const int VoiceFlowInitialPacketWindow = 8;
+        private const int MaxGameUdpFlowEntries = 1024;
+        private const int MaxLastHelloSeqEntries = 2048;
+
+        private static int _activeInstanceCount;
+        private static int _globalAutoLearnedDpiCount;
+        public static bool IsAnyInstanceRunning => Volatile.Read(ref _activeInstanceCount) > 0;
+        public static long GlobalSelfHealCount => Interlocked.Read(ref _globalSelfHealCount);
+        public static int GlobalAutoLearnedDpiCount => Volatile.Read(ref _globalAutoLearnedDpiCount);
+        private int _instanceCountedRunning;
+
+        private static readonly byte[] VoiceDecoyTtls = new byte[] { 3, 4, 5, 6 };
+        private static readonly byte[] DefaultGameUdpDecoyTtls = new byte[] { 4, 5, 6, 7 };
+
+        private readonly AutoTtlLruCache _autoTtlCache = new AutoTtlLruCache(4096);
+        private readonly IpLruTable<byte> _measuredHopsCache = new IpLruTable<byte>(4096);
+        private readonly IpLruTable<long> _discordVoiceIps = new IpLruTable<long>(2048);
+        private readonly IpLruTable<long> _antiCheatIps = new IpLruTable<long>(512);
+        private readonly IpLruTable<long> _domesticOrGameIps = new IpLruTable<long>(1024);
+        private readonly IpLruTable<long> _autoLearnedBlockedIps = new IpLruTable<long>(1024);
+        private readonly ConcurrentDictionary<string, long> _autoLearnedBlockedHosts = new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, HostTierEntry> _hostStrategyTiers = new ConcurrentDictionary<string, HostTierEntry>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<ulong, PendingUnknownHello> _recentUnknownHellos = new ConcurrentDictionary<ulong, PendingUnknownHello>();
+        private struct LastHelloSeqEntry
+        {
+            public uint Seq;
+            public long SeenTicks;
+        }
+        private readonly ConcurrentDictionary<ulong, LastHelloSeqEntry> _lastClientHelloSeqByFlow = new ConcurrentDictionary<ulong, LastHelloSeqEntry>();
+        private readonly ConcurrentDictionary<ulong, MultiSegHelloState> _multiSegHelloEnds = new ConcurrentDictionary<ulong, MultiSegHelloState>();
+        private readonly ConcurrentDictionary<ulong, VoiceFlowState> _voiceFlowStates = new ConcurrentDictionary<ulong, VoiceFlowState>();
+        private readonly ConcurrentDictionary<ulong, GameUdpFlowState> _gameUdpHandshakeStates = new ConcurrentDictionary<ulong, GameUdpFlowState>();
+        private readonly ConcurrentDictionary<ushort, PendingGameDnsQuery> _pendingGameDnsQueries = new ConcurrentDictionary<ushort, PendingGameDnsQuery>();
+        private readonly ConcurrentDictionary<string, long> _rescuedGameDnsHosts = new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<ushort, TelegramNatEntry> _telegramNatTable = new ConcurrentDictionary<ushort, TelegramNatEntry>();
+        private readonly ConcurrentStack<byte[]> _dnsPacketPool = new ConcurrentStack<byte[]>();
+        private long _lastVoiceFlowPruneTicks;
+        private long _lastGameUdpPruneTicks;
+        private long _lastMultiSegPruneTicks;
+        private long _lastUnknownHelloPruneTicks;
+        private long _lastDiscordIpSyncTicks;
+        private long _lastSyncedDiscordVersion;
+        private int _discordCacheSyncCountForTest;
+        private int _gameUdpPunchedFlowCount;
+        private int _autoLearnedDpiCount;
+        private long _serverHelloLockedCount;
+        private long _strategyRotationsCount;
+        private long _quicFastFallbacksCount;
+        private long _voiceSilentRepunchCount;
+        private int _lastEvaluatedStrategy;
+        private readonly object _networkChangeLock = new object();
+        private Timer _networkChangeTimer;
+        private Timer _reaperTimer;
+        private int _networkEventsSubscribed;
+        private string _lastNetworkFingerprint;
+
+        public int AutoLearnedDpiCount => Volatile.Read(ref _autoLearnedDpiCount);
+        public long SelfHealCount => Interlocked.Read(ref _selfHealCount);
+        public long ServerHelloLockedCount => Interlocked.Read(ref _serverHelloLockedCount);
+        public long StrategyRotationsCount => Interlocked.Read(ref _strategyRotationsCount);
+        public long QuicFastFallbacksCount => Interlocked.Read(ref _quicFastFallbacksCount);
+        public long VoiceSilentRepunchCount => Interlocked.Read(ref _voiceSilentRepunchCount);
+
+        // Exclusive per-worker-thread reusable buffers (zero cross-thread sharing, zero per-packet GC allocs)
+        private readonly ThreadBufferPool _mainPool = new ThreadBufferPool(40, 2048);
+        private readonly byte[] _mainBatchBuf = new byte[65536];
+        private readonly WinDivertAddress[] _mainBatchAddrs = new WinDivertAddress[48];
+        private readonly byte[] _mainScratchPkt = new byte[2048];
+
+        private readonly ThreadBufferPool _tgPool = new ThreadBufferPool(64, 2048);
+        private readonly byte[] _tgBatchBuf = new byte[131072];
+        private readonly WinDivertAddress[] _tgBatchAddrs = new WinDivertAddress[64];
+        private readonly byte[] _tgScratchRst = new byte[128];
+
+        private readonly byte[] _dnsScratchReply = new byte[4096];
+        private readonly byte[] _dnsRecvBatchBuf = new byte[32768];
+        private readonly WinDivertAddress[] _dnsRecvBatchAddrs = new WinDivertAddress[16];
+        [ThreadStatic] private static uint[] _tsDnsIpv4;
+        [ThreadStatic] private static ulong[] _tsDnsIpv6Hi;
+        [ThreadStatic] private static ulong[] _tsDnsIpv6Lo;
+        private int _pendingDnsTasks;
+
+        public static List<byte[]> BuildVoiceDecoyBurstForTest(byte[] origBuf, int origLen, in ParsedPacket pkt)
+        {
+            var list = new List<byte[]>(VoiceDecoyTtls.Length + 2);
+            if (origBuf == null || origLen < pkt.IpHdrLength + 8) return list;
+
+            for (int r = 0; r < VoiceDecoyTtls.Length; r++)
+            {
+                byte[] decoy = PolymorphicStealthCodec.BuildPolymorphicVoiceUdpDecoy();
+                list.Add(PacketDesyncCodec.BuildUdpPacketFromOriginal(
+                    origBuf, pkt, decoy, VoiceDecoyTtls[r], r + 1, false));
+            }
+
+            byte fullTtl = pkt.Ttl >= 32 ? pkt.Ttl : (byte)128;
+            for (int r = 0; r < 2; r++)
+            {
+                byte[] decoy = PolymorphicStealthCodec.BuildPolymorphicVoiceUdpDecoy();
+                list.Add(PacketDesyncCodec.BuildUdpPacketFromOriginal(
+                    origBuf, pkt, decoy, fullTtl, VoiceDecoyTtls.Length + r + 1, true));
+            }
+            return list;
+        }
+
+        public static AutoTtlLruCache CreateAutoTtlCacheForTest(int capacity = 4096) => new AutoTtlLruCache(capacity);
+
+        public static byte[] GetVoiceDecoyTtlsForTest() => (byte[])VoiceDecoyTtls.Clone();
+
+        public static byte[] GetVoiceDecoyPayloadForTest() => PolymorphicStealthCodec.BuildPolymorphicVoiceUdpDecoy();
+
+        public static bool ShouldEmitVoiceDecoy(
+            ref int handshakeCount,
+            ref long windowStartTicks,
+            ref long lastBurstTicks,
+            bool isDiscordDisc,
+            bool isKnownDiscordIp,
+            long nowTicks)
+        {
+            if (!isDiscordDisc && !isKnownDiscordIp)
+                return false;
+
+            if (windowStartTicks == 0 ||
+                nowTicks - windowStartTicks >= TimeSpan.FromSeconds(VoiceFlowWindowResetSeconds).Ticks)
+            {
+                windowStartTicks = nowTicks;
+                handshakeCount = 0;
+            }
+
+            if (lastBurstTicks != 0 &&
+                nowTicks - lastBurstTicks < TimeSpan.FromMilliseconds(VoiceFlowDiscoveryCooldownMs).Ticks)
+            {
+                return false;
+            }
+
+            int count = ++handshakeCount;
+            if (isDiscordDisc || count <= VoiceFlowMaxBurstsPerWindow)
+            {
+                lastBurstTicks = nowTicks;
+                return true;
+            }
+            return false;
+        }
+
+        public static bool IsExcludedDoHIpv4(uint ipHostOrder) => DnsResolverExcludeIPv4.Contains(ipHostOrder);
+
+        public static bool IsExcludedDoHIpv6(ulong hi, ulong lo)
+        {
+            // 2606:4700:4700::1111 & 2606:4700:4700::1001
+            if (hi == 0x2606470047000000UL && (lo == 0x1111UL || lo == 0x1001UL)) return true;
+            // 2001:4860:4860::8888 & 2001:4860:4860::8844
+            if (hi == 0x2001486048600000UL && (lo == 0x8888UL || lo == 0x8844UL)) return true;
+            // 2620:fe::fe & 2620:fe::9
+            if (hi == 0x262000FE00000000UL && (lo == 0xFEUL || lo == 0x9UL)) return true;
+            // 2a02:6b8::feed:0ff
+            if (hi == 0x2A0206B800000000UL && lo == 0xFEED00FFUL) return true;
+            // 2a10:50c0::ad1:ff (AdGuard IPv6)
+            if (hi == 0x2A1050C000000000UL && lo == 0x0AD100FFUL) return true;
+            return false;
+        }
+
+        public bool IsRunning => _running;
+        public KernelBypassMode Mode
+        {
+            get => _mode;
+            set => _mode = value;
+        }
+        public bool DnsInterceptEnabled
+        {
+            get => _dnsInterceptEnabled;
+            set => _dnsInterceptEnabled = value;
+        }
+        public bool TelegramNatEnabled
+        {
+            get => _telegramNatEnabled;
+            set => _telegramNatEnabled = value;
+        }
+
+        public event Action<string> OnLogEvent;
+
+        public WinDivertEngine()
+        {
+            _tgBridge.OnLogEvent += msg =>
+            {
+                try { OnLogEvent?.Invoke(msg); } catch { }
+            };
+        }
+
+        public int TelegramBridgePort => _tgBridge.Port;
+
+        public static string BuildTelegramCaptureFilter(int bridgePort)
+        {
+            if (bridgePort <= 0 || bridgePort == TelegramTransparentBridge.DefaultTransparentPort)
+            {
+                return TelegramCaptureFilter;
+            }
+            return TelegramCaptureFilter.Replace("tcp.SrcPort == 10810", "tcp.SrcPort == " + bridgePort);
+        }
+
+        public static bool ValidateFilterSyntax(out string error)
+        {
+            error = null;
+            string activeDir;
+            if (!WinDivertNative.EnsureNativeLoaded(out activeDir, out error))
+            {
+                return false;
+            }
+
+            if (!CompileSingleFilter(MainCaptureFilter, "MainDataFilter", out error))
+                return false;
+            if (!CompileSingleFilter(CompactFallbackFilter, "CompactFallbackFilter", out error))
+                return false;
+            if (!CompileSingleFilter(TelegramCaptureFilter, "TelegramNatFilter", out error))
+                return false;
+            if (!CompileSingleFilter(DnsCaptureFilter, "DnsFilter", out error))
+                return false;
+            return true;
+        }
+
+        private static bool CompileSingleFilter(string filter, string label, out string error)
+        {
+            error = null;
+            IntPtr errPtr;
+            uint errPos;
+            bool ok = WinDivertNative.WinDivertHelperCompileFilter(
+                filter, (int)WinDivertLayer.Network, IntPtr.Zero, 0, out errPtr, out errPos);
+            if (!ok)
+            {
+                string msg = errPtr != IntPtr.Zero ? Marshal.PtrToStringAnsi(errPtr) : "Invalid WinDivert filter";
+                error = label + ": " + msg + " at pos " + errPos;
+                return false;
+            }
+            return true;
+        }
+
+        public bool Start(KernelBypassMode mode, out string error)
+        {
+            error = null;
+            if (_running)
+            {
+                _mode = mode;
+                return true;
+            }
+
+            if (WinDivertNative.IsWindowsArm64())
+            {
+                error = "Windows ARM64 не поддерживает x64 драйвер WinDivert64.sys (авто-переключение на Universal PAC)";
+                return false;
+            }
+
+            if (!WinDivertNative.IsAdministrator())
+            {
+                error = "Требуются права администратора для загрузки драйвера WinDivert64.sys.";
+                return false;
+            }
+
+            // Pre-flight check: do NOT attempt WinDivertOpen (which would load WinDivert64.sys and fail with FWP_E_IN_USE)
+            // when an active game anti-cheat (EasyAntiCheat_EOSSys / EasyAntiCheatSys / vgk) is currently blocking WFP callouts.
+            if (IsActiveGameAntiCheatBlockingWinDivert(out string activeAc))
+            {
+                error = "WinDivertOpen (Data) error " + FwpErrorInUse + " (" + DescribeWin32Error(FwpErrorInUse) + " [активен: " + activeAc + "])";
+                Program.AppendStartupLog(error);
+                return false;
+            }
+
+            string activeDir;
+            if (!WinDivertNative.EnsureNativeLoaded(out activeDir, out error))
+            {
+                Program.AppendStartupLog("EnsureNativeLoaded failed: " + error);
+                return false;
+            }
+            _activeNativeDir = activeDir;
+
+            try
+            {
+                int minWorkers = Math.Max(64, Math.Min(128, Environment.ProcessorCount * 16));
+                ThreadPool.SetMinThreads(minWorkers, minWorkers);
+            }
+            catch { }
+
+            bool wasServiceRunningBefore = IsServiceRunning("WinDivert");
+            TryRepairStaleWinDivertService(activeDir);
+            bool runningAfterRepair = IsServiceRunning("WinDivert");
+            DohResolver.StartBackgroundPreWarm();
+
+            bool tgBridgeOk = _tgBridge.Start(TelegramTransparentBridge.DefaultTransparentPort);
+            int activeTgPort = _tgBridge.Port;
+            if (tgBridgeOk)
+            {
+                EnsureTelegramBridgeFirewallRule(activeTgPort);
+            }
+
+            IntPtr hData, hTg, hDns;
+            if (!TryOpenWinDivertHandles(activeTgPort, runningAfterRepair, out hData, out hTg, out hDns, out error))
+            {
+                _tgBridge.Stop();
+                return false;
+            }
+
+            ConfigureHandleQueues(hData, KernelQueueLength, KernelQueueTimeMs, KernelQueueSizeBytes);
+            ConfigureHandleQueues(hTg, 4096, KernelQueueTimeMs, 8388608);
+            ConfigureHandleQueues(hDns, 2048, KernelQueueTimeMs, 4194304);
+
+            _weLoadedWinDivert = !wasServiceRunningBefore;
+            _fatalWorkerExit = false;
+            _workerNeedsSelfHeal = false;
+            _consecutiveSelfHealFails = 0;
+            _mode = mode;
+            _handle = hData;
+            _tgHandle = hTg;
+            _dnsHandle = hDns;
+            Interlocked.Exchange(ref _lastSyncedDiscordVersion, 0);
+            Interlocked.Exchange(ref _lastDiscordIpSyncTicks, 0);
+            NetworkAccelerator.RefreshActiveMtu();
+            NetworkAccelerator.InvalidateVpnCache();
+            RefreshVpnSymbiosisIfNeeded(true);
+            PolymorphicStealthCodec.WarmPrebuiltRingsAsync();
+            _lastNetworkFingerprint = DohResolver.GetActiveNetworkFingerprint();
+            GameBypassAutoTriggered = IspGameThrottlingDetected;
+            _running = true;
+            if (Interlocked.CompareExchange(ref _instanceCountedRunning, 1, 0) == 0)
+            {
+                Interlocked.Increment(ref _activeInstanceCount);
+            }
+            SubscribeNetworkEvents();
+            try { _reaperTimer?.Dispose(); } catch { }
+            _reaperTimer = new Timer(_ => RunBackgroundReaper(), null, 30000, 30000);
+            StartBackgroundGameIspProbe(msg =>
+            {
+                GameBypassAutoTriggered = true;
+                Log(msg);
+            });
+
+            StartOrRestartWorkers();
+
+            _supervisorThread = new Thread(SupervisorLoop)
+            {
+                IsBackground = true,
+                Priority = ThreadPriority.Normal,
+                Name = "NetPulse-WinDivert-Supervisor"
+            };
+            _supervisorThread.Start();
+
+            ThreadPool.QueueUserWorkItem(_ => DohResolver.FlushWindowsDnsCache());
+
+            Log("WinDivert64 v6.3 активен (" + (mode == KernelBypassMode.Aggressive ? "Усиленный DPI" : "Авто-DPI") +
+                " · Polymorphic/PQ-Safe · QUIC-VN · TG WSS :" + (tgBridgeOk ? activeTgPort.ToString() : "off") + ")");
+            return true;
+        }
+
+        private bool TryOpenWinDivertHandles(int activeTgPort, bool runningAfterRepair,
+            out IntPtr hData, out IntPtr hTg, out IntPtr hDns, out string error)
+        {
+            hData = IntPtr.Zero;
+            hTg = IntPtr.Zero;
+            hDns = IntPtr.Zero;
+            error = null;
+
+            int openErr = 0;
+            string preDetectedBlockers = null;
+            hData = WinDivertNative.WinDivertOpen(MainCaptureFilter, (int)WinDivertLayer.Network, 0, 0);
+            if (hData == IntPtr.Zero || hData == WinDivertNative.InvalidHandleValue)
+            {
+                openErr = Marshal.GetLastWin32Error();
+                Program.AppendStartupLog("WinDivertOpen(MainCaptureFilter) failed: win32=" + openErr + " (0x" + openErr.ToString("X8") + ")");
+
+                if (openErr == FwpErrorInUse)
+                {
+                    preDetectedBlockers = DetectBlockingAntiCheats();
+                }
+
+                // If WinDivertOpen loaded WinDivert64.sys before failing in WFP init, stop/clean it immediately
+                // so we NEVER leak an orphaned RUNNING WinDivert64.sys driver!
+                if (!runningAfterRepair && IsServiceRunning("WinDivert"))
+                {
+                    TryStopDeleteAndWaitService("WinDivert");
+                }
+
+                if ((openErr == FwpErrorInUse && string.IsNullOrEmpty(preDetectedBlockers)) ||
+                    openErr == 1058 || openErr == 1072)
+                {
+                    Log("WinDivert занят/завис (" + openErr + "), выполняю очистку службы и повторную попытку...");
+                    TryStopDeleteAndWaitService("WinDivert");
+                    Thread.Sleep(350);
+                    hData = WinDivertNative.WinDivertOpen(MainCaptureFilter, (int)WinDivertLayer.Network, 0, 0);
+                    if (hData == IntPtr.Zero || hData == WinDivertNative.InvalidHandleValue)
+                    {
+                        openErr = Marshal.GetLastWin32Error();
+                        Program.AppendStartupLog("WinDivertOpen(MainCaptureFilter) retry failed: win32=" + openErr + " (0x" + openErr.ToString("X8") + ")");
+                        if (!runningAfterRepair && IsServiceRunning("WinDivert"))
+                        {
+                            TryStopDeleteAndWaitService("WinDivert");
+                        }
+                    }
+                }
+
+                if ((hData == IntPtr.Zero || hData == WinDivertNative.InvalidHandleValue) && openErr == 87) // ERROR_INVALID_PARAMETER — retry compact filter
+                {
+                    Log("Основной фильтр отклонён (" + openErr + "), пробую компактный fallback-фильтр WinDivert...");
+                    hData = WinDivertNative.WinDivertOpen(CompactFallbackFilter, (int)WinDivertLayer.Network, 0, 0);
+                    if (hData == IntPtr.Zero || hData == WinDivertNative.InvalidHandleValue)
+                    {
+                        openErr = Marshal.GetLastWin32Error();
+                        Program.AppendStartupLog("WinDivertOpen(CompactFallbackFilter) failed: win32=" + openErr);
+                        if (!runningAfterRepair && IsServiceRunning("WinDivert"))
+                        {
+                            TryStopDeleteAndWaitService("WinDivert");
+                        }
+                    }
+                }
+            }
+
+            if (hData == IntPtr.Zero || hData == WinDivertNative.InvalidHandleValue)
+            {
+                if (!runningAfterRepair && IsServiceRunning("WinDivert"))
+                {
+                    TryStopDeleteAndWaitService("WinDivert");
+                }
+                string errDesc = string.IsNullOrEmpty(preDetectedBlockers)
+                    ? DescribeWin32ErrorWithBlockers(openErr)
+                    : (DescribeWin32Error(openErr) + " [активен: " + preDetectedBlockers + "]");
+                error = "WinDivertOpen (Data) error " + openErr + " (" + errDesc + ")";
+                Program.AppendStartupLog(error);
+                hData = IntPtr.Zero;
+                return false;
+            }
+
+            string activeTgFilter = BuildTelegramCaptureFilter(activeTgPort);
+            hTg = WinDivertNative.WinDivertOpen(activeTgFilter, (int)WinDivertLayer.Network, 5, 0);
+            if (hTg == IntPtr.Zero || hTg == WinDivertNative.InvalidHandleValue)
+            {
+                int tgErr = Marshal.GetLastWin32Error();
+                CloseHandle(hData);
+                hData = IntPtr.Zero;
+                hTg = IntPtr.Zero;
+                if (!runningAfterRepair && IsServiceRunning("WinDivert"))
+                {
+                    TryStopDeleteAndWaitService("WinDivert");
+                }
+                error = "WinDivertOpen (TelegramNAT) error " + tgErr + " (" + DescribeWin32Error(tgErr) + ")";
+                return false;
+            }
+
+            hDns = WinDivertNative.WinDivertOpen(DnsCaptureFilter, (int)WinDivertLayer.Network, -10, 0);
+            if (hDns == IntPtr.Zero || hDns == WinDivertNative.InvalidHandleValue)
+            {
+                int dnsErr = Marshal.GetLastWin32Error();
+                CloseHandle(hTg);
+                CloseHandle(hData);
+                hData = IntPtr.Zero;
+                hTg = IntPtr.Zero;
+                hDns = IntPtr.Zero;
+                if (!runningAfterRepair && IsServiceRunning("WinDivert"))
+                {
+                    TryStopDeleteAndWaitService("WinDivert");
+                }
+                error = "WinDivertOpen (DNS) error " + dnsErr + " (" + DescribeWin32Error(dnsErr) + ")";
+                return false;
+            }
+
+            return true;
+        }
+
+        private void StartOrRestartWorkers()
+        {
+            if (_workerThread == null || !_workerThread.IsAlive)
+            {
+                _workerThread = new Thread(PacketCaptureLoop)
+                {
+                    IsBackground = true,
+                    Priority = ThreadPriority.AboveNormal,
+                    Name = "NetPulse-WinDivert-Data"
+                };
+                _workerThread.Start();
+            }
+
+            if (_tgThread == null || !_tgThread.IsAlive)
+            {
+                _tgThread = new Thread(TelegramCaptureLoop)
+                {
+                    IsBackground = true,
+                    Priority = ThreadPriority.AboveNormal,
+                    Name = "NetPulse-WinDivert-TG"
+                };
+                _tgThread.Start();
+            }
+
+            if (_dnsThread == null || !_dnsThread.IsAlive)
+            {
+                _dnsThread = new Thread(DnsCaptureLoop)
+                {
+                    IsBackground = true,
+                    Priority = ThreadPriority.AboveNormal,
+                    Name = "NetPulse-WinDivert-DNS"
+                };
+                _dnsThread.Start();
+            }
+        }
+
+        internal bool EvaluateWatchdogSelfHealForTest(
+            bool workerAlive, bool fatalExit, int errStreak, bool acBlocking, Func<bool> mockReopenFn)
+        {
+            if (!_running || acBlocking) return false;
+            bool needHeal = !workerAlive || fatalExit || errStreak >= 64;
+            if (!needHeal || mockReopenFn == null) return false;
+            long nowTicks = DateTime.UtcNow.Ticks;
+            int backoffMs = Math.Min(30000, 2000 << Math.Min(4, _consecutiveSelfHealFails));
+            long last = Interlocked.Read(ref _lastSelfHealTicks);
+            if (last > 0 && (nowTicks - last) < TimeSpan.FromMilliseconds(backoffMs).Ticks)
+                return false;
+
+            Interlocked.Exchange(ref _lastSelfHealTicks, nowTicks);
+            bool ok = mockReopenFn();
+            if (ok)
+            {
+                _consecutiveSelfHealFails = 0;
+                _fatalWorkerExit = false;
+                _workerNeedsSelfHeal = false;
+                Interlocked.Increment(ref _selfHealCount);
+                Interlocked.Increment(ref _globalSelfHealCount);
+                return true;
+            }
+            _consecutiveSelfHealFails++;
+            return false;
+        }
+
+        private void PerformWatchdogSelfHeal(string reason)
+        {
+            if (!_running || Interlocked.CompareExchange(ref _selfHealInFlight, 1, 0) != 0)
+                return;
+            try
+            {
+                long nowTicks = DateTime.UtcNow.Ticks;
+                int backoffMs = Math.Min(30000, 2000 << Math.Min(4, _consecutiveSelfHealFails));
+                long prevTicks = Interlocked.Read(ref _lastSelfHealTicks);
+                if (prevTicks > 0 && (nowTicks - prevTicks) < TimeSpan.FromMilliseconds(backoffMs).Ticks)
+                    return;
+
+                if (IsActiveGameAntiCheatBlockingWinDivert(out string activeAc))
+                {
+                    Log("Watchdog: активен античит (" + activeAc + "), отмена переоткрытия драйвера.");
+                    _fatalWorkerExit = true;
+                    return;
+                }
+
+                Interlocked.Exchange(ref _lastSelfHealTicks, nowTicks);
+
+                IntPtr oldData = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+                IntPtr oldTg = Interlocked.Exchange(ref _tgHandle, IntPtr.Zero);
+                IntPtr oldDns = Interlocked.Exchange(ref _dnsHandle, IntPtr.Zero);
+                ShutdownHandle(oldData);
+                ShutdownHandle(oldTg);
+                ShutdownHandle(oldDns);
+
+                try { _workerThread?.Join(500); } catch { }
+                try { _tgThread?.Join(500); } catch { }
+                try { _dnsThread?.Join(500); } catch { }
+
+                CloseHandle(oldData);
+                CloseHandle(oldTg);
+                CloseHandle(oldDns);
+
+                if (!_running) return;
+
+                if (!string.IsNullOrEmpty(_activeNativeDir))
+                {
+                    TryRepairStaleWinDivertService(_activeNativeDir);
+                }
+
+                int tgPort = _tgBridge.IsRunning ? _tgBridge.Port : TelegramTransparentBridge.DefaultTransparentPort;
+                IntPtr newData, newTg, newDns;
+                string err;
+                if (!TryOpenWinDivertHandles(tgPort, IsServiceRunning("WinDivert"), out newData, out newTg, out newDns, out err))
+                {
+                    _consecutiveSelfHealFails++;
+                    Log("Watchdog переоткрытие WinDivert не удалось (" + _consecutiveSelfHealFails + "): " + err);
+                    return;
+                }
+
+                ConfigureHandleQueues(newData, KernelQueueLength, KernelQueueTimeMs, KernelQueueSizeBytes);
+                ConfigureHandleQueues(newTg, 4096, KernelQueueTimeMs, 8388608);
+                ConfigureHandleQueues(newDns, 2048, KernelQueueTimeMs, 4194304);
+
+                _handle = newData;
+                _tgHandle = newTg;
+                _dnsHandle = newDns;
+                _fatalWorkerExit = false;
+                _workerNeedsSelfHeal = false;
+                _consecutiveSelfHealFails = 0;
+
+                _recentUnknownHellos.Clear();
+                _lastClientHelloSeqByFlow.Clear();
+                _multiSegHelloEnds.Clear();
+                if (_reaperTimer == null && _running)
+                {
+                    _reaperTimer = new Timer(_ => RunBackgroundReaper(), null, 30000, 30000);
+                }
+
+                long count = Interlocked.Increment(ref _selfHealCount);
+                Interlocked.Increment(ref _globalSelfHealCount);
+                StartOrRestartWorkers();
+                Log("Watchdog самовосстановление: переоткрыт WinDivert без разрыва активных сессий (" + reason + ", #" + count + ")");
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref _selfHealInFlight, 0);
+            }
+        }
+
+        private void SupervisorLoop()
+        {
+            while (_running)
+            {
+                try
+                {
+                    Thread.Sleep(1500);
+                    if (!_running) break;
+
+                    bool dataDead = _workerThread != null && !_workerThread.IsAlive;
+                    bool tgDead = _tgThread != null && !_tgThread.IsAlive;
+                    bool dnsDead = _dnsThread != null && !_dnsThread.IsAlive;
+
+                    if (_fatalWorkerExit || _workerNeedsSelfHeal || (dataDead && tgDead && dnsDead))
+                    {
+                        if (IsActiveGameAntiCheatBlockingWinDivert(out _))
+                        {
+                            _fatalWorkerExit = true;
+                            break;
+                        }
+                        PerformWatchdogSelfHeal(_fatalWorkerExit ? "сбой драйвера" : (_workerNeedsSelfHeal ? "серия ошибок" : "остановка потоков"));
+                        continue;
+                    }
+
+                    if (dataDead && _handle != IntPtr.Zero && _handle != WinDivertNative.InvalidHandleValue)
+                    {
+                        Log("WinDivert Data worker stopped unexpectedly, restarting thread...");
+                        _workerThread = new Thread(PacketCaptureLoop)
+                        {
+                            IsBackground = true,
+                            Priority = ThreadPriority.AboveNormal,
+                            Name = "NetPulse-WinDivert-Data"
+                        };
+                        _workerThread.Start();
+                    }
+
+                    if (tgDead && _tgHandle != IntPtr.Zero && _tgHandle != WinDivertNative.InvalidHandleValue)
+                    {
+                        Log("WinDivert TG worker stopped unexpectedly, restarting thread...");
+                        _tgThread = new Thread(TelegramCaptureLoop)
+                        {
+                            IsBackground = true,
+                            Priority = ThreadPriority.AboveNormal,
+                            Name = "NetPulse-WinDivert-TG"
+                        };
+                        _tgThread.Start();
+                    }
+
+                    if (dnsDead && _dnsHandle != IntPtr.Zero && _dnsHandle != WinDivertNative.InvalidHandleValue)
+                    {
+                        Log("WinDivert DNS worker stopped unexpectedly, restarting thread...");
+                        _dnsThread = new Thread(DnsCaptureLoop)
+                        {
+                            IsBackground = true,
+                            Priority = ThreadPriority.AboveNormal,
+                            Name = "NetPulse-WinDivert-DNS"
+                        };
+                        _dnsThread.Start();
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static void ConfigureHandleQueues(IntPtr h, ulong qLen, ulong qTime, ulong qSize)
+        {
+            try
+            {
+                WinDivertNative.WinDivertSetParam(h, (int)WinDivertParam.QueueLength, qLen);
+                WinDivertNative.WinDivertSetParam(h, (int)WinDivertParam.QueueTime, qTime);
+                WinDivertNative.WinDivertSetParam(h, (int)WinDivertParam.QueueSize, qSize);
+            }
+            catch { }
+        }
+
+        private static void EnsureTelegramBridgeFirewallRule(int bridgePort)
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    Type policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
+                    Type ruleType = Type.GetTypeFromProgID("HNetCfg.FWRule");
+                    if (policyType == null || ruleType == null) return;
+
+                    object policy = Activator.CreateInstance(policyType);
+                    object rules = policyType.InvokeMember("Rules",
+                        System.Reflection.BindingFlags.GetProperty, null, policy, null);
+                    if (rules == null) return;
+
+                    string ruleName = bridgePort == TelegramTransparentBridge.DefaultTransparentPort
+                        ? "NetPulse TG Bridge"
+                        : ("NetPulse TG Bridge " + bridgePort);
+
+                    Type rulesType = rules.GetType();
+                    try
+                    {
+                        object existing = rulesType.InvokeMember("Item",
+                            System.Reflection.BindingFlags.InvokeMethod, null, rules, new object[] { ruleName });
+                        if (existing != null) return;
+                    }
+                    catch { }
+
+                    object rule = Activator.CreateInstance(ruleType);
+                    ruleType.InvokeMember("Name", System.Reflection.BindingFlags.SetProperty, null, rule, new object[] { ruleName });
+                    ruleType.InvokeMember("Protocol", System.Reflection.BindingFlags.SetProperty, null, rule, new object[] { 6 });
+                    ruleType.InvokeMember("LocalPorts", System.Reflection.BindingFlags.SetProperty, null, rule, new object[] { bridgePort.ToString() });
+                    ruleType.InvokeMember("Direction", System.Reflection.BindingFlags.SetProperty, null, rule, new object[] { 1 });
+                    ruleType.InvokeMember("Action", System.Reflection.BindingFlags.SetProperty, null, rule, new object[] { 1 });
+                    ruleType.InvokeMember("Profiles", System.Reflection.BindingFlags.SetProperty, null, rule, new object[] { int.MaxValue });
+                    ruleType.InvokeMember("Enabled", System.Reflection.BindingFlags.SetProperty, null, rule, new object[] { true });
+                    rulesType.InvokeMember("Add", System.Reflection.BindingFlags.InvokeMethod, null, rules, new object[] { rule });
+                }
+                catch { }
+            });
+        }
+
+        public void Stop()
+        {
+            UnsubscribeNetworkEvents();
+            try { _reaperTimer?.Dispose(); } catch { }
+            _reaperTimer = null;
+            FlushPendingLogsAndStopTimer();
+            if (!_running && _handle == IntPtr.Zero && _tgHandle == IntPtr.Zero && _dnsHandle == IntPtr.Zero)
+                return;
+            _running = false;
+            if (Interlocked.Exchange(ref _instanceCountedRunning, 0) == 1)
+            {
+                Interlocked.Decrement(ref _activeInstanceCount);
+            }
+
+            ShutdownHandle(_handle);
+            ShutdownHandle(_tgHandle);
+            ShutdownHandle(_dnsHandle);
+
+            try { _workerThread?.Join(1500); } catch { }
+            try { _tgThread?.Join(1500); } catch { }
+            try { _dnsThread?.Join(1500); } catch { }
+            try { _supervisorThread?.Join(1000); } catch { }
+
+            try
+            {
+                using (var proc = Process.GetCurrentProcess())
+                {
+                    if (proc.PriorityClass == ProcessPriorityClass.High)
+                    {
+                        proc.PriorityClass = ProcessPriorityClass.Normal;
+                    }
+                }
+            }
+            catch { }
+
+            CloseHandle(_handle);
+            CloseHandle(_tgHandle);
+            CloseHandle(_dnsHandle);
+
+            _handle = IntPtr.Zero;
+            _tgHandle = IntPtr.Zero;
+            _dnsHandle = IntPtr.Zero;
+            _tgBridge.Stop();
+
+            if (_weLoadedWinDivert)
+            {
+                _weLoadedWinDivert = false;
+                for (int i = 0; i < 6 && IsServiceRunning("WinDivert"); i++)
+                {
+                    Thread.Sleep(40);
+                }
+                if (IsServiceRunning("WinDivert"))
+                {
+                    TryStopDeleteAndWaitService("WinDivert");
+                }
+            }
+
+            _autoTtlCache.Clear();
+            _measuredHopsCache.Clear();
+            _discordVoiceIps.Clear();
+            _antiCheatIps.Clear();
+            _domesticOrGameIps.Clear();
+            _autoLearnedBlockedIps.Clear();
+            _autoLearnedBlockedHosts.Clear();
+            _hostStrategyTiers.Clear();
+            _recentUnknownHellos.Clear();
+            _lastClientHelloSeqByFlow.Clear();
+            _multiSegHelloEnds.Clear();
+            _voiceFlowStates.Clear();
+            _gameUdpHandshakeStates.Clear();
+            _pendingGameDnsQueries.Clear();
+            _rescuedGameDnsHosts.Clear();
+            _recentRstHostWindows.Clear();
+            _ispGameThrottlingSetUtcTicks = 0;
+            _telegramNatTable.Clear();
+            GameBypassAutoTriggered = false;
+            Interlocked.Exchange(ref _lastSyncedDiscordVersion, 0);
+            Interlocked.Exchange(ref _lastDiscordIpSyncTicks, 0);
+            Interlocked.Exchange(ref _gameUdpPunchedFlowCount, 0);
+            Interlocked.Exchange(ref _autoLearnedDpiCount, 0);
+            Interlocked.Exchange(ref _serverHelloLockedCount, 0);
+            Interlocked.Exchange(ref _strategyRotationsCount, 0);
+            Interlocked.Exchange(ref _quicFastFallbacksCount, 0);
+            Interlocked.Exchange(ref _voiceSilentRepunchCount, 0);
+            DohResolver.FlushWindowsDnsCache();
+            Log("WinDivert остановлен, фильтры и кэш DNS очищены.");
+        }
+
+        private void SubscribeNetworkEvents()
+        {
+            if (Interlocked.CompareExchange(ref _networkEventsSubscribed, 1, 0) == 0)
+            {
+                try
+                {
+                    NetworkChange.NetworkAddressChanged += OnNetworkChangeEvent;
+                    NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityEvent;
+                    SystemPowerCoordinator.RegisterResumeHandler(OnPowerResume);
+                }
+                catch { }
+            }
+        }
+
+        private void UnsubscribeNetworkEvents()
+        {
+            if (Interlocked.Exchange(ref _networkEventsSubscribed, 0) == 1)
+            {
+                try { NetworkChange.NetworkAddressChanged -= OnNetworkChangeEvent; } catch { }
+                try { NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityEvent; } catch { }
+                try { SystemPowerCoordinator.UnregisterResumeHandler(OnPowerResume); } catch { }
+            }
+            lock (_networkChangeLock)
+            {
+                if (_networkChangeTimer != null)
+                {
+                    try { _networkChangeTimer.Dispose(); } catch { }
+                    _networkChangeTimer = null;
+                }
+            }
+        }
+
+        public void OnPowerResume()
+        {
+            if (!_running) return;
+            try
+            {
+                string currentFp = DohResolver.GetActiveNetworkFingerprint();
+                lock (_networkChangeLock)
+                {
+                    _lastNetworkFingerprint = currentFp;
+                }
+                NetworkAccelerator.RefreshActiveMtu();
+                _autoTtlCache.Clear();
+                _measuredHopsCache.Clear();
+                _recentUnknownHellos.Clear();
+                _lastClientHelloSeqByFlow.Clear();
+                _multiSegHelloEnds.Clear();
+                _pendingGameDnsQueries.Clear();
+                _recentRstHostWindows.Clear();
+                try { _reaperTimer?.Dispose(); } catch { }
+                _reaperTimer = _running ? new Timer(_ => RunBackgroundReaper(), null, 30000, 30000) : null;
+                _telegramNatTable.Clear();
+                Log("Пробуждение системы (PowerResume): транзиентные кэши, reaper-таймер и NAT сброшены.");
+            }
+            catch { }
+        }
+
+        private void OnNetworkChangeEvent(object sender, EventArgs e)
+        {
+            ScheduleNetworkReset();
+        }
+
+        private void OnNetworkAvailabilityEvent(object sender, NetworkAvailabilityEventArgs e)
+        {
+            ScheduleNetworkReset();
+        }
+
+        private void ScheduleNetworkReset()
+        {
+            if (!_running) return;
+            lock (_networkChangeLock)
+            {
+                if (!_running) return;
+                if (_networkChangeTimer == null)
+                {
+                    _networkChangeTimer = new Timer(_ => HandleDebouncedNetworkChange(), null, 500, Timeout.Infinite);
+                }
+                else
+                {
+                    try { _networkChangeTimer.Change(500, Timeout.Infinite); } catch { }
+                }
+            }
+        }
+
+        private void HandleDebouncedNetworkChange()
+        {
+            if (!_running) return;
+            try
+            {
+                NetworkAccelerator.InvalidateVpnCache();
+                RefreshVpnSymbiosisIfNeeded(true);
+                string currentFp = DohResolver.GetActiveNetworkFingerprint();
+                lock (_networkChangeLock)
+                {
+                    if (!BypassProxyEngine.ShouldResetForNetworkFingerprint(ref _lastNetworkFingerprint, currentFp))
+                        return;
+                }
+                NetworkAccelerator.RefreshActiveMtu();
+                _autoTtlCache.Clear();
+                _measuredHopsCache.Clear();
+                _discordVoiceIps.Clear();
+                _antiCheatIps.Clear();
+                _autoLearnedBlockedIps.Clear();
+                _autoLearnedBlockedHosts.Clear();
+                _hostStrategyTiers.Clear();
+                _recentUnknownHellos.Clear();
+                _lastClientHelloSeqByFlow.Clear();
+                _multiSegHelloEnds.Clear();
+                _voiceFlowStates.Clear();
+                _gameUdpHandshakeStates.Clear();
+                _pendingGameDnsQueries.Clear();
+                _rescuedGameDnsHosts.Clear();
+            _recentRstHostWindows.Clear();
+            _ispGameThrottlingSetUtcTicks = 0;
+                IspGameThrottlingDetected = false;
+                GameBypassAutoTriggered = false;
+                IspStrategyCore.HandleNetworkChanged(currentFp);
+                Interlocked.Exchange(ref _lastGameIspProbeTicks, 0);
+                Interlocked.Exchange(ref _gameProbeLogEmitted, 0);
+                PruneTelegramNatTable();
+                Interlocked.Exchange(ref _lastSyncedDiscordVersion, 0);
+                Interlocked.Exchange(ref _lastDiscordIpSyncTicks, 0);
+                TelegramWssFront.OnNetworkChanged();
+                DohResolver.OnNetworkChanged();
+                StartBackgroundGameIspProbe(msg =>
+                {
+                    GameBypassAutoTriggered = true;
+                    Log(msg);
+                });
+                Log("Смена сети: кэш AutoTTL, Discord Voice, TG WSS и DoH DNS сброшены (активные TG NAT сохранены).");
+            }
+            catch { }
+        }
+
+        private byte[] AcquireDnsBuffer()
+        {
+            byte[] b;
+            return _dnsPacketPool.TryPop(out b) ? b : new byte[4096];
+        }
+
+        private void ReturnDnsBuffer(byte[] b)
+        {
+            if (b != null && b.Length == 4096 && _dnsPacketPool.Count < 64)
+            {
+                _dnsPacketPool.Push(b);
+            }
+        }
+
+        private void RegisterDiscordVoiceIpsFromDns(byte[] wireResp, int wireLen)
+        {
+            if (wireResp == null || wireLen < 12) return;
+            uint[] ipv4 = _tsDnsIpv4 ?? (_tsDnsIpv4 = new uint[16]);
+            ulong[] ipv6Hi = _tsDnsIpv6Hi ?? (_tsDnsIpv6Hi = new ulong[16]);
+            ulong[] ipv6Lo = _tsDnsIpv6Lo ?? (_tsDnsIpv6Lo = new ulong[16]);
+            int v4Count, v6Count;
+            PacketDesyncCodec.ExtractDnsAnswerIps(wireResp, wireLen,
+                ipv4, out v4Count, ipv6Hi, ipv6Lo, out v6Count);
+            long expires = DateTime.UtcNow.Ticks + TimeSpan.FromMinutes(VoiceFlowIdleEvictionMinutes).Ticks;
+            for (int i = 0; i < v4Count; i++)
+            {
+                _discordVoiceIps.Put(IpAddrKey.FromIPv4(ipv4[i]), expires, expires);
+            }
+            for (int i = 0; i < v6Count; i++)
+            {
+                _discordVoiceIps.Put(IpAddrKey.FromIPv6(ipv6Hi[i], ipv6Lo[i]), expires, expires);
+            }
+        }
+
+        private static void ShutdownHandle(IntPtr h)
+        {
+            if (h != IntPtr.Zero && h != WinDivertNative.InvalidHandleValue)
+            {
+                try { WinDivertNative.WinDivertShutdown(h, (int)WinDivertShutdownHow.Both); } catch { }
+            }
+        }
+
+        private static void CloseHandle(IntPtr h)
+        {
+            if (h != IntPtr.Zero && h != WinDivertNative.InvalidHandleValue)
+            {
+                try { WinDivertNative.WinDivertClose(h); } catch { }
+            }
+        }
+
+        private static bool IsFatalWinDivertError(int err)
+        {
+            return err == 995 || err == 6 || err == 232 || err == 5 || err == 1236;
+        }
+
+        /// <summary>
+        /// Dedicated non-blocking DNS interception thread (Handle 3):
+        /// Handles IPv4 (including LAN routers) and IPv6 (including fe80::* link-local routers)
+        /// using WinDivertRecvEx batching and SERVFAIL fallback to prevent router NXDOMAIN cache poisoning.
+        /// </summary>
+        private void DnsCaptureLoop()
+        {
+            byte[] buf = new byte[4096];
+            int errStreak = 0;
+
+            while (_running)
+            {
+                IntPtr h = _dnsHandle;
+                if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue) break;
+
+                uint recvLen;
+                uint addrLen = (uint)(_dnsRecvBatchAddrs.Length * WinDivertNative.AddressSizeBytes);
+                bool ok = WinDivertNative.WinDivertRecvEx(
+                    h, _dnsRecvBatchBuf, (uint)_dnsRecvBatchBuf.Length, out recvLen, 0,
+                    _dnsRecvBatchAddrs, ref addrLen, IntPtr.Zero);
+                if (!ok)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    if (!_running || IsFatalWinDivertError(err))
+                    {
+                        if (_running && IsFatalWinDivertError(err))
+                        {
+                            _fatalWorkerExit = true;
+                            _workerNeedsSelfHeal = true;
+                        }
+                        break;
+                    }
+                    if (++errStreak >= 64)
+                    {
+                        _workerNeedsSelfHeal = true;
+                        break;
+                    }
+                    if (errStreak > 16) Thread.Sleep(1);
+                    continue;
+                }
+                errStreak = 0;
+
+                RefreshVpnSymbiosisIfNeeded(false);
+                int pktCount = (int)(addrLen / (uint)WinDivertNative.AddressSizeBytes);
+                if (pktCount <= 0) continue;
+
+                int batchOffset = 0;
+                for (int pIdx = 0; pIdx < pktCount && batchOffset < (int)recvLen; pIdx++)
+                {
+                    WinDivertAddress addr = _dnsRecvBatchAddrs[pIdx];
+                    int rem = (int)recvLen - batchOffset;
+                    int ipVer = (_dnsRecvBatchBuf[batchOffset] >> 4) & 0x0F;
+                    int singleLen = 0;
+                    if (ipVer == 4 && rem >= 20)
+                    {
+                        singleLen = ((_dnsRecvBatchBuf[batchOffset + 2] & 0xFF) << 8) |
+                                    (_dnsRecvBatchBuf[batchOffset + 3] & 0xFF);
+                    }
+                    else if (ipVer == 6 && rem >= 40)
+                    {
+                        singleLen = 40 + (((_dnsRecvBatchBuf[batchOffset + 4] & 0xFF) << 8) |
+                                          (_dnsRecvBatchBuf[batchOffset + 5] & 0xFF));
+                    }
+
+                    if (singleLen <= 0 || singleLen > rem)
+                    {
+                        if (pktCount == 1) singleLen = rem;
+                        else break;
+                    }
+                    int pktStart = batchOffset;
+                    batchOffset += singleLen;
+
+                    if (singleLen > buf.Length)
+                    {
+                        byte[] largePkt = new byte[singleLen];
+                        Buffer.BlockCopy(_dnsRecvBatchBuf, pktStart, largePkt, 0, singleLen);
+                        SendRaw(_dnsHandle, _dnsSendLock, largePkt, (uint)singleLen, ref addr);
+                        continue;
+                    }
+
+                    Buffer.BlockCopy(_dnsRecvBatchBuf, pktStart, buf, 0, singleLen);
+
+                    if (ShouldPassthroughForVpn(addr.NetworkIfIdx))
+                    {
+                        SendRaw(_dnsHandle, _dnsSendLock, buf, (uint)singleLen, ref addr);
+                        continue;
+                    }
+
+                    try
+                    {
+                        ParsedPacket pkt;
+                        if (!_dnsInterceptEnabled ||
+                            !ParsedPacket.TryParse(buf, singleLen, out pkt) ||
+                            pkt.Protocol != 17 ||
+                            PacketDesyncCodec.IsLoopbackOrMulticastIp(buf, pkt))
+                        {
+                            SendRaw(_dnsHandle, _dnsSendLock, buf, (uint)singleLen, ref addr);
+                            continue;
+                        }
+
+                        if (!addr.Outbound && pkt.SrcPort == 53)
+                        {
+                            if (!_pendingGameDnsQueries.IsEmpty &&
+                                PacketDesyncCodec.TryInspectDnsReplyHeader(buf, pkt.PayloadOffset, pkt.PayloadLength,
+                                    out ushort respTxId, out int respRcode, out string respQname, out ushort respQtype))
+                            {
+                                PendingGameDnsQuery pendingQ;
+                                if (_pendingGameDnsQueries.TryRemove(respTxId, out pendingQ) &&
+                                    string.Equals(pendingQ.Qname, respQname, StringComparison.OrdinalIgnoreCase) &&
+                                    ShouldRescueGameDnsReplyForTest(respQname, respRcode))
+                                {
+                                    MarkRescuedGameDnsHost(respQname, DateTime.UtcNow.Ticks);
+                                    GameBypassAutoTriggered = true;
+                                    if (_running && !IspGameThrottlingDetected)
+                                    {
+                                        IspGameThrottlingDetected = true;
+                                        if (Interlocked.Exchange(ref _gameProbeLogEmitted, 1) == 0)
+                                        {
+                                            Log("Авто-детектор ТСПУ: DNS провайдера блокирует игру (" + respQname +
+                                                ", RCODE=" + respRcode + ") — включён Google DoH ECS");
+                                        }
+                                    }
+
+                                    if (Interlocked.Increment(ref _pendingDnsTasks) <= 96)
+                                    {
+                                        WinDivertAddress queryAddr = pendingQ.Addr;
+                                        byte[] origQueryBuf = pendingQ.OrigQueryPacket;
+                                        ParsedPacket origQueryPkt = pendingQ.OrigQueryParsed;
+                                        byte[] querySlice = pendingQ.QuerySlice;
+                                        ushort origTxId = respTxId;
+
+                                        Task.Run(async () =>
+                                        {
+                                            try
+                                            {
+                                                byte[] wireResp = await DohResolver.ResolveDnsPacketWireAsync(querySlice, respQname, respQtype, 2400).ConfigureAwait(false);
+                                                if (wireResp != null)
+                                                {
+                                                    byte[] replyPkt = PacketDesyncCodec.BuildInboundDnsReplyPacket(origQueryBuf, origQueryPkt, wireResp, origTxId);
+                                                    if (replyPkt != null)
+                                                    {
+                                                        InjectInboundDnsReply(_dnsHandle, _dnsSendLock, replyPkt, replyPkt.Length, origQueryPkt.IsIPv6, ref queryAddr);
+                                                        return;
+                                                    }
+                                                }
+                                                InjectServFailOrPassthrough(origQueryBuf, origQueryBuf.Length, origQueryPkt, origTxId, ref queryAddr);
+                                            }
+                                            catch
+                                            {
+                                                InjectServFailOrPassthrough(origQueryBuf, origQueryBuf.Length, origQueryPkt, origTxId, ref queryAddr);
+                                            }
+                                            finally
+                                            {
+                                                Interlocked.Decrement(ref _pendingDnsTasks);
+                                            }
+                                        });
+                                        continue;
+                                    }
+                                    Interlocked.Decrement(ref _pendingDnsTasks);
+                                }
+                            }
+
+                            SendRaw(_dnsHandle, _dnsSendLock, buf, (uint)singleLen, ref addr);
+                            continue;
+                        }
+
+                        if (!addr.Outbound || pkt.DstPort != 53 ||
+                            PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort) ||
+                            TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort))
+                        {
+                            SendRaw(_dnsHandle, _dnsSendLock, buf, (uint)singleLen, ref addr);
+                            continue;
+                        }
+
+                        ushort txId, qtype, qclass;
+                        string qname;
+                        if (PacketDesyncCodec.TryParseDnsQuery(buf, pkt.PayloadOffset, pkt.PayloadLength,
+                            out txId, out qname, out qtype, out qclass) && qclass == 1)
+                        {
+                            long dnsNowTicks = DateTime.UtcNow.Ticks;
+                            bool forceDoh = DohResolver.NeedsDohOverride(qname) ||
+                                (DohResolver.ShouldRescueGameDns(qname) &&
+                                 (IspGameThrottlingDetected || IsRescuedGameDnsHost(qname, dnsNowTicks)));
+
+                            if (forceDoh)
+                            {
+                                byte[] fastWire = null;
+                                if (qtype == 65 || qtype == 64 || (qtype == 28 && !DohResolver.HasGlobalIpv6Connectivity()))
+                                {
+                                    fastWire = PacketDesyncCodec.BuildEmptyNoErrorDnsWire(buf, pkt.PayloadOffset, pkt.PayloadLength);
+                                }
+                                else
+                                {
+                                    DohResolver.TryGetCachedDnsWire(qname, qtype, out fastWire);
+                                }
+
+                                if (fastWire != null)
+                                {
+                                    if (PacketDesyncCodec.IsDiscordHost(qname))
+                                    {
+                                        RegisterDiscordVoiceIpsFromDns(fastWire, fastWire.Length);
+                                    }
+                                    int replyLen = PacketDesyncCodec.BuildInboundDnsReplyPacketInto(buf, pkt, fastWire, txId, _dnsScratchReply);
+                                    if (replyLen > 0)
+                                    {
+                                        InjectInboundDnsReply(_dnsHandle, _dnsSendLock, _dnsScratchReply, replyLen, pkt.IsIPv6, ref addr);
+                                        continue;
+                                    }
+                                }
+
+                                if (Interlocked.Increment(ref _pendingDnsTasks) <= 96)
+                                {
+                                    byte[] pktCopy = AcquireDnsBuffer();
+                                    int copyLen = singleLen;
+                                    Buffer.BlockCopy(buf, 0, pktCopy, 0, copyLen);
+                                    WinDivertAddress addrCopy = addr;
+                                    ParsedPacket pktMeta = pkt;
+                                    bool isDiscordQuery = PacketDesyncCodec.IsDiscordHost(qname);
+
+                                    Task.Run(async () =>
+                                    {
+                                        try
+                                        {
+                                            byte[] querySlice = new byte[pktMeta.PayloadLength];
+                                            Buffer.BlockCopy(pktCopy, pktMeta.PayloadOffset, querySlice, 0, pktMeta.PayloadLength);
+                                            byte[] wireResp = await DohResolver.ResolveDnsPacketWireAsync(querySlice, qname, qtype, 2400).ConfigureAwait(false);
+                                            if (wireResp != null)
+                                            {
+                                                if (isDiscordQuery)
+                                                {
+                                                    RegisterDiscordVoiceIpsFromDns(wireResp, wireResp.Length);
+                                                }
+                                                byte[] replyPkt = PacketDesyncCodec.BuildInboundDnsReplyPacket(pktCopy, pktMeta, wireResp, txId);
+                                                if (replyPkt != null)
+                                                {
+                                                    InjectInboundDnsReply(_dnsHandle, _dnsSendLock, replyPkt, replyPkt.Length, pktMeta.IsIPv6, ref addrCopy);
+                                                    return;
+                                                }
+                                            }
+                                            InjectServFailOrPassthrough(pktCopy, copyLen, pktMeta, txId, ref addrCopy);
+                                        }
+                                        catch
+                                        {
+                                            InjectServFailOrPassthrough(pktCopy, copyLen, pktMeta, txId, ref addrCopy);
+                                        }
+                                        finally
+                                        {
+                                            ReturnDnsBuffer(pktCopy);
+                                            Interlocked.Decrement(ref _pendingDnsTasks);
+                                        }
+                                    });
+                                    continue;
+                                }
+                                else
+                                {
+                                    Interlocked.Decrement(ref _pendingDnsTasks);
+                                    InjectServFailOrPassthrough(buf, singleLen, pkt, txId, ref addr);
+                                    continue;
+                                }
+                            }
+                            else if (qtype == 1 && DohResolver.ShouldRescueGameDns(qname))
+                            {
+                                TrackPendingGameDnsQuery(txId, buf, singleLen, pkt, addr, qname, qtype, dnsNowTicks);
+                            }
+                        }
+
+                        SendRaw(_dnsHandle, _dnsSendLock, buf, (uint)singleLen, ref addr);
+                    }
+                    catch
+                    {
+                        try { SendRaw(_dnsHandle, _dnsSendLock, buf, (uint)singleLen, ref addr); } catch { }
+                    }
+                }
+            }
+        }
+
+        private void InjectServFailOrPassthrough(byte[] queryBuf, int queryLen, in ParsedPacket pkt, ushort txId, ref WinDivertAddress addr)
+        {
+            try
+            {
+                byte[] servFailWire = PacketDesyncCodec.BuildDnsServFailWire(queryBuf, pkt.PayloadOffset, pkt.PayloadLength);
+                if (servFailWire != null)
+                {
+                    byte[] replyPkt = PacketDesyncCodec.BuildInboundDnsReplyPacket(queryBuf, pkt, servFailWire, txId);
+                    if (replyPkt != null)
+                    {
+                        InjectInboundPacket(_dnsHandle, _dnsSendLock, replyPkt, replyPkt.Length, pkt.IsIPv6, 17, ref addr);
+                        return;
+                    }
+                }
+                SendRaw(_dnsHandle, _dnsSendLock, queryBuf, (uint)queryLen, ref addr);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Dedicated Telegram Desktop NAT Plane loop (Handle 2, Priority 10):
+        /// Uses single-packet WinDivertRecv so 16-64 KB LSOv2/TSO media uploads (IPv4 TotalLength == 0) never truncate inside batches,
+        /// completely isolating Telegram from streaming/web bursts.
+        /// </summary>
+        private void TelegramCaptureLoop()
+        {
+            byte[] recvBuf = new byte[65536];
+            byte[] pktScratch = new byte[65536];
+            byte[] passBuf = new byte[65536];
+            byte[] passFallbackScratch = new byte[65536];
+            WinDivertAddress[] recvAddrs = new WinDivertAddress[32];
+            WinDivertAddress[] passAddrs = new WinDivertAddress[32];
+            bool useLegacyRecv = false;
+            int errStreak = 0;
+
+            while (_running)
+            {
+                IntPtr h = _tgHandle;
+                if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue) break;
+
+                uint recvLen;
+                int pktCount;
+                int recvErr;
+                if (!ReceiveBatchWithFallback(h, recvBuf, recvAddrs, ref useLegacyRecv, out recvLen, out pktCount, out recvErr))
+                {
+                    if (!_running || IsFatalWinDivertError(recvErr))
+                    {
+                        if (_running && IsFatalWinDivertError(recvErr))
+                        {
+                            _fatalWorkerExit = true;
+                            _workerNeedsSelfHeal = true;
+                        }
+                        break;
+                    }
+                    if (++errStreak >= 64)
+                    {
+                        _workerNeedsSelfHeal = true;
+                        break;
+                    }
+                    if (errStreak > 16) Thread.Sleep(1);
+                    continue;
+                }
+                errStreak = 0;
+                RefreshVpnSymbiosisIfNeeded(false);
+
+                int offset = 0;
+                int passBytes = 0;
+                int passCount = 0;
+
+                for (int pi = 0; pi < pktCount && offset < (int)recvLen; pi++)
+                {
+                    int remaining = (int)recvLen - offset;
+                    bool isLast = (pi == pktCount - 1);
+                    int singleLen = pktCount == 1
+                        ? (int)recvLen
+                        : PacketDesyncCodec.DetermineBatchPacketLength(recvBuf, offset, remaining, isLast);
+                    if (singleLen <= 0 || singleLen > remaining) break;
+
+                    int pktStart = offset;
+                    WinDivertAddress addr = recvAddrs[pi];
+                    offset += singleLen;
+
+                    if (ShouldPassthroughForVpn(addr.NetworkIfIdx))
+                    {
+                        EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
+                            passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
+                        continue;
+                    }
+
+                    byte[] buf = recvBuf;
+                    if (pktCount > 1)
+                    {
+                        if (singleLen > pktScratch.Length)
+                        {
+                            byte[] large = new byte[singleLen];
+                            Buffer.BlockCopy(recvBuf, pktStart, large, 0, singleLen);
+                            FlushPassthroughBatch(h, null, passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
+                            SendRaw(h, null, large, (uint)singleLen, ref addr);
+                            continue;
+                        }
+                        Buffer.BlockCopy(recvBuf, pktStart, pktScratch, 0, singleLen);
+                        buf = pktScratch;
+                    }
+
+                    try
+                    {
+                        ParsedPacket pkt;
+                        if (!ParsedPacket.TryParse(buf, singleLen, out pkt) || pkt.Protocol != 6 || !addr.Outbound)
+                        {
+                            EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
+                                passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
+                            continue;
+                        }
+
+                        // 1. Outbound replies from local Telegram bridge -> rewrite back to Telegram.exe
+                        if (!pkt.IsIPv6 && pkt.SrcPort == _tgBridge.Port)
+                        {
+                            FlushPassthroughBatch(h, null, passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
+                            if (HandleTelegramBridgeReply(h, buf, singleLen, pkt, ref addr))
+                                continue;
+                            EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
+                                passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
+                            continue;
+                        }
+
+                        // 2. Fail-fast IPv6 Telegram DC SYNs whenever Telegram Auto-WSS NAT is active (or IPv4-only)
+                        if (pkt.IsIPv6 &&
+                            (pkt.TcpFlags & PacketDesyncCodec.TcpFlagSyn) != 0 &&
+                            (pkt.TcpFlags & PacketDesyncCodec.TcpFlagAck) == 0 &&
+                            PacketDesyncCodec.IsTelegramDcIPv6Dst(buf, singleLen) &&
+                            ((_telegramNatEnabled && _tgBridge.IsRunning) || !DohResolver.HasGlobalIpv6Connectivity()))
+                        {
+                            int rstLen = PacketDesyncCodec.BuildInboundTcpRstForSynInto(buf, pkt, _tgScratchRst);
+                            if (rstLen > 0)
+                            {
+                                FlushPassthroughBatch(h, null, passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
+                                InjectInboundPacket(h, null, _tgScratchRst, rstLen, true, 6, ref addr);
+                                continue;
+                            }
+                        }
+
+                        // 3. Outbound IPv4 TCP to Telegram DC subnets -> Transparent NAT into :10810 (skipping NetBypass's own ports)
+                        if (!pkt.IsIPv6 &&
+                            _telegramNatEnabled && _tgBridge.IsRunning &&
+                            !PacketDesyncCodec.IsExcludedOrPrivateIp(buf, pkt) &&
+                            (pkt.DstPort == 80 || pkt.DstPort == 443 || pkt.DstPort == 5222) &&
+                            PacketDesyncCodec.IsTelegramDcIPv4(pkt.IPv4DstAddr) &&
+                            !PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort) &&
+                            !TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort))
+                        {
+                            FlushPassthroughBatch(h, null, passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
+                            if (HandleTelegramOutboundNat(h, buf, singleLen, pkt, ref addr))
+                                continue;
+                        }
+
+                        EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
+                            passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
+                    }
+                    catch
+                    {
+                        try
+                        {
+                            FlushPassthroughBatch(h, null, passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
+                            if (pktCount == 1)
+                                SendRaw(h, null, recvBuf, (uint)singleLen, ref addr);
+                            else
+                            {
+                                byte[] errCopy = new byte[singleLen];
+                                Buffer.BlockCopy(recvBuf, pktStart, errCopy, 0, singleLen);
+                                SendRaw(h, null, errCopy, (uint)singleLen, ref addr);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+
+                FlushPassthroughBatch(h, null, passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
+            }
+        }
+
+        /// <summary>
+        /// High-Speed Main Data Plane loop (Handle 1, Priority 0):
+        /// Batched WinDivertRecvEx + single-pass checksums + batched WinDivertSendEx,
+        /// inbound ServerHello strategy locking, inbound Discord Voice reply tracking,
+        /// and zero-alloc hot-path passthrough.
+        /// </summary>
+        private void FlushMainPassthroughBatch()
+        {
+            IntPtr h = _handle;
+            if (h != IntPtr.Zero && h != WinDivertNative.InvalidHandleValue && _mainPassCount > 0 && _mainPassBytes > 0)
+            {
+                FlushPassthroughBatch(h, null, _mainPassBuf, ref _mainPassBytes, _mainPassAddrs, ref _mainPassCount, _mainPassFallbackScratch);
+            }
+        }
+
+        private void PacketCaptureLoop()
+        {
+            byte[] recvBuf = new byte[65536];
+            byte[] pktScratch = new byte[65536];
+            byte[] passBuf = _mainPassBuf;
+            byte[] passFallbackScratch = _mainPassFallbackScratch;
+            WinDivertAddress[] recvAddrs = new WinDivertAddress[32];
+            WinDivertAddress[] passAddrs = _mainPassAddrs;
+            _mainPassBytes = 0;
+            _mainPassCount = 0;
+            bool useLegacyRecv = false;
+            int errStreak = 0;
+
+            while (_running)
+            {
+                IntPtr h = _handle;
+                if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue) break;
+
+                uint recvLen;
+                int pktCount;
+                int recvErr;
+                if (!ReceiveBatchWithFallback(h, recvBuf, recvAddrs, ref useLegacyRecv, out recvLen, out pktCount, out recvErr))
+                {
+                    if (!_running || IsFatalWinDivertError(recvErr))
+                    {
+                        if (_running && IsFatalWinDivertError(recvErr))
+                        {
+                            _fatalWorkerExit = true;
+                            _workerNeedsSelfHeal = true;
+                        }
+                        break;
+                    }
+                    if (++errStreak >= 64)
+                    {
+                        _workerNeedsSelfHeal = true;
+                        break;
+                    }
+                    if (errStreak > 16) Thread.Sleep(1);
+                    continue;
+                }
+                errStreak = 0;
+                RefreshVpnSymbiosisIfNeeded(false);
+
+                int offset = 0;
+                _mainPassBytes = 0;
+                _mainPassCount = 0;
+
+                for (int pi = 0; pi < pktCount && offset < (int)recvLen; pi++)
+                {
+                    int remaining = (int)recvLen - offset;
+                    bool isLast = (pi == pktCount - 1);
+                    int singleLen = pktCount == 1
+                        ? (int)recvLen
+                        : PacketDesyncCodec.DetermineBatchPacketLength(recvBuf, offset, remaining, isLast);
+                    if (singleLen <= 0 || singleLen > remaining) break;
+
+                    int pktStart = offset;
+                    WinDivertAddress addr = recvAddrs[pi];
+                    offset += singleLen;
+
+                    if (ShouldPassthroughForVpn(addr.NetworkIfIdx))
+                    {
+                        EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
+                            passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
+                        continue;
+                    }
+
+                    byte[] buf = recvBuf;
+                    if (pktCount > 1)
+                    {
+                        Buffer.BlockCopy(recvBuf, pktStart, pktScratch, 0, singleLen);
+                        buf = pktScratch;
+                    }
+
+                    try
+                    {
+                        ParsedPacket pkt;
+                        if (!ParsedPacket.TryParse(buf, singleLen, out pkt))
+                        {
+                            EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
+                                passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
+                            continue;
+                        }
+
+                        // 1. Inbound TCP (SYN+ACK AutoTTL, RST instant rotation, TLS ServerHello strategy lock) -> pass untouched
+                        if (!addr.Outbound && pkt.Protocol == 6)
+                        {
+                            if ((pkt.TcpFlags & PacketDesyncCodec.TcpFlagRst) != 0)
+                            {
+                                ObserveInboundTcpRst(pkt, DateTime.UtcNow.Ticks);
+                            }
+                            else if ((pkt.TcpFlags & (PacketDesyncCodec.TcpFlagSyn | PacketDesyncCodec.TcpFlagAck)) ==
+                                     (PacketDesyncCodec.TcpFlagSyn | PacketDesyncCodec.TcpFlagAck))
+                            {
+                                byte learned = PacketDesyncCodec.ComputeAutoTtl(pkt.Ttl);
+                                byte measuredHops = PacketDesyncCodec.ComputeMeasuredHops(pkt.Ttl);
+                                long synNowTicks = measuredHops > 0 ? DateTime.UtcNow.Ticks : 0;
+                                if (!pkt.IsIPv6)
+                                {
+                                    _autoTtlCache.PutIPv4(pkt.IPv4SrcAddr, learned);
+                                    if (measuredHops > 0)
+                                        _measuredHopsCache.Put(IpAddrKey.FromIPv4(pkt.IPv4SrcAddr), measuredHops, synNowTicks);
+                                }
+                                else
+                                {
+                                    _autoTtlCache.PutIPv6(pkt.IPv6SrcAddrHi, pkt.IPv6SrcAddrLo, learned);
+                                    if (measuredHops > 0)
+                                        _measuredHopsCache.Put(IpAddrKey.FromIPv6(pkt.IPv6SrcAddrHi, pkt.IPv6SrcAddrLo), measuredHops, synNowTicks);
+                                }
+                                if (!_multiSegHelloEnds.IsEmpty)
+                                {
+                                    MultiSegHelloState ignored;
+                                    _multiSegHelloEnds.TryRemove(BuildReverseFlowKey(pkt), out ignored);
+                                }
+                            }
+                            else if (IsTlsServerHelloPacket(buf, singleLen, pkt))
+                            {
+                                ObserveInboundServerHello(pkt, DateTime.UtcNow.Ticks);
+                            }
+
+                            EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
+                                passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
+                            continue;
+                        }
+
+                        // 1B. Lightweight Inbound Discord Voice reply tracking (hop calibration + 2.0s silence watchdog reset)
+                        if (!addr.Outbound && pkt.Protocol == 17)
+                        {
+                            ObserveInboundDiscordVoicePacket(pkt, DateTime.UtcNow.Ticks);
+                            EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
+                                passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
+                            continue;
+                        }
+
+                        // 2. Zero-alloc passthrough for private/LAN/multicast destinations
+                        if (PacketDesyncCodec.IsExcludedOrPrivateIp(buf, pkt))
+                        {
+                            EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
+                                passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
+                            continue;
+                        }
+
+                        // 3. Outbound TCP (TLS ClientHello / Strictly Tracked PQ Continuation / HTTP)
+                        if (pkt.Protocol == 6 && addr.Outbound)
+                        {
+                            if (IsExcludedDohDest(pkt) ||
+                                PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort) ||
+                                TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort))
+                            {
+                                EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
+                                    passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
+                                continue;
+                            }
+
+                            if (HandleOutboundTcp(buf, singleLen, pkt, ref addr))
+                                continue;
+
+                            EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
+                                passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
+                            continue;
+                        }
+
+                        // 4. Outbound UDP (QUIC :443 Version Negotiation + ICMP fallback, Adaptive Discord Voice)
+                        if (pkt.Protocol == 17 && addr.Outbound)
+                        {
+                            if (PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort) ||
+                                TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort))
+                            {
+                                EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
+                                    passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
+                                continue;
+                            }
+
+                            if (HandleOutboundUdp(buf, singleLen, pkt, ref addr))
+                                continue;
+
+                            EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
+                                passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
+                            continue;
+                        }
+
+                        EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
+                            passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
+                    }
+                    catch
+                    {
+                        try
+                        {
+                            FlushPassthroughBatch(h, null, passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
+                            SendRaw(h, null, buf, (uint)singleLen, ref addr);
+                        }
+                        catch { }
+                    }
+                }
+
+                FlushPassthroughBatch(h, null, passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
+            }
+        }
+
+        private static bool IsTlsServerHelloPacket(byte[] buf, int len, in ParsedPacket pkt)
+        {
+            int off = pkt.PayloadOffset;
+            int plen = pkt.PayloadLength;
+            if (plen < 11 || off + 6 > len) return false;
+            return buf[off] == 0x16 && buf[off + 1] == 0x03 && buf[off + 5] == 0x02;
+        }
+
+        private static bool ReceiveBatchWithFallback(
+            IntPtr h, byte[] recvBuf, WinDivertAddress[] addrs, ref bool useLegacyRecv,
+            out uint recvLen, out int pktCount, out int win32Err)
+        {
+            win32Err = 0;
+            if (!useLegacyRecv)
+            {
+                uint addrBytes = (uint)(addrs.Length * WinDivertNative.AddressSizeBytes);
+                if (WinDivertNative.WinDivertRecvEx(h, recvBuf, (uint)recvBuf.Length, out recvLen, 0, addrs, ref addrBytes, IntPtr.Zero))
+                {
+                    int n = (int)(addrBytes / WinDivertNative.AddressSizeBytes);
+                    pktCount = n > 0 ? n : 1;
+                    return true;
+                }
+                win32Err = Marshal.GetLastWin32Error();
+                if (win32Err == 87) // ERROR_INVALID_PARAMETER fallback
+                {
+                    useLegacyRecv = true;
+                }
+                else
+                {
+                    pktCount = 0;
+                    return false;
+                }
+            }
+
+            WinDivertAddress singleAddr = default(WinDivertAddress);
+            if (WinDivertNative.WinDivertRecv(h, recvBuf, (uint)recvBuf.Length, out recvLen, ref singleAddr))
+            {
+                addrs[0] = singleAddr;
+                pktCount = 1;
+                return true;
+            }
+            win32Err = Marshal.GetLastWin32Error();
+            pktCount = 0;
+            return false;
+        }
+
+        private void EnqueueOrSendPassthroughSlice(
+            IntPtr h, object sendLock, byte[] srcBuf, int srcOffset, int pktLen, ref WinDivertAddress addr, int batchPktCount,
+            byte[] passBuf, ref int passBytes, WinDivertAddress[] passAddrs, ref int passCount, byte[] singleCopyScratch)
+        {
+            if (batchPktCount <= 1 && passCount == 0 && srcOffset == 0)
+            {
+                SendRaw(h, sendLock, srcBuf, (uint)pktLen, ref addr);
+                return;
+            }
+
+            if (passCount >= passAddrs.Length || passBytes + pktLen > passBuf.Length)
+            {
+                FlushPassthroughBatch(h, sendLock, passBuf, ref passBytes, passAddrs, ref passCount, singleCopyScratch);
+            }
+
+            if (pktLen > passBuf.Length)
+            {
+                if (srcOffset == 0)
+                {
+                    SendRaw(h, sendLock, srcBuf, (uint)pktLen, ref addr);
+                }
+                else
+                {
+                    byte[] exact = new byte[pktLen];
+                    Buffer.BlockCopy(srcBuf, srcOffset, exact, 0, pktLen);
+                    SendRaw(h, sendLock, exact, (uint)pktLen, ref addr);
+                }
+                return;
+            }
+
+            Buffer.BlockCopy(srcBuf, srcOffset, passBuf, passBytes, pktLen);
+            passAddrs[passCount++] = addr;
+            passBytes += pktLen;
+        }
+
+        private void FlushPassthroughBatch(
+            IntPtr h, object sendLock, byte[] passBuf, ref int passBytes, WinDivertAddress[] passAddrs, ref int passCount, byte[] singleCopyScratch)
+        {
+            if (passCount <= 0 || passBytes <= 0)
+            {
+                passCount = 0;
+                passBytes = 0;
+                return;
+            }
+
+            uint sent;
+            bool locked = false;
+            try
+            {
+                if (sendLock != null) Monitor.Enter(sendLock, ref locked);
+                if (passCount == 1)
+                {
+                    WinDivertAddress singleAddr = passAddrs[0];
+                    WinDivertNative.WinDivertSend(h, passBuf, (uint)passBytes, out sent, ref singleAddr);
+                }
+                else if (!WinDivertNative.WinDivertSendEx(
+                    h, passBuf, (uint)passBytes, out sent, 0,
+                    passAddrs, (uint)(passCount * WinDivertNative.AddressSizeBytes), IntPtr.Zero))
+                {
+                    int off = 0;
+                    for (int i = 0; i < passCount && off < passBytes; i++)
+                    {
+                        int len = PacketDesyncCodec.DetermineBatchPacketLength(passBuf, off, passBytes - off, i == passCount - 1);
+                        if (len <= 0) break;
+                        WinDivertAddress singleAddr = passAddrs[i];
+                        if (singleCopyScratch != null && len <= singleCopyScratch.Length)
+                        {
+                            Buffer.BlockCopy(passBuf, off, singleCopyScratch, 0, len);
+                            WinDivertNative.WinDivertSend(h, singleCopyScratch, (uint)len, out sent, ref singleAddr);
+                        }
+                        else
+                        {
+                            byte[] oversized = new byte[len];
+                            Buffer.BlockCopy(passBuf, off, oversized, 0, len);
+                            WinDivertNative.WinDivertSend(h, oversized, (uint)len, out sent, ref singleAddr);
+                        }
+                        off += len;
+                    }
+                }
+            }
+            finally
+            {
+                if (locked) Monitor.Exit(sendLock);
+            }
+
+            passCount = 0;
+            passBytes = 0;
+        }
+
+        private bool HandleTelegramOutboundNat(IntPtr h, byte[] buf, int recvLen, in ParsedPacket pkt, ref WinDivertAddress addr)
+        {
+            ushort clientPort = pkt.SrcPort;
+            bool isSyn = (pkt.TcpFlags & PacketDesyncCodec.TcpFlagSyn) != 0 &&
+                         (pkt.TcpFlags & PacketDesyncCodec.TcpFlagAck) == 0;
+            bool isFin = (pkt.TcpFlags & PacketDesyncCodec.TcpFlagFin) != 0;
+            long nowTicks = DateTime.UtcNow.Ticks;
+
+            TelegramNatEntry entry;
+            if (isSyn || !_telegramNatTable.TryGetValue(clientPort, out entry))
+            {
+                if (_telegramNatTable.Count > 4096) PruneTelegramNatTable();
+                entry = new TelegramNatEntry
+                {
+                    OrigSrcIp = pkt.IPv4SrcAddr,
+                    OrigDstIp = pkt.IPv4DstAddr,
+                    OrigDstPort = pkt.DstPort,
+                    LastActivityTicks = nowTicks,
+                    FinSeenTicks = 0
+                };
+                _telegramNatTable[clientPort] = entry;
+            }
+            else
+            {
+                Interlocked.Exchange(ref entry.LastActivityTicks, nowTicks);
+            }
+
+            if (isFin && Interlocked.Read(ref entry.FinSeenTicks) == 0)
+            {
+                Interlocked.CompareExchange(ref entry.FinSeenTicks, nowTicks, 0);
+            }
+
+            if (pkt.PayloadLength > MaxInboundNatTcpPayload)
+            {
+                PacketDesyncCodec.SegmentIpv4TcpNatPacketInto(buf, recvLen, pkt,
+                    entry.OrigDstIp, clientPort,
+                    entry.OrigSrcIp, (ushort)_tgBridge.Port,
+                    MaxInboundNatTcpPayload, _tgPool);
+                if (_tgPool.ActionList.Count == 0) return false;
+                SendBatch(h, null, _tgPool.ActionList, false, 6, false, ref addr, _tgBatchBuf, _tgBatchAddrs);
+            }
+            else
+            {
+                int exactLen = pkt.TotalLength;
+                if (!PacketDesyncCodec.RewriteIpv4TcpNat(buf, exactLen,
+                    entry.OrigDstIp, clientPort,
+                    entry.OrigSrcIp, (ushort)_tgBridge.Port))
+                {
+                    return false;
+                }
+                InjectInboundPacket(h, null, buf, exactLen, false, 6, ref addr, true);
+            }
+
+            if ((pkt.TcpFlags & PacketDesyncCodec.TcpFlagRst) != 0)
+            {
+                TelegramNatEntry current;
+                if (_telegramNatTable.TryGetValue(clientPort, out current) && ReferenceEquals(current, entry))
+                {
+                    TelegramNatEntry removed;
+                    _telegramNatTable.TryRemove(clientPort, out removed);
+                }
+            }
+            return true;
+        }
+
+        private bool HandleTelegramBridgeReply(IntPtr h, byte[] buf, int recvLen, in ParsedPacket pkt, ref WinDivertAddress addr)
+        {
+            ushort clientPort = pkt.DstPort;
+            TelegramNatEntry entry;
+            if (!_telegramNatTable.TryGetValue(clientPort, out entry))
+                return false;
+
+            long nowTicks = DateTime.UtcNow.Ticks;
+            Interlocked.Exchange(ref entry.LastActivityTicks, nowTicks);
+            if ((pkt.TcpFlags & PacketDesyncCodec.TcpFlagFin) != 0 && Interlocked.Read(ref entry.FinSeenTicks) == 0)
+            {
+                Interlocked.CompareExchange(ref entry.FinSeenTicks, nowTicks, 0);
+            }
+
+            if (pkt.PayloadLength > MaxInboundNatTcpPayload)
+            {
+                PacketDesyncCodec.SegmentIpv4TcpNatPacketInto(buf, recvLen, pkt,
+                    entry.OrigDstIp, entry.OrigDstPort,
+                    entry.OrigSrcIp, clientPort,
+                    MaxInboundNatTcpPayload, _tgPool);
+                if (_tgPool.ActionList.Count == 0) return false;
+                SendBatch(h, null, _tgPool.ActionList, false, 6, false, ref addr, _tgBatchBuf, _tgBatchAddrs);
+            }
+            else
+            {
+                int exactLen = pkt.TotalLength;
+                if (!PacketDesyncCodec.RewriteIpv4TcpNat(buf, exactLen,
+                    entry.OrigDstIp, entry.OrigDstPort,
+                    entry.OrigSrcIp, clientPort))
+                {
+                    return false;
+                }
+                InjectInboundPacket(h, null, buf, exactLen, false, 6, ref addr, true);
+            }
+
+            if ((pkt.TcpFlags & PacketDesyncCodec.TcpFlagRst) != 0)
+            {
+                TelegramNatEntry current;
+                if (_telegramNatTable.TryGetValue(clientPort, out current) && ReferenceEquals(current, entry))
+                {
+                    TelegramNatEntry removed;
+                    _telegramNatTable.TryRemove(clientPort, out removed);
+                }
+            }
+            return true;
+        }
+
+        private void PruneTelegramNatTable()
+        {
+            long now = DateTime.UtcNow.Ticks;
+            long idleCutoff = now - TimeSpan.FromMinutes(TelegramNatIdleEvictionMinutes).Ticks;
+            long finGraceCutoff = now - TimeSpan.FromSeconds(TelegramNatFinGraceSeconds).Ticks;
+            foreach (var kv in _telegramNatTable)
+            {
+                long lastAct = Interlocked.Read(ref kv.Value.LastActivityTicks);
+                long finSeen = Interlocked.Read(ref kv.Value.FinSeenTicks);
+                bool finExpired = (finSeen != 0 && finSeen < finGraceCutoff && lastAct < finGraceCutoff);
+                if (finExpired || lastAct < idleCutoff)
+                {
+                    TelegramNatEntry ignored;
+                    _telegramNatTable.TryRemove(kv.Key, out ignored);
+                }
+            }
+        }
+
+        private static bool IsExcludedDohDest(in ParsedPacket pkt)
+        {
+            return !pkt.IsIPv6
+                ? IsExcludedDoHIpv4(pkt.IPv4DstAddr)
+                : IsExcludedDoHIpv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo);
+        }
+
+        private byte LookupAutoTtl(in ParsedPacket pkt)
+        {
+            byte learned;
+            if (!pkt.IsIPv6)
+            {
+                if (_autoTtlCache.TryGetIPv4(pkt.IPv4DstAddr, out learned))
+                    return learned;
+            }
+            else
+            {
+                if (_autoTtlCache.TryGetIPv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo, out learned))
+                    return learned;
+            }
+            return 10;
+        }
+
+        private void LookupAutoTtlAndHops(in ParsedPacket pkt, out byte autoTtl, out byte measuredHops)
+        {
+            autoTtl = LookupAutoTtl(pkt);
+            IpAddrKey key = pkt.IsIPv6
+                ? IpAddrKey.FromIPv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo)
+                : IpAddrKey.FromIPv4(pkt.IPv4DstAddr);
+            if (!_measuredHopsCache.TryGet(key, out measuredHops, out _))
+            {
+                measuredHops = 0;
+            }
+        }
+
+        private byte LookupMeasuredHops(in ParsedPacket pkt)
+        {
+            IpAddrKey key = pkt.IsIPv6
+                ? IpAddrKey.FromIPv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo)
+                : IpAddrKey.FromIPv4(pkt.IPv4DstAddr);
+            byte hops;
+            return _measuredHopsCache.TryGet(key, out hops, out _) ? hops : (byte)0;
+        }
+
+        internal static bool IsStandardNonDiscordGameUdpPort(ushort dstPort)
+        {
+            return dstPort == 3074 ||
+                   (dstPort >= 7777 && dstPort <= 7800) ||
+                   (dstPort >= 9000 && dstPort <= 9100) ||
+                   (dstPort >= 27000 && dstPort <= 27200);
+        }
+
+        internal int DiscordCacheSyncCountForTest => Volatile.Read(ref _discordCacheSyncCountForTest);
+
+        internal void ResetSyncStateForTest()
+        {
+            _discordVoiceIps.Clear();
+            _antiCheatIps.Clear();
+            _domesticOrGameIps.Clear();
+            _autoLearnedBlockedIps.Clear();
+            _autoLearnedBlockedHosts.Clear();
+            _hostStrategyTiers.Clear();
+            _recentUnknownHellos.Clear();
+            _multiSegHelloEnds.Clear();
+            _voiceFlowStates.Clear();
+            _gameUdpHandshakeStates.Clear();
+            _lastClientHelloSeqByFlow.Clear();
+            _pendingGameDnsQueries.Clear();
+            _rescuedGameDnsHosts.Clear();
+            _recentRstHostWindows.Clear();
+            _ispGameThrottlingSetUtcTicks = 0;
+            GameBypassAutoTriggered = false;
+            Interlocked.Exchange(ref _lastSyncedDiscordVersion, 0);
+            Interlocked.Exchange(ref _lastDiscordIpSyncTicks, 0);
+            Interlocked.Exchange(ref _discordCacheSyncCountForTest, 0);
+            Interlocked.Exchange(ref _gameUdpPunchedFlowCount, 0);
+            Interlocked.Exchange(ref _autoLearnedDpiCount, 0);
+            Interlocked.Exchange(ref _serverHelloLockedCount, 0);
+            Interlocked.Exchange(ref _strategyRotationsCount, 0);
+            Interlocked.Exchange(ref _quicFastFallbacksCount, 0);
+            Interlocked.Exchange(ref _voiceSilentRepunchCount, 0);
+            Volatile.Write(ref _lastEvaluatedStrategy, 0);
+        }
+
+        internal bool InspectOutboundUdpForTest(byte[] buf, int recvLen, in ParsedPacket pkt)
+        {
+            WinDivertAddress dummyAddr = default(WinDivertAddress);
+            return HandleOutboundUdpCore(buf, recvLen, pkt, 0, null, ref dummyAddr);
+        }
+
+        internal bool InspectGameUdpAntiThrottleForTest(byte[] buf, int recvLen, in ParsedPacket pkt, byte measuredHops, out List<byte[]> decoysEmitted)
+        {
+            decoysEmitted = new List<byte[]>(4);
+            WinDivertAddress dummyAddr = default(WinDivertAddress);
+            HandleOutboundUdpCore(buf, recvLen, pkt, measuredHops, decoysEmitted, ref dummyAddr);
+            return decoysEmitted.Count > 0;
+        }
+
+        internal static bool ShouldRescueGameDnsReplyForTest(string qname, int routerRcode)
+        {
+            return (routerRcode == 3 || routerRcode == 2) && DohResolver.ShouldRescueGameDns(qname);
+        }
+
+        private void TrackPendingGameDnsQuery(ushort txId, byte[] buf, int singleLen, in ParsedPacket pkt, in WinDivertAddress addr,
+            string qname, ushort qtype, long nowTicks)
+        {
+            if (_pendingGameDnsQueries.Count >= 128)
+            {
+                long cutoff = nowTicks - TimeSpan.FromSeconds(4).Ticks;
+                foreach (var kv in _pendingGameDnsQueries)
+                {
+                    if (kv.Value.SentTicks < cutoff)
+                    {
+                        PendingGameDnsQuery ignored;
+                        _pendingGameDnsQueries.TryRemove(kv.Key, out ignored);
+                    }
+                }
+                if (_pendingGameDnsQueries.Count >= 128) EvictHalf(_pendingGameDnsQueries);
+            }
+
+            byte[] pktCopy = new byte[singleLen];
+            Buffer.BlockCopy(buf, 0, pktCopy, 0, singleLen);
+            byte[] querySlice = new byte[pkt.PayloadLength];
+            Buffer.BlockCopy(buf, pkt.PayloadOffset, querySlice, 0, pkt.PayloadLength);
+            _pendingGameDnsQueries[txId] = new PendingGameDnsQuery
+            {
+                OrigQueryPacket = pktCopy,
+                QuerySlice = querySlice,
+                OrigQueryParsed = pkt,
+                Addr = addr,
+                Qname = qname,
+                Qtype = qtype,
+                SentTicks = nowTicks
+            };
+        }
+
+        private static void EvictHalf<TKey, TVal>(ConcurrentDictionary<TKey, TVal> dict)
+        {
+            if (dict == null) return;
+            int target = Math.Max(1, dict.Count / 2);
+            foreach (var kv in dict)
+            {
+                if (target-- <= 0) break;
+                TVal ignored;
+                dict.TryRemove(kv.Key, out ignored);
+            }
+        }
+
+        internal void RunBackgroundReaper()
+        {
+            if (!_running) return;
+            try
+            {
+                long nowTicks = DateTime.UtcNow.Ticks;
+                PruneTelegramNatTable();
+                if (_telegramNatTable.Count > 4096)
+                {
+                    EvictOldestHalfBy(_telegramNatTable, e => e.LastActivityTicks, 2048);
+                }
+
+                if (!_hostStrategyTiers.IsEmpty)
+                {
+                    foreach (var kv in _hostStrategyTiers)
+                    {
+                        if (kv.Value.ExpiresAtTicks <= nowTicks)
+                        {
+                            HostTierEntry rem;
+                            _hostStrategyTiers.TryRemove(kv.Key, out rem);
+                        }
+                    }
+                    if (_hostStrategyTiers.Count > 1024) EvictHalf(_hostStrategyTiers);
+                }
+                if (!_autoLearnedBlockedHosts.IsEmpty)
+                {
+                    foreach (var kv in _autoLearnedBlockedHosts)
+                    {
+                        if (kv.Value <= nowTicks)
+                        {
+                            long rem;
+                            _autoLearnedBlockedHosts.TryRemove(kv.Key, out rem);
+                        }
+                    }
+                    if (_autoLearnedBlockedHosts.Count > 1024) EvictHalf(_autoLearnedBlockedHosts);
+                }
+                if (!_rescuedGameDnsHosts.IsEmpty)
+                {
+                    foreach (var kv in _rescuedGameDnsHosts)
+                    {
+                        if (kv.Value <= nowTicks)
+                        {
+                            long rem;
+                            _rescuedGameDnsHosts.TryRemove(kv.Key, out rem);
+                        }
+                    }
+                    if (_rescuedGameDnsHosts.Count > 512) EvictHalf(_rescuedGameDnsHosts);
+                }
+                if (!_multiSegHelloEnds.IsEmpty)
+                {
+                    foreach (var kv in _multiSegHelloEnds)
+                    {
+                        if (kv.Value.ExpiresAtTicks <= nowTicks)
+                        {
+                            MultiSegHelloState rem;
+                            _multiSegHelloEnds.TryRemove(kv.Key, out rem);
+                        }
+                    }
+                    if (_multiSegHelloEnds.Count > 1024) EvictHalf(_multiSegHelloEnds);
+                }
+                if (!_lastClientHelloSeqByFlow.IsEmpty)
+                {
+                    long seqCutoff = nowTicks - TimeSpan.FromMinutes(5).Ticks;
+                    foreach (var kv in _lastClientHelloSeqByFlow)
+                    {
+                        if (kv.Value.SeenTicks < seqCutoff)
+                        {
+                            LastHelloSeqEntry rem;
+                            _lastClientHelloSeqByFlow.TryRemove(kv.Key, out rem);
+                        }
+                    }
+                    if (_lastClientHelloSeqByFlow.Count > MaxLastHelloSeqEntries)
+                    {
+                        EvictOldestHalfBy(_lastClientHelloSeqByFlow, e => e.SeenTicks, MaxLastHelloSeqEntries / 2);
+                    }
+                }
+                if (!_voiceFlowStates.IsEmpty)
+                {
+                    long vCutoff = nowTicks - TimeSpan.FromMinutes(10).Ticks;
+                    foreach (var kv in _voiceFlowStates)
+                    {
+                        if (Interlocked.Read(ref kv.Value.LastSeenTicks) < vCutoff)
+                        {
+                            VoiceFlowState rem;
+                            _voiceFlowStates.TryRemove(kv.Key, out rem);
+                        }
+                    }
+                    if (_voiceFlowStates.Count > 1024)
+                    {
+                        EvictOldestHalfBy(_voiceFlowStates, v => Interlocked.Read(ref v.LastSeenTicks), 768);
+                    }
+                }
+                if (!_gameUdpHandshakeStates.IsEmpty)
+                {
+                    long gCutoff = nowTicks - TimeSpan.FromMinutes(5).Ticks;
+                    foreach (var kv in _gameUdpHandshakeStates)
+                    {
+                        if (Interlocked.Read(ref kv.Value.LastSeenTicks) < gCutoff)
+                        {
+                            GameUdpFlowState rem;
+                            _gameUdpHandshakeStates.TryRemove(kv.Key, out rem);
+                        }
+                    }
+                    if (_gameUdpHandshakeStates.Count > 1024)
+                    {
+                        EvictOldestHalfBy(_gameUdpHandshakeStates, g => Interlocked.Read(ref g.LastSeenTicks), 768);
+                    }
+                }
+                if (!_pendingGameDnsQueries.IsEmpty)
+                {
+                    long dnsCutoff = nowTicks - TimeSpan.FromSeconds(10).Ticks;
+                    foreach (var kv in _pendingGameDnsQueries)
+                    {
+                        if (kv.Value.SentTicks < dnsCutoff)
+                        {
+                            PendingGameDnsQuery rem;
+                            _pendingGameDnsQueries.TryRemove(kv.Key, out rem);
+                        }
+                    }
+                    if (_pendingGameDnsQueries.Count > 128) EvictHalf(_pendingGameDnsQueries);
+                }
+                if (!_recentUnknownHellos.IsEmpty)
+                {
+                    long helloCutoff = nowTicks - TimeSpan.FromSeconds(4).Ticks;
+                    foreach (var kv in _recentUnknownHellos)
+                    {
+                        if (kv.Value.SentTicks < helloCutoff)
+                        {
+                            PendingUnknownHello rem;
+                            _recentUnknownHellos.TryRemove(kv.Key, out rem);
+                        }
+                    }
+                    if (_recentUnknownHellos.Count > 512) EvictHalf(_recentUnknownHellos);
+                }
+                if (!_recentRstHostWindows.IsEmpty)
+                {
+                    long rstCutoff = nowTicks - TimeSpan.FromSeconds(30).Ticks;
+                    foreach (var kv in _recentRstHostWindows)
+                    {
+                        if (kv.Value.WindowStartTicks < rstCutoff)
+                        {
+                            RstBurstState rem;
+                            _recentRstHostWindows.TryRemove(kv.Key, out rem);
+                        }
+                    }
+                    if (_recentRstHostWindows.Count > 1024) EvictHalf(_recentRstHostWindows);
+                }
+                MaybeDecayIspGameThrottling(nowTicks);
+                IspStrategyCore.PruneStaleEntries();
+                Interlocked.Increment(ref _lastReaperRunCountForTest);
+            }
+            catch { }
+        }
+
+        private static void EvictOldestHalfBy<TKey, TVal>(
+            ConcurrentDictionary<TKey, TVal> dict, Func<TVal, long> ticksSelector, int keepCount)
+        {
+            if (dict == null || dict.Count <= keepCount) return;
+            var snapshot = new List<KeyValuePair<TKey, long>>(dict.Count);
+            foreach (var kv in dict)
+            {
+                snapshot.Add(new KeyValuePair<TKey, long>(kv.Key, ticksSelector(kv.Value)));
+            }
+            if (snapshot.Count <= keepCount) return;
+            snapshot.Sort((a, b) => a.Value.CompareTo(b.Value));
+            int toRemove = snapshot.Count - keepCount;
+            for (int i = 0; i < toRemove; i++)
+            {
+                TVal rem;
+                dict.TryRemove(snapshot[i].Key, out rem);
+            }
+        }
+
+        private void MarkRescuedGameDnsHost(string qname, long nowTicks)
+        {
+            if (string.IsNullOrEmpty(qname)) return;
+            if (_rescuedGameDnsHosts.Count > 512)
+            {
+                foreach (var kv in _rescuedGameDnsHosts)
+                {
+                    if (kv.Value <= nowTicks)
+                    {
+                        long rem;
+                        _rescuedGameDnsHosts.TryRemove(kv.Key, out rem);
+                    }
+                }
+                if (_rescuedGameDnsHosts.Count > 512) EvictHalf(_rescuedGameDnsHosts);
+            }
+            _rescuedGameDnsHosts[qname] = nowTicks + TimeSpan.FromMinutes(30).Ticks;
+        }
+
+        private bool IsRescuedGameDnsHost(string qname, long nowTicks)
+        {
+            if (string.IsNullOrEmpty(qname) || _rescuedGameDnsHosts.IsEmpty) return false;
+            long exp;
+            if (_rescuedGameDnsHosts.TryGetValue(qname, out exp))
+            {
+                if (exp > nowTicks) return true;
+                long rem;
+                _rescuedGameDnsHosts.TryRemove(qname, out rem);
+            }
+            return false;
+        }
+
+        private void InjectInboundDnsReply(IntPtr h, object sendLock, byte[] pkt, int len, bool isIPv6, ref WinDivertAddress baseAddr)
+        {
+            if (pkt != null && len >= (isIPv6 ? 40 : 20))
+            {
+                pkt[isIPv6 ? 7 : 8] = 117; // Exclude from inbound DnsCaptureFilter to guarantee zero re-capture
+                PacketDesyncCodec.UpdateChecksums(pkt, len);
+            }
+            InjectInboundPacket(h, sendLock, pkt, len, isIPv6, 17, ref baseAddr);
+        }
+
+        private bool IsKnownDiscordVoiceDestination(in ParsedPacket pkt, long nowTicks)
+        {
+            if (!pkt.IsIPv6 && PacketDesyncCodec.IsDiscordVoiceRangeIPv4(pkt.IPv4DstAddr, pkt.DstPort))
+                return true;
+
+            IpAddrKey key = pkt.IsIPv6
+                ? IpAddrKey.FromIPv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo)
+                : IpAddrKey.FromIPv4(pkt.IPv4DstAddr);
+
+            long expires;
+            if (_discordVoiceIps.TryGet(key, out expires, out _) && expires >= nowTicks)
+                return true;
+
+            // Sync from DohResolver.AddressCache ONLY when DohResolver.DiscordAddressVersion changed
+            // AND at most once per >=5s cooldown so game STUN/DTLS packets never scan AddressCache!
+            long ver = DohResolver.DiscordAddressVersion;
+            if (ver != Interlocked.Read(ref _lastSyncedDiscordVersion))
+            {
+                long prevSync = Interlocked.Read(ref _lastDiscordIpSyncTicks);
+                if (nowTicks - prevSync >= TimeSpan.FromSeconds(5).Ticks &&
+                    Interlocked.CompareExchange(ref _lastDiscordIpSyncTicks, nowTicks, prevSync) == prevSync)
+                {
+                    Interlocked.Exchange(ref _lastSyncedDiscordVersion, ver);
+                    SyncDiscordVoiceIpsFromDohCache(nowTicks);
+                    if (_discordVoiceIps.TryGet(key, out expires, out _) && expires >= nowTicks)
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        private void SyncDiscordVoiceIpsFromDohCache(long nowTicks)
+        {
+            Interlocked.Increment(ref _discordCacheSyncCountForTest);
+            try
+            {
+                long expires = nowTicks + TimeSpan.FromMinutes(VoiceFlowIdleEvictionMinutes).Ticks;
+                foreach (var kv in DohResolver.DiscordAddressCache)
+                {
+                    if (!PacketDesyncCodec.IsDiscordHost(kv.Key) || kv.Value == null) continue;
+                    var ips = kv.Value;
+                    for (int i = 0; i < ips.Length; i++)
+                    {
+                        var ip = ips[i];
+                        if (ip == null) continue;
+                        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                        {
+                            byte[] b = ip.GetAddressBytes();
+                            uint v4 = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+                            _discordVoiceIps.Put(IpAddrKey.FromIPv4(v4), expires, nowTicks);
+                        }
+                        else if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+                        {
+                            byte[] b = ip.GetAddressBytes();
+                            ulong hi = ParsedPacket.ReadUInt64Be(b, 0);
+                            ulong lo = ParsedPacket.ReadUInt64Be(b, 8);
+                            _discordVoiceIps.Put(IpAddrKey.FromIPv6(hi, lo), expires, nowTicks);
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void PruneExpiredMultiSegHellosIfNeeded(long nowTicks)
+        {
+            if (_multiSegHelloEnds.IsEmpty) return;
+            long prevPrune = Interlocked.Read(ref _lastMultiSegPruneTicks);
+            if (nowTicks - prevPrune < TimeSpan.FromSeconds(2).Ticks) return;
+            if (Interlocked.CompareExchange(ref _lastMultiSegPruneTicks, nowTicks, prevPrune) != prevPrune) return;
+
+            foreach (var kv in _multiSegHelloEnds)
+            {
+                if (nowTicks > kv.Value.ExpiresAtTicks)
+                {
+                    MultiSegHelloState ignored;
+                    _multiSegHelloEnds.TryRemove(kv.Key, out ignored);
+                }
+            }
+        }
+
+        internal bool InspectOutboundTcpForTest(byte[] buf, int recvLen, in ParsedPacket pkt)
+        {
+            WinDivertAddress dummyAddr = default(WinDivertAddress);
+            return HandleOutboundTcp(buf, recvLen, pkt, ref dummyAddr);
+        }
+
+        internal int InspectOutboundTcpTierForTest(byte[] buf, int recvLen, in ParsedPacket pkt, out int fakeCount, out int segCount)
+        {
+            fakeCount = 0;
+            segCount = 0;
+            _mainPool.Reset();
+            WinDivertAddress dummyAddr = default(WinDivertAddress);
+            bool handled = HandleOutboundTcp(buf, recvLen, pkt, ref dummyAddr);
+            if (!handled) return 0;
+            for (int i = 0; i < _mainPool.ActionList.Count; i++)
+            {
+                if (_mainPool.ActionList[i].IsFake) fakeCount++;
+                else segCount++;
+            }
+            return fakeCount > 0 ? 2 : 1;
+        }
+
+        internal KernelTlsStrategy InspectOutboundTcpStrategyForTest(byte[] buf, int recvLen, in ParsedPacket pkt, out int fakeCount, out int segCount)
+        {
+            fakeCount = 0;
+            segCount = 0;
+            _mainPool.Reset();
+            Volatile.Write(ref _lastEvaluatedStrategy, 0);
+            WinDivertAddress dummyAddr = default(WinDivertAddress);
+            HandleOutboundTcp(buf, recvLen, pkt, ref dummyAddr);
+            for (int i = 0; i < _mainPool.ActionList.Count; i++)
+            {
+                if (_mainPool.ActionList[i].IsFake) fakeCount++;
+                else segCount++;
+            }
+            return (KernelTlsStrategy)Volatile.Read(ref _lastEvaluatedStrategy);
+        }
+
+        internal int InspectGameAdaptiveTlsForTest(byte[] buf, int recvLen, in ParsedPacket pkt, out int fakeCount, out int segCount, out bool autoTriggered)
+        {
+            int tier = InspectOutboundTcpTierForTest(buf, recvLen, pkt, out fakeCount, out segCount);
+            autoTriggered = GameBypassAutoTriggered;
+            return tier;
+        }
+
+        internal int GameUdpPunchedFlowCountForTest => Volatile.Read(ref _gameUdpPunchedFlowCount);
+
+        internal void ObserveInboundServerHelloForTest(in ParsedPacket pkt, long nowTicks)
+        {
+            ObserveInboundServerHello(pkt, nowTicks);
+        }
+
+        internal bool EvaluateVoiceSilenceRepunchForTest(
+            long firstSeenTicks, long lastInboundReplyTicks, int outboundCount, long lastRepunchTicks, long nowTicks)
+        {
+            return ShouldTriggerVoiceSilenceRepunch(
+                firstSeenTicks, lastInboundReplyTicks, outboundCount, lastRepunchTicks, nowTicks, false);
+        }
+
+        internal void ObserveInboundTcpRstForTest(in ParsedPacket pkt, long nowTicks)
+        {
+            ObserveInboundTcpRst(pkt, nowTicks);
+        }
+
+        private void ObserveInboundServerHello(in ParsedPacket pkt, long nowTicks)
+        {
+            byte measuredHops = PacketDesyncCodec.ComputeMeasuredHops(pkt.Ttl);
+            if (measuredHops > 0)
+            {
+                byte learned = PacketDesyncCodec.ComputeAutoTtl(pkt.Ttl);
+                if (!pkt.IsIPv6)
+                {
+                    _autoTtlCache.PutIPv4(pkt.IPv4SrcAddr, learned);
+                    _measuredHopsCache.Put(IpAddrKey.FromIPv4(pkt.IPv4SrcAddr), measuredHops, nowTicks);
+                }
+                else
+                {
+                    _autoTtlCache.PutIPv6(pkt.IPv6SrcAddrHi, pkt.IPv6SrcAddrLo, learned);
+                    _measuredHopsCache.Put(IpAddrKey.FromIPv6(pkt.IPv6SrcAddrHi, pkt.IPv6SrcAddrLo), measuredHops, nowTicks);
+                }
+            }
+
+            ulong revKey = BuildReverseFlowKey(pkt);
+            if (!_multiSegHelloEnds.IsEmpty)
+            {
+                MultiSegHelloState ignoredSeg;
+                _multiSegHelloEnds.TryRemove(revKey, out ignoredSeg);
+            }
+            if (!_lastClientHelloSeqByFlow.IsEmpty)
+            {
+                LastHelloSeqEntry ignoredSeq;
+                _lastClientHelloSeqByFlow.TryRemove(revKey, out ignoredSeq);
+            }
+
+            if (_recentUnknownHellos.IsEmpty) return;
+
+            PendingUnknownHello pending;
+            if (_recentUnknownHellos.TryRemove(revKey, out pending) && pending.TierUsed > 0)
+            {
+                if (!string.IsNullOrEmpty(pending.Host) &&
+                    (PacketDesyncCodec.IsPureDomesticDomain(pending.Host) ||
+                     PacketDesyncCodec.IsAntiCheatDomain(pending.Host)))
+                {
+                    return;
+                }
+
+                string ipStr = FormatFlowIpKey(pending.DstIp);
+                KernelTlsStrategy wonStrategy = pending.HasContStrategy ? pending.ContStrategyUsed : pending.StrategyUsed;
+                bool isStrictCdn = (!string.IsNullOrEmpty(pending.Host) &&
+                                    (PacketDesyncCodec.IsStrictTspuTargetHost(pending.Host) ||
+                                     pending.Host.EndsWith(".googlevideo.com", StringComparison.OrdinalIgnoreCase)));
+                if (isStrictCdn)
+                {
+                    IspStrategyCore.RecordProvisionalSuccess(pending.Host, ipStr, wonStrategy);
+                }
+                else
+                {
+                    IspStrategyCore.RecordStrategySuccess(pending.Host, ipStr, wonStrategy);
+                }
+                Interlocked.Increment(ref _serverHelloLockedCount);
+            }
+        }
+
+        private void ObserveInboundDiscordVoicePacket(in ParsedPacket pkt, long nowTicks)
+        {
+            if (pkt.IsIPv6) return;
+            bool isCidr = PacketDesyncCodec.IsDiscordVoiceRangeIPv4(pkt.IPv4SrcAddr, pkt.SrcPort);
+            if (!isCidr)
+            {
+                long exp;
+                IpAddrKey srcKey = IpAddrKey.FromIPv4(pkt.IPv4SrcAddr);
+                if (!_discordVoiceIps.TryGet(srcKey, out exp, out _) || exp <= nowTicks)
+                    return;
+            }
+
+            byte hops = PacketDesyncCodec.ComputeMeasuredHops(pkt.Ttl);
+            if (hops > 0)
+            {
+                _measuredHopsCache.Put(IpAddrKey.FromIPv4(pkt.IPv4SrcAddr), hops, nowTicks);
+            }
+
+            if (_voiceFlowStates.IsEmpty) return;
+            ulong revKey = BuildReverseFlowKey(pkt);
+            VoiceFlowState vState;
+            if (_voiceFlowStates.TryGetValue(revKey, out vState))
+            {
+                Interlocked.Exchange(ref vState.LastInboundReplyTicks, nowTicks);
+                if (hops > 0 && vState.MeasuredServerHops == 0)
+                {
+                    vState.MeasuredServerHops = hops;
+                }
+            }
+        }
+
+        private int RecordRstBurstAndGetCount(string rstKey, long nowTicks)
+        {
+            if (string.IsNullOrEmpty(rstKey)) return 1;
+            long windowTicks = TimeSpan.FromSeconds(30).Ticks;
+            if (_recentRstHostWindows.Count > 1024)
+            {
+                foreach (var kv in _recentRstHostWindows)
+                {
+                    if ((nowTicks - kv.Value.WindowStartTicks) > windowTicks)
+                    {
+                        RstBurstState rem;
+                        _recentRstHostWindows.TryRemove(kv.Key, out rem);
+                    }
+                }
+                if (_recentRstHostWindows.Count > 1024) EvictHalf(_recentRstHostWindows);
+            }
+            RstBurstState st = _recentRstHostWindows.GetOrAdd(
+                rstKey, _ => new RstBurstState { WindowStartTicks = nowTicks, Count = 0 });
+            lock (st)
+            {
+                if (nowTicks < st.WindowStartTicks || (nowTicks - st.WindowStartTicks) > windowTicks)
+                {
+                    st.WindowStartTicks = nowTicks;
+                    st.Count = 1;
+                }
+                else
+                {
+                    st.Count++;
+                }
+                return st.Count;
+            }
+        }
+
+        private void MarkIspGameThrottlingDetected(long nowTicks)
+        {
+            Volatile.Write(ref _ispGameThrottlingSetUtcTicks, nowTicks);
+            IspGameThrottlingDetected = true;
+        }
+
+        internal bool MaybeDecayIspGameThrottling(long nowTicks)
+        {
+            if (!IspGameThrottlingDetected) return false;
+            long setTicks = Volatile.Read(ref _ispGameThrottlingSetUtcTicks);
+            if (setTicks <= 0)
+            {
+                Interlocked.CompareExchange(ref _ispGameThrottlingSetUtcTicks, nowTicks, 0);
+                return false;
+            }
+            if ((nowTicks - setTicks) < TimeSpan.FromMinutes(30).Ticks) return false;
+            IspGameThrottlingDetected = false;
+            Volatile.Write(ref _ispGameThrottlingSetUtcTicks, 0);
+            GameBypassAutoTriggered = false;
+            Interlocked.Exchange(ref _gameProbeLogEmitted, 0);
+            Log("Авто-DPI: 30-минутный сброс флага игрового дросселирования — фоновая перепроверка...");
+            if (_running)
+            {
+                StartBackgroundGameIspProbe(msg =>
+                {
+                    GameBypassAutoTriggered = true;
+                    Log(msg);
+                });
+            }
+            return true;
+        }
+
+        internal void SetIspGameThrottlingTimestampForTest(long setUtcTicks)
+        {
+            Volatile.Write(ref _ispGameThrottlingSetUtcTicks, setUtcTicks);
+            IspGameThrottlingDetected = true;
+        }
+
+        private void ObserveInboundTcpRst(in ParsedPacket pkt, long nowTicks)
+        {
+            if (!pkt.IsIPv6 && pkt.DstPort > 0)
+            {
+                PolymorphicStealthCodec.NotifyExternalPortReuseOrRst(pkt.DstPort, pkt.IPv4SrcAddr, pkt.SrcPort);
+            }
+            ulong revKey = BuildReverseFlowKey(pkt);
+            if (!_multiSegHelloEnds.IsEmpty)
+            {
+                MultiSegHelloState ignored;
+                _multiSegHelloEnds.TryRemove(revKey, out ignored);
+            }
+            if (!_lastClientHelloSeqByFlow.IsEmpty)
+            {
+                LastHelloSeqEntry ignoredSeq;
+                _lastClientHelloSeqByFlow.TryRemove(revKey, out ignoredSeq);
+            }
+
+            if (_recentUnknownHellos.IsEmpty) return;
+
+            PendingUnknownHello pending;
+            if (_recentUnknownHellos.TryRemove(revKey, out pending))
+            {
+                long elapsedTicks = nowTicks - pending.SentTicks;
+                if (elapsedTicks >= 0 && elapsedTicks <= TimeSpan.FromMilliseconds(AutoDpiRstWindowMs).Ticks)
+                {
+                    if (!string.IsNullOrEmpty(pending.Host) &&
+                        (PacketDesyncCodec.IsPureDomesticDomain(pending.Host) ||
+                         PacketDesyncCodec.IsAntiCheatDomain(pending.Host)))
+                    {
+                        return;
+                    }
+
+                    byte synAckHops;
+                    long ignoredHopsTs;
+                    bool hasSynAckHops = _measuredHopsCache.TryGet(pending.DstIp, out synAckHops, out ignoredHopsTs);
+                    byte rstHops = PacketDesyncCodec.ComputeMeasuredHops(pkt.Ttl);
+                    bool ttlMismatch = hasSynAckHops && synAckHops > 0 && rstHops > 0 && Math.Abs((int)rstHops - (int)synAckHops) >= 2;
+                    bool signatureFakeRst = (pkt.TcpFlags & PacketDesyncCodec.TcpFlagAck) == 0 && (pkt.TcpWindow == 0 || pkt.IpId == 0);
+                    bool confirmedDpiRst = ttlMismatch || signatureFakeRst;
+
+                    string ipStr = FormatFlowIpKey(pending.DstIp);
+                    string rstKey = !string.IsNullOrEmpty(pending.Host) ? pending.Host : ipStr;
+                    int rstCountInWindow = RecordRstBurstAndGetCount(rstKey, nowTicks);
+                    if (!confirmedDpiRst && rstCountInWindow < 2)
+                    {
+                        return;
+                    }
+
+                    int nextTier = Math.Min(3, Math.Max(1, pending.TierUsed) + 1);
+                    if (!string.IsNullOrEmpty(pending.HostKey))
+                    {
+                        EscalateHostTier(pending.HostKey, nextTier, nowTicks);
+                    }
+                    if (!string.IsNullOrEmpty(pending.Host) &&
+                        !string.Equals(pending.Host, pending.HostKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        EscalateHostTier(pending.Host, nextTier, nowTicks);
+                    }
+
+                    KernelTlsStrategy failedStrat = (pending.TierUsed == 0)
+                        ? KernelTlsStrategy.FakeLessCompactDisorder
+                        : (pending.HasContStrategy ? pending.ContStrategyUsed : pending.StrategyUsed);
+                    KernelTlsStrategy nextStrat = IspStrategyCore.RotateStrategyOnFailure(pending.Host, ipStr, failedStrat);
+                    Interlocked.Increment(ref _strategyRotationsCount);
+
+                    bool isKnownDoh = !string.IsNullOrEmpty(pending.Host) && DohResolver.NeedsDohOverride(pending.Host);
+                    if (!isKnownDoh)
+                    {
+                        long learnUntil = nowTicks + TimeSpan.FromMinutes(AutoDpiLearnMinutes).Ticks;
+                        _autoLearnedBlockedIps.Put(pending.DstIp, learnUntil, nowTicks);
+                        if (!string.IsNullOrEmpty(pending.Host))
+                        {
+                            if (_autoLearnedBlockedHosts.Count > 1024) EvictHalf(_autoLearnedBlockedHosts);
+                            _autoLearnedBlockedHosts[pending.Host] = learnUntil;
+                            if (PacketDesyncCodec.IsPassthroughGameDomain(pending.Host))
+                            {
+                                GameBypassAutoTriggered = true;
+                                if (_running && !IspGameThrottlingDetected)
+                                {
+                                    MarkIspGameThrottlingDetected(nowTicks);
+                                }
+                            }
+                        }
+                        Interlocked.Increment(ref _autoLearnedDpiCount);
+                        Interlocked.Increment(ref _globalAutoLearnedDpiCount);
+                        Log("Авто-DPI: обнаружен сброс " + (string.IsNullOrEmpty(pending.Host) ? ipStr : pending.Host) +
+                            " — ротация на " + nextStrat);
+                    }
+                    else
+                    {
+                        Log("Авто-DPI: сброс " + pending.Host + " — ротация на " + nextStrat);
+                    }
+                }
+            }
+        }
+
+        private static string FormatFlowIpKey(in IpAddrKey key)
+        {
+            if (!key.IsIPv6)
+            {
+                return PacketDesyncCodec.FormatIPv4((uint)key.Lo);
+            }
+            byte[] b = new byte[16];
+            ulong hi = key.Hi;
+            ulong lo = key.Lo;
+            for (int i = 0; i < 8; i++)
+            {
+                b[i] = (byte)((hi >> ((7 - i) * 8)) & 0xFF);
+                b[8 + i] = (byte)((lo >> ((7 - i) * 8)) & 0xFF);
+            }
+            return new IPAddress(b).ToString();
+        }
+
+        private static string BuildIpHostKey(in ParsedPacket pkt)
+        {
+            return pkt.IsIPv6
+                ? ("ip6:" + pkt.IPv6DstAddrHi.ToString("X16") + ":" + pkt.IPv6DstAddrLo.ToString("X16"))
+                : ("ip4:" + pkt.IPv4DstAddr.ToString("X8"));
+        }
+
+        private int LookupHostTier(string hostKey, long nowTicks)
+        {
+            if (string.IsNullOrEmpty(hostKey) || _hostStrategyTiers.IsEmpty) return 0;
+            HostTierEntry entry;
+            if (_hostStrategyTiers.TryGetValue(hostKey, out entry))
+            {
+                if (entry.ExpiresAtTicks > nowTicks) return entry.Tier;
+                HostTierEntry removed;
+                _hostStrategyTiers.TryRemove(hostKey, out removed);
+            }
+            return 0;
+        }
+
+        private void EscalateHostTier(string hostKey, int tier, long nowTicks)
+        {
+            if (string.IsNullOrEmpty(hostKey)) return;
+            if (tier < 1) tier = 1;
+            if (tier > 3) tier = 3;
+            if (_hostStrategyTiers.Count > 1024)
+            {
+                foreach (var kv in _hostStrategyTiers)
+                {
+                    if (kv.Value.ExpiresAtTicks <= nowTicks)
+                    {
+                        HostTierEntry rem;
+                        _hostStrategyTiers.TryRemove(kv.Key, out rem);
+                    }
+                }
+                if (_hostStrategyTiers.Count > 2048) EvictHalf(_hostStrategyTiers);
+            }
+            long expires = nowTicks + TimeSpan.FromMinutes(HostStrategyTierTtlMinutes).Ticks;
+            _hostStrategyTiers.AddOrUpdate(
+                hostKey,
+                _ => new HostTierEntry { Tier = tier, ExpiresAtTicks = expires },
+                (_, existing) => new HostTierEntry
+                {
+                    Tier = Math.Max(existing.Tier, tier),
+                    ExpiresAtTicks = expires
+                });
+        }
+
+        private void PruneRecentUnknownHellosIfNeeded(long nowTicks)
+        {
+            if (_recentUnknownHellos.Count <= 128) return;
+            long prev = Interlocked.Read(ref _lastUnknownHelloPruneTicks);
+            if (nowTicks - prev < TimeSpan.FromSeconds(4).Ticks) return;
+            if (Interlocked.CompareExchange(ref _lastUnknownHelloPruneTicks, nowTicks, prev) != prev) return;
+
+            long cutoff = nowTicks - TimeSpan.FromSeconds(4).Ticks;
+            foreach (var kv in _recentUnknownHellos)
+            {
+                if (kv.Value.SentTicks < cutoff)
+                {
+                    PendingUnknownHello ignored;
+                    _recentUnknownHellos.TryRemove(kv.Key, out ignored);
+                }
+            }
+            if (_recentUnknownHellos.Count > 512) EvictHalf(_recentUnknownHellos);
+        }
+
+        private bool IsAutoLearnedHost(string host, long nowTicks)
+        {
+            if (string.IsNullOrEmpty(host) || _autoLearnedBlockedHosts.IsEmpty) return false;
+            long expiresAt;
+            if (_autoLearnedBlockedHosts.TryGetValue(host, out expiresAt))
+            {
+                if (expiresAt > nowTicks) return true;
+                long removed;
+                _autoLearnedBlockedHosts.TryRemove(host, out removed);
+            }
+            return false;
+        }
+
+        private bool IsAutoLearnedIp(in ParsedPacket pkt, long nowTicks)
+        {
+            IpAddrKey key = pkt.IsIPv6
+                ? IpAddrKey.FromIPv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo)
+                : IpAddrKey.FromIPv4(pkt.IPv4DstAddr);
+            long expiresAt;
+            return _autoLearnedBlockedIps.TryGet(key, out expiresAt, out _) && expiresAt > nowTicks;
+        }
+
+        internal static bool IsKnownGoogleOrDiscordQuicIpv4(uint ip)
+        {
+            uint b0 = (ip >> 24) & 0xFF;
+            uint b1 = (ip >> 16) & 0xFF;
+            uint b2 = (ip >> 8) & 0xFF;
+            // Google / YouTube / Shorts GGC & ISP cache subnets (incl. 95.181.16.0/20, 172.253.*, 192.178.*, 216.239.32/19, 208.117.224/19)
+            if (b0 == 95 && b1 == 181 && b2 >= 16 && b2 <= 31) return true;
+            if (b0 == 142 && (b1 == 250 || b1 == 251)) return true;
+            if (b0 == 172 && (b1 == 217 || b1 == 253)) return true;
+            if (b0 == 192 && b1 == 178) return true;
+            if (b0 == 173 && b1 == 194) return true;
+            if (b0 == 216 && b1 == 58 && b2 >= 192 && b2 <= 223) return true;
+            if (b0 == 216 && b1 == 239 && b2 >= 32 && b2 <= 63) return true;
+            if (b0 == 208 && b1 == 117 && b2 >= 224) return true;
+            if (b0 == 199 && b1 == 36 && b2 >= 153 && b2 <= 157) return true;
+            if (b0 == 74 && b1 == 125) return true;
+            if (b0 == 64 && b1 == 233 && b2 >= 160 && b2 <= 191) return true;
+            if (b0 == 209 && b1 == 85 && b2 >= 128) return true;
+            if (b0 == 108 && b1 == 177) return true;
+            // Cloudflare & Discord edge subnets (QUIC HTTP/3 -> instant fallback to TCP)
+            if (b0 == 162 && (b1 == 158 || b1 == 159)) return true;
+            if (b0 == 104 && b1 >= 16 && b1 <= 31) return true;
+            if (b0 == 172 && b1 >= 64 && b1 <= 71) return true;
+            if (b0 == 188 && b1 == 114 && b2 >= 96 && b2 <= 111) return true;
+            if (b0 == 141 && b1 == 101 && b2 >= 64 && b2 <= 127) return true;
+            if (b0 == 198 && b1 == 41 && b2 >= 128) return true;
+            // Meta / Instagram edge subnets
+            if (b0 == 57 && b1 >= 144 && b1 <= 147) return true;
+            if (b0 == 157 && b1 == 240) return true;
+            if (b0 == 31 && b1 == 13 && b2 >= 64 && b2 <= 127) return true;
+            if (b0 == 179 && b1 == 60 && b2 >= 192 && b2 <= 195) return true;
+            return false;
+        }
+
+        internal static bool IsKnownGoogleOrDiscordQuicIpv6(ulong hi, ulong lo)
+        {
+            uint top32 = (uint)(hi >> 32);
+            return top32 == 0x2A001450u || // Google / YouTube / Shorts / GGC (2a00:1450::/32)
+                   top32 == 0x2607F8B0u || // Google US (2607:f8b0::/32)
+                   top32 == 0x20014860u || // Google / YouTube API & GGC IPv6 (2001:4860::/32; DoH excluded separately)
+                   top32 == 0x26064700u || // Cloudflare / Discord (2606:4700::/32)
+                   top32 == 0x2A032880u;   // Meta / Instagram (2a03:2880::/32)
+        }
+
+        private bool IsDomesticOrGameIp(in ParsedPacket pkt, long nowTicks)
+        {
+            if (_domesticOrGameIps.Count == 0) return false;
+            IpAddrKey key = pkt.IsIPv6
+                ? IpAddrKey.FromIPv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo)
+                : IpAddrKey.FromIPv4(pkt.IPv4DstAddr);
+            long exp;
+            return _domesticOrGameIps.TryGet(key, out exp, out _) && exp > nowTicks;
+        }
+
+        private void RecordDomesticOrGameIp(in ParsedPacket pkt, long nowTicks)
+        {
+            IpAddrKey key = pkt.IsIPv6
+                ? IpAddrKey.FromIPv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo)
+                : IpAddrKey.FromIPv4(pkt.IPv4DstAddr);
+            _domesticOrGameIps.Put(key, nowTicks + TimeSpan.FromMinutes(30).Ticks, nowTicks);
+        }
+
+        private bool IsCachedDomesticOrGameAddress(in ParsedPacket pkt, long nowTicks)
+        {
+            bool matched = !pkt.IsIPv6
+                ? DohResolver.IsCachedDomesticOrGameIpv4Fast(pkt.IPv4DstAddr, IspGameThrottlingDetected)
+                : DohResolver.IsCachedDomesticOrGameIpv6Fast(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo, IspGameThrottlingDetected);
+            if (matched)
+            {
+                RecordDomesticOrGameIp(pkt, nowTicks);
+                return true;
+            }
+            return false;
+        }
+
+        private bool ShouldBlockQuicForDestination(byte[] buf, int recvLen, in ParsedPacket pkt)
+        {
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (IsAntiCheatIp(pkt, nowTicks) || IsDomesticOrGameIp(pkt, nowTicks))
+                return false;
+            if (DohResolver.IsStrictTspuDestination(buf, recvLen, pkt.IsIPv6))
+                return true;
+            if (DohResolver.IsBypassTargetDestination(buf, recvLen, pkt.IsIPv6))
+                return true;
+            if (IsAutoLearnedIp(pkt, nowTicks))
+                return true;
+            if (!pkt.IsIPv6 && IsKnownGoogleOrDiscordQuicIpv4(pkt.IPv4DstAddr))
+                return true;
+            if (pkt.IsIPv6 && IsKnownGoogleOrDiscordQuicIpv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo))
+                return true;
+
+            if (_mode == KernelBypassMode.Aggressive)
+            {
+                IspTopologyProfile prof = IspStrategyCore.ActiveProfile;
+                if (prof == null || prof.DirectQuicBlocked)
+                {
+                    if (IsCachedDomesticOrGameAddress(pkt, nowTicks))
+                        return false;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private bool HandleOutboundTcp(byte[] buf, int recvLen, in ParsedPacket pkt, ref WinDivertAddress addr)
+        {
+            if (PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort) ||
+                TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort))
+            {
+                return false;
+            }
+            if ((pkt.TcpFlags & (PacketDesyncCodec.TcpFlagFin | PacketDesyncCodec.TcpFlagRst)) != 0)
+            {
+                ulong finKey = BuildFlowKey(pkt);
+                if (!_multiSegHelloEnds.IsEmpty)
+                {
+                    MultiSegHelloState ignored;
+                    _multiSegHelloEnds.TryRemove(finKey, out ignored);
+                }
+                if (!_lastClientHelloSeqByFlow.IsEmpty)
+                {
+                    LastHelloSeqEntry ignoredSeq;
+                    _lastClientHelloSeqByFlow.TryRemove(finKey, out ignoredSeq);
+                }
+                return false; // Never desync FIN/RST teardown packets
+            }
+
+            if (pkt.PayloadLength <= 0) return false;
+            int off = pkt.PayloadOffset;
+            int plen = pkt.PayloadLength;
+            byte b0 = buf[off];
+
+            bool isClientHello = plen >= 11 && b0 == 0x16 && buf[off + 1] == 0x03 && buf[off + 5] == 0x01;
+            ulong flowKey = 0;
+            bool flowKeyComputed = false;
+            bool isContinuation = false;
+            uint contEndSeq = 0;
+            long nowTicks = 0;
+
+            if (!isClientHello)
+            {
+                if (_multiSegHelloEnds.IsEmpty)
+                {
+                    if (pkt.DstPort != 80) return false;
+                }
+                else
+                {
+                    nowTicks = DateTime.UtcNow.Ticks;
+                    PruneExpiredMultiSegHellosIfNeeded(nowTicks);
+                    flowKey = BuildFlowKey(pkt);
+                    flowKeyComputed = true;
+                    MultiSegHelloState state;
+                    if (_multiSegHelloEnds.TryGetValue(flowKey, out state))
+                    {
+                        if (nowTicks <= state.ExpiresAtTicks &&
+                            !SeqLessThan(pkt.TcpSeq, state.StartSeq) &&
+                            SeqLessThan(pkt.TcpSeq, state.EndSeq))
+                        {
+                            isContinuation = true;
+                            contEndSeq = state.EndSeq;
+                        }
+                        else if (nowTicks > state.ExpiresAtTicks)
+                        {
+                            MultiSegHelloState ignored;
+                            _multiSegHelloEnds.TryRemove(flowKey, out ignored);
+                        }
+                    }
+                }
+            }
+
+            if (isClientHello || isContinuation)
+            {
+                if (nowTicks == 0) nowTicks = DateTime.UtcNow.Ticks;
+
+                int[] sniAbs = null;
+                string sni = null;
+                if (isClientHello)
+                {
+                    sniAbs = TlsDpiSplitter.FindTlsSniSpan(buf, off, plen);
+                    if (sniAbs != null && sniAbs[1] > sniAbs[0])
+                    {
+                        sni = System.Text.Encoding.ASCII.GetString(buf, sniAbs[0], sniAbs[1] - sniAbs[0]).ToLowerInvariant();
+                    }
+                }
+                else
+                {
+                    sniAbs = PacketDesyncCodec.FindSniSpanInContinuation(buf, off, plen, out sni);
+                }
+
+                bool isAntiCheat = !string.IsNullOrEmpty(sni) && PacketDesyncCodec.IsAntiCheatDomain(sni);
+                bool isPureDomestic = !isAntiCheat && !string.IsNullOrEmpty(sni) && PacketDesyncCodec.IsPureDomesticDomain(sni);
+                if (isAntiCheat || isPureDomestic)
+                {
+                    if (!flowKeyComputed) flowKey = BuildFlowKey(pkt);
+                    RecordDomesticOrGameIp(pkt, nowTicks);
+                    if (isAntiCheat)
+                    {
+                        IpAddrKey acIp = pkt.IsIPv6
+                            ? IpAddrKey.FromIPv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo)
+                            : IpAddrKey.FromIPv4(pkt.IPv4DstAddr);
+                        _antiCheatIps.Put(acIp, nowTicks + TimeSpan.FromMinutes(30).Ticks, nowTicks);
+                    }
+                    if (isContinuation || !_multiSegHelloEnds.IsEmpty)
+                    {
+                        MultiSegHelloState ignored;
+                        _multiSegHelloEnds.TryRemove(flowKey, out ignored);
+                    }
+                    if (!_recentUnknownHellos.IsEmpty)
+                    {
+                        PendingUnknownHello ignoredHello;
+                        _recentUnknownHellos.TryRemove(flowKey, out ignoredHello);
+                    }
+                    if (!_lastClientHelloSeqByFlow.IsEmpty)
+                    {
+                        LastHelloSeqEntry ignoredSeq;
+                        _lastClientHelloSeqByFlow.TryRemove(flowKey, out ignoredSeq);
+                    }
+                    return false; // Hard Tier 0: 100% untouched passthrough for Russian domestic & kernel Anti-Cheat (NEVER touched even if ISP throttles games!)
+                }
+
+                if (!flowKeyComputed)
+                {
+                    flowKey = BuildFlowKey(pkt);
+                    flowKeyComputed = true;
+                }
+
+                IpAddrKey dstIpKey = pkt.IsIPv6
+                    ? IpAddrKey.FromIPv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo)
+                    : IpAddrKey.FromIPv4(pkt.IPv4DstAddr);
+                string ipHostKey = BuildIpHostKey(pkt);
+                string hostKey = !string.IsNullOrEmpty(sni) ? sni : ipHostKey;
+
+                PendingUnknownHello prevPending;
+                bool hasPrevPending = _recentUnknownHellos.TryGetValue(flowKey, out prevPending);
+                LastHelloSeqEntry prevSeqEntry;
+                bool hasPrevSeq = _lastClientHelloSeqByFlow.TryGetValue(flowKey, out prevSeqEntry);
+                uint prevSeq = prevSeqEntry.Seq;
+                bool withinRetryWindow = !hasPrevPending || prevPending.SentTicks == 0 ||
+                    (nowTicks - prevPending.SentTicks) <= TimeSpan.FromSeconds(15).Ticks;
+                bool isContRetransmit = isContinuation && withinRetryWindow && hasPrevPending &&
+                    prevPending.SentTicks != 0 && prevPending.ContSeq != 0 && prevPending.ContSeq == pkt.TcpSeq;
+                bool isRetransmit = withinRetryWindow &&
+                    ((hasPrevSeq && prevSeq == pkt.TcpSeq) ||
+                     (hasPrevPending && prevPending.SentTicks != 0 && prevPending.LastSeq == pkt.TcpSeq) ||
+                     isContRetransmit);
+
+                bool isAutoLearned = (!string.IsNullOrEmpty(sni) && IsAutoLearnedHost(sni, nowTicks)) ||
+                    IsAutoLearnedIp(pkt, nowTicks);
+                int learnedTier = Math.Max(LookupHostTier(hostKey, nowTicks), LookupHostTier(ipHostKey, nowTicks));
+                bool isPassthroughGame = !string.IsNullOrEmpty(sni) && PacketDesyncCodec.IsPassthroughGameDomain(sni);
+
+                string dstIpStr = null;
+
+                if (isPassthroughGame)
+                {
+                    bool triggerGameBypass = IspGameThrottlingDetected || isRetransmit || isAutoLearned || learnedTier > 0;
+                    if (!triggerGameBypass)
+                    {
+                        RecordDomesticOrGameIp(pkt, nowTicks);
+                        PruneRecentUnknownHellosIfNeeded(nowTicks);
+                        TrackLastClientHelloSeq(flowKey, pkt.TcpSeq);
+                        _recentUnknownHellos[flowKey] = new PendingUnknownHello
+                        {
+                            Host = sni,
+                            HostKey = hostKey,
+                            DstIp = dstIpKey,
+                            LastSeq = pkt.TcpSeq,
+                            TierUsed = 0,
+                            SentTicks = nowTicks,
+                            StrategyUsed = KernelTlsStrategy.FakeLessCompactDisorder
+                        };
+                        Volatile.Write(ref _lastEvaluatedStrategy, (int)KernelTlsStrategy.FakeLessCompactDisorder);
+                        return false; // Clean ISP first packet: 0.000ms passthrough while still armed for retransmit/RST detection!
+                    }
+
+                    dstIpStr = FormatFlowIpKey(dstIpKey);
+                    GameBypassAutoTriggered = true;
+                    KernelTlsStrategy gameStrat = IspStrategyCore.GetStrategyForTarget(sni, dstIpStr, false, true);
+                    if (isRetransmit)
+                    {
+                        if (hasPrevPending && prevPending.TierUsed > 0)
+                        {
+                            KernelTlsStrategy prevGameStrat = (isContRetransmit && prevPending.HasContStrategy)
+                                ? prevPending.ContStrategyUsed
+                                : prevPending.StrategyUsed;
+                            gameStrat = IspStrategyCore.RotateStrategyOnFailure(sni, dstIpStr, prevGameStrat);
+                            Interlocked.Increment(ref _strategyRotationsCount);
+                        }
+                        else
+                        {
+                            gameStrat = IspStrategyCore.RotateStrategyOnFailure(sni, dstIpStr, KernelTlsStrategy.FakeLessCompactDisorder);
+                            Interlocked.Increment(ref _strategyRotationsCount);
+                        }
+
+                        long learnUntil = nowTicks + TimeSpan.FromMinutes(AutoDpiLearnMinutes).Ticks;
+                        _autoLearnedBlockedIps.Put(dstIpKey, learnUntil, nowTicks);
+                        if (_autoLearnedBlockedHosts.Count > 1024) EvictHalf(_autoLearnedBlockedHosts);
+                        _autoLearnedBlockedHosts[sni] = learnUntil;
+                        Interlocked.Increment(ref _autoLearnedDpiCount);
+                        Interlocked.Increment(ref _globalAutoLearnedDpiCount);
+                        if (_running && !IspGameThrottlingDetected)
+                        {
+                            MarkIspGameThrottlingDetected(nowTicks);
+                            if (Interlocked.Exchange(ref _gameProbeLogEmitted, 1) == 0)
+                            {
+                                Log("Авто-детектор ТСПУ: повтор ClientHello игры (" + sni + ") — включён авто-обход игр (0ms на тиках)");
+                            }
+                        }
+                    }
+
+                    PruneRecentUnknownHellosIfNeeded(nowTicks);
+                    TrackLastClientHelloSeq(flowKey, pkt.TcpSeq);
+                    _recentUnknownHellos[flowKey] = new PendingUnknownHello
+                    {
+                        Host = sni,
+                        HostKey = hostKey,
+                        DstIp = dstIpKey,
+                        LastSeq = pkt.TcpSeq,
+                        TierUsed = gameStrat == KernelTlsStrategy.FakeLessCompactDisorder ? 1 : 2,
+                        SentTicks = nowTicks,
+                        StrategyUsed = gameStrat
+                    };
+                    Volatile.Write(ref _lastEvaluatedStrategy, (int)gameStrat);
+
+                    byte gAutoTtl, gMeasuredHops;
+                    LookupAutoTtlAndHops(pkt, out gAutoTtl, out gMeasuredHops);
+                    PacketDesyncCodec.BuildDesyncTlsPacketsForStrategyInto(
+                        buf, recvLen, pkt, gAutoTtl, gMeasuredHops, gameStrat, isContinuation, sniAbs, sni, _mainPool);
+                    if (_mainPool.ActionList.Count > 0)
+                    {
+                        SendBatch(_handle, null, _mainPool.ActionList, true, 6, pkt.IsIPv6, ref addr, _mainBatchBuf, _mainBatchAddrs);
+                        return true;
+                    }
+                    return false;
+                }
+
+                bool isMultiSeg = false;
+                if (isClientHello)
+                {
+                    int recLen = ((buf[off + 3] & 0xFF) << 8) | (buf[off + 4] & 0xFF);
+                    isMultiSeg = (5 + recLen > plen && recLen <= 16384);
+                    if (isMultiSeg)
+                    {
+                        PruneExpiredMultiSegHellosIfNeeded(nowTicks);
+                        _multiSegHelloEnds[flowKey] = new MultiSegHelloState
+                        {
+                            StartSeq = pkt.TcpSeq,
+                            EndSeq = unchecked(pkt.TcpSeq + (uint)(5 + recLen)),
+                            ExpiresAtTicks = nowTicks + TimeSpan.FromSeconds(MultiSegHelloExpirySeconds).Ticks
+                        };
+                    }
+                    else if (!_multiSegHelloEnds.IsEmpty)
+                    {
+                        MultiSegHelloState ignored;
+                        _multiSegHelloEnds.TryRemove(flowKey, out ignored);
+                    }
+                }
+                // Preserve _multiSegHelloEnds across Packet 2+ until TTL expiry or FIN/RST/SYN+ACK so retransmitted PQ Packet 2 never leaks SNI!
+
+                int tierVal = Math.Max(1, learnedTier);
+                if (_mode == KernelBypassMode.Aggressive || isAutoLearned)
+                {
+                    if (tierVal < 2) tierVal = 2;
+                }
+
+                bool isKnownStrictHost = (!string.IsNullOrEmpty(sni) && PacketDesyncCodec.IsStrictTspuTargetHost(sni)) ||
+                    DohResolver.IsStrictTspuDestination(buf, recvLen, pkt.IsIPv6);
+                bool isKnownQuicBypassIp = !pkt.IsIPv6 && IsKnownGoogleOrDiscordQuicIpv4(pkt.IPv4DstAddr);
+                bool isKnownDohHost = !string.IsNullOrEmpty(sni) && DohResolver.NeedsDohOverride(sni);
+                bool isKnownBypassIp = DohResolver.IsBypassTargetDestination(buf, recvLen, pkt.IsIPv6);
+                bool isKnownTargetHostOrIp = isKnownStrictHost ||
+                    isKnownQuicBypassIp ||
+                    isKnownDohHost ||
+                    isKnownBypassIp ||
+                    isAutoLearned ||
+                    learnedTier > 1 ||
+                    isRetransmit ||
+                    (hasPrevPending && prevPending.TierUsed > 0);
+
+                if (_mode != KernelBypassMode.Aggressive && !isKnownTargetHostOrIp)
+                {
+                    PruneRecentUnknownHellosIfNeeded(nowTicks);
+                    TrackLastClientHelloSeq(flowKey, pkt.TcpSeq, nowTicks);
+                    _recentUnknownHellos[flowKey] = new PendingUnknownHello
+                    {
+                        Host = sni,
+                        HostKey = hostKey,
+                        DstIp = dstIpKey,
+                        LastSeq = pkt.TcpSeq,
+                        TierUsed = 0,
+                        SentTicks = nowTicks,
+                        StrategyUsed = KernelTlsStrategy.FakeLessCompactDisorder
+                    };
+                    Volatile.Write(ref _lastEvaluatedStrategy, (int)KernelTlsStrategy.FakeLessCompactDisorder);
+                    return false;
+                }
+
+                string effectiveSni = !string.IsNullOrEmpty(sni)
+                    ? sni
+                    : (hasPrevPending ? prevPending.Host : null);
+                if (dstIpStr == null) dstIpStr = FormatFlowIpKey(dstIpKey);
+                KernelTlsStrategy strategy = IspStrategyCore.GetStrategyForTarget(
+                    effectiveSni, dstIpStr, isKnownStrictHost, _mode == KernelBypassMode.Aggressive);
+
+                // Auto-rotate strategy on TCP retransmit of EITHER Packet 1 (LastSeq) or Packet 2+ continuation (ContSeq)
+                if (isRetransmit)
+                {
+                    KernelTlsStrategy failedStrat = (isContRetransmit && hasPrevPending && prevPending.HasContStrategy)
+                        ? prevPending.ContStrategyUsed
+                        : (hasPrevPending ? prevPending.StrategyUsed : strategy);
+                    strategy = IspStrategyCore.RotateStrategyOnFailure(effectiveSni, dstIpStr, failedStrat);
+                    Interlocked.Increment(ref _strategyRotationsCount);
+
+                    int prevTierForSeg = (isContRetransmit && prevPending.ContTierUsed > 0)
+                        ? prevPending.ContTierUsed
+                        : prevPending.TierUsed;
+                    tierVal = Math.Min(3, Math.Max(tierVal, prevTierForSeg + 1));
+                    EscalateHostTier(hostKey, tierVal, nowTicks);
+                    if (!string.Equals(ipHostKey, hostKey, StringComparison.Ordinal))
+                        EscalateHostTier(ipHostKey, tierVal, nowTicks);
+                }
+
+                bool isSniLessMultiSeg = isClientHello && string.IsNullOrEmpty(sni) && isMultiSeg;
+                bool knownTarget = tierVal > 1 ||
+                    isKnownStrictHost ||
+                    isKnownQuicBypassIp ||
+                    isKnownDohHost ||
+                    isKnownBypassIp ||
+                    IsAutoLearnedIp(pkt, nowTicks);
+
+                // v6.3 PQ ML-KEM ClientHello fix: when Packet 1 has no SNI (BoringSSL placed SNI in Packet 2)
+                // and targets a known strict/Google/bypass IP, 0-fake S0 leaves Packet 2's SNI completely exposed.
+                // Promote to S1 ExactSeqBadAckSplit so BOTH Packet 1 (seq=S0) and Packet 2 (seq=S0+L1) get RFC-safe decoys!
+                if (isSniLessMultiSeg && knownTarget && strategy == KernelTlsStrategy.FakeLessCompactDisorder)
+                {
+                    strategy = KernelTlsStrategy.ExactSeqBadAckSplit;
+                }
+
+                PruneRecentUnknownHellosIfNeeded(nowTicks);
+                uint preservedHelloSeq = (isContinuation && hasPrevPending && prevPending.LastSeq != 0) ? prevPending.LastSeq : pkt.TcpSeq;
+                int preservedHelloTier = (isContinuation && hasPrevPending && prevPending.TierUsed > 0) ? prevPending.TierUsed : tierVal;
+                KernelTlsStrategy preservedHelloStrat = (isContinuation && hasPrevPending && prevPending.TierUsed > 0) ? prevPending.StrategyUsed : strategy;
+                uint savedContSeq = isContinuation ? pkt.TcpSeq : (hasPrevPending ? prevPending.ContSeq : 0u);
+                int savedContTier = isContinuation ? tierVal : (hasPrevPending ? prevPending.ContTierUsed : 0);
+                bool hasContStrat = isContinuation || (hasPrevPending && prevPending.HasContStrategy);
+                KernelTlsStrategy savedContStrat = isContinuation ? strategy : (hasPrevPending ? prevPending.ContStrategyUsed : KernelTlsStrategy.FakeLessCompactDisorder);
+
+                TrackLastClientHelloSeq(flowKey, preservedHelloSeq, nowTicks);
+                _recentUnknownHellos[flowKey] = new PendingUnknownHello
+                {
+                    Host = effectiveSni,
+                    HostKey = isContinuation && string.IsNullOrEmpty(sni) && hasPrevPending ? prevPending.HostKey : hostKey,
+                    DstIp = dstIpKey,
+                    LastSeq = preservedHelloSeq,
+                    TierUsed = preservedHelloTier,
+                    ContSeq = savedContSeq,
+                    ContTierUsed = savedContTier,
+                    SentTicks = nowTicks,
+                    StrategyUsed = preservedHelloStrat,
+                    ContStrategyUsed = savedContStrat,
+                    HasContStrategy = hasContStrat
+                };
+
+                if (isSniLessMultiSeg && !knownTarget)
+                {
+                    // Unknown SNI-less PQ Packet 1: emit ONLY clean 2-byte in-order prefix split (0 fakes) until Packet 2 exposes SNI
+                    Volatile.Write(ref _lastEvaluatedStrategy, (int)KernelTlsStrategy.FakeLessCompactDisorder);
+                    PacketDesyncCodec.BuildInOrderPrefixSplitInto(buf, recvLen, pkt, 2, _mainPool);
+                }
+                else
+                {
+                    Volatile.Write(ref _lastEvaluatedStrategy, (int)strategy);
+                    byte autoTtl, measuredHops;
+                    LookupAutoTtlAndHops(pkt, out autoTtl, out measuredHops);
+                    PacketDesyncCodec.BuildDesyncTlsPacketsForStrategyInto(
+                        buf, recvLen, pkt, autoTtl, measuredHops, strategy, isContinuation, sniAbs, sni, _mainPool);
+                }
+
+                if (_mainPool.ActionList.Count > 0)
+                {
+                    FlushMainPassthroughBatch();
+                    SendBatch(_handle, null, _mainPool.ActionList, true, 6, pkt.IsIPv6, ref addr, _mainBatchBuf, _mainBatchAddrs);
+                    return true;
+                }
+            }
+
+            if (pkt.DstPort == 80 && plen >= 16)
+            {
+                string httpHost = PacketDesyncCodec.ExtractHttpHostHeader(buf, off, plen);
+                if (!string.IsNullOrEmpty(httpHost) &&
+                    !PacketDesyncCodec.IsPureDomesticDomain(httpHost) &&
+                    !PacketDesyncCodec.IsAntiCheatDomain(httpHost))
+                {
+                    if (nowTicks == 0) nowTicks = DateTime.UtcNow.Ticks;
+                    bool gameSkip = PacketDesyncCodec.IsPassthroughGameDomain(httpHost) &&
+                        !IspGameThrottlingDetected &&
+                        !IsAutoLearnedHost(httpHost, nowTicks) &&
+                        !IsAutoLearnedIp(pkt, nowTicks);
+                    if (!gameSkip)
+                    {
+                        byte autoTtl, measuredHops;
+                        LookupAutoTtlAndHops(pkt, out autoTtl, out measuredHops);
+                        PacketDesyncCodec.BuildDesyncHttpPacketsInto(buf, recvLen, pkt, autoTtl, measuredHops, _mainPool);
+                        if (_mainPool.ActionList.Count > 0)
+                        {
+                            FlushMainPassthroughBatch();
+                            SendBatch(_handle, null, _mainPool.ActionList, true, 6, pkt.IsIPv6, ref addr, _mainBatchBuf, _mainBatchAddrs);
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private void TrackLastClientHelloSeq(ulong flowKey, uint seq, long nowTicks = 0)
+        {
+            if (nowTicks == 0) nowTicks = DateTime.UtcNow.Ticks;
+            if (_lastClientHelloSeqByFlow.Count >= MaxLastHelloSeqEntries)
+            {
+                EvictOldestHalfBy(_lastClientHelloSeqByFlow, e => e.SeenTicks, MaxLastHelloSeqEntries / 2);
+            }
+            _lastClientHelloSeqByFlow[flowKey] = new LastHelloSeqEntry { Seq = seq, SeenTicks = nowTicks };
+        }
+
+        private bool IsAntiCheatIp(in ParsedPacket pkt, long nowTicks)
+        {
+            if (_antiCheatIps.Count == 0) return false;
+            IpAddrKey key = pkt.IsIPv6
+                ? IpAddrKey.FromIPv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo)
+                : IpAddrKey.FromIPv4(pkt.IPv4DstAddr);
+            long exp;
+            return _antiCheatIps.TryGet(key, out exp, out _) && exp > nowTicks;
+        }
+
+        private bool HandleOutboundUdp(byte[] buf, int recvLen, in ParsedPacket pkt, ref WinDivertAddress addr)
+        {
+            return HandleOutboundUdpCore(buf, recvLen, pkt, 0, null, ref addr);
+        }
+
+        private bool HandleOutboundUdpCore(byte[] buf, int recvLen, in ParsedPacket pkt, byte measuredHopsOverride,
+            List<byte[]> capturedGameDecoys, ref WinDivertAddress addr)
+        {
+            if (PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort) ||
+                TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort))
+            {
+                return false;
+            }
+            int off = pkt.PayloadOffset;
+            int plen = pkt.PayloadLength;
+            if (plen <= 0 || off + plen > recvLen) return false;
+
+            // 1. Verified QUIC Initial Long Header on UDP:443 for bypass targets ->
+            //    Respect IspStrategyCore.ActiveProfile.DirectQuicBlocked on proven clean ISPs; otherwise
+            //    inject inbound polymorphic QUIC Version Negotiation (realistic server TTL) + fixed ICMP Port Unreachable fallback
+            //    so Chrome/Yandex/msquic switch to desynced TCP HTTP/2 in <1ms without breaking non-blocked QUIC.
+            if (pkt.DstPort == 443)
+            {
+                IspTopologyProfile activeProfile = IspStrategyCore.ActiveProfile;
+                if ((activeProfile != null && !activeProfile.DirectQuicBlocked) ||
+                    IsExcludedDohDest(pkt) ||
+                    !PacketDesyncCodec.IsQuicInitial(buf, off, plen) ||
+                    !ShouldBlockQuicForDestination(buf, recvLen, pkt))
+                {
+                    return false;
+                }
+
+                int vnLen = PacketDesyncCodec.BuildInboundQuicVersionNegotiationInto(buf, recvLen, pkt, _mainScratchPkt);
+                if (vnLen > 0)
+                {
+                    FlushMainPassthroughBatch();
+                    InjectInboundPacket(_handle, null, _mainScratchPkt, vnLen, pkt.IsIPv6, 17, ref addr);
+                }
+
+                int icmpLen = PacketDesyncCodec.BuildInboundIcmpPortUnreachableInto(buf, recvLen, pkt, _mainScratchPkt);
+                if (icmpLen > 0)
+                {
+                    FlushMainPassthroughBatch();
+                    InjectInboundPacket(_handle, null, _mainScratchPkt, icmpLen, pkt.IsIPv6, (byte)(pkt.IsIPv6 ? 58 : 1), ref addr);
+                }
+
+                Interlocked.Increment(ref _quicFastFallbacksCount);
+                return true;
+            }
+
+            // 2. Classify Discord Voice vs Non-Discord Game UDP Handshakes (RakNet / STUN / DTLS).
+            //    v6.2 Pillar B1/B2: NEVER trigger voice repunch or decoy bursts on SRTP audio or small keepalives!
+            bool isDiscordCidr = !pkt.IsIPv6 && PacketDesyncCodec.IsDiscordVoiceRangeIPv4(pkt.IPv4DstAddr, pkt.DstPort);
+            bool isRtpMedia = (buf[off] & 0xFF) >= 0x80;
+            bool isDiscordDisc = !isRtpMedia && PacketDesyncCodec.IsDiscordIpDiscovery(buf, off, plen, pkt.DstPort);
+            bool isStunOrDtls = !isRtpMedia && !isDiscordDisc &&
+                (PacketDesyncCodec.IsStunPacket(buf, off, plen) || PacketDesyncCodec.IsDtlsHandshake(buf, off, plen));
+            bool isRakNet = !isRtpMedia && !isDiscordDisc && !isStunOrDtls &&
+                PacketDesyncCodec.IsRakNetGameHandshake(buf, off, plen);
+
+            if (!isDiscordDisc && !isStunOrDtls)
+            {
+                if (isRakNet)
+                {
+                    TryHandleGameUdpAntiThrottle(buf, pkt, measuredHopsOverride, capturedGameDecoys, ref addr);
+                }
+                return false;
+            }
+
+            if (!isDiscordDisc && !isDiscordCidr && IsStandardNonDiscordGameUdpPort(pkt.DstPort))
+            {
+                if (isStunOrDtls)
+                {
+                    TryHandleGameUdpAntiThrottle(buf, pkt, measuredHopsOverride, capturedGameDecoys, ref addr);
+                }
+                return false;
+            }
+
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (isDiscordDisc)
+            {
+                long expires = nowTicks + TimeSpan.FromMinutes(VoiceFlowIdleEvictionMinutes).Ticks;
+                IpAddrKey vIp = pkt.IsIPv6
+                    ? IpAddrKey.FromIPv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo)
+                    : IpAddrKey.FromIPv4(pkt.IPv4DstAddr);
+                _discordVoiceIps.Put(vIp, expires, nowTicks);
+            }
+
+            bool isKnownDiscordIp = isDiscordDisc || IsKnownDiscordVoiceDestination(pkt, nowTicks);
+            if (!isKnownDiscordIp)
+            {
+                if (isStunOrDtls)
+                {
+                    TryHandleGameUdpAntiThrottle(buf, pkt, measuredHopsOverride, capturedGameDecoys, ref addr);
+                }
+                return false;
+            }
+
+            ulong vKey = BuildFlowKey(pkt);
+            PruneExpiredVoiceFlowsIfNeeded(nowTicks);
+
+            VoiceFlowState state = _voiceFlowStates.GetOrAdd(vKey, _ => new VoiceFlowState
+            {
+                HandshakeCount = 0,
+                NonStunCount = 0,
+                SetupBurstsSent = 0,
+                TotalVoicePackets = 0,
+                SawHandshake = false,
+                SetupSent = false,
+                MeasuredServerHops = 0,
+                FirstSeenTicks = nowTicks,
+                WindowStartTicks = nowTicks,
+                LastSeenTicks = nowTicks,
+                LastBurstTicks = 0,
+                LastSteadyBurstTicks = 0,
+                LastInboundReplyTicks = 0,
+                LastRepunchTicks = 0
+            });
+
+            bool sendSetupBurst = false;
+            bool sendRepunchBurst = false;
+            byte measuredServerHops = 0;
+            bool isHandshakePkt = isDiscordDisc || isStunOrDtls;
+
+            lock (state)
+            {
+                Interlocked.Exchange(ref state.LastSeenTicks, nowTicks);
+                state.TotalVoicePackets++;
+                if (isHandshakePkt)
+                {
+                    state.HandshakeCount++;
+                    state.SawHandshake = true;
+                    long lastIn = Interlocked.Read(ref state.LastInboundReplyTicks);
+                    if (!state.SetupSent)
+                    {
+                        state.SetupSent = true;
+                        sendSetupBurst = true;
+                    }
+                    else if (ShouldTriggerVoiceSilenceRepunch(
+                        state.FirstSeenTicks, lastIn, state.HandshakeCount, state.LastRepunchTicks, nowTicks, true))
+                    {
+                        state.LastRepunchTicks = nowTicks;
+                        sendRepunchBurst = true;
+                    }
+                }
+
+                measuredServerHops = state.MeasuredServerHops;
+            }
+
+            if (sendSetupBurst || sendRepunchBurst)
+            {
+                FlushMainPassthroughBatch();
+                if (measuredServerHops == 0) measuredServerHops = LookupMeasuredHops(pkt);
+                if (sendRepunchBurst) Interlocked.Increment(ref _voiceSilentRepunchCount);
+                SendCalibratedDiscordVoiceBurst(buf, pkt, measuredServerHops, sendRepunchBurst, ref addr);
+            }
+            return false;
+        }
+
+        private void TryHandleGameUdpAntiThrottle(byte[] origBuf, in ParsedPacket pkt, byte measuredHopsOverride,
+            List<byte[]> capturedGameDecoys, ref WinDivertAddress baseAddr)
+        {
+            if (_vpnSymbiosisActive || !IspGameThrottlingDetected) return;
+            if (pkt.DstPort < 1024 || pkt.DstPort == 5353) return;
+            if (PacketDesyncCodec.IsExcludedOrPrivateIp(origBuf, pkt) || IsExcludedDohDest(pkt)) return;
+
+            byte hops = measuredHopsOverride > 0 ? measuredHopsOverride : LookupMeasuredHops(pkt);
+            if (hops == 0) return;
+
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (IsAntiCheatIp(pkt, nowTicks)) return;
+
+            PruneGameUdpHandshakeStatesIfNeeded(nowTicks);
+            ulong flowKey = BuildFlowKey(pkt);
+            GameUdpFlowState state = _gameUdpHandshakeStates.GetOrAdd(flowKey, _ => new GameUdpFlowState
+            {
+                HandshakeCount = 0,
+                BurstSent = false,
+                FirstSeenTicks = nowTicks,
+                LastSeenTicks = nowTicks
+            });
+
+            bool emitBurst = false;
+            lock (state)
+            {
+                if (nowTicks - state.LastSeenTicks > TimeSpan.FromMinutes(3).Ticks)
+                {
+                    state.HandshakeCount = 0;
+                    state.BurstSent = false;
+                    state.FirstSeenTicks = nowTicks;
+                }
+                Interlocked.Exchange(ref state.LastSeenTicks, nowTicks);
+                int count = ++state.HandshakeCount;
+                if (!state.BurstSent && count <= 3 && IspGameThrottlingDetected && !_vpnSymbiosisActive)
+                {
+                    state.BurstSent = true;
+                    emitBurst = true;
+                }
+            }
+
+            if (!emitBurst) return;
+
+            GameBypassAutoTriggered = true;
+            Interlocked.Increment(ref _gameUdpPunchedFlowCount);
+            SendGameUdpAntiThrottleBurst(origBuf, pkt, hops, capturedGameDecoys, ref baseAddr);
+        }
+
+        internal static byte[] ComputeGameUdpDecoyTtls(byte measuredHops)
+        {
+            if (measuredHops >= 5)
+            {
+                int maxSafe = Math.Min(14, measuredHops - 2);
+                return new byte[]
+                {
+                    (byte)Math.Max(3, maxSafe - 3),
+                    (byte)Math.Max(3, maxSafe - 2),
+                    (byte)Math.Max(3, maxSafe - 1),
+                    (byte)Math.Max(3, maxSafe)
+                };
+            }
+            if (measuredHops >= 2)
+            {
+                byte t = (byte)Math.Max(1, measuredHops - 1);
+                return new byte[] { t, t, t, t };
+            }
+            return new byte[] { 2, 3, 4, 4 };
+        }
+
+        private void SendGameUdpAntiThrottleBurst(byte[] origBuf, in ParsedPacket pkt, byte measuredHops,
+            List<byte[]> capturedGameDecoys, ref WinDivertAddress baseAddr)
+        {
+            byte[] ttlSet = ComputeGameUdpDecoyTtls(measuredHops);
+            if (capturedGameDecoys != null)
+            {
+                for (int i = 0; i < ttlSet.Length; i++)
+                {
+                    byte[] decoy = PolymorphicStealthCodec.BuildPolymorphicQuicInitial();
+                    capturedGameDecoys.Add(PacketDesyncCodec.BuildUdpPacketFromOriginal(
+                        origBuf, pkt, decoy, ttlSet[i], i + 1, false));
+                }
+            }
+
+            IntPtr h = _handle;
+            if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue || !_running) return;
+
+            WinDivertAddress sendAddr = baseAddr;
+            sendAddr.Outbound = true;
+            sendAddr.Impostor = false;
+            sendAddr.IPChecksum = !pkt.IsIPv6;
+            sendAddr.TCPChecksum = false;
+            sendAddr.UDPChecksum = true;
+
+            int totalBytes = 0;
+            int actualCount = 0;
+            for (int i = 0; i < ttlSet.Length; i++)
+            {
+                byte[] decoy = PolymorphicStealthCodec.BuildPolymorphicQuicInitial();
+                int pktLen = PacketDesyncCodec.BuildUdpPacketFromOriginalInto(
+                    origBuf, pkt, decoy, decoy.Length,
+                    ttlSet[i], i + 1, _mainScratchPkt, false);
+                if (pktLen <= 0 || totalBytes + pktLen > _mainBatchBuf.Length || actualCount >= _mainBatchAddrs.Length)
+                    break;
+                Buffer.BlockCopy(_mainScratchPkt, 0, _mainBatchBuf, totalBytes, pktLen);
+                _mainBatchAddrs[actualCount++] = sendAddr;
+                totalBytes += pktLen;
+            }
+
+            if (totalBytes <= 0 || actualCount <= 0) return;
+            uint sent;
+            WinDivertNative.WinDivertSendEx(
+                h, _mainBatchBuf, (uint)totalBytes, out sent, 0,
+                _mainBatchAddrs, (uint)(actualCount * WinDivertNative.AddressSizeBytes), IntPtr.Zero);
+        }
+
+        private void PruneGameUdpHandshakeStatesIfNeeded(long nowTicks)
+        {
+            if (_gameUdpHandshakeStates.Count < MaxGameUdpFlowEntries) return;
+            long prevPrune = Interlocked.Read(ref _lastGameUdpPruneTicks);
+            if (nowTicks - prevPrune < TimeSpan.FromSeconds(10).Ticks) return;
+            if (Interlocked.CompareExchange(ref _lastGameUdpPruneTicks, nowTicks, prevPrune) != prevPrune) return;
+
+            long idleCutoff = nowTicks - TimeSpan.FromMinutes(5).Ticks;
+            foreach (var kv in _gameUdpHandshakeStates)
+            {
+                if (Interlocked.Read(ref kv.Value.LastSeenTicks) < idleCutoff)
+                {
+                    GameUdpFlowState ignored;
+                    _gameUdpHandshakeStates.TryRemove(kv.Key, out ignored);
+                }
+            }
+
+            if (_gameUdpHandshakeStates.Count >= MaxGameUdpFlowEntries)
+            {
+                var snapshot = new List<KeyValuePair<ulong, long>>(_gameUdpHandshakeStates.Count);
+                foreach (var kv in _gameUdpHandshakeStates)
+                {
+                    snapshot.Add(new KeyValuePair<ulong, long>(kv.Key, Interlocked.Read(ref kv.Value.LastSeenTicks)));
+                }
+                snapshot.Sort((a, b) => a.Value.CompareTo(b.Value));
+                int toRemove = Math.Min(snapshot.Count, _gameUdpHandshakeStates.Count - (MaxGameUdpFlowEntries * 3 / 4));
+                for (int i = 0; i < toRemove; i++)
+                {
+                    GameUdpFlowState ignored;
+                    _gameUdpHandshakeStates.TryRemove(snapshot[i].Key, out ignored);
+                }
+            }
+        }
+
+        private sealed class ProbeUserspaceDesyncStream : Stream
+        {
+            private readonly Socket _socket;
+            private readonly Stream _inner;
+            private readonly string _targetHost;
+            private bool _firstWriteDone;
+
+            public ProbeUserspaceDesyncStream(Socket socket, Stream inner, string targetHost)
+            {
+                _socket = socket;
+                _inner = inner;
+                _targetHost = targetHost;
+            }
+
+            public override bool CanRead => _inner.CanRead;
+            public override bool CanSeek => false;
+            public override bool CanWrite => _inner.CanWrite;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() => _inner.Flush();
+            public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                if (!_firstWriteDone && count > 5)
+                {
+                    _firstWriteDone = true;
+                    byte[] slice;
+                    if (offset == 0 && count == buffer.Length)
+                    {
+                        slice = buffer;
+                    }
+                    else
+                    {
+                        slice = new byte[count];
+                        Buffer.BlockCopy(buffer, offset, slice, 0, count);
+                    }
+                    if (TlsDpiSplitter.LooksLikeClientHello(slice, slice.Length))
+                    {
+                        TlsDpiSplitter.SendFirstPacketUserspaceV4(_socket, slice, slice.Length,
+                            UserspaceDesyncStrategy.Compact4Record, _targetHost);
+                        return;
+                    }
+                }
+                _inner.Write(buffer, offset, count);
+            }
+
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) _inner.Dispose();
+                base.Dispose(disposing);
+            }
+        }
+
+        public static void StartBackgroundGameIspProbe(Action<string> onLog = null)
+        {
+            long nowTicks = DateTime.UtcNow.Ticks;
+            long prevTicks = Interlocked.Read(ref _lastGameIspProbeTicks);
+            if (prevTicks != 0 && (nowTicks - prevTicks) < TimeSpan.FromSeconds(15).Ticks)
+                return;
+            if (Interlocked.CompareExchange(ref _gameIspProbeRunning, 1, 0) != 0)
+                return;
+
+            Interlocked.Exchange(ref _lastGameIspProbeTicks, nowTicks);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    var targets = new KeyValuePair<string, string>[]
+                    {
+                        new KeyValuePair<string, string>("ec2.eu-central-1.amazonaws.com", null),
+                        new KeyValuePair<string, string>("gamelift.eu-central-1.amazonaws.com", null),
+                        new KeyValuePair<string, string>("prod.bhvrdbd.com", null),
+                        new KeyValuePair<string, string>("deadbydaylight.com", null),
+                        new KeyValuePair<string, string>("roblox.com", null),
+                        new KeyValuePair<string, string>("one.one.one.one", "1.1.1.1")
+                    };
+
+                    using (var cts = new CancellationTokenSource(3500))
+                    {
+                        var tasks = new Task<bool>[targets.Length];
+                        for (int i = 0; i < targets.Length; i++)
+                        {
+                            string host = targets[i].Key;
+                            string fixedIp = targets[i].Value;
+                            tasks[i] = Task.Run(() => ProbeGameTargetForThrottling(host, fixedIp, cts.Token));
+                        }
+
+                        var pending = new List<Task<bool>>(tasks);
+                        int confirmedThrottledTargets = 0;
+                        while (pending.Count > 0 && !cts.IsCancellationRequested)
+                        {
+                            Task<bool> done = Task.WhenAny(pending).GetAwaiter().GetResult();
+                            pending.Remove(done);
+                            bool detected = false;
+                            try { detected = done.GetAwaiter().GetResult(); } catch { }
+                            if (detected)
+                            {
+                                confirmedThrottledTargets++;
+                                if (confirmedThrottledTargets >= 2)
+                                {
+                                    IspGameThrottlingDetected = true;
+                                    if (Interlocked.Exchange(ref _gameProbeLogEmitted, 1) == 0)
+                                    {
+                                        try { onLog?.Invoke("Авто-детектор ТСПУ: подтверждено замедление игр/AWS (" + confirmedThrottledTargets + " целей) — включён авто-обход игр (0ms на тиках)"); } catch { }
+                                    }
+                                    try { OnIspGameThrottlingDetected?.Invoke(); } catch { }
+                                    cts.Cancel();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _gameIspProbeRunning, 0);
+                }
+            });
+        }
+
+        private static bool ProbeGameTargetForThrottling(string host, string fixedIpStr, CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested) return false;
+            IPAddress ip = null;
+            if (!string.IsNullOrEmpty(fixedIpStr))
+            {
+                IPAddress.TryParse(fixedIpStr, out ip);
+            }
+            else
+            {
+                try
+                {
+                    IPAddress[] resolved = DohResolver.ResolveForProxy(host, 1500);
+                    if (resolved != null)
+                    {
+                        for (int i = 0; i < resolved.Length; i++)
+                        {
+                            if (resolved[i] != null && resolved[i].AddressFamily == AddressFamily.InterNetwork &&
+                                DohResolver.IsValidPublicUnicastIp(resolved[i]))
+                            {
+                                ip = resolved[i];
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            if (ip == null || ct.IsCancellationRequested) return false;
+
+            bool tcpConnectedDirect, fastFailureDirect;
+            if (ProbeSingleGameTlsHandshake(ip, 443, host, false, 1500, ct, out tcpConnectedDirect, out fastFailureDirect))
+            {
+                return false; // Direct TLS succeeded cleanly
+            }
+            if (ct.IsCancellationRequested) return false;
+
+            bool ignored1, ignored2;
+            if (!ProbeSingleGameTlsHandshake(ip, 443, host, true, 1800, ct, out ignored1, out ignored2))
+            {
+                return false; // Both direct and desync failed (offline or server port closed)
+            }
+
+            // Desync succeeded where direct failed; re-verify direct quickly when failure was a slow timeout to rule out jitter
+            if (!fastFailureDirect && tcpConnectedDirect && !ct.IsCancellationRequested)
+            {
+                bool ig1, ig2;
+                if (ProbeSingleGameTlsHandshake(ip, 443, host, false, 900, ct, out ig1, out ig2))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool ProbeSingleGameTlsHandshake(IPAddress ip, int port, string sniHost, bool useDesync,
+            int timeoutMs, CancellationToken outerCt, out bool tcpConnected, out bool fastFailure)
+        {
+            tcpConnected = false;
+            fastFailure = false;
+            if (outerCt.IsCancellationRequested) return false;
+
+            Socket sock = null;
+            SslStream ssl = null;
+            ushort trackedPort = 0;
+            try
+            {
+                sock = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+                sock.NoDelay = true;
+                sock.ReceiveTimeout = timeoutMs;
+                sock.SendTimeout = timeoutMs;
+                PolymorphicStealthCodec.BindAndTrackBypassPort(sock, out trackedPort);
+                PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, ip);
+
+                using (var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt))
+                {
+                    cts.CancelAfter(timeoutMs);
+                    using (cts.Token.Register(() => { try { sock?.Close(); } catch { } }))
+                    {
+                        IAsyncResult ar = sock.BeginConnect(ip, port, null, null);
+                        using (WaitHandle wh = ar.AsyncWaitHandle)
+                        {
+                            if (!wh.WaitOne(timeoutMs) || cts.IsCancellationRequested)
+                            {
+                                try { sock.Close(); } catch { }
+                                return false;
+                            }
+                        }
+                        sock.EndConnect(ar);
+                        tcpConnected = true;
+
+                        Stream netStream = new NetworkStream(sock, false);
+                        Stream transport = useDesync
+                            ? (Stream)new ProbeUserspaceDesyncStream(sock, netStream, sniHost)
+                            : netStream;
+                        ssl = new SslStream(transport, false, (sender, cert, chain, errors) =>
+                        {
+                            if (cert == null) return false;
+                            if (errors == SslPolicyErrors.None) return true;
+                            return sniHost == "one.one.one.one" &&
+                                   (errors & ~SslPolicyErrors.RemoteCertificateNameMismatch) == SslPolicyErrors.None;
+                        });
+                        ssl.AuthenticateAsClient(sniHost, null, DohResolver.SafeClientSslProtocols, false);
+                        return true;
+                    }
+                }
+            }
+            catch (IOException)
+            {
+                if (tcpConnected && !outerCt.IsCancellationRequested) fastFailure = true;
+                return false;
+            }
+            catch (SocketException)
+            {
+                if (tcpConnected && !outerCt.IsCancellationRequested) fastFailure = true;
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                try { ssl?.Dispose(); } catch { }
+                try { sock?.Close(); } catch { }
+                if (trackedPort != 0) PolymorphicStealthCodec.ReleaseBypassOwnedPort(trackedPort);
+            }
+        }
+
+        internal static bool EvaluateVoiceDecoyDecision(
+            ref int handshakeCount,
+            ref long windowStartTicks,
+            ref long lastBurstTicks,
+            ref int setupBurstsSent,
+            ref long firstSeenTicks,
+            ref long lastSteadyBurstTicks,
+            bool isDiscordDisc,
+            bool isKnownDiscordIp,
+            long nowTicks,
+            out bool includeFullTtlBadSum)
+        {
+            includeFullTtlBadSum = false;
+            if (isDiscordDisc)
+            {
+                setupBurstsSent = 0;
+                firstSeenTicks = nowTicks;
+            }
+            else if (firstSeenTicks == 0)
+            {
+                firstSeenTicks = nowTicks;
+            }
+
+            if (!ShouldEmitVoiceDecoy(
+                ref handshakeCount,
+                ref windowStartTicks,
+                ref lastBurstTicks,
+                isDiscordDisc,
+                isKnownDiscordIp,
+                nowTicks))
+            {
+                return false;
+            }
+
+            bool inSetupPhase = isDiscordDisc ||
+                (setupBurstsSent < VoiceFlowSetupStunBursts &&
+                 (nowTicks - firstSeenTicks) < TimeSpan.FromSeconds(VoiceFlowSetupMaxAgeSeconds).Ticks);
+
+            if (inSetupPhase)
+            {
+                setupBurstsSent++;
+                lastSteadyBurstTicks = nowTicks;
+                includeFullTtlBadSum = true;
+                return true;
+            }
+
+            // Established live call: do NOT flood full-TTL BadUdpChecksum packets into CGNAT/router/Discord media server;
+            // emit only low-TTL keepalives at most once every 10s.
+            if (lastSteadyBurstTicks != 0 &&
+                (nowTicks - lastSteadyBurstTicks) < TimeSpan.FromSeconds(VoiceFlowSteadyStateCooldownSeconds).Ticks)
+            {
+                return false;
+            }
+
+            lastSteadyBurstTicks = nowTicks;
+            includeFullTtlBadSum = false;
+            return true;
+        }
+
+        internal static bool ShouldTriggerVoiceSilenceRepunch(
+            long firstSeenTicks,
+            long lastInboundReplyTicks,
+            int outboundCount,
+            long lastRepunchTicks,
+            long nowTicks,
+            bool isHandshakeRetransmit)
+        {
+            // v6.2 Pillar B2: NEVER trigger voice repunch on RTP audio or non-handshake packets,
+            // and NEVER interrupt an established voice flow that already saw inbound handshake replies.
+            if (!isHandshakeRetransmit || firstSeenTicks <= 0 || outboundCount < 2 || lastInboundReplyTicks > 0)
+                return false;
+
+            if (lastRepunchTicks > 0 &&
+                (nowTicks - lastRepunchTicks) < TimeSpan.FromSeconds(4).Ticks)
+                return false;
+
+            if ((nowTicks - firstSeenTicks) >= TimeSpan.FromMilliseconds(500).Ticks)
+                return true;
+
+            return false;
+        }
+
+        private void SendCalibratedDiscordVoiceBurst(
+            byte[] origBuf, in ParsedPacket pkt, byte measuredServerHops, bool isRepunch, ref WinDivertAddress baseAddr)
+        {
+            IntPtr h = _handle;
+            if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue || !_running) return;
+
+            byte[] ttlSet = IspStrategyCore.GetCalibratedVoiceDecoyTtls(measuredServerHops);
+            if (ttlSet == null || ttlSet.Length == 0) return;
+
+            WinDivertAddress sendAddr = baseAddr;
+            sendAddr.Outbound = true;
+            sendAddr.Impostor = false;
+            sendAddr.IPChecksum = !pkt.IsIPv6;
+            sendAddr.TCPChecksum = false;
+            sendAddr.UDPChecksum = true;
+
+            int maxAllowedTtl = measuredServerHops > 0 ? Math.Min(Math.Max(2, measuredServerHops - 2), 10) : 6;
+            int totalBytes = 0;
+            int actualCount = 0;
+            int idDelta = 1;
+
+            // Single-shot 4 valid-checksum polymorphic RFC 9001 QUIC Initial decoys across safe calibrated TTL band (<=6 if unmeasured)
+            for (int i = 0; i < 4; i++)
+            {
+                byte ttl = ttlSet[i % ttlSet.Length];
+                if (isRepunch)
+                {
+                    int shifted = ttl + (i < 2 ? 1 : 2);
+                    ttl = (byte)Math.Max(2, shifted);
+                }
+                if (ttl > maxAllowedTtl)
+                {
+                    ttl = (byte)Math.Max(2, maxAllowedTtl);
+                }
+                byte[] quicDecoy = PolymorphicStealthCodec.BuildPolymorphicQuicInitial();
+                int qLen = PacketDesyncCodec.BuildUdpPacketFromOriginalInto(
+                    origBuf, pkt, quicDecoy, quicDecoy.Length,
+                    ttl, idDelta++, _mainScratchPkt, false);
+                if (qLen <= 0 || totalBytes + qLen > _mainBatchBuf.Length || actualCount >= _mainBatchAddrs.Length)
+                    break;
+                Buffer.BlockCopy(_mainScratchPkt, 0, _mainBatchBuf, totalBytes, qLen);
+                _mainBatchAddrs[actualCount++] = sendAddr;
+                totalBytes += qLen;
+            }
+
+            if (totalBytes <= 0 || actualCount <= 0) return;
+            uint sent;
+            WinDivertNative.WinDivertSendEx(
+                h, _mainBatchBuf, (uint)totalBytes, out sent, 0,
+                _mainBatchAddrs, (uint)(actualCount * WinDivertNative.AddressSizeBytes), IntPtr.Zero);
+        }
+
+        private void PruneExpiredVoiceFlowsIfNeeded(long nowTicks)
+        {
+            if (_voiceFlowStates.Count <= 512)
+                return;
+
+            long prevPrune = Interlocked.Read(ref _lastVoiceFlowPruneTicks);
+            if (nowTicks - prevPrune < TimeSpan.FromSeconds(30).Ticks)
+                return;
+            if (Interlocked.CompareExchange(ref _lastVoiceFlowPruneTicks, nowTicks, prevPrune) != prevPrune)
+                return;
+
+            long idleCutoff = nowTicks - TimeSpan.FromMinutes(10).Ticks;
+            foreach (var kv in _voiceFlowStates)
+            {
+                if (Interlocked.Read(ref kv.Value.LastSeenTicks) < idleCutoff)
+                {
+                    VoiceFlowState ignored;
+                    _voiceFlowStates.TryRemove(kv.Key, out ignored);
+                }
+            }
+
+            if (_voiceFlowStates.Count > 1024)
+            {
+                EvictOldestHalfBy(_voiceFlowStates, v => Interlocked.Read(ref v.LastSeenTicks), 768);
+            }
+        }
+
+        private void SendBatch(
+            IntPtr h, object sendLock, List<DesyncPacketAction> actions,
+            bool outbound, byte proto, bool isIPv6, ref WinDivertAddress baseAddr,
+            byte[] batchBuf, WinDivertAddress[] batchAddrs)
+        {
+            if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue || !_running || actions == null) return;
+            int count = actions.Count;
+            if (count == 0) return;
+
+            WinDivertAddress sendAddr = baseAddr;
+            sendAddr.Outbound = outbound;
+            sendAddr.Impostor = false;
+            if (!outbound)
+            {
+                sendAddr.Sniffed = false;
+                sendAddr.Loopback = false;
+            }
+            sendAddr.IPChecksum = !isIPv6;
+            sendAddr.TCPChecksum = (proto == 6);
+            sendAddr.UDPChecksum = (proto == 17);
+
+            if (count == 1)
+            {
+                DesyncPacketAction single = actions[0];
+                int len = single.PacketLength > 0 ? single.PacketLength : single.PacketBytes.Length;
+                uint sentOne;
+                bool lockedOne = false;
+                try
+                {
+                    if (sendLock != null) Monitor.Enter(sendLock, ref lockedOne);
+                    WinDivertNative.WinDivertSend(h, single.PacketBytes, (uint)len, out sentOne, ref sendAddr);
+                }
+                finally
+                {
+                    if (lockedOne) Monitor.Exit(sendLock);
+                }
+                return;
+            }
+
+            if (count <= batchAddrs.Length)
+            {
+                int totalBytes = 0;
+                bool fits = true;
+                for (int i = 0; i < count; i++)
+                {
+                    DesyncPacketAction act = actions[i];
+                    int len = act.PacketLength > 0 ? act.PacketLength : (act.PacketBytes != null ? act.PacketBytes.Length : 0);
+                    if (len <= 0 || totalBytes + len > batchBuf.Length)
+                    {
+                        fits = false;
+                        break;
+                    }
+                    Buffer.BlockCopy(act.PacketBytes, 0, batchBuf, totalBytes, len);
+                    batchAddrs[i] = sendAddr;
+                    totalBytes += len;
+                }
+
+                if (fits && totalBytes > 0)
+                {
+                    uint sentBatch;
+                    bool lockedBatch = false;
+                    bool batchOk = false;
+                    try
+                    {
+                        if (sendLock != null) Monitor.Enter(sendLock, ref lockedBatch);
+                        batchOk = WinDivertNative.WinDivertSendEx(
+                            h, batchBuf, (uint)totalBytes, out sentBatch, 0,
+                            batchAddrs, (uint)(count * WinDivertNative.AddressSizeBytes), IntPtr.Zero);
+                    }
+                    finally
+                    {
+                        if (lockedBatch) Monitor.Exit(sendLock);
+                    }
+                    if (batchOk) return;
+                }
+            }
+
+            uint sentFallback;
+            bool lockedFb = false;
+            try
+            {
+                if (sendLock != null) Monitor.Enter(sendLock, ref lockedFb);
+                for (int i = 0; i < count; i++)
+                {
+                    DesyncPacketAction act = actions[i];
+                    int len = act.PacketLength > 0 ? act.PacketLength : (act.PacketBytes != null ? act.PacketBytes.Length : 0);
+                    if (len > 0)
+                    {
+                        WinDivertNative.WinDivertSend(h, act.PacketBytes, (uint)len, out sentFallback, ref sendAddr);
+                    }
+                }
+            }
+            finally
+            {
+                if (lockedFb) Monitor.Exit(sendLock);
+            }
+        }
+
+        private void InjectInboundPacket(IntPtr h, object sendLock, byte[] pkt, int len, bool isIPv6, byte proto, ref WinDivertAddress baseAddr, bool checksumsAlreadyValid = false)
+        {
+            if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue || !_running) return;
+
+            WinDivertAddress inAddr = baseAddr;
+            inAddr.Outbound = false;
+            inAddr.Impostor = true;
+            inAddr.Sniffed = false;
+            inAddr.Loopback = false;
+            inAddr.IPChecksum = false;
+            inAddr.TCPChecksum = false;
+            inAddr.UDPChecksum = false;
+            if (!checksumsAlreadyValid)
+            {
+                WinDivertNative.WinDivertHelperCalcChecksums(pkt, (uint)len, ref inAddr, 0);
+            }
+
+            uint sent;
+            bool locked = false;
+            try
+            {
+                if (sendLock != null) Monitor.Enter(sendLock, ref locked);
+                WinDivertNative.WinDivertSend(h, pkt, (uint)len, out sent, ref inAddr);
+            }
+            finally
+            {
+                if (locked) Monitor.Exit(sendLock);
+            }
+        }
+
+        private void SendRaw(IntPtr h, object sendLock, byte[] pkt, uint len, ref WinDivertAddress addr)
+        {
+            if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue || !_running) return;
+            uint sent;
+            bool locked = false;
+            try
+            {
+                if (sendLock != null) Monitor.Enter(sendLock, ref locked);
+                WinDivertNative.WinDivertSend(h, pkt, len, out sent, ref addr);
+            }
+            finally
+            {
+                if (locked) Monitor.Exit(sendLock);
+            }
+        }
+
+        internal static ulong BuildFlowKey(in ParsedPacket pkt)
+        {
+            ulong ports = ((ulong)pkt.SrcPort << 48) ^ ((ulong)pkt.DstPort << 32);
+            if (!pkt.IsIPv6)
+            {
+                return ports ^ pkt.IPv4DstAddr;
+            }
+
+            ulong h = pkt.IPv6DstAddr;
+            h ^= h >> 30;
+            h *= 0xBF58476D1CE4E5B9UL;
+            h ^= h >> 27;
+            h *= 0x94D049BB133111EBUL;
+            h ^= h >> 31;
+            return ports ^ h ^ 0x9E3779B97F4A7C15UL;
+        }
+
+        internal static ulong BuildReverseFlowKey(in ParsedPacket pkt)
+        {
+            ulong ports = ((ulong)pkt.DstPort << 48) ^ ((ulong)pkt.SrcPort << 32);
+            if (!pkt.IsIPv6)
+            {
+                return ports ^ pkt.IPv4SrcAddr;
+            }
+
+            ulong h = pkt.IPv6SrcAddr;
+            h ^= h >> 30;
+            h *= 0xBF58476D1CE4E5B9UL;
+            h ^= h >> 27;
+            h *= 0x94D049BB133111EBUL;
+            h ^= h >> 31;
+            return ports ^ h ^ 0x9E3779B97F4A7C15UL;
+        }
+
+        private static bool SeqLessThan(uint a, uint b)
+        {
+            return (int)(a - b) < 0;
+        }
+
+        public static string FormatWinDivertErrorForTest(int code) => DescribeWin32Error(code);
+
+        private static string DescribeWin32Error(int code)
+        {
+            switch (code)
+            {
+                case 2: return "Файл WinDivert64.sys не найден";
+                case 5: return "Отказано в доступе — драйвер заблокирован или нет прав администратора";
+                case 87: return "Некорректный параметр фильтра WinDivert";
+                case 193:
+                case 216: return "Несовместимая архитектура ядра Windows (например, ARM64) — переключение на Universal PAC";
+                case 577: return "Не удалось проверить цифровую подпись драйвера";
+                case 1058: return "Служба WinDivert отключена (Start=Disabled); перезагрузите ПК или переключитесь на прокси-режим";
+                case 1072: return "Служба WinDivert помечена к удалению (требуется закрыть удерживающий процесс или перезагрузить ПК)";
+                case 1073: return "Служба WinDivert уже существует";
+                case 1275: return "Драйвер заблокирован системой безопасности / античитом";
+                case FwpErrorInUse: return "FWP_E_IN_USE (0x8032000A) — WFP-сессия WinDivert занята зависшим драйвером после краша или античитом; закройте игры/античит или перезагрузите ПК";
+                default: return "Системная ошибка " + code;
+            }
+        }
+
+        private static string DescribeWin32ErrorWithBlockers(int code)
+        {
+            string baseMsg = DescribeWin32Error(code);
+            if (code == 5 || code == 1058 || code == 1072 || code == 1275 || code == FwpErrorInUse)
+            {
+                string blockers = DetectDiagnosticAntiCheats();
+                if (!string.IsNullOrEmpty(blockers))
+                {
+                    return baseMsg + " [активен: " + blockers + "]";
+                }
+            }
+            return baseMsg;
+        }
+
+        public static bool IsActiveGameAntiCheatBlockingWinDivert(out string activeAntiCheat)
+        {
+            activeAntiCheat = DetectBlockingAntiCheats();
+            return !string.IsNullOrEmpty(activeAntiCheat);
+        }
+
+        public static string DetectBlockingAntiCheats()
+        {
+            return DetectAntiCheatsCore(false);
+        }
+
+        private static string DetectDiagnosticAntiCheats()
+        {
+            return DetectAntiCheatsCore(true);
+        }
+
+        private static string DetectAntiCheatsCore(bool includeCoexistingAc)
+        {
+            var found = new List<string>();
+            // Live diagnostics proved FACEIT can coexist with WinDivertOpen while EasyAntiCheat_EOS/vgk block WFP callouts.
+            string[] driverServices = includeCoexistingAc
+                ? new[] { "EasyAntiCheat_EOSSys", "EasyAntiCheatSys", "vgk", "FACEIT" }
+                : new[] { "EasyAntiCheat_EOSSys", "EasyAntiCheatSys", "vgk" };
+            foreach (string svc in driverServices)
+            {
+                if (IsServiceRunning(svc))
+                {
+                    found.Add(svc);
+                }
+            }
+            if (found.Count == 0)
+            {
+                try
+                {
+                    foreach (Process proc in Process.GetProcesses())
+                    {
+                        try
+                        {
+                            string name = proc.ProcessName ?? "";
+                            if (name.IndexOf("EasyAntiCheat", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                name.Equals("vgtray", StringComparison.OrdinalIgnoreCase) ||
+                                (includeCoexistingAc && name.IndexOf("FACEIT", StringComparison.OrdinalIgnoreCase) >= 0))
+                            {
+                                if (!found.Contains(name)) found.Add(name);
+                            }
+                        }
+                        finally
+                        {
+                            try { proc.Dispose(); } catch { }
+                        }
+                    }
+                }
+                catch { }
+            }
+            return string.Join(", ", found);
+        }
+
+        public static bool IsTransientGameAntiCheatActive()
+        {
+            if (IsServiceRunning("EasyAntiCheat_EOSSys") || IsServiceRunning("EasyAntiCheatSys"))
+                return true;
+            try
+            {
+                foreach (Process proc in Process.GetProcesses())
+                {
+                    try
+                    {
+                        string name = proc.ProcessName ?? "";
+                        if (name.IndexOf("EasyAntiCheat", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            return true;
+                        }
+                    }
+                    finally
+                    {
+                        try { proc.Dispose(); } catch { }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SERVICE_STATUS
+        {
+            public uint dwServiceType;
+            public uint dwCurrentState;
+            public uint dwControlsAccepted;
+            public uint dwWin32ExitCode;
+            public uint dwServiceSpecificExitCode;
+            public uint dwCheckPoint;
+            public uint dwWaitHint;
+        }
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr OpenSCManagerW(string machineName, string databaseName, uint dwAccess);
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr OpenServiceW(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool QueryServiceStatus(IntPtr hService, out SERVICE_STATUS lpServiceStatus);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseServiceHandle(IntPtr hSCObject);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ControlService(IntPtr hService, uint dwControl, out SERVICE_STATUS lpServiceStatus);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DeleteService(IntPtr hService);
+
+        private const uint SC_MANAGER_CONNECT = 0x0001;
+        private const uint SERVICE_QUERY_STATUS = 0x0004;
+        private const uint SERVICE_STOP = 0x0020;
+        private const uint SERVICE_DELETE = 0x00010000;
+        private const uint SERVICE_CONTROL_STOP = 0x00000001;
+        private const uint SERVICE_RUNNING = 0x00000004;
+
+        public static bool IsServiceRunning() => IsServiceRunning("WinDivert");
+
+        public static bool IsServiceRunning(string serviceName)
+        {
+            if (string.IsNullOrWhiteSpace(serviceName)) return false;
+            IntPtr scm = IntPtr.Zero;
+            IntPtr svc = IntPtr.Zero;
+            try
+            {
+                scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+                if (scm == IntPtr.Zero) return false;
+                svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_STATUS);
+                if (svc == IntPtr.Zero) return false;
+                SERVICE_STATUS st;
+                if (QueryServiceStatus(svc, out st))
+                {
+                    return st.dwCurrentState == SERVICE_RUNNING;
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (svc != IntPtr.Zero) { try { CloseServiceHandle(svc); } catch { } }
+                if (scm != IntPtr.Zero) { try { CloseServiceHandle(scm); } catch { } }
+            }
+        }
+
+        private void TryRepairStaleWinDivertService(string activeDir)
+        {
+            TryRepairSingleWinDivertService("WinDivert", activeDir);
+            TryRepairSingleWinDivertService("WinDivert1.4", activeDir);
+        }
+
+        private void TryRepairSingleWinDivertService(string serviceName, string activeDir)
+        {
+            try
+            {
+                string regPath = @"SYSTEM\CurrentControlSet\Services\" + serviceName;
+                string imagePath = "";
+                int startVal = -1;
+                int deleteFlag = 0;
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(regPath, false))
+                {
+                    if (key == null) return;
+                    imagePath = Convert.ToString(key.GetValue("ImagePath", "")) ?? "";
+                    object sObj = key.GetValue("Start");
+                    if (sObj != null) startVal = Convert.ToInt32(sObj);
+                    object dObj = key.GetValue("DeleteFlag");
+                    if (dObj != null) deleteFlag = Convert.ToInt32(dObj);
+                }
+
+                string fsPath = imagePath.StartsWith(@"\??\", StringComparison.Ordinal)
+                    ? imagePath.Substring(4)
+                    : imagePath;
+                fsPath = fsPath.Trim().Trim('"');
+                bool missingSys = string.IsNullOrEmpty(fsPath) || !File.Exists(fsPath);
+                bool running = IsServiceRunning(serviceName);
+                bool foreignStoppedSys = false;
+                bool foreignNativeCacheRunning = false;
+                if (!missingSys && !string.IsNullOrEmpty(activeDir))
+                {
+                    try
+                    {
+                        string existingDir = Path.GetDirectoryName(fsPath) ?? "";
+                        if (!string.Equals(existingDir.TrimEnd('\\', '/'), activeDir.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!running)
+                            {
+                                foreignStoppedSys = true;
+                            }
+                            else if (fsPath.IndexOf(@"\NetPulse\drivers\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                     fsPath.IndexOf(@"\NetPulseBypass\native\", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                // Older cached NetPulse driver left loaded with 0 open handles -> safe stop+delete (fails cleanly if another app holds a handle)
+                                foreignNativeCacheRunning = true;
+                            }
+                            else
+                            {
+                                string zombieDiag = "Обнаружен активный сторонний/зависший драйвер " + serviceName +
+                                    " (" + fsPath + ", Start=" + startVal + ", DeleteFlag=" + deleteFlag +
+                                    "); оставляем нетронутым для безопасности античитов.";
+                                Program.AppendStartupLog(zombieDiag);
+                                Log(zombieDiag);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                // WinDivertOpen intentionally sets Start=4 (SERVICE_DISABLED) + DeleteFlag=1 via DeleteService().
+                // Never run sc stop/delete against a pending SCM unload when stopped+DeleteFlag==1; wait briefly for unload instead.
+                if (!running && deleteFlag == 1 && !missingSys && !foreignStoppedSys)
+                {
+                    for (int w = 0; w < 6; w++)
+                    {
+                        Thread.Sleep(50);
+                        using (RegistryKey check = Registry.LocalMachine.OpenSubKey(regPath, false))
+                        {
+                            if (check == null) return;
+                        }
+                    }
+                    return;
+                }
+
+                bool needsCleanup = foreignNativeCacheRunning || (!running && (missingSys || foreignStoppedSys || (startVal == 4 && deleteFlag == 0)));
+                if (!needsCleanup)
+                {
+                    return;
+                }
+
+                string msg = "Обнаружена устаревшая/чужая служба " + serviceName + " (ImagePath=" + imagePath +
+                    ", Start=" + startVal + ", DeleteFlag=" + deleteFlag + ", ActiveDir=" + activeDir + "); очистка...";
+                Program.AppendStartupLog(msg);
+                Log(msg);
+
+                TryStopDeleteAndWaitService(serviceName);
+            }
+            catch (Exception ex)
+            {
+                Program.AppendStartupLog("TryRepairSingleWinDivertService(" + serviceName + ") error: " + ex.Message);
+            }
+        }
+
+        private static void TryStopDeleteAndWaitService(string serviceName)
+        {
+            if (string.IsNullOrWhiteSpace(serviceName)) return;
+            IntPtr scm = IntPtr.Zero;
+            IntPtr svc = IntPtr.Zero;
+            try
+            {
+                scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+                if (scm != IntPtr.Zero)
+                {
+                    svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_STATUS | SERVICE_STOP | SERVICE_DELETE);
+                    if (svc != IntPtr.Zero)
+                    {
+                        SERVICE_STATUS st;
+                        if (ControlService(svc, SERVICE_CONTROL_STOP, out st))
+                        {
+                            for (int i = 0; i < 10; i++)
+                            {
+                                SERVICE_STATUS cur;
+                                if (!QueryServiceStatus(svc, out cur) || cur.dwCurrentState != SERVICE_RUNNING)
+                                    break;
+                                Thread.Sleep(50);
+                            }
+                        }
+                        bool deleted = DeleteService(svc);
+                        Program.AppendStartupLog("SCM stop/delete " + serviceName + " -> deleted=" + deleted +
+                            " err=" + Marshal.GetLastWin32Error());
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Program.AppendStartupLog("SCM stop/delete " + serviceName + " error: " + ex.Message);
+            }
+            finally
+            {
+                if (svc != IntPtr.Zero) { try { CloseServiceHandle(svc); } catch { } }
+                if (scm != IntPtr.Zero) { try { CloseServiceHandle(scm); } catch { } }
+            }
+
+            for (int i = 0; i < 10 && IsServiceRunning(serviceName); i++)
+            {
+                Thread.Sleep(50);
+            }
+            Thread.Sleep(150);
+        }
+
+        private void EnsureLogFlushTimer()
+        {
+            if (Volatile.Read(ref _logFlushTimer) != null) return;
+            lock (_logTimerLock)
+            {
+                if (_logFlushTimer == null && _running)
+                {
+                    _logFlushTimer = new Timer(_ => DrainLogQueue(), null, 250, 250);
+                }
+            }
+        }
+
+        private void DrainLogQueue()
+        {
+            if (Volatile.Read(ref _logQueueCount) <= 0 && _logQueue.IsEmpty) return;
+            string line;
+            int drained = 0;
+            while (drained < 128 && _logQueue.TryDequeue(out line))
+            {
+                Interlocked.Decrement(ref _logQueueCount);
+                drained++;
+                try { OnLogEvent?.Invoke(line); } catch { }
+            }
+        }
+
+        private void FlushPendingLogsAndStopTimer()
+        {
+            lock (_logTimerLock)
+            {
+                try { _logFlushTimer?.Dispose(); } catch { }
+                _logFlushTimer = null;
+            }
+            DrainLogQueue();
+        }
+
+        private void Log(string msg)
+        {
+            if (string.IsNullOrEmpty(msg)) return;
+            string formatted = "[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg;
+            if (!_running)
+            {
+                try { OnLogEvent?.Invoke(formatted); } catch { }
+                return;
+            }
+            EnsureLogFlushTimer();
+            while (Volatile.Read(ref _logQueueCount) >= 128)
+            {
+                string dropped;
+                if (_logQueue.TryDequeue(out dropped))
+                {
+                    Interlocked.Decrement(ref _logQueueCount);
+                    Interlocked.Increment(ref _droppedLogCountForTest);
+                }
+                else
+                {
+                    break;
+                }
+            }
+            _logQueue.Enqueue(formatted);
+            Interlocked.Increment(ref _logQueueCount);
+        }
+
+        public void Dispose()
+        {
+            Stop();
+            UnsubscribeNetworkEvents();
+            _tgBridge.Dispose();
+        }
+    }
+}

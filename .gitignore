@@ -1,0 +1,34 @@
+# Build & staging artifacts
+obj/
+bin/
+*.stage.exe
+*.bak
+*.tmp
+*.user
+*.suo
+
+# Distribution scratch, legacy backups, logs & runtime reports
+.legacy_locked/
+.np63_baseline_src/
+dist/*.bak
+dist/*.old.*
+dist/*.log
+dist/*.exe
+dist/*.zip
+dist/SHA256SUMS.txt
+dist/*-report.txt
+dist/*-err.txt
+dist/selftest-*.txt
+dist/benchmark-*.txt
+
+# Extracted runtime drivers (never commit machine-local caches)
+drivers/
+native/*.tmp
+
+# OS / Editor junk
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+*.swp

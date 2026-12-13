@@ -1,0 +1,4356 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace NetPulse.Bypass
+{
+    /// <summary>
+    /// Ultra-Low-Latency Hybrid UDP + Persistent Keep-Alive DoH/DoT DNS Resolver:
+    /// - 30-minute in-memory ConcurrentDictionary cache + negative cache protection
+    /// - Instant UDP DNS race (< 3 ms via Dns.GetHostAddressesAsync) with bogon/sinkhole filtering
+    /// - Persistent singleton HttpClient DoH connection pool (https://1.1.1.1/dns-query & https://8.8.8.8/dns-query)
+    /// - 3-Way Raw Multi-Split DoH/DoT fallback (Cloudflare 1.1.1.1 + Google 8.8.8.8 + Yandex 77.88.8.8:853)
+    /// - Background startup pre-warming for top YouTube, Google, Discord, Telegram, X, Instagram & ChatGPT domains
+    /// </summary>
+    public static class DohResolver
+    {
+        public sealed class Endpoint
+        {
+            public readonly string Name;
+            public readonly string Ip;
+            public readonly int Port;
+            public readonly string Sni;
+            public readonly string VerifyHost;
+            public readonly bool IsDot;
+            public readonly bool SupportsSpoofedSni;
+
+            public Endpoint(string name, string ip, int port, string sni, string verifyHost, bool isDot, bool supportsSpoofedSni)
+            {
+                Name = name;
+                Ip = ip;
+                Port = port;
+                Sni = sni;
+                VerifyHost = verifyHost;
+                IsDot = isDot;
+                SupportsSpoofedSni = supportsSpoofedSni;
+            }
+        }
+
+        // Primary diverse wave (Comss + AdGuard + Cloudflare + Google + Yandex DoT) + resilient backups
+        public static readonly Endpoint[] Endpoints = new Endpoint[]
+        {
+            new Endpoint("Comss DoH", "141.133.184.24", 443, "dns.comss.one", "dns.comss.one", false, true),
+            new Endpoint("AdGuard DoH", "94.140.14.14", 443, "dns.adguard-dns.com", "adguard-dns.com", false, false),
+            new Endpoint("Cloudflare DoH", "1.1.1.1", 443, "cloudflare-dns.com", "cloudflare-dns.com", false, true),
+            new Endpoint("Google DoH", "8.8.8.8", 443, "dns.google", "dns.google", false, true),
+            new Endpoint("Yandex DoT", "77.88.8.8", 853, "common.dot.dns.yandex.net", "dot.dns.yandex.net", true, true),
+            new Endpoint("Comss DoH Backup", "141.133.183.77", 443, "dns.comss.one", "dns.comss.one", false, true),
+            new Endpoint("AdGuard DoH Backup", "94.140.15.15", 443, "dns.adguard-dns.com", "adguard-dns.com", false, false),
+            new Endpoint("Cloudflare Backup", "1.0.0.1", 443, "cloudflare-dns.com", "cloudflare-dns.com", false, true),
+            new Endpoint("Google Backup", "8.8.4.4", 443, "dns.google", "dns.google", false, true),
+            new Endpoint("Yandex DoT Backup", "77.88.8.1", 853, "common.dot.dns.yandex.net", "dot.dns.yandex.net", true, true),
+            new Endpoint("Quad9 DoH", "9.9.9.9", 443, "dns.quad9.net", "quad9.net", false, false)
+        };
+
+        // Top domains pre-warmed on engine startup for 0ms instant lookups
+        public static readonly string[] TopPreWarmDomains = new string[]
+        {
+            "www.youtube.com",
+            "youtube.com",
+            "youtu.be",
+            "i.ytimg.com",
+            "s.ytimg.com",
+            "yt3.ggpht.com",
+            "googlevideo.com",
+            "redirector.googlevideo.com",
+            "youtubei.googleapis.com",
+            "jnn-pa.googleapis.com",
+            "yt3.googleusercontent.com",
+            "lh3.googleusercontent.com",
+            "i9.ytimg.com",
+            "youtube-nocookie.com",
+            "suggestqueries.google.com",
+            "www.google.com",
+            "google.com",
+            "accounts.google.com",
+            "gstatic.com",
+            "fonts.gstatic.com",
+            "googleapis.com",
+            "fonts.googleapis.com",
+            "ajax.googleapis.com",
+            "discord.com",
+            "discordapp.com",
+            "cdn.discordapp.com",
+            "media.discordapp.net",
+            "images-ext-1.discordapp.net",
+            "gateway.discord.gg",
+            "discordapp.net",
+            "discord.media",
+            "discord.gg",
+            "telegram.org",
+            "api.telegram.org",
+            "web.telegram.org",
+            "t.me",
+            "core.telegram.org",
+            "kws1.web.telegram.org",
+            "kws2.web.telegram.org",
+            "kws4.web.telegram.org",
+            "x.com",
+            "abs.twimg.com",
+            "pbs.twimg.com",
+            "instagram.com",
+            "www.instagram.com",
+            "cdninstagram.com",
+            "facebook.com",
+            "rutracker.org",
+            "ntc.party",
+            "chatgpt.com",
+            "hcaptcha.com",
+            "recaptcha.net",
+            "challenges.cloudflare.com",
+            "tenor.com",
+            "github.com",
+            "reddit.com",
+            "twitch.tv"
+        };
+
+        private static readonly string[] KnownDohUrls = new string[]
+        {
+            "https://1.1.1.1/dns-query",
+            "https://8.8.8.8/dns-query",
+            "https://94.140.14.14/dns-query",
+            "https://9.9.9.9/dns-query"
+        };
+
+        private static readonly string[] GoogleEcsDohUrls = new string[]
+        {
+            "https://8.8.8.8/dns-query",
+            "https://8.8.4.4/dns-query"
+        };
+
+        private static readonly string[] FallbackDohUrls = new string[]
+        {
+            "https://1.1.1.1/dns-query",
+            "https://94.140.14.14/dns-query",
+            "https://9.9.9.9/dns-query"
+        };
+
+        // Domains where Russian ISPs commonly return NXDOMAIN or fake sinkhole IPs in plain UDP DNS
+        private static readonly HashSet<string> KnownDnsPoisonedDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "youtube.com",
+            "www.youtube.com",
+            "youtu.be",
+            "i.ytimg.com",
+            "s.ytimg.com",
+            "ytimg.com",
+            "ggpht.com",
+            "googlevideo.com",
+            "youtubei.googleapis.com",
+            "jnn-pa.googleapis.com",
+            "yt3.googleusercontent.com",
+            "lh3.googleusercontent.com",
+            "i9.ytimg.com",
+            "youtube-nocookie.com",
+            "suggestqueries.google.com",
+            "googleapis.com",
+            "googleusercontent.com",
+            "discord.com",
+            "discordapp.com",
+            "cdn.discordapp.com",
+            "media.discordapp.net",
+            "gateway.discord.gg",
+            "discordapp.net",
+            "discord.media",
+            "discord.gg",
+            "discord.co",
+            "dis.gd",
+            "discordcdn.com",
+            "discordstatus.com",
+            "telesco.pe",
+            "telegram.org",
+            "web.telegram.org",
+            "api.telegram.org",
+            "instagram.com",
+            "www.instagram.com",
+            "cdninstagram.com",
+            "facebook.com",
+            "www.facebook.com",
+            "fbcdn.net",
+            "twitter.com",
+            "x.com",
+            "twimg.com",
+            "soundcloud.com",
+            "sndcdn.com",
+            "canva.com",
+            "rutracker.org",
+            "ntc.party",
+            "chatgpt.com",
+            "openai.com",
+            "claude.ai",
+            "anthropic.com"
+        };
+
+        private sealed class CacheEntry
+        {
+            public IPAddress[] Addresses;
+            public long CreatedAtTicks;
+            public long ExpiresAtTicks;
+            public string Provider;
+            public bool IsNegative;
+            public int RefreshStarted;
+        }
+
+        private sealed class WireCacheEntry
+        {
+            public byte[] WireResponse;
+            public long CreatedAtTicks;
+            public long ExpiresAtTicks;
+            public int RefreshStarted;
+        }
+
+        private sealed class PooledDohTlsConn : IDisposable
+        {
+            public string PoolKey;
+            public Socket RawSocket;
+            public ushort TrackedLocalPort;
+            public SslStream Ssl;
+            public BufferedHttpReader Reader;
+            public bool IsDot;
+            public long CreatedAtTicks;
+            public long LastUsedTicks;
+            public long Epoch;
+
+            public bool IsUsable(long nowTicks, long currentEpoch)
+            {
+                int buffered = Reader != null ? Reader.BufferedCount : 0;
+                return EvaluatePooledConnHealth(RawSocket, buffered, CreatedAtTicks, LastUsedTicks, nowTicks, Epoch, currentEpoch);
+            }
+
+            public void Dispose()
+            {
+                try { Ssl?.Dispose(); } catch { }
+                try { RawSocket?.Close(); } catch { }
+                if (TrackedLocalPort != 0)
+                {
+                    PolymorphicStealthCodec.ReleaseBypassOwnedPort(TrackedLocalPort);
+                    TrackedLocalPort = 0;
+                }
+            }
+        }
+
+        internal static bool EvaluatePooledConnHealth(
+            Socket rawSocket, int readerBufferedBytes,
+            long createdAtTicks, long lastUsedTicks, long nowTicks,
+            long connEpoch, long currentEpoch)
+        {
+            if (connEpoch != currentEpoch || rawSocket == null) return false;
+            if (nowTicks - lastUsedTicks > TimeSpan.FromSeconds(20).Ticks) return false;
+            if (nowTicks - createdAtTicks > TimeSpan.FromSeconds(90).Ticks) return false;
+            if (readerBufferedBytes > 0) return false;
+            try
+            {
+                if (!rawSocket.Connected) return false;
+                if (rawSocket.Poll(0, SelectMode.SelectError)) return false;
+                // Any unread bytes (e.g. TLS close_notify alert or unsolicited frame) or EOF readability on an idle socket makes it unsafe to reuse
+                if (rawSocket.Available > 0) return false;
+                if (rawSocket.Poll(0, SelectMode.SelectRead)) return false;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private const int MaxAddressCacheEntries = 4096;
+        private const int PrunedAddressCacheTarget = 3072;
+        private const int MaxWireCacheEntries = 4096;
+        private const int PrunedWireCacheTarget = 3072;
+        private const int MaxPooledTlsPerEndpoint = 3;
+        private const int MaxBypassTargetIps = 8192;
+        private const int MaxMetaEnrichedEntries = 1024;
+        private const int MaxTcpReachableEntries = 2048;
+        private const int MaxDiscordAddressEntries = 1024;
+        private static readonly long MetaEnrichedTtlTicks = TimeSpan.FromMinutes(30).Ticks;
+        private static readonly long TcpReachablePositiveTtlTicks = TimeSpan.FromMinutes(15).Ticks;
+        private static readonly long TcpReachableNegativeTtlTicks = TimeSpan.FromSeconds(60).Ticks;
+        private static readonly long DiscordAddressTtlTicks = TimeSpan.FromMinutes(30).Ticks;
+
+        internal static Func<long> UtcNowTicksOverrideForTest;
+        private static long NowUtcTicks()
+        {
+            Func<long> hook = UtcNowTicksOverrideForTest;
+            return hook != null ? hook() : DateTime.UtcNow.Ticks;
+        }
+
+        private sealed class RttCacheEntry
+        {
+            public int RttMs;
+            public long ExpiresAtUtcTicks;
+        }
+
+        private static readonly SemaphoreSlim OutboundQueryGate = new SemaphoreSlim(32, 32);
+
+        private static readonly ConcurrentDictionary<string, CacheEntry> Cache =
+            new ConcurrentDictionary<string, CacheEntry>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly ConcurrentDictionary<string, WireCacheEntry> WireCache =
+            new ConcurrentDictionary<string, WireCacheEntry>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly ConcurrentDictionary<string, CacheEntry> MetaEnrichedCache =
+            new ConcurrentDictionary<string, CacheEntry>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly ConcurrentDictionary<string, long> MetaEnrichInFlight =
+            new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly ConcurrentDictionary<string, Lazy<Task<byte[]>>> InFlightWireQueries =
+            new ConcurrentDictionary<string, Lazy<Task<byte[]>>>(StringComparer.Ordinal);
+
+        private static readonly ConcurrentDictionary<string, ConcurrentStack<PooledDohTlsConn>> DohTlsPool =
+            new ConcurrentDictionary<string, ConcurrentStack<PooledDohTlsConn>>(StringComparer.Ordinal);
+
+        private static readonly ConcurrentDictionary<uint, long> BypassTargetIpv4s =
+            new ConcurrentDictionary<uint, long>();
+
+        private static readonly ConcurrentDictionary<string, long> BypassTargetIpv6s =
+            new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly ConcurrentDictionary<uint, RttCacheEntry> TcpReachableRttV4 =
+            new ConcurrentDictionary<uint, RttCacheEntry>();
+
+        private static readonly ConcurrentDictionary<string, long> DiscordAddressExpiresAt =
+            new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly ConcurrentDictionary<string, byte> TcpProbeInFlight =
+            new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly Timer DohTlsPoolReaperTimer =
+            new Timer(_ => PruneAllCachesPeriodic(), null, 30000, 30000);
+
+        private static int _addressCachePruning;
+        private static int _ipv6ConnectivityState = -1; // -1 unknown, 0 no, 1 yes
+        private static long _ipv6CheckedExpiresAtTicks;
+        private static int _ipv6RefreshInFlight;
+        private static long _ipv6OsProbeCount;
+        internal static long Ipv6OsProbeCount => Volatile.Read(ref _ipv6OsProbeCount);
+
+        // Exposed 30-minute IP cache dictionary for direct inspection
+        public static readonly ConcurrentDictionary<string, IPAddress[]> AddressCache =
+            new ConcurrentDictionary<string, IPAddress[]>(StringComparer.OrdinalIgnoreCase);
+
+        // Dedicated Discord IP cache so WinDivertEngine does not scan all 4096 AddressCache entries during UDP calls
+        public static readonly ConcurrentDictionary<string, IPAddress[]> DiscordAddressCache =
+            new ConcurrentDictionary<string, IPAddress[]>(StringComparer.OrdinalIgnoreCase);
+
+        private static volatile HttpClient _sharedDohHttpClient = CreateSharedDohHttpClient();
+        private static int _preWarmStarted;
+        private static long _discordAddressVersion;
+        private static long _networkEpoch;
+        private static long _lastNetworkResetTicks;
+        private static long _backgroundRefreshCount;
+        private static long _tlsPoolHits;
+        private static int _dohHttpFailureStreak;
+        private static long _lastHttpRecycleTicks;
+
+        public static long DiscordAddressVersion => Interlocked.Read(ref _discordAddressVersion);
+        public static event Action<string, IPAddress[]> OnDiscordAddressesResolved;
+        public static event Action<string, IPAddress[]> OnBlockedGameAddressesResolved;
+        internal static long BackgroundRefreshCountForTest => Interlocked.Read(ref _backgroundRefreshCount);
+        internal static long TlsPoolHitsForTest => Interlocked.Read(ref _tlsPoolHits);
+
+        private static string _lastActiveProvider = "DoH ECS (8.8.8.8 / 1.1.1.1)";
+
+        public static string LastActiveProvider => _lastActiveProvider;
+
+        private static void ConfigureDohServicePoint(string url)
+        {
+            try
+            {
+                ServicePoint sp = ServicePointManager.FindServicePoint(new Uri(url));
+                sp.ConnectionLeaseTimeout = 45000;
+                sp.MaxIdleTime = 20000;
+                sp.Expect100Continue = false;
+                sp.UseNagleAlgorithm = false;
+                sp.SetTcpKeepAlive(true, 15000, 3000);
+            }
+            catch { }
+        }
+
+        private static volatile int _windowsBuildCache = -1;
+
+        public static int DetectWindowsBuildNumber()
+        {
+            int cached = _windowsBuildCache;
+            if (cached > 0) return cached;
+            int build = 0;
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion", false))
+                {
+                    if (key != null)
+                    {
+                        string s = Convert.ToString(key.GetValue("CurrentBuildNumber", "")) ?? "";
+                        int parsed;
+                        if (int.TryParse(s.Trim(), out parsed) && parsed > 0) build = parsed;
+                    }
+                }
+            }
+            catch { }
+            if (build <= 0)
+            {
+                try { build = Environment.OSVersion.Version.Build; } catch { build = 19045; }
+            }
+            _windowsBuildCache = build;
+            return build;
+        }
+
+        public static SslProtocols GetSafeSslProtocolsForBuild(int windowsBuild)
+        {
+            // Schannel TLS 1.3 (0x3000 = 12288) is only supported natively on Windows Server 2022 (20348+) & Windows 11 (22000+).
+            // On Windows 7/8/8.1/10 (e.g. build 7601..19045), passing 12288 to SslStream can throw SEC_E_UNSUPPORTED_FUNCTION!
+            if (windowsBuild >= 20348)
+            {
+                return SslProtocols.Tls12 | (SslProtocols)12288;
+            }
+            return SslProtocols.Tls12;
+        }
+
+        public static SslProtocols SafeClientSslProtocols => GetSafeSslProtocolsForBuild(DetectWindowsBuildNumber());
+
+        public static void ConfigureSafeGlobalTls()
+        {
+            // Set TLS 1.2 FIRST in its own try/catch so Windows 7/8/10 never stay stuck on TLS 1.0 if 12288 throws!
+            try { ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12; } catch { }
+            if (DetectWindowsBuildNumber() >= 20348)
+            {
+                try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)12288; } catch { }
+            }
+        }
+
+        private static HttpClient CreateSharedDohHttpClient()
+        {
+            ConfigureSafeGlobalTls();
+            try
+            {
+                ServicePointManager.DefaultConnectionLimit = 512;
+                ServicePointManager.Expect100Continue = false;
+                ServicePointManager.UseNagleAlgorithm = false;
+                for (int i = 0; i < KnownDohUrls.Length; i++)
+                {
+                    ConfigureDohServicePoint(KnownDohUrls[i]);
+                }
+            }
+            catch { }
+
+            var handler = new HttpClientHandler
+            {
+                UseProxy = false,
+                Proxy = null,
+                UseCookies = false
+            };
+
+            var client = new HttpClient(handler, true)
+            {
+                Timeout = TimeSpan.FromMilliseconds(1800)
+            };
+            client.DefaultRequestHeaders.Accept.Clear();
+            client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/dns-message"));
+            client.DefaultRequestHeaders.ConnectionClose = false; // Persistent HTTP keep-alive pool
+            return client;
+        }
+
+        private static void RecordHttpPoolSuccess()
+        {
+            Interlocked.Exchange(ref _dohHttpFailureStreak, 0);
+        }
+
+        private static void RecordHttpPoolFailure()
+        {
+            if (Interlocked.Increment(ref _dohHttpFailureStreak) < 6)
+                return;
+
+            long nowTicks = DateTime.UtcNow.Ticks;
+            long prevTicks = Interlocked.Read(ref _lastHttpRecycleTicks);
+            if (nowTicks - prevTicks < TimeSpan.FromSeconds(10).Ticks)
+                return;
+            if (Interlocked.CompareExchange(ref _lastHttpRecycleTicks, nowTicks, prevTicks) != prevTicks)
+                return;
+
+            Interlocked.Exchange(ref _dohHttpFailureStreak, 0);
+            try
+            {
+                HttpClient newClient = CreateSharedDohHttpClient();
+                HttpClient oldClient = Interlocked.Exchange(ref _sharedDohHttpClient, newClient);
+                if (oldClient != null && !ReferenceEquals(oldClient, newClient))
+                {
+                    try { oldClient.CancelPendingRequests(); } catch { }
+                    Task.Delay(3000).ContinueWith(_ =>
+                    {
+                        try { oldClient.Dispose(); } catch { }
+                    });
+                }
+            }
+            catch { }
+        }
+
+        public static bool IsIpLiteral(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            string clean = host.Trim();
+            if (clean.StartsWith("[") && clean.EndsWith("]") && clean.Length > 2)
+            {
+                clean = clean.Substring(1, clean.Length - 2);
+            }
+            if (string.Equals(clean, "localhost", StringComparison.OrdinalIgnoreCase)) return true;
+            IPAddress parsed;
+            return IPAddress.TryParse(clean, out parsed);
+        }
+
+        /// <summary>
+        /// Pre-warms both the IP cache and UDP:53 DNS wire cache strictly asynchronously in the background.
+        /// </summary>
+        public static void StartBackgroundPreWarm()
+        {
+            StartBackgroundPreWarm(0);
+        }
+
+        private static void StartBackgroundPreWarm(int initialDelayMs)
+        {
+            if (Interlocked.Exchange(ref _preWarmStarted, 1) == 1)
+                return;
+
+            long epoch = Interlocked.Read(ref _networkEpoch);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                if (initialDelayMs > 0)
+                {
+                    Thread.Sleep(initialDelayMs);
+                }
+                if (Interlocked.Read(ref _networkEpoch) != epoch)
+                    return;
+
+                Parallel.ForEach(TopPreWarmDomains, new ParallelOptions { MaxDegreeOfParallelism = 6 }, domain =>
+                {
+                    if (Interlocked.Read(ref _networkEpoch) != epoch)
+                        return;
+                    try
+                    {
+                        IPAddress[] ips = Resolve(domain, 2000);
+                        if (ips != null && ips.Length > 0 && Interlocked.Read(ref _networkEpoch) == epoch)
+                        {
+                            byte[] qA = BuildDnsQueryWire(domain, 1);
+                            byte[] aWire = BuildDnsARecordWire(qA, domain, ips, (uint)ClampTtlSeconds(domain, 120));
+                            if (aWire != null)
+                            {
+                                StoreWireCache(domain, 1, aWire, ClampTtlSeconds(domain, 120), epoch);
+                            }
+                        }
+                    }
+                    catch { }
+                });
+            });
+        }
+
+        /// <summary>
+        /// Computes a canonical fingerprint of active IPv4 unicast addresses and default gateways
+        /// on non-loopback, non-tunnel Up adapters so virtual/IPv6 privacy churn does not wipe pools/NAT state.
+        /// </summary>
+        public static string GetActiveNetworkFingerprint()
+        {
+            try
+            {
+                var entries = new List<string>(4);
+                foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback ||
+                        ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Tunnel) continue;
+                    if (NetworkAccelerator.IsIgnoredVirtualAdapter(ni.Name, ni.Description)) continue;
+                    var props = ni.GetIPProperties();
+                    if (props.GatewayAddresses == null || props.GatewayAddresses.Count == 0) continue;
+
+                    var ips = new List<string>(4);
+                    foreach (var ua in props.UnicastAddresses)
+                    {
+                        if (ua.Address != null && ua.Address.AddressFamily == AddressFamily.InterNetwork &&
+                            !IPAddress.IsLoopback(ua.Address))
+                        {
+                            ips.Add(ua.Address.ToString());
+                        }
+                    }
+
+                    var gws = new List<string>(4);
+                    foreach (var gw in props.GatewayAddresses)
+                    {
+                        if (gw.Address != null && !IPAddress.IsLoopback(gw.Address) &&
+                            !gw.Address.Equals(IPAddress.Any) && !gw.Address.Equals(IPAddress.IPv6Any))
+                        {
+                            gws.Add(gw.Address.ToString());
+                        }
+                    }
+
+                    if (ips.Count == 0 && gws.Count == 0) continue;
+                    ips.Sort(StringComparer.Ordinal);
+                    gws.Sort(StringComparer.Ordinal);
+                    entries.Add(ni.Id + "|" + string.Join(",", ips) + "|" + string.Join(",", gws));
+                }
+
+                if (entries.Count == 0) return "none";
+                entries.Sort(StringComparer.Ordinal);
+                return string.Join(";", entries) + "|vpn=" + NetworkAccelerator.GetVpnFingerprintToken();
+            }
+            catch
+            {
+                return "unknown";
+            }
+        }
+
+        private static uint ReadBigEndianIpv4(byte[] b)
+        {
+            return ((uint)(b[0] & 0xFF) << 24) |
+                   ((uint)(b[1] & 0xFF) << 16) |
+                   ((uint)(b[2] & 0xFF) << 8) |
+                   (uint)(b[3] & 0xFF);
+        }
+
+        private static void PruneBypassTargetMaps(long nowTicks)
+        {
+            if (BypassTargetIpv4s.Count > MaxBypassTargetIps)
+            {
+                int excess = BypassTargetIpv4s.Count - (MaxBypassTargetIps * 3 / 4);
+                foreach (var kv in BypassTargetIpv4s)
+                {
+                    if (kv.Value <= nowTicks || excess > 0)
+                    {
+                        long removed;
+                        if (BypassTargetIpv4s.TryRemove(kv.Key, out removed) && excess > 0)
+                            excess--;
+                    }
+                }
+            }
+
+            if (BypassTargetIpv6s.Count > MaxBypassTargetIps)
+            {
+                int excess = BypassTargetIpv6s.Count - (MaxBypassTargetIps * 3 / 4);
+                foreach (var kv in BypassTargetIpv6s)
+                {
+                    if (kv.Value <= nowTicks || excess > 0)
+                    {
+                        long removed;
+                        if (BypassTargetIpv6s.TryRemove(kv.Key, out removed) && excess > 0)
+                            excess--;
+                    }
+                }
+            }
+        }
+
+        public struct Ipv6Key128 : IEquatable<Ipv6Key128>
+        {
+            public readonly ulong Hi;
+            public readonly ulong Lo;
+
+            public Ipv6Key128(ulong hi, ulong lo)
+            {
+                Hi = hi;
+                Lo = lo;
+            }
+
+            public bool Equals(Ipv6Key128 other) => Hi == other.Hi && Lo == other.Lo;
+            public override bool Equals(object obj) => obj is Ipv6Key128 other && Equals(other);
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    return (Hi.GetHashCode() * 397) ^ Lo.GetHashCode();
+                }
+            }
+        }
+
+        private static readonly ConcurrentDictionary<uint, long> StrictTspuIpv4s =
+            new ConcurrentDictionary<uint, long>();
+
+        private static readonly ConcurrentDictionary<string, long> StrictTspuIpv6s =
+            new ConcurrentDictionary<string, long>();
+
+        private static readonly ConcurrentDictionary<uint, byte> CachedDomesticOrAntiCheatIpv4s =
+            new ConcurrentDictionary<uint, byte>();
+
+        private static readonly ConcurrentDictionary<uint, byte> CachedPassthroughGameIpv4s =
+            new ConcurrentDictionary<uint, byte>();
+
+        private static readonly ConcurrentDictionary<Ipv6Key128, byte> CachedDomesticOrAntiCheatIpv6s =
+            new ConcurrentDictionary<Ipv6Key128, byte>();
+
+        private static readonly ConcurrentDictionary<Ipv6Key128, byte> CachedPassthroughGameIpv6s =
+            new ConcurrentDictionary<Ipv6Key128, byte>();
+
+        internal static bool IsCachedDomesticOrGameIpv4Fast(uint dstIpHostOrder, bool ispGameThrottlingDetected)
+        {
+            if (CachedDomesticOrAntiCheatIpv4s.ContainsKey(dstIpHostOrder)) return true;
+            return !ispGameThrottlingDetected && CachedPassthroughGameIpv4s.ContainsKey(dstIpHostOrder);
+        }
+
+        internal static bool IsCachedDomesticOrGameIpv6Fast(ulong hi, ulong lo, bool ispGameThrottlingDetected)
+        {
+            bool checkDom = !CachedDomesticOrAntiCheatIpv6s.IsEmpty;
+            bool checkGame = !ispGameThrottlingDetected && !CachedPassthroughGameIpv6s.IsEmpty;
+            if (!checkDom && !checkGame) return false;
+            var key = new Ipv6Key128(hi, lo);
+            if (checkDom && CachedDomesticOrAntiCheatIpv6s.ContainsKey(key)) return true;
+            return checkGame && CachedPassthroughGameIpv6s.ContainsKey(key);
+        }
+
+        private static bool IsSoundCloudOrWebCdnHost(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            return host.Equals("soundcloud.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".soundcloud.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("sndcdn.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".sndcdn.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("canva.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".canva.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("cloudfront.net", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".cloudfront.net", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("fastly.net", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".fastly.net", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("akamaized.net", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".akamaized.net", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("akamaihd.net", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".akamaihd.net", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool ShouldStripSvcbHttpsRecord(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (h.StartsWith("[") && h.EndsWith("]") && h.Length > 2)
+                h = h.Substring(1, h.Length - 2);
+            if (h.Length == 0) return false;
+            return !PacketDesyncCodec.IsPureDomesticDomain(h) &&
+                   !PacketDesyncCodec.IsAntiCheatDomain(h) &&
+                   !PacketDesyncCodec.IsPassthroughGameDomain(h);
+        }
+
+        internal static void TrackBypassTargetIps(string host, IPAddress[] ips)
+        {
+            if (string.IsNullOrEmpty(host) || ips == null || ips.Length == 0) return;
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (h.StartsWith("[") && h.EndsWith("]") && h.Length > 2)
+                h = h.Substring(1, h.Length - 2);
+            if (h.Length == 0) return;
+            if (PacketDesyncCodec.IsPureDomesticDomain(h) ||
+                PacketDesyncCodec.IsAntiCheatDomain(h) ||
+                PacketDesyncCodec.IsPassthroughGameDomain(h))
+            {
+                bool isDomOrAc = PacketDesyncCodec.IsPureDomesticDomain(h) || PacketDesyncCodec.IsAntiCheatDomain(h);
+                var targetV4 = isDomOrAc ? CachedDomesticOrAntiCheatIpv4s : CachedPassthroughGameIpv4s;
+                var targetV6 = isDomOrAc ? CachedDomesticOrAntiCheatIpv6s : CachedPassthroughGameIpv6s;
+                if (targetV4.Count >= MaxBypassTargetIps) EvictHalfEntries(targetV4);
+                if (targetV6.Count >= MaxBypassTargetIps) EvictHalfEntries(targetV6);
+                for (int i = 0; i < ips.Length; i++)
+                {
+                    IPAddress ip = ips[i];
+                    if (ip == null) continue;
+                    if (ip.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        uint v4 = ReadBigEndianIpv4(ip.GetAddressBytes());
+                        targetV4[v4] = 1;
+                    }
+                    else if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+                    {
+                        byte[] b = ip.GetAddressBytes();
+                        ulong hi = ((ulong)b[0] << 56) | ((ulong)b[1] << 48) | ((ulong)b[2] << 40) | ((ulong)b[3] << 32) |
+                                   ((ulong)b[4] << 24) | ((ulong)b[5] << 16) | ((ulong)b[6] << 8) | b[7];
+                        ulong lo = ((ulong)b[8] << 56) | ((ulong)b[9] << 48) | ((ulong)b[10] << 40) | ((ulong)b[11] << 32) |
+                                   ((ulong)b[12] << 24) | ((ulong)b[13] << 16) | ((ulong)b[14] << 8) | b[15];
+                        targetV6[new Ipv6Key128(hi, lo)] = 1;
+                    }
+                }
+                return;
+            }
+
+            bool trackable = NeedsDohOverride(h) ||
+                             IsGoogleOrYouTubeDomain(h) ||
+                             IsMetaDomain(h) ||
+                             IsSoundCloudOrWebCdnHost(h) ||
+                             IsDiscordCacheHost(h) ||
+                             PacketDesyncCodec.IsStrictTspuTargetHost(h);
+            if (!trackable) return;
+
+            bool isStrictTspu = PacketDesyncCodec.IsStrictTspuTargetHost(h) ||
+                                IsGoogleOrYouTubeDomain(h) ||
+                                IsMetaDomain(h) ||
+                                IsSoundCloudOrWebCdnHost(h) ||
+                                IsDiscordCacheHost(h);
+            long expiresAt = DateTime.UtcNow.AddMinutes(30).Ticks;
+            if (BypassTargetIpv4s.Count > MaxBypassTargetIps || BypassTargetIpv6s.Count > MaxBypassTargetIps)
+            {
+                PruneBypassTargetMaps(DateTime.UtcNow.Ticks);
+            }
+            if (StrictTspuIpv4s.Count > MaxBypassTargetIps) EvictHalfEntries(StrictTspuIpv4s);
+            if (StrictTspuIpv6s.Count > MaxBypassTargetIps) EvictHalfEntries(StrictTspuIpv6s);
+
+            for (int i = 0; i < ips.Length; i++)
+            {
+                IPAddress ip = ips[i];
+                if (!IsValidPublicUnicastIp(ip)) continue;
+                if (ip.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    uint ipV4 = ReadBigEndianIpv4(ip.GetAddressBytes());
+                    BypassTargetIpv4s[ipV4] = expiresAt;
+                    if (isStrictTspu) StrictTspuIpv4s[ipV4] = expiresAt;
+                }
+                else if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+                {
+                    string ipStr = ip.ToString();
+                    BypassTargetIpv6s[ipStr] = expiresAt;
+                    if (isStrictTspu) StrictTspuIpv6s[ipStr] = expiresAt;
+                }
+            }
+        }
+
+        public static bool IsStrictTspuDestination(byte[] packet, int packetLen, bool isV6)
+        {
+            if (packet == null) return false;
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (!isV6)
+            {
+                if (packetLen < 20 || StrictTspuIpv4s.IsEmpty) return false;
+                uint dstIp = ((uint)(packet[16] & 0xFF) << 24) |
+                             ((uint)(packet[17] & 0xFF) << 16) |
+                             ((uint)(packet[18] & 0xFF) << 8) |
+                             (uint)(packet[19] & 0xFF);
+                long expiresAt;
+                if (StrictTspuIpv4s.TryGetValue(dstIp, out expiresAt))
+                {
+                    if (expiresAt > nowTicks) return true;
+                    long removed;
+                    StrictTspuIpv4s.TryRemove(dstIp, out removed);
+                }
+                return false;
+            }
+            else
+            {
+                if (packetLen < 40 || StrictTspuIpv6s.IsEmpty) return false;
+                byte[] addrBytes = new byte[16];
+                Buffer.BlockCopy(packet, 24, addrBytes, 0, 16);
+                string key = new IPAddress(addrBytes).ToString();
+                long expiresAt;
+                if (StrictTspuIpv6s.TryGetValue(key, out expiresAt))
+                {
+                    if (expiresAt > nowTicks) return true;
+                    long removed;
+                    StrictTspuIpv6s.TryRemove(key, out removed);
+                }
+                return false;
+            }
+        }
+
+        public static bool IsBypassTargetIpv4(uint bigEndianIpv4)
+        {
+            if (bigEndianIpv4 == 0) return false;
+            long expiresAt;
+            if (BypassTargetIpv4s.TryGetValue(bigEndianIpv4, out expiresAt))
+            {
+                if (expiresAt > DateTime.UtcNow.Ticks) return true;
+                long removed;
+                BypassTargetIpv4s.TryRemove(bigEndianIpv4, out removed);
+            }
+            return false;
+        }
+
+        public static bool IsBypassTargetDestination(byte[] packet, int packetLen, bool isV6)
+        {
+            if (packet == null) return false;
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (!isV6)
+            {
+                if (packetLen < 20 || BypassTargetIpv4s.IsEmpty) return false;
+                uint dstIp = ((uint)(packet[16] & 0xFF) << 24) |
+                             ((uint)(packet[17] & 0xFF) << 16) |
+                             ((uint)(packet[18] & 0xFF) << 8) |
+                             (uint)(packet[19] & 0xFF);
+                long expiresAt;
+                if (BypassTargetIpv4s.TryGetValue(dstIp, out expiresAt))
+                {
+                    if (expiresAt > nowTicks) return true;
+                    long removed;
+                    BypassTargetIpv4s.TryRemove(dstIp, out removed);
+                }
+                return false;
+            }
+            else
+            {
+                if (packetLen < 40 || BypassTargetIpv6s.IsEmpty) return false;
+                byte[] addrBytes = new byte[16];
+                Buffer.BlockCopy(packet, 24, addrBytes, 0, 16);
+                string key = new IPAddress(addrBytes).ToString();
+                long expiresAt;
+                if (BypassTargetIpv6s.TryGetValue(key, out expiresAt))
+                {
+                    if (expiresAt > nowTicks) return true;
+                    long removed;
+                    BypassTargetIpv6s.TryRemove(key, out removed);
+                }
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Resets all DNS/IP/wire caches, IPv6 connectivity probe state, pooled TLS sockets, and persistent DoH HttpClient pool
+        /// on network adapter/VPN/Wi-Fi transitions, flushes Windows DNS cache, and re-warms top domains.
+        /// </summary>
+        private static void EvictHalfEntries<TKey, TVal>(ConcurrentDictionary<TKey, TVal> dict)
+        {
+            if (dict == null) return;
+            int target = Math.Max(1, dict.Count / 2);
+            foreach (var kv in dict)
+            {
+                if (target-- <= 0) break;
+                TVal ignored;
+                dict.TryRemove(kv.Key, out ignored);
+            }
+        }
+
+        public static void OnPowerResume()
+        {
+            ClearDohTlsPool();
+            InvalidateIpv6ConnectivityCache();
+            ResetEndpointHealth();
+            OnNetworkChanged();
+            StartBackgroundPreWarm();
+        }
+
+        public static void OnNetworkChanged()
+        {
+            Interlocked.Increment(ref _networkEpoch);
+            Interlocked.Exchange(ref _dohHttpFailureStreak, 0);
+            ResetEndpointHealth();
+            Cache.Clear();
+            AddressCache.Clear();
+            DiscordAddressCache.Clear();
+            DiscordAddressExpiresAt.Clear();
+            BypassTargetIpv4s.Clear();
+            BypassTargetIpv6s.Clear();
+            StrictTspuIpv4s.Clear();
+            StrictTspuIpv6s.Clear();
+            CachedDomesticOrAntiCheatIpv4s.Clear();
+            CachedPassthroughGameIpv4s.Clear();
+            CachedDomesticOrAntiCheatIpv6s.Clear();
+            CachedPassthroughGameIpv6s.Clear();
+            TcpReachableRttV4.Clear();
+            TcpProbeInFlight.Clear();
+            InFlightWireQueries.Clear();
+            WireCache.Clear();
+            MetaEnrichedCache.Clear();
+            MetaEnrichInFlight.Clear();
+            ClearDohTlsPool();
+            Volatile.Write(ref _ipv6ConnectivityState, -1);
+            Volatile.Write(ref _ipv6CheckedExpiresAtTicks, 0);
+            Interlocked.Increment(ref _discordAddressVersion);
+
+            HttpClient newClient = CreateSharedDohHttpClient();
+            HttpClient oldClient = Interlocked.Exchange(ref _sharedDohHttpClient, newClient);
+            if (oldClient != null && !ReferenceEquals(oldClient, newClient))
+            {
+                try { oldClient.CancelPendingRequests(); } catch { }
+                Task.Delay(3000).ContinueWith(_ =>
+                {
+                    try { oldClient.Dispose(); } catch { }
+                });
+            }
+
+            long nowTicks = DateTime.UtcNow.Ticks;
+            long prevReset = Interlocked.Read(ref _lastNetworkResetTicks);
+            bool runHeavyReset = (nowTicks - prevReset >= TimeSpan.FromMilliseconds(200).Ticks) &&
+                (Interlocked.CompareExchange(ref _lastNetworkResetTicks, nowTicks, prevReset) == prevReset);
+            if (runHeavyReset)
+            {
+                try
+                {
+                    if (!NativeDnsFlushResolverCache())
+                    {
+                        ThreadPool.QueueUserWorkItem(_ => FlushWindowsDnsCache());
+                    }
+                }
+                catch { }
+
+                Interlocked.Exchange(ref _preWarmStarted, 0);
+                StartBackgroundPreWarm(50);
+            }
+        }
+
+        /// <summary>
+        /// Checks whether an IP address is a valid public unicast IP (not loopback, private LAN, link-local, CGNAT, bogon, or ISP blockpage sinkhole).
+        /// </summary>
+        public static bool IsValidPublicUnicastIp(IPAddress ip)
+        {
+            if (ip == null) return false;
+            if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.None))
+                return false;
+
+            if (ip.AddressFamily == AddressFamily.InterNetwork)
+            {
+                byte[] b = ip.GetAddressBytes();
+                int b0 = b[0] & 0xFF;
+                int b1 = b[1] & 0xFF;
+
+                if (b0 == 0 || b0 == 10 || b0 == 127) return false;
+                if (b0 == 100 && b1 >= 64 && b1 <= 127) return false; // CGNAT 100.64.0.0/10
+                if (b0 == 169 && b1 == 254) return false;             // Link-local 169.254.0.0/16
+                if (b0 == 172 && b1 >= 16 && b1 <= 31) return false;  // RFC1918 172.16.0.0/12
+                if (b0 == 192 && b1 == 168) return false;             // RFC1918 192.168.0.0/16
+                if (b0 == 198 && (b1 == 18 || b1 == 19)) return false;// Benchmark / Fake-IP 198.18.0.0/15
+                if (b0 == 25 || b0 == 26) return false;               // Hamachi 25.0.0.0/8 & Radmin VPN 26.0.0.0/8
+                if (b0 >= 224) return false;                          // Multicast / reserved
+                return true;
+            }
+
+            if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6Multicast)
+                    return false;
+                byte[] b = ip.GetAddressBytes();
+                if ((b[0] & 0xFE) == 0xFC) return false; // Unique local fc00::/7
+                return true;
+            }
+
+            return false;
+        }
+
+        private static IPAddress[] FilterPublicUnicastIps(IPAddress[] input)
+        {
+            if (input == null || input.Length == 0) return new IPAddress[0];
+            var list = new List<IPAddress>(input.Length);
+            for (int i = 0; i < input.Length; i++)
+            {
+                if (IsValidPublicUnicastIp(input[i]))
+                {
+                    list.Add(input[i]);
+                }
+            }
+            return list.ToArray();
+        }
+
+        private static bool IsKnownPoisonedDomain(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            if (PacketDesyncCodec.IsDomesticDomain(host) || PacketDesyncCodec.IsPassthroughGameDomain(host))
+                return false;
+            if (KnownDnsPoisonedDomains.Contains(host)) return true;
+            foreach (string poisoned in KnownDnsPoisonedDomains)
+            {
+                if (host.EndsWith("." + poisoned, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Ultra-fast resolution:
+        /// 1. 0ms lookup from 30-minute in-memory ConcurrentDictionary cache (+ negative cache protection).
+        /// 2. Instant UDP DNS race (< 3 ms via Dns.GetHostAddressesAsync) against persistent keep-alive HttpClient DoH pool (1.1.1.1 & 8.8.8.8).
+        ///    If UDP DNS returns valid public unicast IPs within 35 ms (for non-poisoned domains or verified CDN AS ranges), returns immediately!
+        /// 3. Falls back to 3-way raw Multi-Split DoH/DoT endpoints if needed.
+        /// </summary>
+        private sealed class DohResolveOutcome
+        {
+            public IPAddress[] Addresses;
+            public int Rcode;
+            public int TtlSeconds;
+            public string Provider;
+        }
+
+        private static bool ShouldTriggerSwr(long createdAtTicks, long expiresAtTicks, long nowTicks)
+        {
+            if (createdAtTicks <= 0 || expiresAtTicks <= createdAtTicks) return false;
+            long ttlTicks = expiresAtTicks - createdAtTicks;
+            long ageTicks = nowTicks - createdAtTicks;
+            return ageTicks * 10L >= ttlTicks * 6L; // >= 60% of TTL
+        }
+
+        private static void TriggerBackgroundHostRefresh(string cleanHost, long expectedEpoch)
+        {
+            Interlocked.Increment(ref _backgroundRefreshCount);
+            Task.Run(async () =>
+            {
+                try
+                {
+                    if (Interlocked.Read(ref _networkEpoch) != expectedEpoch) return;
+                    var sw = Stopwatch.StartNew();
+                    DohResolveOutcome outcome = await ResolveHostUncachedAsync(cleanHost, 1800, false).ConfigureAwait(false);
+                    sw.Stop();
+                    if (Interlocked.Read(ref _networkEpoch) != expectedEpoch) return;
+                    if (outcome != null && outcome.Rcode == 3)
+                    {
+                        StoreNegativeCache(cleanHost, Math.Max(5, Math.Min(30, outcome.TtlSeconds)), expectedEpoch);
+                    }
+                    else if (outcome != null && outcome.Addresses != null && outcome.Addresses.Length > 0)
+                    {
+                        IPAddress[] ips = EnrichSpecialAnycastEdges(cleanHost, outcome.Addresses);
+                        StoreInCache(cleanHost, ips, outcome.Provider ?? _lastActiveProvider, (int)sw.ElapsedMilliseconds, outcome.TtlSeconds, expectedEpoch);
+                    }
+                }
+                catch { }
+            });
+        }
+
+        private static void TriggerBackgroundWireRefresh(string cleanQname, ushort qtype, byte[] templateQueryWire, long expectedEpoch)
+        {
+            Interlocked.Increment(ref _backgroundRefreshCount);
+            Task.Run(async () =>
+            {
+                try
+                {
+                    if (Interlocked.Read(ref _networkEpoch) != expectedEpoch) return;
+                    byte[] fresh = await ResolveWireUncachedAsync(templateQueryWire, cleanQname, qtype, 1800, expectedEpoch).ConfigureAwait(false);
+                    if (fresh != null && fresh.Length >= 12 && Interlocked.Read(ref _networkEpoch) == expectedEpoch)
+                    {
+                        IPAddress[] dummy;
+                        int rcode;
+                        int ttl;
+                        TryParseDnsResponseWire(fresh, out dummy, out rcode, out ttl);
+                        StoreWireCache(cleanQname, qtype, fresh, ttl, expectedEpoch);
+                    }
+                }
+                catch { }
+            });
+        }
+
+        internal static void SeedCacheWithAgeForTest(string hostname, IPAddress[] ips, int ttlSeconds, int elapsedPercent)
+        {
+            string clean = hostname.Trim().TrimEnd('.').ToLowerInvariant();
+            long nowTicks = DateTime.UtcNow.Ticks;
+            int clampedTtl = ClampTtlSeconds(clean, ttlSeconds);
+            long ttlTicks = TimeSpan.FromSeconds(clampedTtl).Ticks;
+            long ageTicks = (ttlTicks * Math.Max(0, Math.Min(99, elapsedPercent))) / 100L;
+            long createdAt = nowTicks - ageTicks;
+            long expiresAt = createdAt + ttlTicks;
+            Cache[clean] = new CacheEntry
+            {
+                Addresses = ips,
+                CreatedAtTicks = createdAt,
+                ExpiresAtTicks = expiresAt,
+                Provider = "TestSeed",
+                IsNegative = false,
+                RefreshStarted = 0
+            };
+            AddressCache[clean] = ips;
+            TrackBypassTargetIps(clean, ips);
+            if (IsDiscordCacheHost(clean))
+            {
+                DiscordAddressCache[clean] = ips;
+                DiscordAddressExpiresAt[clean] = expiresAt;
+            }
+        }
+
+        internal static void SeedWireCacheWithAgeForTest(string qname, ushort qtype, byte[] wireResp, int ttlSeconds, int elapsedPercent)
+        {
+            string clean = qname.Trim().TrimEnd('.').ToLowerInvariant();
+            string key = clean + "|" + qtype;
+            long nowTicks = DateTime.UtcNow.Ticks;
+            int clampedTtl = ClampTtlSeconds(clean, ttlSeconds);
+            long ttlTicks = TimeSpan.FromSeconds(clampedTtl).Ticks;
+            long ageTicks = (ttlTicks * Math.Max(0, Math.Min(99, elapsedPercent))) / 100L;
+            long createdAt = nowTicks - ageTicks;
+            WireCache[key] = new WireCacheEntry
+            {
+                WireResponse = wireResp,
+                CreatedAtTicks = createdAt,
+                ExpiresAtTicks = createdAt + ttlTicks,
+                RefreshStarted = 0
+            };
+        }
+
+        internal static bool TryGetCachedAddresses(string hostname, out IPAddress[] ips)
+        {
+            ips = null;
+            if (string.IsNullOrWhiteSpace(hostname)) return false;
+            string clean = hostname.Trim().TrimEnd('.');
+            if (clean.StartsWith("[") && clean.EndsWith("]") && clean.Length > 2)
+            {
+                clean = clean.Substring(1, clean.Length - 2);
+            }
+
+            long nowTicks = DateTime.UtcNow.Ticks;
+            CacheEntry cached;
+            if (Cache.TryGetValue(clean, out cached) &&
+                cached.ExpiresAtTicks > nowTicks &&
+                !cached.IsNegative &&
+                cached.Addresses != null && cached.Addresses.Length > 0)
+            {
+                ips = cached.Addresses;
+                return true;
+            }
+
+            IPAddress[] addrIps;
+            if (AddressCache.TryGetValue(clean, out addrIps) && addrIps != null && addrIps.Length > 0)
+            {
+                ips = addrIps;
+                return true;
+            }
+            return false;
+        }
+
+        public static IPAddress[] Resolve(string hostname, int timeoutMs = 2500)
+        {
+            return ResolveInternal(hostname, timeoutMs, true);
+        }
+
+        /// <summary>
+        /// Resolves a proxied foreign domain via encrypted DoH/DoT + verified public DNS first,
+        /// never trusting router UDP:53 (which can return NXDOMAIN or ISP blockpage public IPs).
+        /// </summary>
+        public static IPAddress[] ResolveForProxy(string hostname, int timeoutMs = 2500)
+        {
+            return ResolveInternal(hostname, timeoutMs, false);
+        }
+
+        private static IPAddress[] ResolveInternal(string hostname, int timeoutMs, bool allowFastOsUdp)
+        {
+            if (string.IsNullOrWhiteSpace(hostname)) return new IPAddress[0];
+            string clean = hostname.Trim().TrimEnd('.');
+            if (clean.StartsWith("[") && clean.EndsWith("]") && clean.Length > 2)
+            {
+                clean = clean.Substring(1, clean.Length - 2);
+            }
+
+            if (string.Equals(clean, "localhost", StringComparison.OrdinalIgnoreCase))
+            {
+                return new IPAddress[] { IPAddress.Loopback };
+            }
+
+            IPAddress literal;
+            if (IPAddress.TryParse(clean, out literal))
+            {
+                return new IPAddress[] { literal };
+            }
+
+            long reqEpoch = Interlocked.Read(ref _networkEpoch);
+            long nowTicks = DateTime.UtcNow.Ticks;
+            IPAddress[] staleFallback = null;
+            CacheEntry cached;
+            if (Cache.TryGetValue(clean, out cached))
+            {
+                if (cached.ExpiresAtTicks > nowTicks)
+                {
+                    if (cached.IsNegative)
+                    {
+                        return new IPAddress[0];
+                    }
+                    if (cached.Addresses != null && cached.Addresses.Length > 0)
+                    {
+                        if (ShouldTriggerSwr(cached.CreatedAtTicks, cached.ExpiresAtTicks, nowTicks) &&
+                            Interlocked.CompareExchange(ref cached.RefreshStarted, 1, 0) == 0)
+                        {
+                            TriggerBackgroundHostRefresh(clean, reqEpoch);
+                        }
+                        return cached.Addresses;
+                    }
+                }
+                else if (!cached.IsNegative && cached.Addresses != null && cached.Addresses.Length > 0)
+                {
+                    // Keep last known valid IPs as stale-if-error fallback on transient ISP timeouts
+                    staleFallback = cached.Addresses;
+                }
+            }
+
+            var sw = Stopwatch.StartNew();
+            DohResolveOutcome resolveOutcome = ResolveHostUncachedAsync(clean, timeoutMs, allowFastOsUdp).GetAwaiter().GetResult();
+            sw.Stop();
+
+            bool authoritativeNxDomain = resolveOutcome != null && resolveOutcome.Rcode == 3;
+            int resolvedTtl = resolveOutcome != null ? resolveOutcome.TtlSeconds : 120;
+            string winnerProvider = resolveOutcome != null ? resolveOutcome.Provider : null;
+            IPAddress[] resolved = resolveOutcome != null ? resolveOutcome.Addresses : null;
+
+            if (authoritativeNxDomain)
+            {
+                StoreNegativeCache(clean, Math.Max(5, Math.Min(30, resolvedTtl)), reqEpoch);
+                return new IPAddress[0];
+            }
+
+            if (resolved != null && resolved.Length > 0)
+            {
+                resolved = EnrichSpecialAnycastEdges(clean, resolved);
+                StoreInCache(clean, resolved, winnerProvider ?? _lastActiveProvider, (int)sw.ElapsedMilliseconds, resolvedTtl, reqEpoch);
+                return resolved;
+            }
+
+            IPAddress[] emergency = EnrichSpecialAnycastEdges(clean, new IPAddress[0]);
+            if (emergency.Length > 0)
+            {
+                StoreInCache(clean, emergency, "Verified Anycast Edge", (int)sw.ElapsedMilliseconds, 60, reqEpoch);
+                return emergency;
+            }
+
+            // Never negative-cache transient timeouts/failures (only authoritative RCODE==3 NXDOMAIN is negative-cached).
+            if (staleFallback != null && staleFallback.Length > 0)
+            {
+                StoreInCache(clean, staleFallback, _lastActiveProvider, (int)sw.ElapsedMilliseconds, 15, reqEpoch);
+                return staleFallback;
+            }
+            return new IPAddress[0];
+        }
+
+        private static async Task<byte[]> QuerySinglePublicUdpDnsAsync(string srv, ushort txId, byte[] normalizedQuery, int timeoutMs, CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested) return null;
+            Socket s = null;
+            ushort trackedUdpPort = 0;
+            try
+            {
+                await OutboundQueryGate.WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                return null;
+            }
+
+            try
+            {
+                byte[] q = new byte[normalizedQuery.Length];
+                Buffer.BlockCopy(normalizedQuery, 0, q, 0, normalizedQuery.Length);
+                q[0] = (byte)((txId >> 8) & 0xFF);
+                q[1] = (byte)(txId & 0xFF);
+
+                IPAddress srvIp = IPAddress.Parse(srv);
+                s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                if (WinDivertEngine.IsAnyInstanceRunning)
+                {
+                    PolymorphicStealthCodec.BindAndTrackBypassPort(s, PolymorphicStealthCodec.Ipv4AddressToUint(srvIp), 53, out trackedUdpPort);
+                }
+                PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(s, srvIp);
+                s.Connect(new IPEndPoint(srvIp, 53));
+
+                using (ct.Register(() => { try { s?.Close(); } catch { } }))
+                {
+                    var sendTask = Task.Factory.FromAsync(
+                        s.BeginSend(q, 0, q.Length, SocketFlags.None, null, null),
+                        s.EndSend);
+                    await sendTask.ConfigureAwait(false);
+
+                    byte[] rbuf = new byte[1536];
+                    var recvTask = Task.Factory.FromAsync(
+                        s.BeginReceive(rbuf, 0, rbuf.Length, SocketFlags.None, null, null),
+                        s.EndReceive);
+                    Task delayTask = Task.Delay(timeoutMs, ct);
+                    Task first = await Task.WhenAny(recvTask, delayTask).ConfigureAwait(false);
+                    if (first != recvTask) return null;
+
+                    int n = await recvTask.ConfigureAwait(false);
+                    if (n >= 12 && rbuf[0] == q[0] && rbuf[1] == q[1] && (rbuf[2] & 0x80) != 0)
+                    {
+                        int rcode = rbuf[3] & 0x0F;
+                        if (rcode == 0 || rcode == 3)
+                        {
+                            byte[] exact = new byte[n];
+                            Buffer.BlockCopy(rbuf, 0, exact, 0, n);
+                            exact[0] = 0; exact[1] = 0;
+                            return exact;
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                OutboundQueryGate.Release();
+                try { s?.Close(); } catch { }
+                if (trackedUdpPort != 0)
+                {
+                    PolymorphicStealthCodec.ReleaseBypassOwnedPortMs(trackedUdpPort, 800, 0u, 0);
+                }
+            }
+            return null;
+        }
+
+        private static async Task<byte[]> QueryPublicUdpDnsWireAsync(byte[] normalizedQuery, int timeoutMs, CancellationToken outerCt)
+        {
+            if (normalizedQuery == null || normalizedQuery.Length < 17 || outerCt.IsCancellationRequested) return null;
+            string[] servers = new string[] { "1.1.1.1", "8.8.8.8" };
+            using (var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt))
+            {
+                cts.CancelAfter(timeoutMs);
+                var tasks = new List<Task<byte[]>>(servers.Length);
+                for (int i = 0; i < servers.Length; i++)
+                {
+                    tasks.Add(QuerySinglePublicUdpDnsAsync(servers[i], (ushort)(0x4E50 + i), normalizedQuery, timeoutMs, cts.Token));
+                }
+                while (tasks.Count > 0)
+                {
+                    Task<byte[]> done = await Task.WhenAny(tasks).ConfigureAwait(false);
+                    tasks.Remove(done);
+                    try
+                    {
+                        byte[] res = await done.ConfigureAwait(false);
+                        if (res != null && res.Length >= 12)
+                        {
+                            try { cts.Cancel(); } catch { }
+                            return res;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return null;
+        }
+
+        private static async Task<DohResolveOutcome> ResolveHostUncachedAsync(string clean, int timeoutMs, bool allowFastUdp)
+        {
+            int resolvedTtl = 120;
+            string winnerProvider = null;
+
+            bool isPoisonProne = IsKnownPoisonedDomain(clean) || NeedsDohOverride(clean) ||
+                (WinDivertEngine.IspGameThrottlingDetected && ShouldRescueGameDns(clean));
+            Task<IPAddress[]> udpTask = null;
+            if (allowFastUdp && !isPoisonProne)
+            {
+                udpTask = Task.Run(async () =>
+                {
+                    try
+                    {
+                        IPAddress[] raw = await Dns.GetHostAddressesAsync(clean).ConfigureAwait(false);
+                        return FilterPublicUnicastIps(raw);
+                    }
+                    catch
+                    {
+                        return new IPAddress[0];
+                    }
+                });
+
+                Task udpGrace = Task.Delay(35);
+                Task firstFast = await Task.WhenAny(udpTask, udpGrace).ConfigureAwait(false);
+                if (firstFast == udpTask && !udpTask.IsFaulted)
+                {
+                    IPAddress[] fast = await udpTask.ConfigureAwait(false);
+                    if (fast != null && fast.Length > 0)
+                    {
+                        return new DohResolveOutcome
+                        {
+                            Addresses = fast,
+                            Rcode = 0,
+                            TtlSeconds = resolvedTtl,
+                            Provider = "Fast UDP + DoH Guard"
+                        };
+                    }
+                }
+            }
+
+            var sw = Stopwatch.StartNew();
+            IPAddress[] resolved = null;
+            bool authoritativeNxDomain = false;
+            int raceBudgetMs = Math.Min(timeoutMs, 1400);
+
+            using (var raceTimeout = new CancellationTokenSource(raceBudgetMs))
+            {
+                CancellationToken ct = raceTimeout.Token;
+                Task<DohResolveOutcome> dohPoolTask = QueryPersistentDohPoolDetailedAsync(clean, raceBudgetMs, ct);
+
+                int hedgeDelayMs = (DohTlsPool.IsEmpty || Volatile.Read(ref _dohHttpFailureStreak) > 0) ? 0 : 80;
+                Task<DohResolveOutcome> wave1Task = Task.Run(async () =>
+                {
+                    if (hedgeDelayMs > 0)
+                    {
+                        try { await Task.Delay(hedgeDelayMs, ct).ConfigureAwait(false); }
+                        catch { return null; }
+                    }
+                    if (ct.IsCancellationRequested) return null;
+                    Endpoint[] primaryTop = SelectRankedEndpoints(
+                        new Endpoint[] { Endpoints[0], Endpoints[1], Endpoints[2], Endpoints[3], Endpoints[4] }, 3);
+                    return await RaceEncryptedEndpointsAsync(clean,
+                        primaryTop,
+                        Math.Max(500, raceBudgetMs - hedgeDelayMs), ct).ConfigureAwait(false);
+                });
+
+                Task<DohResolveOutcome> publicUdpFallbackTask = Task.Run(async () =>
+                {
+                    try { await Task.Delay(350, ct).ConfigureAwait(false); }
+                    catch { return null; }
+                    if (ct.IsCancellationRequested) return null;
+                    byte[] wireQ = BuildDnsQueryWire(clean, 1);
+                    byte[] rawReply = await QueryPublicUdpDnsWireAsync(wireQ, Math.Max(400, raceBudgetMs - 350), ct).ConfigureAwait(false);
+                    if (rawReply == null || rawReply.Length < 12) return null;
+                    IPAddress[] rawIps;
+                    int rcode;
+                    int ttl;
+                    TryParseDnsResponseWire(rawReply, out rawIps, out rcode, out ttl);
+                    if (rcode == 3)
+                    {
+                        return new DohResolveOutcome { Addresses = new IPAddress[0], Rcode = 3, TtlSeconds = ttl > 0 ? ttl : 15, Provider = "Public DNS (1.1.1.1:53)" };
+                    }
+                    if (rcode == 0)
+                    {
+                        IPAddress[] valid = FilterPublicUnicastIps(rawIps);
+                        if (valid.Length > 0)
+                        {
+                            return new DohResolveOutcome { Addresses = valid, Rcode = 0, TtlSeconds = ttl, Provider = "Public DNS (1.1.1.1:53)" };
+                        }
+                    }
+                    return null;
+                });
+
+                var pending = new List<Task>(4) { dohPoolTask, wave1Task, publicUdpFallbackTask };
+                if (udpTask != null) pending.Add(udpTask);
+                Task delayTask = Task.Delay(raceBudgetMs, ct);
+
+                try
+                {
+                    while (pending.Count > 0)
+                    {
+                        var waitList = new List<Task>(pending.Count + 1);
+                        waitList.AddRange(pending);
+                        waitList.Add(delayTask);
+                        Task winner = await Task.WhenAny(waitList).ConfigureAwait(false);
+                        if (winner == delayTask) break;
+                        pending.Remove(winner);
+
+                        if (winner == dohPoolTask || winner == wave1Task || winner == publicUdpFallbackTask)
+                        {
+                            var tOutcome = (Task<DohResolveOutcome>)winner;
+                            DohResolveOutcome outcome = tOutcome.IsFaulted ? null : await tOutcome.ConfigureAwait(false);
+                            if (outcome != null && outcome.Rcode == 3)
+                            {
+                                authoritativeNxDomain = true;
+                                resolvedTtl = outcome.TtlSeconds > 0 ? outcome.TtlSeconds : 15;
+                                winnerProvider = outcome.Provider;
+                                raceTimeout.Cancel();
+                                break;
+                            }
+                            if (outcome != null && outcome.Addresses != null && outcome.Addresses.Length > 0)
+                            {
+                                resolved = outcome.Addresses;
+                                resolvedTtl = outcome.TtlSeconds;
+                                winnerProvider = outcome.Provider ?? _lastActiveProvider;
+                                _lastActiveProvider = winnerProvider;
+                                raceTimeout.Cancel();
+                                break;
+                            }
+                        }
+                        else if (winner == udpTask)
+                        {
+                            if (!udpTask.IsFaulted)
+                            {
+                                IPAddress[] fastAddrs = await udpTask.ConfigureAwait(false);
+                                if (fastAddrs != null && fastAddrs.Length > 0)
+                                {
+                                    resolved = fastAddrs;
+                                    winnerProvider = "Fast UDP / OS Cache";
+                                    _lastActiveProvider = winnerProvider;
+                                    raceTimeout.Cancel();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (authoritativeNxDomain)
+            {
+                return new DohResolveOutcome
+                {
+                    Addresses = new IPAddress[0],
+                    Rcode = 3,
+                    TtlSeconds = resolvedTtl,
+                    Provider = winnerProvider
+                };
+            }
+
+            // Wave 2 backups if primary HTTP + Wave-1 pooled DoH/DoT providers failed (do NOT invalidate IPv6 cache!)
+            if (resolved == null || resolved.Length == 0)
+            {
+                int remainingMs = Math.Max(500, timeoutMs - (int)sw.ElapsedMilliseconds);
+                Endpoint[] backupTop = SelectRankedEndpoints(
+                    new Endpoint[] { Endpoints[5], Endpoints[6], Endpoints[7], Endpoints[8], Endpoints[9], Endpoints[10] }, 3);
+                DohResolveOutcome wave2Outcome = await RaceEncryptedEndpointsAsync(clean,
+                    backupTop, remainingMs, CancellationToken.None).ConfigureAwait(false);
+                if (wave2Outcome != null)
+                {
+                    if (wave2Outcome.Rcode == 3)
+                    {
+                        return new DohResolveOutcome
+                        {
+                            Addresses = new IPAddress[0],
+                            Rcode = 3,
+                            TtlSeconds = Math.Max(5, Math.Min(30, wave2Outcome.TtlSeconds)),
+                            Provider = wave2Outcome.Provider
+                        };
+                    }
+                    resolved = wave2Outcome.Addresses;
+                    if (wave2Outcome.TtlSeconds > 0) resolvedTtl = wave2Outcome.TtlSeconds;
+                    if (!string.IsNullOrEmpty(wave2Outcome.Provider)) winnerProvider = wave2Outcome.Provider;
+                }
+            }
+
+            if ((resolved == null || resolved.Length == 0) && udpTask != null)
+            {
+                try
+                {
+                    Task sysGrace = Task.Delay(150);
+                    if (await Task.WhenAny(udpTask, sysGrace).ConfigureAwait(false) == udpTask && !udpTask.IsFaulted)
+                    {
+                        IPAddress[] sysIps = await udpTask.ConfigureAwait(false);
+                        if (sysIps != null && sysIps.Length > 0)
+                        {
+                            return new DohResolveOutcome
+                            {
+                                Addresses = sysIps,
+                                Rcode = 0,
+                                TtlSeconds = 90,
+                                Provider = "System DNS Fallback"
+                            };
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            return new DohResolveOutcome
+            {
+                Addresses = resolved,
+                Rcode = 0,
+                TtlSeconds = resolvedTtl,
+                Provider = winnerProvider ?? _lastActiveProvider
+            };
+        }
+
+        public static bool IsGoogleOrYouTubeDomain(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            return h == "youtube.com" || h.EndsWith(".youtube.com", StringComparison.Ordinal) ||
+                   h == "youtube-nocookie.com" || h.EndsWith(".youtube-nocookie.com", StringComparison.Ordinal) ||
+                   h == "googlevideo.com" || h.EndsWith(".googlevideo.com", StringComparison.Ordinal) ||
+                   h == "ytimg.com" || h.EndsWith(".ytimg.com", StringComparison.Ordinal) ||
+                   h == "ggpht.com" || h.EndsWith(".ggpht.com", StringComparison.Ordinal) ||
+                   h == "youtu.be" || h.EndsWith(".youtu.be", StringComparison.Ordinal) ||
+                   h == "googleapis.com" || h.EndsWith(".googleapis.com", StringComparison.Ordinal) ||
+                   h == "googleusercontent.com" || h.EndsWith(".googleusercontent.com", StringComparison.Ordinal) ||
+                   h == "gstatic.com" || h.EndsWith(".gstatic.com", StringComparison.Ordinal) ||
+                   h == "google.com" || h.EndsWith(".google.com", StringComparison.Ordinal);
+        }
+
+        public static bool IsDiscordVoiceOrGatewayDomain(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            return h == "discord.media" || h.EndsWith(".discord.media", StringComparison.Ordinal) ||
+                   h == "discord.gg" || h.EndsWith(".discord.gg", StringComparison.Ordinal);
+        }
+
+        public static bool ShouldPreferGoogleEcs(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            if (PacketDesyncCodec.IsPureDomesticDomain(host) || PacketDesyncCodec.IsAntiCheatDomain(host))
+                return false;
+            return IsGoogleOrYouTubeDomain(host) ||
+                   IsDiscordVoiceOrGatewayDomain(host) ||
+                   ShouldRescueGameDns(host) ||
+                   PacketDesyncCodec.IsPassthroughGameDomain(host);
+        }
+
+        private static readonly string[] DohOverrideDomains = new string[]
+        {
+            "youtube.com",
+            "youtube-nocookie.com",
+            "youtu.be",
+            "googlevideo.com",
+            "ytimg.com",
+            "ggpht.com",
+            "googleapis.com",
+            "youtubei.googleapis.com",
+            "jnn-pa.googleapis.com",
+            "googleusercontent.com",
+            "yt3.googleusercontent.com",
+            "lh3.googleusercontent.com",
+            "suggestqueries.google.com",
+            "discord.com",
+            "discordapp.com",
+            "discordapp.net",
+            "discord.gg",
+            "discord.media",
+            "discord.co",
+            "dis.gd",
+            "discordcdn.com",
+            "discordstatus.com",
+            "instagram.com",
+            "cdninstagram.com",
+            "facebook.com",
+            "fbcdn.net",
+            "fb.com",
+            "threads.net",
+            "x.com",
+            "twitter.com",
+            "twimg.com",
+            "t.co",
+            "telegram.org",
+            "t.me",
+            "telegra.ph",
+            "tdesktop.com",
+            "telesco.pe",
+            "rutracker.org",
+            "ntc.party",
+            "chatgpt.com",
+            "openai.com",
+            "oaistatic.com",
+            "oaiusercontent.com",
+            "claude.ai",
+            "anthropic.com",
+            "gemini.google.com",
+            "aistudio.google.com",
+            "perplexity.ai",
+            "grok.com",
+            "x.ai",
+            "deepseek.com",
+            "huggingface.co",
+            "midjourney.com",
+            "civitai.com",
+            "whatsapp.com",
+            "whatsapp.net",
+            "meta.com",
+            "signal.org",
+            "viber.com",
+            "soundcloud.com",
+            "sndcdn.com",
+            "spotify.com",
+            "scdn.co",
+            "deezer.com",
+            "bandcamp.com",
+            "patreon.com",
+            "medium.com",
+            "substack.com",
+            "linkedin.com",
+            "licdn.com",
+            "canva.com",
+            "notion.so",
+            "figma.com",
+            "miro.com",
+            "trello.com",
+            "linear.app",
+            "slack.com",
+            "vimeo.com",
+            "dailymotion.com",
+            "quora.com",
+            "bbc.com",
+            "bbc.co.uk",
+            "meduza.io",
+            "dw.com",
+            "archive.org",
+            "flibusta.is",
+            "rutor.info",
+            "nnmclub.to",
+            "rezka.ag",
+            "hdrezka.ag",
+            "hdrezka.co",
+            "proton.me",
+            "protonmail.com",
+            "mullvad.net",
+            "torproject.org",
+            "chess.com",
+            "nexusmods.com",
+            "modrinth.com",
+            "curseforge.com",
+            "crunchyroll.com",
+            "pornhub.com",
+            "xvideos.com",
+            "onlyfans.com",
+            "google.com",
+            "gstatic.com",
+            "fonts.gstatic.com",
+            "hcaptcha.com",
+            "recaptcha.net",
+            "challenges.cloudflare.com",
+            "tenor.com",
+            "giphy.com",
+            "github.com",
+            "githubusercontent.com",
+            "reddit.com",
+            "redd.it",
+            "twitch.tv",
+            "ttvnw.net",
+            "jtvnw.net",
+            "spotifycdn.com"
+        };
+
+        private sealed class EndpointHealthState
+        {
+            public int ConsecutiveFailures;
+            public long CooldownUntilTicks;
+            public int EmaRttMs;
+            public long LastTouchedUtcTicks;
+        }
+
+        private static readonly ConcurrentDictionary<string, EndpointHealthState> EndpointHealth =
+            new ConcurrentDictionary<string, EndpointHealthState>(StringComparer.OrdinalIgnoreCase);
+
+        internal static bool IsEndpointHealthy(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return true;
+            EndpointHealthState st;
+            if (!EndpointHealth.TryGetValue(key, out st)) return true;
+            long until = Interlocked.Read(ref st.CooldownUntilTicks);
+            if (until == 0) return true;
+            if (DateTime.UtcNow.Ticks >= until)
+            {
+                Interlocked.Exchange(ref st.CooldownUntilTicks, 0);
+                Interlocked.Exchange(ref st.ConsecutiveFailures, 0);
+                return true;
+            }
+            return false;
+        }
+
+        internal static void RecordEndpointSuccess(string key, int rttMs)
+        {
+            if (string.IsNullOrEmpty(key)) return;
+            EndpointHealthState st = EndpointHealth.GetOrAdd(key, _ => new EndpointHealthState());
+            Interlocked.Exchange(ref st.ConsecutiveFailures, 0);
+            Interlocked.Exchange(ref st.CooldownUntilTicks, 0);
+            Volatile.Write(ref st.LastTouchedUtcTicks, DateTime.UtcNow.Ticks);
+            int cur = Volatile.Read(ref st.EmaRttMs);
+            int next = (cur <= 0) ? Math.Max(1, rttMs) : ((cur * 3 + Math.Max(1, rttMs)) / 4);
+            Volatile.Write(ref st.EmaRttMs, next);
+        }
+
+        internal static void RecordEndpointFailure(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return;
+            EndpointHealthState st = EndpointHealth.GetOrAdd(key, _ => new EndpointHealthState());
+            long nowTicks = DateTime.UtcNow.Ticks;
+            Volatile.Write(ref st.LastTouchedUtcTicks, nowTicks);
+            int fails = Interlocked.Increment(ref st.ConsecutiveFailures);
+            if (fails >= 3)
+            {
+                long until = nowTicks + TimeSpan.FromSeconds(45).Ticks;
+                Interlocked.Exchange(ref st.CooldownUntilTicks, until);
+            }
+        }
+
+        internal static int GetEndpointEmaRttMs(string key, int defaultMs = 40)
+        {
+            if (string.IsNullOrEmpty(key)) return defaultMs;
+            EndpointHealthState st;
+            if (!EndpointHealth.TryGetValue(key, out st)) return defaultMs;
+            int rtt = Volatile.Read(ref st.EmaRttMs);
+            return rtt > 0 ? rtt : defaultMs;
+        }
+
+        internal static string[] SelectRankedUrls(string[] urls, int maxCount)
+        {
+            if (urls == null || urls.Length == 0 || maxCount <= 0) return new string[0];
+            int take = Math.Min(maxCount, urls.Length);
+            var list = new List<string>(urls);
+            list.Sort((a, b) =>
+            {
+                bool ha = IsEndpointHealthy(a);
+                bool hb = IsEndpointHealthy(b);
+                if (ha != hb) return ha ? -1 : 1;
+                return GetEndpointEmaRttMs(a).CompareTo(GetEndpointEmaRttMs(b));
+            });
+            var res = new string[take];
+            for (int i = 0; i < take; i++) res[i] = list[i];
+            return res;
+        }
+
+        internal static Endpoint[] SelectRankedEndpoints(Endpoint[] endpoints, int maxCount)
+        {
+            if (endpoints == null || endpoints.Length == 0 || maxCount <= 0) return new Endpoint[0];
+            int take = Math.Min(maxCount, endpoints.Length);
+            var list = new List<Endpoint>(endpoints);
+            list.Sort((a, b) =>
+            {
+                string ka = "ep:" + a.Ip;
+                string kb = "ep:" + b.Ip;
+                bool ha = IsEndpointHealthy(ka);
+                bool hb = IsEndpointHealthy(kb);
+                if (ha != hb) return ha ? -1 : 1;
+                return GetEndpointEmaRttMs(ka).CompareTo(GetEndpointEmaRttMs(kb));
+            });
+            var res = new Endpoint[take];
+            for (int i = 0; i < take; i++) res[i] = list[i];
+            return res;
+        }
+
+        internal static void ResetEndpointHealth()
+        {
+            EndpointHealth.Clear();
+        }
+
+        private static readonly string[] GameDnsRescueDomains = new string[]
+        {
+            "bhvrdbd.com",
+            "bhvrinteractive.com",
+            "deadbydaylight.com",
+            "epicgames.com",
+            "epicgames.dev",
+            "epic.gm",
+            "fortnite.com",
+            "roblox.com",
+            "rbxcdn.com",
+            "amazonaws.com",
+            "playfabapi.com",
+            "playfab.com",
+            "steampowered.com",
+            "steamserver.net",
+            "steamcontent.com",
+            "steamgames.com",
+            "riotgames.com",
+            "valorant.com",
+            "battle.net",
+            "blizzard.com",
+            "multiplay.com",
+            "hathora.dev",
+            "edgegap.com",
+            "photonengine.com",
+            "photoncloud.com"
+        };
+
+        /// <summary>
+        /// Returns true for game/matchmaking domains whose DNS may be poisoned or routed suboptimally on throttling ISPs.
+        /// Domestic .ru and kernel Anti-Cheat domains ALWAYS return false.
+        /// </summary>
+        public static bool ShouldRescueGameDns(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (PacketDesyncCodec.IsPureDomesticDomain(h) || PacketDesyncCodec.IsAntiCheatDomain(h))
+                return false;
+
+            for (int i = 0; i < GameDnsRescueDomains.Length; i++)
+            {
+                string d = GameDnsRescueDomains[i];
+                if (h.Equals(d, StringComparison.Ordinal) ||
+                    h.EndsWith("." + d, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Returns true only for ISP-blocked/poisoned/throttled domains that require encrypted DoH resolution
+        /// + HTTPS/SVCB stripping. Domestic .ru and unblocked game/CDN domains (Fortnite, DBD, Roblox, Steam, AWS, CloudFront)
+        /// stay on fast ~2ms local router DNS with optimal regional CDN steering.
+        /// </summary>
+        public static bool NeedsDohOverride(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (PacketDesyncCodec.IsDomesticDomain(h) || PacketDesyncCodec.IsPassthroughGameDomain(h))
+                return false;
+
+            for (int i = 0; i < DohOverrideDomains.Length; i++)
+            {
+                string d = DohOverrideDomains[i];
+                if (h.Equals(d, StringComparison.Ordinal) ||
+                    h.EndsWith("." + d, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsDiscordCacheHost(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            return host.Equals("discord.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".discord.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("discordapp.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".discordapp.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("discordapp.net", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".discordapp.net", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("discord.gg", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".discord.gg", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("discord.media", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".discord.media", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("discord.co", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".discord.co", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("dis.gd", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".dis.gd", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("discordcdn.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".discordcdn.com", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static int ClampTtlSeconds(string cleanHost, int rawTtlSeconds)
+        {
+            int ttl = rawTtlSeconds > 0 ? rawTtlSeconds : 120;
+            if (IsDiscordCacheHost(cleanHost))
+            {
+                return Math.Max(30, Math.Min(120, ttl));
+            }
+            if (!string.IsNullOrEmpty(cleanHost) &&
+                cleanHost.EndsWith("googlevideo.com", StringComparison.OrdinalIgnoreCase))
+            {
+                return Math.Max(30, Math.Min(180, ttl));
+            }
+            return Math.Max(60, Math.Min(300, ttl));
+        }
+
+        internal static void PruneAllCachesPeriodic()
+        {
+            if (DohTlsPool.IsEmpty && Cache.IsEmpty && AddressCache.IsEmpty &&
+                DiscordAddressCache.IsEmpty && DiscordAddressExpiresAt.IsEmpty &&
+                TcpReachableRttV4.IsEmpty && MetaEnrichedCache.IsEmpty &&
+                MetaEnrichInFlight.IsEmpty && EndpointHealth.IsEmpty &&
+                StrictTspuIpv4s.IsEmpty && StrictTspuIpv6s.IsEmpty &&
+                BypassTargetIpv4s.IsEmpty && BypassTargetIpv6s.IsEmpty &&
+                WireCache.IsEmpty && InFlightWireQueries.IsEmpty)
+            {
+                return;
+            }
+            try { PruneDohTlsPool(); } catch { }
+            try { PruneAddressCaches(NowUtcTicks(), forceDiscordTtlPrune: true); } catch { }
+        }
+
+        private static void PruneAddressCaches(long nowTicks, bool forceDiscordTtlPrune = false)
+        {
+            if (Interlocked.CompareExchange(ref _addressCachePruning, 1, 0) != 0)
+                return;
+            try
+            {
+                long wallNowTicks = DateTime.UtcNow.Ticks;
+                foreach (var kv in Cache)
+                {
+                    if (kv.Value.ExpiresAtTicks <= wallNowTicks)
+                    {
+                        CacheEntry removed;
+                        if (Cache.TryRemove(kv.Key, out removed))
+                        {
+                            IPAddress[] removedAddr;
+                            long ignoredExp;
+                            AddressCache.TryRemove(kv.Key, out removedAddr);
+                            DiscordAddressCache.TryRemove(kv.Key, out removedAddr);
+                            DiscordAddressExpiresAt.TryRemove(kv.Key, out ignoredExp);
+                        }
+                    }
+                }
+
+                // Periodically prune DiscordAddressCache by TTL regardless of Cache.Count
+                if (forceDiscordTtlPrune || DiscordAddressCache.Count > MaxDiscordAddressEntries)
+                {
+                    foreach (var kv in DiscordAddressExpiresAt)
+                    {
+                        if (kv.Value <= wallNowTicks || !Cache.ContainsKey(kv.Key))
+                        {
+                            IPAddress[] removedAddr;
+                            long ignoredExp;
+                            DiscordAddressExpiresAt.TryRemove(kv.Key, out ignoredExp);
+                            DiscordAddressCache.TryRemove(kv.Key, out removedAddr);
+                        }
+                    }
+                    if (DiscordAddressCache.Count > MaxDiscordAddressEntries)
+                    {
+                        int dExcess = DiscordAddressCache.Count - (MaxDiscordAddressEntries / 2);
+                        foreach (var k in DiscordAddressCache.Keys)
+                        {
+                            if (dExcess-- <= 0) break;
+                            IPAddress[] removedAddr;
+                            long ignoredExp;
+                            DiscordAddressCache.TryRemove(k, out removedAddr);
+                            DiscordAddressExpiresAt.TryRemove(k, out ignoredExp);
+                        }
+                    }
+                }
+
+                // Prune expired & excess TcpReachableRttV4 (both 60s negative -1 entries & 15m positive entries)
+                foreach (var kv in TcpReachableRttV4)
+                {
+                    if (kv.Value == null || kv.Value.ExpiresAtUtcTicks <= nowTicks)
+                    {
+                        RttCacheEntry ignoredRtt;
+                        TcpReachableRttV4.TryRemove(kv.Key, out ignoredRtt);
+                    }
+                }
+                if (TcpReachableRttV4.Count > MaxTcpReachableEntries)
+                {
+                    EvictHalfEntries(TcpReachableRttV4);
+                }
+
+                // Prune MetaEnrichedCache (TTL 30m + cap 1024) & stale MetaEnrichInFlight
+                foreach (var kv in MetaEnrichedCache)
+                {
+                    if (kv.Value == null || kv.Value.ExpiresAtTicks <= wallNowTicks)
+                    {
+                        CacheEntry ignoredMeta;
+                        MetaEnrichedCache.TryRemove(kv.Key, out ignoredMeta);
+                    }
+                }
+                if (MetaEnrichedCache.Count > MaxMetaEnrichedEntries)
+                {
+                    EvictHalfEntries(MetaEnrichedCache);
+                }
+                foreach (var kv in MetaEnrichInFlight)
+                {
+                    if (kv.Value <= wallNowTicks)
+                    {
+                        long ignoredFly;
+                        MetaEnrichInFlight.TryRemove(kv.Key, out ignoredFly);
+                    }
+                }
+
+                // Prune expired EndpointHealth (30m stale), StrictTspu & BypassTarget IP maps
+                if (!EndpointHealth.IsEmpty)
+                {
+                    long epCutoff = wallNowTicks - MetaEnrichedTtlTicks;
+                    foreach (var kv in EndpointHealth)
+                    {
+                        long touched = Volatile.Read(ref kv.Value.LastTouchedUtcTicks);
+                        long cd = Interlocked.Read(ref kv.Value.CooldownUntilTicks);
+                        if (touched > 0 && touched < epCutoff && cd <= wallNowTicks)
+                        {
+                            EndpointHealthState ignoredEp;
+                            EndpointHealth.TryRemove(kv.Key, out ignoredEp);
+                        }
+                    }
+                    if (EndpointHealth.Count > 256) EvictHalfEntries(EndpointHealth);
+                }
+
+                PruneExpiredTicksMap(StrictTspuIpv4s, wallNowTicks, MaxBypassTargetIps);
+                PruneExpiredTicksMap(StrictTspuIpv6s, wallNowTicks, MaxBypassTargetIps);
+                PruneExpiredTicksMap(BypassTargetIpv4s, wallNowTicks, MaxBypassTargetIps);
+                PruneExpiredTicksMap(BypassTargetIpv6s, wallNowTicks, MaxBypassTargetIps);
+
+                if (Cache.Count > MaxAddressCacheEntries)
+                {
+                    var snapshot = new List<KeyValuePair<string, long>>(Cache.Count);
+                    foreach (var kv in Cache)
+                    {
+                        snapshot.Add(new KeyValuePair<string, long>(kv.Key, kv.Value.ExpiresAtTicks));
+                    }
+                    snapshot.Sort((a, b) => a.Value.CompareTo(b.Value));
+                    int toRemove = Math.Min(snapshot.Count, Math.Max(0, Cache.Count - PrunedAddressCacheTarget));
+                    for (int i = 0; i < toRemove; i++)
+                    {
+                        CacheEntry removed;
+                        if (Cache.TryRemove(snapshot[i].Key, out removed))
+                        {
+                            IPAddress[] removedAddr;
+                            long ignoredExp;
+                            AddressCache.TryRemove(snapshot[i].Key, out removedAddr);
+                            DiscordAddressCache.TryRemove(snapshot[i].Key, out removedAddr);
+                            DiscordAddressExpiresAt.TryRemove(snapshot[i].Key, out ignoredExp);
+                        }
+                    }
+                }
+
+                if (AddressCache.Count > MaxAddressCacheEntries)
+                {
+                    int excess = AddressCache.Count - PrunedAddressCacheTarget;
+                    foreach (var k in AddressCache.Keys)
+                    {
+                        if (excess <= 0) break;
+                        if (!Cache.ContainsKey(k))
+                        {
+                            IPAddress[] removedAddr;
+                            if (AddressCache.TryRemove(k, out removedAddr))
+                            {
+                                long ignoredExp;
+                                DiscordAddressCache.TryRemove(k, out removedAddr);
+                                DiscordAddressExpiresAt.TryRemove(k, out ignoredExp);
+                                excess--;
+                            }
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _addressCachePruning, 0);
+            }
+        }
+
+        private static void PruneExpiredTicksMap<TKey>(ConcurrentDictionary<TKey, long> map, long wallNowTicks, int maxEntries)
+        {
+            if (map == null || map.IsEmpty) return;
+            foreach (var kv in map)
+            {
+                if (kv.Value <= wallNowTicks)
+                {
+                    long ignored;
+                    map.TryRemove(kv.Key, out ignored);
+                }
+            }
+            if (map.Count > maxEntries) EvictHalfEntries(map);
+        }
+
+        private static void StoreNegativeCache(string cleanHost, int ttlSeconds, long expectedEpoch = -1)
+        {
+            if (expectedEpoch >= 0 && Interlocked.Read(ref _networkEpoch) != expectedEpoch)
+                return;
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (Cache.Count > MaxAddressCacheEntries) PruneAddressCaches(nowTicks);
+            int clamped = Math.Max(5, Math.Min(30, ttlSeconds));
+            Cache[cleanHost] = new CacheEntry
+            {
+                Addresses = new IPAddress[0],
+                CreatedAtTicks = nowTicks,
+                ExpiresAtTicks = nowTicks + TimeSpan.FromSeconds(clamped).Ticks,
+                Provider = "NXDOMAIN / Negative Cache",
+                IsNegative = true,
+                RefreshStarted = 0
+            };
+        }
+
+        private static void StoreInCache(string cleanHost, IPAddress[] addresses, string provider, int latencyMs, int rawTtlSeconds = 120, long expectedEpoch = -1)
+        {
+            if (expectedEpoch >= 0 && Interlocked.Read(ref _networkEpoch) != expectedEpoch)
+                return;
+            if (!string.IsNullOrEmpty(provider))
+            {
+                _lastActiveProvider = provider;
+            }
+
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (Cache.Count > MaxAddressCacheEntries || AddressCache.Count > MaxAddressCacheEntries)
+                PruneAddressCaches(nowTicks);
+
+            int ttlSec = ClampTtlSeconds(cleanHost, rawTtlSeconds);
+            long expires = nowTicks + TimeSpan.FromSeconds(ttlSec).Ticks;
+            Cache[cleanHost] = new CacheEntry
+            {
+                Addresses = addresses,
+                CreatedAtTicks = nowTicks,
+                ExpiresAtTicks = expires,
+                Provider = _lastActiveProvider,
+                IsNegative = false,
+                RefreshStarted = 0
+            };
+            AddressCache[cleanHost] = addresses;
+            TrackBypassTargetIps(cleanHost, addresses);
+            if (IsDiscordCacheHost(cleanHost))
+            {
+                DiscordAddressCache[cleanHost] = addresses;
+                DiscordAddressExpiresAt[cleanHost] = nowTicks + DiscordAddressTtlTicks;
+                Interlocked.Increment(ref _discordAddressVersion);
+                try { OnDiscordAddressesResolved?.Invoke(cleanHost, addresses); } catch { }
+            }
+            if (ShouldRescueGameDns(cleanHost))
+            {
+                try { OnBlockedGameAddressesResolved?.Invoke(cleanHost, addresses); } catch { }
+            }
+        }
+
+        private static bool IsMetaDomain(string clean)
+        {
+            if (string.IsNullOrEmpty(clean)) return false;
+            return clean.Equals("instagram.com", StringComparison.OrdinalIgnoreCase) ||
+                   clean.EndsWith(".instagram.com", StringComparison.OrdinalIgnoreCase) ||
+                   clean.Equals("cdninstagram.com", StringComparison.OrdinalIgnoreCase) ||
+                   clean.EndsWith(".cdninstagram.com", StringComparison.OrdinalIgnoreCase) ||
+                   clean.Equals("facebook.com", StringComparison.OrdinalIgnoreCase) ||
+                   clean.EndsWith(".facebook.com", StringComparison.OrdinalIgnoreCase) ||
+                   clean.Equals("fbcdn.net", StringComparison.OrdinalIgnoreCase) ||
+                   clean.EndsWith(".fbcdn.net", StringComparison.OrdinalIgnoreCase);
+        }
+
+        [DllImport("dnsapi.dll", EntryPoint = "DnsFlushResolverCache", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool NativeDnsFlushResolverCache();
+
+        /// <summary>
+        /// Immediately flushes the Windows DNS Client cache via native dnsapi.dll!DnsFlushResolverCache
+        /// so stale ISP-poisoned NXDOMAIN or sinkhole records disappear on bypass Start/Stop without spawning child tools.
+        /// </summary>
+        public static void FlushWindowsDnsCache()
+        {
+            try
+            {
+                NativeDnsFlushResolverCache();
+            }
+            catch { }
+        }
+
+        private static bool IsTelegramWebDomain(string clean)
+        {
+            if (string.IsNullOrEmpty(clean)) return false;
+            return clean.Equals("api.telegram.org", StringComparison.OrdinalIgnoreCase) ||
+                   clean.EndsWith(".web.telegram.org", StringComparison.OrdinalIgnoreCase) ||
+                   clean.Equals("web.telegram.org", StringComparison.OrdinalIgnoreCase) ||
+                   clean.Equals("telegram.org", StringComparison.OrdinalIgnoreCase) ||
+                   clean.Equals("core.telegram.org", StringComparison.OrdinalIgnoreCase) ||
+                   clean.Equals("t.me", StringComparison.OrdinalIgnoreCase) ||
+                   clean.EndsWith(".t.me", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static IPAddress[] EnrichSpecialAnycastEdges(string clean, IPAddress[] resolved)
+        {
+            // For official Telegram web/API hosts, put verified reachable edges first via fast TCP reachability race
+            if (IsTelegramWebDomain(clean))
+            {
+                var list = new List<IPAddress>();
+                list.Add(IPAddress.Parse("149.154.167.220"));
+                if (resolved != null)
+                {
+                    foreach (var ip in resolved)
+                    {
+                        if (ip == null || ip.ToString() == "149.154.167.99") continue;
+                        if (!list.Contains(ip)) list.Add(ip);
+                    }
+                }
+                return PrioritizeTcpReachableIpsAsyncNonBlocking(clean, list, 443, 350);
+            }
+
+            // Never append Cloudflare web anycast edges to cdn.discordapp.com, media.discordapp.net, or discord.media voice hosts
+            if (clean.Equals("discord.com", StringComparison.OrdinalIgnoreCase) ||
+                clean.Equals("discordapp.com", StringComparison.OrdinalIgnoreCase) ||
+                clean.Equals("gateway.discord.gg", StringComparison.OrdinalIgnoreCase) ||
+                clean.Equals("discordapp.net", StringComparison.OrdinalIgnoreCase) ||
+                clean.Equals("discord.gg", StringComparison.OrdinalIgnoreCase) ||
+                clean.Equals("discord.co", StringComparison.OrdinalIgnoreCase) ||
+                clean.Equals("dis.gd", StringComparison.OrdinalIgnoreCase))
+            {
+                var list = new List<IPAddress>();
+                if (resolved != null)
+                {
+                    foreach (var ip in resolved)
+                    {
+                        if (!list.Contains(ip)) list.Add(ip);
+                    }
+                }
+                IPAddress[] dcEdges = new IPAddress[]
+                {
+                    IPAddress.Parse("162.159.135.232"),
+                    IPAddress.Parse("162.159.136.232")
+                };
+                foreach (var edge in dcEdges)
+                {
+                    if (!list.Contains(edge)) list.Add(edge);
+                }
+                return PrioritizeTcpReachableIpsAsyncNonBlocking(clean, list, 443, 300);
+            }
+
+            // For Instagram / Meta domains, use already-warmed Yandex/OS candidates synchronously (0ms) and refresh Yandex DoT asynchronously
+            // off the resolve path, returning immediately once the first reachable POP connects!
+            if (IsMetaDomain(clean))
+            {
+                var candidates = new List<IPAddress>();
+                CacheEntry cachedMeta;
+                if (MetaEnrichedCache.TryGetValue(clean, out cachedMeta) && cachedMeta != null &&
+                    cachedMeta.ExpiresAtTicks > DateTime.UtcNow.Ticks && cachedMeta.Addresses != null)
+                {
+                    foreach (var ip in cachedMeta.Addresses)
+                        if (!candidates.Contains(ip)) candidates.Add(ip);
+                }
+
+                TriggerAsyncMetaEnrichment(clean);
+
+                if (resolved != null)
+                {
+                    foreach (var ip in resolved)
+                        if (!candidates.Contains(ip)) candidates.Add(ip);
+                }
+
+                if (clean.Equals("instagram.com", StringComparison.OrdinalIgnoreCase) ||
+                    clean.Equals("www.instagram.com", StringComparison.OrdinalIgnoreCase))
+                {
+                    IPAddress[] knownGoodMeta = new IPAddress[]
+                    {
+                        IPAddress.Parse("57.145.4.34"),
+                        IPAddress.Parse("57.144.244.34"),
+                        IPAddress.Parse("163.70.151.174")
+                    };
+                    foreach (var ip in knownGoodMeta)
+                        if (!candidates.Contains(ip)) candidates.Add(ip);
+                }
+
+                return PrioritizeTcpReachableIpsAsyncNonBlocking(clean, candidates, 443, 350);
+            }
+
+            return resolved ?? new IPAddress[0];
+        }
+
+        private static void TriggerAsyncMetaEnrichment(string clean)
+        {
+            long now = DateTime.UtcNow.Ticks;
+            long prev;
+            if (MetaEnrichInFlight.TryGetValue(clean, out prev) && prev > now)
+                return;
+            if (MetaEnrichInFlight.Count >= 512) EvictHalfEntries(MetaEnrichInFlight);
+            MetaEnrichInFlight[clean] = now + TimeSpan.FromSeconds(60).Ticks;
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    var extras = new List<IPAddress>();
+                    try
+                    {
+                        IPAddress[] yandexIps = QueryEndpoint(Endpoints[4], clean, false, 1000);
+                        if (yandexIps != null)
+                        {
+                            foreach (var ip in FilterPublicUnicastIps(yandexIps))
+                                if (!extras.Contains(ip)) extras.Add(ip);
+                        }
+                    }
+                    catch { }
+                    try
+                    {
+                        IPAddress[] sysIps = FilterPublicUnicastIps(Dns.GetHostAddresses(clean));
+                        foreach (var ip in sysIps)
+                            if (!extras.Contains(ip)) extras.Add(ip);
+                    }
+                    catch { }
+
+                    if (extras.Count > 0)
+                    {
+                        long curNow = DateTime.UtcNow.Ticks;
+                        if (MetaEnrichedCache.Count >= MaxMetaEnrichedEntries)
+                        {
+                            PruneAddressCaches(NowUtcTicks());
+                            if (MetaEnrichedCache.Count >= MaxMetaEnrichedEntries)
+                                EvictHalfEntries(MetaEnrichedCache);
+                        }
+                        MetaEnrichedCache[clean] = new CacheEntry
+                        {
+                            Addresses = extras.ToArray(),
+                            CreatedAtTicks = curNow,
+                            ExpiresAtTicks = curNow + MetaEnrichedTtlTicks,
+                            Provider = "MetaEnrich",
+                            IsNegative = false
+                        };
+                    }
+                }
+                catch { }
+                finally
+                {
+                    long ignored;
+                    MetaEnrichInFlight.TryRemove(clean, out ignored);
+                }
+            });
+        }
+
+        internal static void RecordTcpReachabilityForTest(IPAddress ip, int rttMs)
+        {
+            if (ip == null || ip.AddressFamily != AddressFamily.InterNetwork) return;
+            uint v4 = ReadBigEndianIpv4(ip.GetAddressBytes());
+            long now = NowUtcTicks();
+            long ttl = rttMs > 0 ? TcpReachablePositiveTtlTicks : TcpReachableNegativeTtlTicks;
+            if (TcpReachableRttV4.Count >= MaxTcpReachableEntries) EvictHalfEntries(TcpReachableRttV4);
+            TcpReachableRttV4[v4] = new RttCacheEntry { RttMs = rttMs, ExpiresAtUtcTicks = now + ttl };
+        }
+
+        internal static int GetCachedReachabilityRankForTest(IPAddress ip) => GetCachedReachabilityRank(ip);
+        internal static int GetTcpReachableCountForTest() => TcpReachableRttV4.Count;
+        internal static int GetMetaEnrichedCountForTest() => MetaEnrichedCache.Count;
+
+        internal static void SeedMetaEnrichedForTest(string cleanHost, IPAddress[] ips)
+        {
+            if (string.IsNullOrEmpty(cleanHost)) return;
+            long now = DateTime.UtcNow.Ticks;
+            if (MetaEnrichedCache.Count >= MaxMetaEnrichedEntries) EvictHalfEntries(MetaEnrichedCache);
+            MetaEnrichedCache[cleanHost] = new CacheEntry
+            {
+                Addresses = ips ?? new IPAddress[0],
+                CreatedAtTicks = now,
+                ExpiresAtTicks = now + MetaEnrichedTtlTicks,
+                Provider = "TestMeta"
+            };
+        }
+
+        private static IPAddress[] SortCandidatesByReachabilityCache(List<IPAddress> candidates)
+        {
+            if (candidates == null || candidates.Count <= 1)
+                return candidates == null ? new IPAddress[0] : candidates.ToArray();
+
+            var ordered = new List<IPAddress>(candidates);
+            ordered.Sort((a, b) =>
+            {
+                int sa = GetCachedReachabilityRank(a);
+                int sb = GetCachedReachabilityRank(b);
+                return sa.CompareTo(sb);
+            });
+            return ordered.ToArray();
+        }
+
+        private static int GetCachedReachabilityRank(IPAddress ip)
+        {
+            if (ip == null || ip.AddressFamily != AddressFamily.InterNetwork) return 5000;
+            uint v4 = ReadBigEndianIpv4(ip.GetAddressBytes());
+            RttCacheEntry entry;
+            if (!TcpReachableRttV4.TryGetValue(v4, out entry) || entry == null) return 5000;
+            if (NowUtcTicks() >= entry.ExpiresAtUtcTicks)
+            {
+                RttCacheEntry ignored;
+                TcpReachableRttV4.TryRemove(v4, out ignored);
+                return 5000;
+            }
+            return entry.RttMs > 0 ? entry.RttMs : 100000;
+        }
+
+        private static IPAddress[] PrioritizeTcpReachableIpsAsyncNonBlocking(string hostKey, List<IPAddress> candidates, int port, int timeoutMs)
+        {
+            if (candidates == null || candidates.Count <= 1)
+                return candidates == null ? new IPAddress[0] : candidates.ToArray();
+
+            IPAddress[] immediate = SortCandidatesByReachabilityCache(candidates);
+            if (!string.IsNullOrEmpty(hostKey) && TcpProbeInFlight.TryAdd(hostKey, 1))
+            {
+                var snapshot = new List<IPAddress>(immediate);
+                Task.Run(async () =>
+                {
+                    try
+                    {
+                        await ProbeTcpReachableIpsAsync(snapshot, port, timeoutMs).ConfigureAwait(false);
+                        CacheEntry ce;
+                        if (Cache.TryGetValue(hostKey, out ce) && ce != null && ce.Addresses != null && ce.Addresses.Length > 1)
+                        {
+                            ce.Addresses = SortCandidatesByReachabilityCache(new List<IPAddress>(ce.Addresses));
+                            AddressCache[hostKey] = ce.Addresses;
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        byte ignored;
+                        TcpProbeInFlight.TryRemove(hostKey, out ignored);
+                    }
+                });
+            }
+            return immediate;
+        }
+
+        private static async Task ProbeTcpReachableIpsAsync(List<IPAddress> candidates, int port, int timeoutMs)
+        {
+            if (candidates == null || candidates.Count == 0) return;
+            if (TcpReachableRttV4.Count >= MaxTcpReachableEntries) EvictHalfEntries(TcpReachableRttV4);
+
+            int checkCount = Math.Min(candidates.Count, 6);
+            using (var cts = new CancellationTokenSource(timeoutMs))
+            {
+                var tasks = new List<Task<bool>>(checkCount);
+                for (int i = 0; i < checkCount; i++)
+                {
+                    IPAddress ip = candidates[i];
+                    tasks.Add(ProbeSingleTcpIpAsync(ip, port, timeoutMs, cts.Token));
+                }
+                while (tasks.Count > 0)
+                {
+                    Task<bool> done = await Task.WhenAny(tasks).ConfigureAwait(false);
+                    tasks.Remove(done);
+                    try
+                    {
+                        if (await done.ConfigureAwait(false))
+                        {
+                            cts.Cancel();
+                            break;
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        private static async Task<bool> ProbeSingleTcpIpAsync(IPAddress ip, int port, int timeoutMs, CancellationToken ct)
+        {
+            Socket s = null;
+            ushort trackedPort = 0;
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                if (ct.IsCancellationRequested) return false;
+                await OutboundQueryGate.WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                return false;
+            }
+
+            try
+            {
+                s = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+                if (ip.AddressFamily == AddressFamily.InterNetwork || ip.AddressFamily == AddressFamily.InterNetworkV6)
+                {
+                    uint rIp = PolymorphicStealthCodec.Ipv4AddressToUint(ip);
+                    PolymorphicStealthCodec.BindAndTrackBypassPort(s, rIp, (ushort)port, out trackedPort);
+                }
+                PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(s, ip);
+
+                using (ct.Register(() => { try { s?.Close(); } catch { } }))
+                {
+                    Task connTask = Task.Factory.FromAsync(
+                        s.BeginConnect(ip, port, null, null),
+                        s.EndConnect);
+                    Task delayTask = Task.Delay(timeoutMs, ct);
+                    Task winner = await Task.WhenAny(connTask, delayTask).ConfigureAwait(false);
+                    if (winner == connTask && !ct.IsCancellationRequested)
+                    {
+                        await connTask.ConfigureAwait(false);
+                        if (ip.AddressFamily == AddressFamily.InterNetwork)
+                        {
+                            long now = NowUtcTicks();
+                            TcpReachableRttV4[ReadBigEndianIpv4(ip.GetAddressBytes())] = new RttCacheEntry
+                            {
+                                RttMs = Math.Max(1, (int)sw.ElapsedMilliseconds),
+                                ExpiresAtUtcTicks = now + TcpReachablePositiveTtlTicks
+                            };
+                        }
+                        return true;
+                    }
+                    else if (!ct.IsCancellationRequested && ip.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        long now = NowUtcTicks();
+                        TcpReachableRttV4.TryAdd(ReadBigEndianIpv4(ip.GetAddressBytes()), new RttCacheEntry
+                        {
+                            RttMs = -1,
+                            ExpiresAtUtcTicks = now + TcpReachableNegativeTtlTicks
+                        });
+                    }
+                }
+            }
+            catch
+            {
+                if (!ct.IsCancellationRequested && ip.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    long now = NowUtcTicks();
+                    TcpReachableRttV4.TryAdd(ReadBigEndianIpv4(ip.GetAddressBytes()), new RttCacheEntry
+                    {
+                        RttMs = -1,
+                        ExpiresAtUtcTicks = now + TcpReachableNegativeTtlTicks
+                    });
+                }
+            }
+            finally
+            {
+                OutboundQueryGate.Release();
+                try { s?.Close(); } catch { }
+                if (trackedPort != 0)
+                {
+                    PolymorphicStealthCodec.ReleaseBypassOwnedPortMs(trackedPort, 800,
+                        PolymorphicStealthCodec.Ipv4AddressToUint(ip), (ushort)port);
+                }
+            }
+            return false;
+        }
+
+        private static string GetDohPoolLabel(string u)
+        {
+            if (u.Contains("8.8.4.4")) return "Google DoH ECS (8.8.4.4)";
+            if (u.Contains("8.8.8.8")) return "Google DoH ECS (8.8.8.8)";
+            if (u.Contains("94.140.14.14")) return "AdGuard DoH Pool (94.140.14.14)";
+            if (u.Contains("9.9.9.9")) return "Quad9 DoH Pool (9.9.9.9)";
+            return "Cloudflare DoH Pool (1.1.1.1)";
+        }
+
+        private static async Task<DohResolveOutcome> QueryPersistentDohPoolDetailedAsync(string domain, int timeoutMs, CancellationToken outerCt)
+        {
+            byte[] wireQuery = BuildDnsQueryWire(domain, 1); // A record
+            using (var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt))
+            {
+                cts.CancelAfter(timeoutMs);
+                if (ShouldPreferGoogleEcs(domain))
+                {
+                    string[] gRanked = SelectRankedUrls(GoogleEcsDohUrls, 2);
+                    string[] fRanked = SelectRankedUrls(FallbackDohUrls, 1);
+                    Task<DohResolveOutcome> g1 = QuerySingleDohUrlDetailedAsync(gRanked[0], GetDohPoolLabel(gRanked[0]), wireQuery, cts.Token);
+                    Task<DohResolveOutcome> f1 = fRanked.Length > 0 ? QuerySingleDohUrlDetailedAsync(fRanked[0], GetDohPoolLabel(fRanked[0]), wireQuery, cts.Token) : null;
+
+                    var googleTasks = new HashSet<Task<DohResolveOutcome>> { g1 };
+                    var pending = new List<Task>(4) { g1 };
+                    if (f1 != null) pending.Add(f1);
+
+                    string hedgedGoogleUrl = gRanked.Length > 1 ? gRanked[1] : null;
+                    bool hedgeLaunched = hedgedGoogleUrl == null;
+                    Task hedgeDeadline = !hedgeLaunched ? Task.Delay(80, cts.Token) : null;
+                    DohResolveOutcome fallbackWinner = null;
+                    Task graceDeadline = null;
+
+                    while (pending.Count > 0)
+                    {
+                        var waitList = new List<Task>(pending.Count + 2);
+                        waitList.AddRange(pending);
+                        if (hedgeDeadline != null) waitList.Add(hedgeDeadline);
+                        if (graceDeadline != null) waitList.Add(graceDeadline);
+
+                        Task finished = await Task.WhenAny(waitList).ConfigureAwait(false);
+                        if (hedgeDeadline != null && finished == hedgeDeadline)
+                        {
+                            hedgeDeadline = null;
+                            if (!hedgeLaunched)
+                            {
+                                hedgeLaunched = true;
+                                Task<DohResolveOutcome> g2 = QuerySingleDohUrlDetailedAsync(hedgedGoogleUrl, GetDohPoolLabel(hedgedGoogleUrl), wireQuery, cts.Token);
+                                googleTasks.Add(g2);
+                                pending.Add(g2);
+                            }
+                            continue;
+                        }
+                        if (graceDeadline != null && finished == graceDeadline)
+                        {
+                            cts.Cancel();
+                            return fallbackWinner;
+                        }
+
+                        pending.Remove(finished);
+                        var doneTask = (Task<DohResolveOutcome>)finished;
+                        bool isGoogle = googleTasks.Remove(doneTask);
+
+                        DohResolveOutcome outcome = null;
+                        try { outcome = await doneTask.ConfigureAwait(false); } catch { }
+
+                        if (outcome != null && (outcome.Rcode == 3 || (outcome.Addresses != null && outcome.Addresses.Length > 0)))
+                        {
+                            if (isGoogle || googleTasks.Count == 0)
+                            {
+                                cts.Cancel();
+                                return outcome;
+                            }
+                            if (fallbackWinner == null)
+                            {
+                                fallbackWinner = outcome;
+                                int graceMs = Math.Min(80, Math.Max(35, timeoutMs / 4));
+                                graceDeadline = Task.Delay(graceMs, cts.Token);
+                            }
+                        }
+                        else if (fallbackWinner != null && googleTasks.Count == 0 && hedgeLaunched)
+                        {
+                            cts.Cancel();
+                            return fallbackWinner;
+                        }
+                    }
+                    return fallbackWinner;
+                }
+
+                string[] ranked = SelectRankedUrls(KnownDohUrls, 3);
+                if (ranked.Length == 0) return null;
+
+                var active = new List<Task>(3);
+                for (int i = 0; i < Math.Min(2, ranked.Length); i++)
+                {
+                    active.Add(QuerySingleDohUrlDetailedAsync(ranked[i], GetDohPoolLabel(ranked[i]), wireQuery, cts.Token));
+                }
+                Task backupHedge = ranked.Length > 2 ? Task.Delay(80, cts.Token) : null;
+
+                while (active.Count > 0)
+                {
+                    var waitList = new List<Task>(active.Count + 1);
+                    waitList.AddRange(active);
+                    if (backupHedge != null) waitList.Add(backupHedge);
+
+                    Task finished = await Task.WhenAny(waitList).ConfigureAwait(false);
+                    if (backupHedge != null && finished == backupHedge)
+                    {
+                        backupHedge = null;
+                        active.Add(QuerySingleDohUrlDetailedAsync(ranked[2], GetDohPoolLabel(ranked[2]), wireQuery, cts.Token));
+                        continue;
+                    }
+                    active.Remove(finished);
+                    try
+                    {
+                        DohResolveOutcome outcome = await ((Task<DohResolveOutcome>)finished).ConfigureAwait(false);
+                        if (outcome != null && (outcome.Rcode == 3 || (outcome.Addresses != null && outcome.Addresses.Length > 0)))
+                        {
+                            cts.Cancel();
+                            return outcome;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return null;
+        }
+
+        private static void InvalidateIpv6ConnectivityCache()
+        {
+            Volatile.Write(ref _ipv6CheckedExpiresAtTicks, 0);
+            RefreshIpv6ConnectivityAsync();
+        }
+
+        internal static bool IsUsableGlobalIpv6Address(IPAddress ip)
+        {
+            if (ip == null || ip.AddressFamily != AddressFamily.InterNetworkV6) return false;
+            if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6Multicast || ip.IsIPv6Teredo) return false;
+            byte[] b = ip.GetAddressBytes();
+            // Public IPv6 global unicast starts with 2000::/3 (first nibble 2 or 3)
+            if ((b[0] & 0xE0) != 0x20) return false;
+            // Reject Teredo (2001:0000::/32) and 6to4 (2002::/16) tunnel prefixes
+            if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00) return false;
+            if (b[0] == 0x20 && b[1] == 0x02) return false;
+            return true;
+        }
+
+        /// <summary>
+        /// Lock-free hot-path reader (&lt;10 ns). Never calls GetAllNetworkInterfaces() or blocks packet threads.
+        /// Refresh runs strictly in the background via RefreshIpv6ConnectivityAsync().
+        /// </summary>
+        public static bool HasGlobalIpv6Connectivity()
+        {
+            int state = Volatile.Read(ref _ipv6ConnectivityState);
+            long expiresAt = Volatile.Read(ref _ipv6CheckedExpiresAtTicks);
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (state < 0 || nowTicks >= expiresAt)
+            {
+                RefreshIpv6ConnectivityAsync();
+            }
+            return state == 1;
+        }
+
+        public static Task<bool> RefreshIpv6ConnectivityAsync()
+        {
+            if (Interlocked.CompareExchange(ref _ipv6RefreshInFlight, 1, 0) != 0)
+            {
+                return Task.FromResult(Volatile.Read(ref _ipv6ConnectivityState) == 1);
+            }
+
+            return Task.Run(async () =>
+            {
+                try
+                {
+                    Interlocked.Increment(ref _ipv6OsProbeCount);
+                    int detected = 0;
+                    try
+                    {
+                        foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                        {
+                            if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                            if (ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback ||
+                                ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Tunnel) continue;
+                            string desc = ni.Description ?? "";
+                            if (desc.IndexOf("Teredo", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                desc.IndexOf("6to4", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                desc.IndexOf("ISATAP", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                            var props = ni.GetIPProperties();
+                            if (props.GatewayAddresses == null || props.GatewayAddresses.Count == 0) continue;
+                            foreach (var ua in props.UnicastAddresses)
+                            {
+                                if (IsUsableGlobalIpv6Address(ua.Address))
+                                {
+                                    detected = 1;
+                                    break;
+                                }
+                            }
+                            if (detected == 1) break;
+                        }
+                    }
+                    catch { }
+
+                    if (detected == 1 && !(await ProbeRealIpv6ConnectivityAsync(250).ConfigureAwait(false)))
+                    {
+                        detected = 0;
+                    }
+
+                    Volatile.Write(ref _ipv6ConnectivityState, detected);
+                    Volatile.Write(ref _ipv6CheckedExpiresAtTicks, DateTime.UtcNow.Ticks + TimeSpan.FromSeconds(60).Ticks);
+                    return detected == 1;
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _ipv6RefreshInFlight, 0);
+                }
+            });
+        }
+
+        private static async Task<bool> ProbeRealIpv6ConnectivityAsync(int timeoutMs)
+        {
+            string[] probes = new string[] { "2606:4700:4700::1111", "2001:4860:4860::8888" };
+            using (var cts = new CancellationTokenSource(timeoutMs))
+            {
+                var tasks = new List<Task<bool>>(probes.Length);
+                for (int i = 0; i < probes.Length; i++)
+                {
+                    tasks.Add(ProbeSingleIpv6TargetAsync(probes[i], timeoutMs, cts.Token));
+                }
+                while (tasks.Count > 0)
+                {
+                    Task<bool> done = await Task.WhenAny(tasks).ConfigureAwait(false);
+                    tasks.Remove(done);
+                    try
+                    {
+                        if (await done.ConfigureAwait(false))
+                        {
+                            cts.Cancel();
+                            return true;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return false;
+        }
+
+        private static async Task<bool> ProbeSingleIpv6TargetAsync(string ipStr, int timeoutMs, CancellationToken ct)
+        {
+            Socket s = null;
+            ushort trackedPort = 0;
+            try
+            {
+                if (ct.IsCancellationRequested) return false;
+                IPAddress probeIp = IPAddress.Parse(ipStr);
+                s = new Socket(AddressFamily.InterNetworkV6, SocketType.Stream, ProtocolType.Tcp);
+                if (WinDivertEngine.IsAnyInstanceRunning)
+                {
+                    PolymorphicStealthCodec.BindAndTrackBypassPort(s, out trackedPort);
+                }
+                PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(s, probeIp);
+                using (ct.Register(() => { try { s?.Close(); } catch { } }))
+                {
+                    Task connTask = Task.Factory.FromAsync(
+                        s.BeginConnect(probeIp, 443, null, null),
+                        s.EndConnect);
+                    Task delayTask = Task.Delay(timeoutMs, ct);
+                    Task winner = await Task.WhenAny(connTask, delayTask).ConfigureAwait(false);
+                    if (winner == connTask && !ct.IsCancellationRequested)
+                    {
+                        await connTask.ConfigureAwait(false);
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                try { s?.Close(); } catch { }
+                if (trackedPort != 0) PolymorphicStealthCodec.ReleaseBypassOwnedPortMs(trackedPort, 800, 0u, 0);
+            }
+            return false;
+        }
+
+        public static bool TryGetCachedDnsWire(string qname, ushort qtype, out byte[] wireResponse)
+        {
+            wireResponse = null;
+            if (string.IsNullOrEmpty(qname)) return false;
+            string clean = qname.Trim().TrimEnd('.').ToLowerInvariant();
+            string key = clean + "|" + qtype;
+            long nowTicks = DateTime.UtcNow.Ticks;
+            WireCacheEntry entry;
+            if (WireCache.TryGetValue(key, out entry) && entry.ExpiresAtTicks > nowTicks)
+            {
+                wireResponse = entry.WireResponse;
+                if (wireResponse != null && wireResponse.Length >= 12)
+                {
+                    int rcode = wireResponse[3] & 0x0F;
+                    if (rcode == 0 && qtype != 64 && qtype != 65 &&
+                        ShouldTriggerSwr(entry.CreatedAtTicks, entry.ExpiresAtTicks, nowTicks) &&
+                        Interlocked.CompareExchange(ref entry.RefreshStarted, 1, 0) == 0)
+                    {
+                        byte[] templateQ = BuildDnsQueryWire(clean, qtype);
+                        TriggerBackgroundWireRefresh(clean, qtype, templateQ, Interlocked.Read(ref _networkEpoch));
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static int _wireCachePruning;
+
+        private static void PruneWireCache(long nowTicks)
+        {
+            if (Interlocked.CompareExchange(ref _wireCachePruning, 1, 0) != 0)
+                return;
+            try
+            {
+                foreach (var kv in WireCache)
+                {
+                    if (kv.Value.ExpiresAtTicks <= nowTicks)
+                    {
+                        WireCacheEntry removed;
+                        WireCache.TryRemove(kv.Key, out removed);
+                    }
+                }
+
+                if (WireCache.Count > MaxWireCacheEntries)
+                {
+                    var snapshot = new List<KeyValuePair<string, long>>(WireCache.Count);
+                    foreach (var kv in WireCache)
+                    {
+                        snapshot.Add(new KeyValuePair<string, long>(kv.Key, kv.Value.ExpiresAtTicks));
+                    }
+                    snapshot.Sort((a, b) => a.Value.CompareTo(b.Value));
+                    int toRemove = Math.Min(snapshot.Count, Math.Max(0, WireCache.Count - PrunedWireCacheTarget));
+                    for (int i = 0; i < toRemove; i++)
+                    {
+                        WireCacheEntry removed;
+                        WireCache.TryRemove(snapshot[i].Key, out removed);
+                    }
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _wireCachePruning, 0);
+            }
+        }
+
+        private static void StoreWireCache(string qname, ushort qtype, byte[] wireResponse, int rawTtlSeconds = 120, long expectedEpoch = -1)
+        {
+            if (expectedEpoch >= 0 && Interlocked.Read(ref _networkEpoch) != expectedEpoch) return;
+            if (string.IsNullOrEmpty(qname) || wireResponse == null || wireResponse.Length < 12) return;
+            string clean = qname.Trim().TrimEnd('.').ToLowerInvariant();
+            string key = clean + "|" + qtype;
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (WireCache.Count > MaxWireCacheEntries) PruneWireCache(nowTicks);
+
+            int rcode = wireResponse[3] & 0x0F;
+            int ttlSec = (rcode == 3)
+                ? Math.Max(5, Math.Min(30, rawTtlSeconds > 0 ? rawTtlSeconds : 15))
+                : ClampTtlSeconds(clean, rawTtlSeconds);
+            WireCache[key] = new WireCacheEntry
+            {
+                WireResponse = wireResponse,
+                CreatedAtTicks = nowTicks,
+                ExpiresAtTicks = nowTicks + TimeSpan.FromSeconds(ttlSec).Ticks,
+                RefreshStarted = 0
+            };
+        }
+
+        /// <summary>
+        /// Resolves a raw RFC 1035 DNS wire query via parallel persistent keep-alive DoH + pooled DoH/DoT fallback
+        /// (Comss/AdGuard/Cloudflare/Google/Yandex) with Stale-While-Revalidate cache hits.
+        /// </summary>
+        public static byte[] ResolveDnsPacketWire(byte[] queryWire, string qname, ushort qtype, int timeoutMs = 2000)
+        {
+            return ResolveDnsPacketWireAsync(queryWire, qname, qtype, timeoutMs).GetAwaiter().GetResult();
+        }
+
+        public static async Task<byte[]> ResolveDnsPacketWireAsync(byte[] queryWire, string qname, ushort qtype, int timeoutMs = 2000)
+        {
+            if (queryWire == null || queryWire.Length < 17 || string.IsNullOrEmpty(qname)) return null;
+
+            long reqEpoch = Interlocked.Read(ref _networkEpoch);
+            byte[] cached;
+            if (TryGetCachedDnsWire(qname, qtype, out cached))
+                return cached;
+
+            // Prevent IPv6 AAAA stalls on IPv4-only networks AND suppress HTTPS (QTYPE 65) & SVCB (QTYPE 64)
+            // for ALL non-domestic external domains so browsers never get alpn="h3" (QUIC) or ECH hints that stall on TSPU
+            if ((qtype == 28 && !HasGlobalIpv6Connectivity()) ||
+                ((qtype == 65 || qtype == 64) && ShouldStripSvcbHttpsRecord(qname)))
+            {
+                byte[] emptyNoErr = PacketDesyncCodec.BuildEmptyNoErrorDnsWire(queryWire, 0, queryWire.Length);
+                if (emptyNoErr != null)
+                {
+                    StoreWireCache(qname, qtype, emptyNoErr, (qtype == 65 || qtype == 64) ? 180 : 60, reqEpoch);
+                    return emptyNoErr;
+                }
+            }
+
+            // For A records on Meta or Telegram web/API domains, synthesize DNS wire from TCP-reachability-verified ResolveAsync()
+            bool isTelegramWeb = IsTelegramWebDomain(qname);
+            if (qtype == 1 && (IsMetaDomain(qname) || isTelegramWeb))
+            {
+                IPAddress[] ips = await ResolveAsync(qname, timeoutMs).ConfigureAwait(false);
+                if (ips != null && ips.Length > 0)
+                {
+                    int synthTtl = ClampTtlSeconds(qname, 120);
+                    byte[] synth = BuildDnsARecordWire(queryWire, qname, ips, (uint)synthTtl);
+                    if (synth != null)
+                    {
+                        StoreWireCache(qname, qtype, synth, synthTtl, reqEpoch);
+                        return synth;
+                    }
+                }
+            }
+
+            return await ResolveWireUncachedCoalescedAsync(queryWire, qname, qtype, timeoutMs, reqEpoch).ConfigureAwait(false);
+        }
+
+        private static async Task<IPAddress[]> ResolveAsync(string hostname, int timeoutMs = 2500)
+        {
+            if (string.IsNullOrWhiteSpace(hostname)) return new IPAddress[0];
+            string clean = hostname.Trim().TrimEnd('.');
+            if (clean.StartsWith("[") && clean.EndsWith("]") && clean.Length > 2)
+                clean = clean.Substring(1, clean.Length - 2);
+            if (string.Equals(clean, "localhost", StringComparison.OrdinalIgnoreCase))
+                return new IPAddress[] { IPAddress.Loopback };
+            IPAddress literal;
+            if (IPAddress.TryParse(clean, out literal))
+                return new IPAddress[] { literal };
+
+            long reqEpoch = Interlocked.Read(ref _networkEpoch);
+            long nowTicks = DateTime.UtcNow.Ticks;
+            IPAddress[] staleFallback = null;
+            CacheEntry cached;
+            if (Cache.TryGetValue(clean, out cached))
+            {
+                if (cached.ExpiresAtTicks > nowTicks)
+                {
+                    if (cached.IsNegative) return new IPAddress[0];
+                    if (cached.Addresses != null && cached.Addresses.Length > 0)
+                    {
+                        if (ShouldTriggerSwr(cached.CreatedAtTicks, cached.ExpiresAtTicks, nowTicks) &&
+                            Interlocked.CompareExchange(ref cached.RefreshStarted, 1, 0) == 0)
+                        {
+                            TriggerBackgroundHostRefresh(clean, reqEpoch);
+                        }
+                        return cached.Addresses;
+                    }
+                }
+                else if (!cached.IsNegative && cached.Addresses != null && cached.Addresses.Length > 0)
+                {
+                    staleFallback = cached.Addresses;
+                }
+            }
+
+            var sw = Stopwatch.StartNew();
+            DohResolveOutcome resolveOutcome = await ResolveHostUncachedAsync(clean, timeoutMs, true).ConfigureAwait(false);
+            sw.Stop();
+
+            if (resolveOutcome != null && resolveOutcome.Rcode == 3)
+            {
+                StoreNegativeCache(clean, Math.Max(5, Math.Min(30, resolveOutcome.TtlSeconds)), reqEpoch);
+                return new IPAddress[0];
+            }
+            if (resolveOutcome != null && resolveOutcome.Addresses != null && resolveOutcome.Addresses.Length > 0)
+            {
+                IPAddress[] resolved = EnrichSpecialAnycastEdges(clean, resolveOutcome.Addresses);
+                StoreInCache(clean, resolved, resolveOutcome.Provider ?? _lastActiveProvider, (int)sw.ElapsedMilliseconds, resolveOutcome.TtlSeconds, reqEpoch);
+                return resolved;
+            }
+            IPAddress[] emergency = EnrichSpecialAnycastEdges(clean, new IPAddress[0]);
+            if (emergency.Length > 0) return emergency;
+            return staleFallback ?? new IPAddress[0];
+        }
+
+        private static async Task<byte[]> ResolveWireUncachedCoalescedAsync(byte[] queryWire, string qname, ushort qtype, int timeoutMs, long reqEpoch)
+        {
+            string clean = qname.Trim().TrimEnd('.').ToLowerInvariant();
+            string flightKey = reqEpoch + "|" + clean + "|" + qtype;
+            byte[] templateQuery = new byte[queryWire.Length];
+            Buffer.BlockCopy(queryWire, 0, templateQuery, 0, queryWire.Length);
+            templateQuery[0] = 0;
+            templateQuery[1] = 0;
+            int sharedBudgetMs = Math.Max(timeoutMs, 1800);
+
+            var lazyTask = new Lazy<Task<byte[]>>(() => ResolveWireUncachedCoalescedInnerAsync(templateQuery, clean, qtype, sharedBudgetMs, reqEpoch, flightKey));
+            Lazy<Task<byte[]>> existing = InFlightWireQueries.GetOrAdd(flightKey, lazyTask);
+            try
+            {
+                Task<byte[]> t = existing.Value;
+                Task waitCap = Task.Delay(timeoutMs);
+                if (await Task.WhenAny(t, waitCap).ConfigureAwait(false) == t && !t.IsFaulted)
+                {
+                    return await t.ConfigureAwait(false);
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static async Task<byte[]> ResolveWireUncachedCoalescedInnerAsync(
+            byte[] templateQuery, string clean, ushort qtype, int sharedBudgetMs, long reqEpoch, string flightKey)
+        {
+            try
+            {
+                return await ResolveWireUncachedAsync(templateQuery, clean, qtype, sharedBudgetMs, reqEpoch).ConfigureAwait(false);
+            }
+            finally
+            {
+                Lazy<Task<byte[]>> removed;
+                InFlightWireQueries.TryRemove(flightKey, out removed);
+            }
+        }
+
+        private static async Task<byte[]> ResolveWireUncachedAsync(byte[] queryWire, string qname, ushort qtype, int timeoutMs, long reqEpoch)
+        {
+            byte[] normalizedQuery = new byte[queryWire.Length];
+            Buffer.BlockCopy(queryWire, 0, normalizedQuery, 0, queryWire.Length);
+            normalizedQuery[0] = 0;
+            normalizedQuery[1] = 0;
+
+            bool preferGoogleEcs = ShouldPreferGoogleEcs(qname);
+            var sw = Stopwatch.StartNew();
+            int raceBudgetMs = Math.Min(timeoutMs, 1300);
+            byte[] rawReply = null;
+
+            using (var raceCts = new CancellationTokenSource(raceBudgetMs))
+            {
+                CancellationToken ct = raceCts.Token;
+                Task<byte[]> poolTask = QueryRawWireDohPoolAsync(normalizedQuery, preferGoogleEcs, raceBudgetMs, ct);
+                int hedgeDelayMs = (DohTlsPool.IsEmpty || Volatile.Read(ref _dohHttpFailureStreak) > 0) ? 0 : 80;
+                Task<byte[]> wave1Task = Task.Run(async () =>
+                {
+                    if (hedgeDelayMs > 0)
+                    {
+                        try { await Task.Delay(hedgeDelayMs, ct).ConfigureAwait(false); }
+                        catch { return null; }
+                    }
+                    if (ct.IsCancellationRequested) return null;
+                    Endpoint[] primaryTop = SelectRankedEndpoints(
+                        new Endpoint[] { Endpoints[0], Endpoints[1], Endpoints[2], Endpoints[3], Endpoints[4] }, 3);
+                    return await RaceEncryptedWireEndpointsAsync(normalizedQuery, qname,
+                        primaryTop,
+                        Math.Max(450, raceBudgetMs - hedgeDelayMs), ct).ConfigureAwait(false);
+                });
+
+                Task<byte[]> publicUdpTask = Task.Run(async () =>
+                {
+                    try { await Task.Delay(350, ct).ConfigureAwait(false); }
+                    catch { return null; }
+                    if (ct.IsCancellationRequested) return null;
+                    return await QueryPublicUdpDnsWireAsync(normalizedQuery, Math.Max(400, raceBudgetMs - 350), ct).ConfigureAwait(false);
+                });
+
+                var tasks = new List<Task<byte[]>>(3) { poolTask, wave1Task, publicUdpTask };
+                while (tasks.Count > 0)
+                {
+                    Task<byte[]> done = await Task.WhenAny(tasks).ConfigureAwait(false);
+                    tasks.Remove(done);
+                    try
+                    {
+                        byte[] candidate = await done.ConfigureAwait(false);
+                        if (IsAcceptableDnsWireReply(candidate))
+                        {
+                            rawReply = candidate;
+                            raceCts.Cancel();
+                            break;
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            if (rawReply == null || rawReply.Length < 12)
+            {
+                int remMs = Math.Max(450, timeoutMs - (int)sw.ElapsedMilliseconds);
+                Endpoint[] backupTop = SelectRankedEndpoints(
+                    new Endpoint[] { Endpoints[5], Endpoints[6], Endpoints[7], Endpoints[8], Endpoints[9], Endpoints[10] }, 3);
+                rawReply = await RaceEncryptedWireEndpointsAsync(normalizedQuery, qname,
+                    backupTop, remMs, CancellationToken.None).ConfigureAwait(false);
+            }
+
+            if (rawReply != null && rawReply.Length >= 12)
+            {
+                IPAddress[] wireIps;
+                int rcode;
+                int recordTtl;
+                TryParseDnsResponseWire(rawReply, out wireIps, out rcode, out recordTtl);
+
+                if (rcode == 0)
+                {
+                    IPAddress[] parsed = FilterPublicUnicastIps(wireIps);
+                    if (parsed.Length > 0)
+                    {
+                        if (qtype == 1)
+                        {
+                            StoreInCache(qname.Trim().TrimEnd('.').ToLowerInvariant(), parsed,
+                                preferGoogleEcs ? "Google DoH ECS (8.8.8.8)" : "WinDivert UDP:53 DoH", (int)sw.ElapsedMilliseconds, recordTtl, reqEpoch);
+                        }
+                        else if (qtype == 28)
+                        {
+                            TrackBypassTargetIps(qname.Trim().TrimEnd('.').ToLowerInvariant(), parsed);
+                        }
+                    }
+                }
+                StoreWireCache(qname, qtype, rawReply, recordTtl, reqEpoch);
+                return rawReply;
+            }
+
+            return null;
+        }
+
+        private static bool IsAcceptableDnsWireReply(byte[] body)
+        {
+            if (body == null || body.Length < 12) return false;
+            int rcode = body[3] & 0x0F;
+            return rcode == 0 || rcode == 3; // NOERROR (0) or authoritative NXDOMAIN (3)
+        }
+
+        private static async Task<byte[]> QueryRawWireDohPoolAsync(byte[] normalizedQuery, bool preferGoogleEcs, int timeoutMs, CancellationToken outerCt)
+        {
+            try
+            {
+                using (var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt))
+                {
+                    cts.CancelAfter(timeoutMs);
+                    if (preferGoogleEcs)
+                    {
+                        string[] gRanked = SelectRankedUrls(GoogleEcsDohUrls, 2);
+                        string[] fRanked = SelectRankedUrls(FallbackDohUrls, 1);
+                        Task<byte[]> g1 = QuerySingleDohRawWireAsync(gRanked[0], normalizedQuery, cts.Token);
+                        Task<byte[]> f1 = fRanked.Length > 0 ? QuerySingleDohRawWireAsync(fRanked[0], normalizedQuery, cts.Token) : null;
+
+                        var googleTasks = new HashSet<Task<byte[]>> { g1 };
+                        var pending = new List<Task>(4) { g1 };
+                        if (f1 != null) pending.Add(f1);
+                        string hedgedGoogle = gRanked.Length > 1 ? gRanked[1] : null;
+                        bool hedgeLaunched = hedgedGoogle == null;
+                        Task hedgeDeadline = !hedgeLaunched ? Task.Delay(80, cts.Token) : null;
+                        byte[] fallbackReply = null;
+                        Task graceDeadline = null;
+
+                        while (pending.Count > 0)
+                        {
+                            var waitList = new List<Task>(pending.Count + 2);
+                            waitList.AddRange(pending);
+                            if (hedgeDeadline != null) waitList.Add(hedgeDeadline);
+                            if (graceDeadline != null) waitList.Add(graceDeadline);
+
+                            Task done = await Task.WhenAny(waitList).ConfigureAwait(false);
+                            if (hedgeDeadline != null && done == hedgeDeadline)
+                            {
+                                hedgeDeadline = null;
+                                if (!hedgeLaunched)
+                                {
+                                    hedgeLaunched = true;
+                                    Task<byte[]> g2 = QuerySingleDohRawWireAsync(hedgedGoogle, normalizedQuery, cts.Token);
+                                    googleTasks.Add(g2);
+                                    pending.Add(g2);
+                                }
+                                continue;
+                            }
+                            if (graceDeadline != null && done == graceDeadline)
+                            {
+                                cts.Cancel();
+                                return fallbackReply;
+                            }
+
+                            pending.Remove(done);
+                            var wireTask = (Task<byte[]>)done;
+                            bool isGoogle = googleTasks.Remove(wireTask);
+                            byte[] body = null;
+                            try { body = await wireTask.ConfigureAwait(false); } catch { }
+
+                            if (IsAcceptableDnsWireReply(body))
+                            {
+                                if (isGoogle || googleTasks.Count == 0)
+                                {
+                                    cts.Cancel();
+                                    return body;
+                                }
+                                if (fallbackReply == null)
+                                {
+                                    fallbackReply = body;
+                                    int graceMs = Math.Min(80, Math.Max(35, timeoutMs / 4));
+                                    graceDeadline = Task.Delay(graceMs, cts.Token);
+                                }
+                            }
+                            else if (fallbackReply != null && googleTasks.Count == 0 && hedgeLaunched)
+                            {
+                                cts.Cancel();
+                                return fallbackReply;
+                            }
+                        }
+                        return fallbackReply;
+                    }
+
+                    string[] ranked = SelectRankedUrls(KnownDohUrls, 3);
+                    if (ranked.Length == 0) return null;
+                    var tasks = new List<Task>(3);
+                    for (int i = 0; i < Math.Min(2, ranked.Length); i++)
+                    {
+                        tasks.Add(QuerySingleDohRawWireAsync(ranked[i], normalizedQuery, cts.Token));
+                    }
+                    Task backupHedge = ranked.Length > 2 ? Task.Delay(80, cts.Token) : null;
+
+                    while (tasks.Count > 0)
+                    {
+                        var waitList = new List<Task>(tasks.Count + 1);
+                        waitList.AddRange(tasks);
+                        if (backupHedge != null) waitList.Add(backupHedge);
+                        Task done = await Task.WhenAny(waitList).ConfigureAwait(false);
+                        if (backupHedge != null && done == backupHedge)
+                        {
+                            backupHedge = null;
+                            tasks.Add(QuerySingleDohRawWireAsync(ranked[2], normalizedQuery, cts.Token));
+                            continue;
+                        }
+                        tasks.Remove(done);
+                        try
+                        {
+                            byte[] body = await ((Task<byte[]>)done).ConfigureAwait(false);
+                            if (IsAcceptableDnsWireReply(body))
+                            {
+                                cts.Cancel();
+                                return body;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static bool HasAnyHealthyDohUrl()
+        {
+            for (int i = 0; i < KnownDohUrls.Length; i++)
+            {
+                if (IsEndpointHealthy(KnownDohUrls[i])) return true;
+            }
+            return false;
+        }
+
+        private static async Task<byte[]> QuerySingleDohRawWireAsync(string url, byte[] wireQuery, CancellationToken ct)
+        {
+            if (!IsEndpointHealthy(url) && HasAnyHealthyDohUrl())
+            {
+                return null;
+            }
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                using (var req = new HttpRequestMessage(HttpMethod.Post, url))
+                {
+                    req.Content = new ByteArrayContent(wireQuery);
+                    req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/dns-message");
+                    HttpClient client = _sharedDohHttpClient;
+                    using (HttpResponseMessage resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false))
+                    {
+                        if (!resp.IsSuccessStatusCode)
+                        {
+                            RecordEndpointFailure(url);
+                            RecordHttpPoolFailure();
+                            return null;
+                        }
+                        byte[] body = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                        sw.Stop();
+                        RecordEndpointSuccess(url, (int)sw.ElapsedMilliseconds);
+                        RecordHttpPoolSuccess();
+                        return body;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch
+            {
+                RecordEndpointFailure(url);
+                RecordHttpPoolFailure();
+                return null;
+            }
+        }
+
+        public static byte[] BuildDnsARecordWire(byte[] queryWire, string domain, IPAddress[] ips, uint ttlSeconds)
+        {
+            if (queryWire == null || queryWire.Length < 17 || ips == null || ips.Length == 0) return null;
+
+            int qEnd = 12;
+            while (qEnd < queryWire.Length)
+            {
+                int l = queryWire[qEnd++] & 0xFF;
+                if (l == 0) break;
+                if (l > 63 || qEnd + l > queryWire.Length) return null;
+                qEnd += l;
+            }
+            if (qEnd + 4 > queryWire.Length) return null;
+            int questionEnd = qEnd + 4;
+
+            var v4List = new List<byte[]>(4);
+            for (int i = 0; i < ips.Length && v4List.Count < 4; i++)
+            {
+                if (ips[i].AddressFamily == AddressFamily.InterNetwork)
+                    v4List.Add(ips[i].GetAddressBytes());
+            }
+            if (v4List.Count == 0) return null;
+
+            using (var ms = new MemoryStream(questionEnd + v4List.Count * 16))
+            {
+                ms.Write(queryWire, 0, questionEnd);
+                byte[] buf = ms.GetBuffer();
+                buf[2] = 0x81; // QR=1, RD=1
+                buf[3] = 0x80; // RA=1, RCODE=0
+                buf[4] = 0x00; buf[5] = 0x01; // QDCOUNT=1
+                buf[6] = (byte)((v4List.Count >> 8) & 0xFF);
+                buf[7] = (byte)(v4List.Count & 0xFF);
+                buf[8] = 0x00; buf[9] = 0x00;
+                buf[10] = 0x00; buf[11] = 0x00;
+
+                ms.Position = questionEnd;
+                foreach (byte[] ip4 in v4List)
+                {
+                    ms.WriteByte(0xC0); ms.WriteByte(0x0C); // Name pointer to offset 12
+                    ms.WriteByte(0x00); ms.WriteByte(0x01); // TYPE A
+                    ms.WriteByte(0x00); ms.WriteByte(0x01); // CLASS IN
+                    ms.WriteByte((byte)((ttlSeconds >> 24) & 0xFF));
+                    ms.WriteByte((byte)((ttlSeconds >> 16) & 0xFF));
+                    ms.WriteByte((byte)((ttlSeconds >> 8) & 0xFF));
+                    ms.WriteByte((byte)(ttlSeconds & 0xFF));
+                    ms.WriteByte(0x00); ms.WriteByte(0x04); // RDLENGTH = 4
+                    ms.Write(ip4, 0, 4);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        private static async Task<DohResolveOutcome> QuerySingleDohUrlDetailedAsync(string url, string providerLabel, byte[] wireQuery, CancellationToken ct)
+        {
+            if (!IsEndpointHealthy(url) && HasAnyHealthyDohUrl())
+            {
+                return null;
+            }
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                using (var req = new HttpRequestMessage(HttpMethod.Post, url))
+                {
+                    req.Content = new ByteArrayContent(wireQuery);
+                    req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/dns-message");
+                    HttpClient client = _sharedDohHttpClient;
+                    using (HttpResponseMessage resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false))
+                    {
+                        if (!resp.IsSuccessStatusCode)
+                        {
+                            RecordEndpointFailure(url);
+                            RecordHttpPoolFailure();
+                            return null;
+                        }
+                        byte[] body = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                        sw.Stop();
+                        RecordEndpointSuccess(url, (int)sw.ElapsedMilliseconds);
+                        RecordHttpPoolSuccess();
+                        IPAddress[] rawIps;
+                        int rcode;
+                        int ttlSec;
+                        TryParseDnsResponseWire(body, out rawIps, out rcode, out ttlSec);
+                        if (rcode == 3)
+                        {
+                            return new DohResolveOutcome
+                            {
+                                Addresses = new IPAddress[0],
+                                Rcode = 3,
+                                TtlSeconds = ttlSec > 0 ? ttlSec : 15,
+                                Provider = providerLabel
+                            };
+                        }
+                        if (rcode != 0) return null;
+
+                        IPAddress[] parsed = FilterPublicUnicastIps(rawIps);
+                        if (parsed.Length > 0)
+                        {
+                            _lastActiveProvider = providerLabel;
+                        }
+                        return new DohResolveOutcome
+                        {
+                            Addresses = parsed,
+                            Rcode = 0,
+                            TtlSeconds = ttlSec,
+                            Provider = providerLabel
+                        };
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch
+            {
+                RecordEndpointFailure(url);
+                RecordHttpPoolFailure();
+                return null;
+            }
+        }
+
+        public static IPAddress ResolvePreferredIPv4(string hostname, int timeoutMs = 2800)
+        {
+            IPAddress[] all = Resolve(hostname, timeoutMs);
+            IPAddress anyV6 = null;
+            for (int i = 0; i < all.Length; i++)
+            {
+                if (all[i].AddressFamily == AddressFamily.InterNetwork)
+                    return all[i];
+                if (anyV6 == null && all[i].AddressFamily == AddressFamily.InterNetworkV6)
+                    anyV6 = all[i];
+            }
+            return anyV6;
+        }
+
+        private static void PruneDohTlsPool()
+        {
+            if (DohTlsPool.IsEmpty) return;
+            long nowTicks = DateTime.UtcNow.Ticks;
+            long epoch = Interlocked.Read(ref _networkEpoch);
+            foreach (var kv in DohTlsPool)
+            {
+                ConcurrentStack<PooledDohTlsConn> stack = kv.Value;
+                if (stack == null || stack.IsEmpty) continue;
+                var kept = new List<PooledDohTlsConn>(MaxPooledTlsPerEndpoint);
+                PooledDohTlsConn conn;
+                while (stack.TryPop(out conn))
+                {
+                    if (conn != null && conn.IsUsable(nowTicks, epoch) && kept.Count < MaxPooledTlsPerEndpoint)
+                    {
+                        kept.Add(conn);
+                    }
+                    else
+                    {
+                        conn?.Dispose();
+                    }
+                }
+                for (int i = kept.Count - 1; i >= 0; i--)
+                {
+                    stack.Push(kept[i]);
+                }
+            }
+        }
+
+        private static void ClearDohTlsPool()
+        {
+            foreach (var kv in DohTlsPool)
+            {
+                PooledDohTlsConn conn;
+                while (kv.Value.TryPop(out conn))
+                {
+                    conn?.Dispose();
+                }
+            }
+            DohTlsPool.Clear();
+        }
+
+        private static PooledDohTlsConn TakePooledDohConn(string poolKey)
+        {
+            ConcurrentStack<PooledDohTlsConn> stack;
+            if (!DohTlsPool.TryGetValue(poolKey, out stack)) return null;
+            long nowTicks = DateTime.UtcNow.Ticks;
+            long epoch = Interlocked.Read(ref _networkEpoch);
+            PooledDohTlsConn conn;
+            while (stack.TryPop(out conn))
+            {
+                if (conn.IsUsable(nowTicks, epoch))
+                {
+                    Interlocked.Increment(ref _tlsPoolHits);
+                    return conn;
+                }
+                conn.Dispose();
+            }
+            return null;
+        }
+
+        private static void ReturnPooledDohConn(PooledDohTlsConn conn)
+        {
+            if (conn == null) return;
+            long nowTicks = DateTime.UtcNow.Ticks;
+            long epoch = Interlocked.Read(ref _networkEpoch);
+            if (!conn.IsUsable(nowTicks, epoch))
+            {
+                conn.Dispose();
+                return;
+            }
+            conn.LastUsedTicks = nowTicks;
+            ConcurrentStack<PooledDohTlsConn> stack = DohTlsPool.GetOrAdd(conn.PoolKey, _ => new ConcurrentStack<PooledDohTlsConn>());
+            if (stack.Count >= MaxPooledTlsPerEndpoint)
+            {
+                conn.Dispose();
+                return;
+            }
+            stack.Push(conn);
+        }
+
+        private static async Task<byte[]> QueryEndpointWireGatedAsync(
+            Endpoint ep, string domainForSni, byte[] dnsQuery, bool spoofSni, int timeoutMs, int delayMs, CancellationToken ct)
+        {
+            if (delayMs > 0)
+            {
+                try { await Task.Delay(delayMs, ct).ConfigureAwait(false); }
+                catch { return null; }
+            }
+            if (ct.IsCancellationRequested) return null;
+            try
+            {
+                await OutboundQueryGate.WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                return null;
+            }
+            try
+            {
+                return await Task.Run(() => QueryEndpointWire(ep, domainForSni, dnsQuery, spoofSni, timeoutMs, ct), ct).ConfigureAwait(false);
+            }
+            catch { return null; }
+            finally
+            {
+                OutboundQueryGate.Release();
+            }
+        }
+
+        private static async Task<byte[]> RaceEncryptedWireEndpointsAsync(
+            byte[] normalizedQuery, string domain, Endpoint[] wave, int timeoutMs, CancellationToken outerCt)
+        {
+            if (outerCt.IsCancellationRequested || wave == null || wave.Length == 0) return null;
+            using (var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt))
+            {
+                cts.CancelAfter(timeoutMs);
+                int primaryCount = Math.Min(2, wave.Length);
+                var tasks = new List<Task<Tuple<Endpoint, byte[]>>>(wave.Length * 2);
+
+                for (int i = 0; i < wave.Length; i++)
+                {
+                    Endpoint ep = wave[i];
+                    bool delayAsBackup = i >= primaryCount;
+                    int realSniCap = ep.SupportsSpoofedSni ? Math.Min(timeoutMs, 650) : timeoutMs;
+                    int d1 = delayAsBackup ? 80 : 0;
+                    tasks.Add(RunWireCandidateAsync(ep, domain, normalizedQuery, false, realSniCap, d1, cts.Token));
+
+                    if (ep.SupportsSpoofedSni)
+                    {
+                        int d2 = delayAsBackup ? 160 : 80;
+                        tasks.Add(RunWireCandidateAsync(ep, domain, normalizedQuery, true, timeoutMs, d2, cts.Token));
+                    }
+                }
+
+                while (tasks.Count > 0)
+                {
+                    Task<Tuple<Endpoint, byte[]>> done = await Task.WhenAny(tasks).ConfigureAwait(false);
+                    tasks.Remove(done);
+                    try
+                    {
+                        var pair = await done.ConfigureAwait(false);
+                        if (pair != null && IsAcceptableDnsWireReply(pair.Item2))
+                        {
+                            _lastActiveProvider = pair.Item1.Name + " (" + pair.Item1.Ip + ")";
+                            try { cts.Cancel(); } catch { }
+                            return pair.Item2;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return null;
+        }
+
+        private static async Task<Tuple<Endpoint, byte[]>> RunWireCandidateAsync(
+            Endpoint ep, string domain, byte[] wireQuery, bool spoofSni, int timeoutMs, int delayMs, CancellationToken ct)
+        {
+            byte[] wire = await QueryEndpointWireGatedAsync(ep, domain, wireQuery, spoofSni, timeoutMs, delayMs, ct).ConfigureAwait(false);
+            return Tuple.Create(ep, wire);
+        }
+
+        private static async Task<DohResolveOutcome> RaceEncryptedEndpointsAsync(
+            string domain, Endpoint[] wave, int timeoutMs, CancellationToken outerCt)
+        {
+            if (outerCt.IsCancellationRequested || wave == null || wave.Length == 0) return null;
+            byte[] wireQuery = BuildDnsQueryWire(domain, 1);
+
+            using (var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt))
+            {
+                cts.CancelAfter(timeoutMs);
+                int primaryCount = Math.Min(2, wave.Length);
+                var tasks = new List<Task<Tuple<Endpoint, byte[]>>>(wave.Length * 2);
+
+                for (int i = 0; i < wave.Length; i++)
+                {
+                    Endpoint ep = wave[i];
+                    bool delayAsBackup = i >= primaryCount;
+                    int realSniCap = ep.SupportsSpoofedSni ? Math.Min(timeoutMs, 650) : timeoutMs;
+                    int d1 = delayAsBackup ? 80 : 0;
+                    tasks.Add(RunWireCandidateAsync(ep, domain, wireQuery, false, realSniCap, d1, cts.Token));
+
+                    if (ep.SupportsSpoofedSni)
+                    {
+                        int d2 = delayAsBackup ? 160 : 80;
+                        tasks.Add(RunWireCandidateAsync(ep, domain, wireQuery, true, timeoutMs, d2, cts.Token));
+                    }
+                }
+
+                while (tasks.Count > 0)
+                {
+                    Task<Tuple<Endpoint, byte[]>> done = await Task.WhenAny(tasks).ConfigureAwait(false);
+                    tasks.Remove(done);
+                    try
+                    {
+                        var pair = await done.ConfigureAwait(false);
+                        if (pair == null || pair.Item2 == null || pair.Item2.Length < 12) continue;
+                        IPAddress[] rawIps;
+                        int rcode;
+                        int ttl;
+                        TryParseDnsResponseWire(pair.Item2, out rawIps, out rcode, out ttl);
+                        if (rcode == 3)
+                        {
+                            string prov = pair.Item1.Name + " (" + pair.Item1.Ip + ")";
+                            _lastActiveProvider = prov;
+                            try { cts.Cancel(); } catch { }
+                            return new DohResolveOutcome
+                            {
+                                Addresses = new IPAddress[0],
+                                Rcode = 3,
+                                TtlSeconds = ttl > 0 ? ttl : 15,
+                                Provider = prov
+                            };
+                        }
+                        if (rcode == 0)
+                        {
+                            IPAddress[] valid = FilterPublicUnicastIps(rawIps);
+                            if (valid.Length > 0)
+                            {
+                                string prov = pair.Item1.Name + " (" + pair.Item1.Ip + ")";
+                                _lastActiveProvider = prov;
+                                try { cts.Cancel(); } catch { }
+                                return new DohResolveOutcome
+                                {
+                                    Addresses = valid,
+                                    Rcode = 0,
+                                    TtlSeconds = ttl,
+                                    Provider = prov
+                                };
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return null;
+        }
+
+        public static IPAddress[] QueryEndpoint(Endpoint ep, string domain, bool spoofSni, int timeoutMs = 2500)
+        {
+            byte[] dnsQuery = BuildDnsQueryWire(domain, 1); // Type A (1)
+            byte[] wire = QueryEndpointWire(ep, domain, dnsQuery, spoofSni, timeoutMs, CancellationToken.None);
+            return (wire != null && wire.Length >= 12) ? FilterPublicUnicastIps(ParseDnsResponseWire(wire)) : new IPAddress[0];
+        }
+
+        private static byte[] QueryEndpointWire(Endpoint ep, string domainForSni, byte[] dnsQuery, bool spoofSni, int timeoutMs, CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested) return null;
+            string poolKey = ep.Ip + ":" + ep.Port + ":" + (spoofSni ? "spoof" : "real");
+
+            // Fast path: reuse persistent keep-alive TLS socket (0 TCP RTT + 0 TLS RTT, capped at 350ms so zombie NAT drops fail fast)
+            PooledDohTlsConn pooled = TakePooledDohConn(poolKey);
+            if (pooled != null)
+            {
+                try
+                {
+                    int poolTryMs = Math.Min(timeoutMs, 350);
+                    pooled.RawSocket.ReceiveTimeout = poolTryMs;
+                    pooled.RawSocket.SendTimeout = poolTryMs;
+                    using (var poolCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    {
+                        poolCts.CancelAfter(poolTryMs);
+                        using (poolCts.Token.Register(() => { try { pooled.RawSocket?.Close(); } catch { } }))
+                        {
+                            bool serverClose;
+                            byte[] resp = ExecuteQueryOnConnectedTls(ep, pooled, dnsQuery, out serverClose);
+                            if (resp != null)
+                            {
+                                if (!serverClose) ReturnPooledDohConn(pooled);
+                                else pooled.Dispose();
+                                return resp;
+                            }
+                        }
+                    }
+                    pooled.Dispose();
+                }
+                catch
+                {
+                    pooled.Dispose();
+                }
+            }
+
+            if (ct.IsCancellationRequested) return null;
+            string tlsTargetHost = spoofSni ? PolymorphicStealthCodec.PickBenignSni() : ep.Sni;
+            long epoch = Interlocked.Read(ref _networkEpoch);
+
+            Socket socket = null;
+            SslStream ssl = null;
+            ushort trackedPort = 0;
+            bool ownedByConn = false;
+            try
+            {
+                IPAddress epIp = IPAddress.Parse(ep.Ip);
+                socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                socket.NoDelay = true;
+                if (WinDivertEngine.IsAnyInstanceRunning)
+                {
+                    PolymorphicStealthCodec.BindAndTrackBypassPort(socket, out trackedPort);
+                }
+                PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(socket, epIp);
+                socket.ReceiveTimeout = timeoutMs;
+                socket.SendTimeout = timeoutMs;
+
+                using (ct.Register(() => { try { socket?.Close(); } catch { } }))
+                {
+                    IAsyncResult ar = socket.BeginConnect(epIp, ep.Port, null, null);
+                    bool connSignaled;
+                    using (WaitHandle wh = ar.AsyncWaitHandle)
+                    {
+                        connSignaled = wh.WaitOne(timeoutMs);
+                    }
+                    if (!connSignaled || ct.IsCancellationRequested)
+                    {
+                        try { socket.Close(); } catch { }
+                        RecordEndpointFailure("ep:" + ep.Ip);
+                        return null;
+                    }
+                    socket.EndConnect(ar);
+
+                    var epSw = Stopwatch.StartNew();
+                    var netStream = new NetworkStream(socket, false);
+                    var desyncStream = new DesyncStream(socket, netStream, BypassProfile.SmartMultiSplit, 0);
+                    ssl = new SslStream(desyncStream, false,
+                        (sender, cert, chain, errors) => VerifyResolverCertificate(cert, chain, errors, ep.VerifyHost));
+                    ssl.AuthenticateAsClient(tlsTargetHost, null, SafeClientSslProtocols, false);
+
+                    var conn = new PooledDohTlsConn
+                    {
+                        PoolKey = poolKey,
+                        RawSocket = socket,
+                        TrackedLocalPort = trackedPort,
+                        Ssl = ssl,
+                        Reader = ep.IsDot ? null : new BufferedHttpReader(ssl),
+                        IsDot = ep.IsDot,
+                        CreatedAtTicks = DateTime.UtcNow.Ticks,
+                        LastUsedTicks = DateTime.UtcNow.Ticks,
+                        Epoch = epoch
+                    };
+                    ownedByConn = true;
+
+                    bool serverClose;
+                    byte[] resp = ExecuteQueryOnConnectedTls(ep, conn, dnsQuery, out serverClose);
+                    if (resp != null)
+                        RecordEndpointSuccess("ep:" + ep.Ip, (int)epSw.ElapsedMilliseconds);
+                    else
+                        RecordEndpointFailure("ep:" + ep.Ip);
+                    if (resp != null && !serverClose && !ct.IsCancellationRequested)
+                    {
+                        ReturnPooledDohConn(conn);
+                    }
+                    else
+                    {
+                        conn.Dispose();
+                    }
+                    return resp;
+                }
+            }
+            catch
+            {
+                try { ssl?.Dispose(); } catch { }
+                try { socket?.Close(); } catch { }
+                return null;
+            }
+            finally
+            {
+                if (!ownedByConn && trackedPort != 0)
+                {
+                    PolymorphicStealthCodec.ReleaseBypassOwnedPort(trackedPort);
+                }
+            }
+        }
+
+        private static byte[] ExecuteQueryOnConnectedTls(Endpoint ep, PooledDohTlsConn conn, byte[] dnsQuery, out bool serverClose)
+        {
+            serverClose = true;
+            if (ep.IsDot)
+            {
+                // RFC 7858 DNS-over-TLS: 2-byte big-endian length prefix + DNS message (persistent over TLS!)
+                byte[] frame = new byte[2 + dnsQuery.Length];
+                frame[0] = (byte)((dnsQuery.Length >> 8) & 0xFF);
+                frame[1] = (byte)(dnsQuery.Length & 0xFF);
+                Buffer.BlockCopy(dnsQuery, 0, frame, 2, dnsQuery.Length);
+                conn.Ssl.Write(frame, 0, frame.Length);
+                conn.Ssl.Flush();
+
+                byte[] lenHdr = ReadExact(conn.Ssl, 2);
+                int respLen = ((lenHdr[0] & 0xFF) << 8) | (lenHdr[1] & 0xFF);
+                if (respLen < 12 || respLen > 65535) return null;
+
+                byte[] body = ReadExact(conn.Ssl, respLen);
+                serverClose = false;
+                return body;
+            }
+            else
+            {
+                // RFC 8484 HTTP/1.1 POST /dns-query with persistent Connection: keep-alive
+                string reqHeader =
+                    "POST /dns-query HTTP/1.1\r\n" +
+                    "Host: " + ep.Sni + "\r\n" +
+                    "Accept: application/dns-message\r\n" +
+                    "Content-Type: application/dns-message\r\n" +
+                    "Content-Length: " + dnsQuery.Length + "\r\n" +
+                    "Connection: keep-alive\r\n\r\n";
+
+                byte[] hdrBytes = Encoding.ASCII.GetBytes(reqHeader);
+                byte[] fullReq = new byte[hdrBytes.Length + dnsQuery.Length];
+                Buffer.BlockCopy(hdrBytes, 0, fullReq, 0, hdrBytes.Length);
+                Buffer.BlockCopy(dnsQuery, 0, fullReq, hdrBytes.Length, dnsQuery.Length);
+
+                conn.Ssl.Write(fullReq, 0, fullReq.Length);
+                conn.Ssl.Flush();
+
+                return ReadHttpResponseBody(conn.Reader, out serverClose);
+            }
+        }
+
+        private static bool VerifyResolverCertificate(X509Certificate cert, X509Chain chain, SslPolicyErrors errors, string expectedDomainSuffix)
+        {
+            if (cert == null) return false;
+            if (errors == SslPolicyErrors.None) return true;
+
+            // If we spoofed SNI (e.g. vk.com), SChannel reports RemoteCertificateNameMismatch,
+            // so we require zero chain errors and verify the certificate Subject/SAN matches expectedDomainSuffix.
+            if ((errors & ~SslPolicyErrors.RemoteCertificateNameMismatch) != SslPolicyErrors.None)
+                return false;
+
+            try
+            {
+                var cert2 = cert as X509Certificate2 ?? new X509Certificate2(cert);
+                string subject = (cert2.Subject ?? "").ToLowerInvariant();
+                if (subject.Contains(expectedDomainSuffix.ToLowerInvariant()))
+                    return true;
+
+                string dnsName = cert2.GetNameInfo(X509NameType.DnsName, false) ?? "";
+                if (dnsName.IndexOf(expectedDomainSuffix, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+
+                foreach (X509Extension ext in cert2.Extensions)
+                {
+                    if (ext.Oid != null && ext.Oid.Value == "2.5.29.17") // Subject Alternative Name
+                    {
+                        string text = ext.Format(false) ?? "";
+                        if (text.IndexOf(expectedDomainSuffix, StringComparison.OrdinalIgnoreCase) >= 0)
+                            return true;
+                        string rawAscii = Encoding.ASCII.GetString(ext.RawData);
+                        if (rawAscii.IndexOf(expectedDomainSuffix, StringComparison.OrdinalIgnoreCase) >= 0)
+                            return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private sealed class BufferedHttpReader
+        {
+            private readonly Stream _stream;
+            private readonly byte[] _buf = new byte[4096];
+            private int _pos;
+            private int _len;
+
+            internal int BufferedCount => _len - _pos;
+
+            public BufferedHttpReader(Stream stream)
+            {
+                _stream = stream;
+            }
+
+            public string ReadLine()
+            {
+                var sb = new StringBuilder(64);
+                while (true)
+                {
+                    if (_pos >= _len)
+                    {
+                        _pos = 0;
+                        _len = _stream.Read(_buf, 0, _buf.Length);
+                        if (_len <= 0)
+                        {
+                            return sb.Length > 0 ? sb.ToString() : null;
+                        }
+                    }
+
+                    int start = _pos;
+                    while (_pos < _len)
+                    {
+                        byte c = _buf[_pos++];
+                        if (c == '\n')
+                        {
+                            int count = _pos - 1 - start;
+                            if (count > 0)
+                            {
+                                AppendAscii(sb, _buf, start, count);
+                            }
+                            if (sb.Length > 0 && sb[sb.Length - 1] == '\r')
+                            {
+                                sb.Length--;
+                            }
+                            return sb.ToString();
+                        }
+                    }
+
+                    if (_len > start)
+                    {
+                        AppendAscii(sb, _buf, start, _len - start);
+                    }
+                }
+            }
+
+            private static void AppendAscii(StringBuilder sb, byte[] buf, int offset, int count)
+            {
+                int remainingCap = 4096 - sb.Length;
+                int take = Math.Min(count, remainingCap);
+                for (int i = 0; i < take; i++)
+                {
+                    sb.Append((char)buf[offset + i]);
+                }
+            }
+
+            public byte[] ReadExactBytes(int count)
+            {
+                byte[] res = new byte[count];
+                int off = 0;
+                while (off < count)
+                {
+                    if (_pos < _len)
+                    {
+                        int avail = Math.Min(_len - _pos, count - off);
+                        Buffer.BlockCopy(_buf, _pos, res, off, avail);
+                        _pos += avail;
+                        off += avail;
+                    }
+                    else
+                    {
+                        int r = _stream.Read(res, off, count - off);
+                        if (r <= 0) throw new EndOfStreamException("Unexpected EOF reading DoH response");
+                        off += r;
+                    }
+                }
+                return res;
+            }
+
+            public byte[] ReadToEndLimited(int maxBytes)
+            {
+                using (var ms = new MemoryStream())
+                {
+                    if (_pos < _len)
+                    {
+                        int avail = Math.Min(_len - _pos, maxBytes);
+                        ms.Write(_buf, _pos, avail);
+                        _pos += avail;
+                    }
+                    byte[] tmp = new byte[4096];
+                    while (ms.Length < maxBytes)
+                    {
+                        int n = _stream.Read(tmp, 0, Math.Min(tmp.Length, maxBytes - (int)ms.Length));
+                        if (n <= 0) break;
+                        ms.Write(tmp, 0, n);
+                    }
+                    return ms.ToArray();
+                }
+            }
+        }
+
+        private static byte[] ReadHttpResponseBody(BufferedHttpReader reader, out bool serverClose)
+        {
+            serverClose = true;
+            string statusLine = reader.ReadLine();
+            if (string.IsNullOrEmpty(statusLine) || !statusLine.Contains(" 200"))
+                return null;
+
+            bool isHttp11 = statusLine.Contains("HTTP/1.1");
+            int contentLength = -1;
+            bool chunked = false;
+            string connHdr = null;
+            for (int i = 0; i < 64; i++)
+            {
+                string line = reader.ReadLine();
+                if (line == null) return null;
+                if (line.Length == 0) break;
+
+                if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                {
+                    int.TryParse(line.Substring(15).Trim(), out contentLength);
+                }
+                else if (line.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase) &&
+                         line.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    chunked = true;
+                }
+                else if (line.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase))
+                {
+                    connHdr = line.Substring(11).Trim();
+                }
+            }
+
+            bool keepAlive = isHttp11
+                ? !string.Equals(connHdr, "close", StringComparison.OrdinalIgnoreCase)
+                : string.Equals(connHdr, "keep-alive", StringComparison.OrdinalIgnoreCase);
+
+            if (contentLength > 0 && contentLength <= 65535)
+            {
+                serverClose = !keepAlive;
+                return reader.ReadExactBytes(contentLength);
+            }
+
+            if (chunked)
+            {
+                using (var ms = new MemoryStream())
+                {
+                    while (true)
+                    {
+                        string lenLine = reader.ReadLine();
+                        if (string.IsNullOrEmpty(lenLine)) break;
+                        int semi = lenLine.IndexOf(';');
+                        if (semi >= 0) lenLine = lenLine.Substring(0, semi);
+                        int chunkLen = Convert.ToInt32(lenLine.Trim(), 16);
+                        if (chunkLen <= 0)
+                        {
+                            // Consume trailing CRLF after last-chunk 0\r\n so persistent keep-alive framing stays clean
+                            while (true)
+                            {
+                                string trailer = reader.ReadLine();
+                                if (trailer == null || trailer.Length == 0) break;
+                            }
+                            serverClose = !keepAlive;
+                            break;
+                        }
+                        byte[] chunk = reader.ReadExactBytes(chunkLen);
+                        ms.Write(chunk, 0, chunk.Length);
+                        reader.ReadLine(); // trailing CRLF
+                    }
+                    return ms.ToArray();
+                }
+            }
+
+            serverClose = true;
+            return reader.ReadToEndLimited(65535);
+        }
+
+        private static byte[] ReadExact(Stream s, int count)
+        {
+            byte[] buf = new byte[count];
+            int off = 0;
+            while (off < count)
+            {
+                int r = s.Read(buf, off, count - off);
+                if (r <= 0) throw new EndOfStreamException("Unexpected EOF reading DoH/DoT response");
+                off += r;
+            }
+            return buf;
+        }
+
+        /// <summary>
+        /// Builds a standard RFC 1035 DNS wire query for qtype (1 = A, 28 = AAAA).
+        /// </summary>
+        public static byte[] BuildDnsQueryWire(string domain, int qtype)
+        {
+            using (var ms = new MemoryStream(64))
+            {
+                // Transaction ID (0x0000 per RFC 8484)
+                ms.WriteByte(0x00);
+                ms.WriteByte(0x00);
+                // Flags: Standard query with Recursion Desired (0x0100)
+                ms.WriteByte(0x01);
+                ms.WriteByte(0x00);
+                // QDCOUNT = 1, ANCOUNT = 0, NSCOUNT = 0, ARCOUNT = 0
+                ms.WriteByte(0x00); ms.WriteByte(0x01);
+                ms.WriteByte(0x00); ms.WriteByte(0x00);
+                ms.WriteByte(0x00); ms.WriteByte(0x00);
+                ms.WriteByte(0x00); ms.WriteByte(0x00);
+
+                string[] labels = domain.Trim('.').Split('.');
+                foreach (string label in labels)
+                {
+                    byte[] bytes = Encoding.ASCII.GetBytes(label);
+                    ms.WriteByte((byte)bytes.Length);
+                    ms.Write(bytes, 0, bytes.Length);
+                }
+                ms.WriteByte(0x00); // root label
+
+                // QTYPE
+                ms.WriteByte((byte)((qtype >> 8) & 0xFF));
+                ms.WriteByte((byte)(qtype & 0xFF));
+                // QCLASS = IN (1)
+                ms.WriteByte(0x00);
+                ms.WriteByte(0x01);
+
+                return ms.ToArray();
+            }
+        }
+
+        /// <summary>
+        /// Parses an RFC 1035 DNS wire response and extracts A (IPv4) and AAAA (IPv6) records.
+        /// </summary>
+        public static IPAddress[] ParseDnsResponseWire(byte[] msg)
+        {
+            IPAddress[] ips;
+            int rcode;
+            int ttl;
+            TryParseDnsResponseWire(msg, out ips, out rcode, out ttl);
+            return ips;
+        }
+
+        private static void TryParseDnsResponseWire(byte[] msg, out IPAddress[] ips, out int rcode, out int minTtlSeconds)
+        {
+            ips = new IPAddress[0];
+            rcode = -1;
+            minTtlSeconds = 120;
+            if (msg == null || msg.Length < 12) return;
+
+            int flags = ((msg[2] & 0xFF) << 8) | (msg[3] & 0xFF);
+            rcode = flags & 0x0F;
+            if (rcode == 3)
+            {
+                minTtlSeconds = 15;
+                return;
+            }
+            if (rcode != 0) return;
+
+            int qdCount = ((msg[4] & 0xFF) << 8) | (msg[5] & 0xFF);
+            int anCount = ((msg[6] & 0xFF) << 8) | (msg[7] & 0xFF);
+            int pos = 12;
+
+            for (int q = 0; q < qdCount; q++)
+            {
+                pos = SkipDnsName(msg, pos);
+                if (pos < 0 || pos + 4 > msg.Length) return;
+                pos += 4; // QTYPE + QCLASS
+            }
+
+            var result = new List<IPAddress>();
+            int observedMinTtl = int.MaxValue;
+
+            for (int a = 0; a < anCount; a++)
+            {
+                pos = SkipDnsName(msg, pos);
+                if (pos < 0 || pos + 10 > msg.Length) break;
+
+                int type = ((msg[pos] & 0xFF) << 8) | (msg[pos + 1] & 0xFF);
+                uint rrTtl = ((uint)(msg[pos + 4] & 0xFF) << 24) |
+                             ((uint)(msg[pos + 5] & 0xFF) << 16) |
+                             ((uint)(msg[pos + 6] & 0xFF) << 8) |
+                             (uint)(msg[pos + 7] & 0xFF);
+                int rdLen = ((msg[pos + 8] & 0xFF) << 8) | (msg[pos + 9] & 0xFF);
+                pos += 10;
+                if (pos + rdLen > msg.Length) break;
+
+                if (type == 1 && rdLen == 4) // A
+                {
+                    byte[] ipBytes = new byte[4];
+                    Buffer.BlockCopy(msg, pos, ipBytes, 0, 4);
+                    result.Add(new IPAddress(ipBytes));
+                    if (rrTtl > 0 && rrTtl < (uint)observedMinTtl) observedMinTtl = (int)rrTtl;
+                }
+                else if (type == 28 && rdLen == 16) // AAAA
+                {
+                    byte[] ipBytes = new byte[16];
+                    Buffer.BlockCopy(msg, pos, ipBytes, 0, 16);
+                    result.Add(new IPAddress(ipBytes));
+                    if (rrTtl > 0 && rrTtl < (uint)observedMinTtl) observedMinTtl = (int)rrTtl;
+                }
+                pos += rdLen;
+            }
+
+            if (observedMinTtl != int.MaxValue)
+            {
+                minTtlSeconds = observedMinTtl;
+            }
+            ips = result.ToArray();
+        }
+
+        private static int SkipDnsName(byte[] msg, int pos)
+        {
+            int jumps = 0;
+            while (pos < msg.Length)
+            {
+                int len = msg[pos] & 0xFF;
+                if (len == 0)
+                {
+                    return pos + 1;
+                }
+                if ((len & 0xC0) == 0xC0)
+                {
+                    if (pos + 1 >= msg.Length) return -1;
+                    return pos + 2;
+                }
+                pos += 1 + len;
+                if (++jumps > 128) return -1;
+            }
+            return -1;
+        }
+    }
+}
