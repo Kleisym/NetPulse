@@ -636,7 +636,7 @@ namespace NetPulse.Bypass
                     return true;
                 }
 
-                // Fallback: GetBestInterface(1.1.1.1) provided it is not virtual/tunnel
+                // Fallback 1: GetBestInterface(1.1.1.1) provided it is not virtual/tunnel
                 uint bestIf;
                 if (WintunNative.GetBestInterface(0x01010101u, out bestIf) == 0 && bestIf > 0)
                 {
@@ -656,11 +656,60 @@ namespace NetPulse.Bypass
                         }
                         catch { }
                     }
+
+                    // Fallback 2 (Hyper-V / VM / Cloud PC hosts where the sole uplink is a guest NIC):
+                    // accept GetBestInterface(1.1.1.1) when it is UP with an IPv4 gateway and NOT a VPN/TUN adapter.
+                    foreach (NetworkInterface ni in allNics)
+                    {
+                        try
+                        {
+                            if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                            if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                                ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                            if (IsVpnOrOwnTunnelInterface(ni.Name, ni.Description)) continue;
+                            IPInterfaceProperties props = ni.GetIPProperties();
+                            int idx = props.GetIPv4Properties().Index;
+                            if (idx == (int)bestIf)
+                            {
+                                ipv4IfIndex = idx;
+                                ipv6IfIndex = TryGetIpv6IfIndex(ni, props);
+                                ifaceName = ni.Name ?? ni.Description ?? ("if#" + idx);
+                                return true;
+                            }
+                        }
+                        catch { }
+                    }
                 }
             }
             catch { }
 
             return false;
+        }
+
+        private static bool IsVpnOrOwnTunnelInterface(string name, string description)
+        {
+            string combined = ((name ?? "") + " " + (description ?? "")).ToLowerInvariant();
+            return combined.Contains("netpulse") ||
+                   combined.Contains("wintun") ||
+                   combined.Contains("wireguard") ||
+                   combined.Contains("openvpn") ||
+                   combined.Contains("tap-windows") ||
+                   combined.Contains("tailscale") ||
+                   combined.Contains("zerotier") ||
+                   combined.Contains("radmin") ||
+                   combined.Contains("hamachi") ||
+                   combined.Contains("nordlynx") ||
+                   combined.Contains("amnezia") ||
+                   combined.Contains("sing-box") ||
+                   combined.Contains("clash") ||
+                   combined.Contains("v2ray") ||
+                   combined.Contains("xray") ||
+                   combined.Contains("warp") ||
+                   combined.Contains("outline") ||
+                   combined.Contains("teredo") ||
+                   combined.Contains("isatap") ||
+                   combined.Contains("wsl") ||
+                   combined.Contains("docker");
         }
 
         private static bool IsVirtualOrTunnelInterface(string name, string description)
