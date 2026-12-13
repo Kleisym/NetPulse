@@ -692,10 +692,30 @@ namespace NetPulse.Bypass
                    buf[offset + 11] == 0xFD && buf[offset + 12] == 0xFD;
         }
 
+        /// <summary>
+        /// v6.5 RFC-standard 100% Zero-Fake, Zero-BadChecksum, Zero-Reorder In-Order 2-Segment TLS Prefix Split
+        /// for Anti-Cheat HTTPS CDNs &amp; SNI-less PQ Packet 1. Produces strictly ascending TCP sequence numbers,
+        /// full original TTL, valid checksums, and bit-exact payload reassembly.
+        /// </summary>
+        public static List<DesyncPacketAction> BuildInOrderPrefixSplit(
+            byte[] origBuf, int origLen, in ParsedPacket pkt, int prefixBytes = 2)
+        {
+            var actions = new List<DesyncPacketAction>(4);
+            BuildInOrderPrefixSplitCore(origBuf, origLen, pkt, prefixBytes, actions, null);
+            return actions;
+        }
+
         internal static void BuildInOrderPrefixSplitInto(
             byte[] origBuf, int origLen, in ParsedPacket pkt, int prefixBytes, ThreadBufferPool pool)
         {
             pool.Reset();
+            BuildInOrderPrefixSplitCore(origBuf, origLen, pkt, prefixBytes, pool.ActionList, pool);
+        }
+
+        private static void BuildInOrderPrefixSplitCore(
+            byte[] origBuf, int origLen, in ParsedPacket pkt, int prefixBytes,
+            List<DesyncPacketAction> actions, ThreadBufferPool pool)
+        {
             int payloadOff = pkt.PayloadOffset;
             int payloadLen = pkt.PayloadLength;
             if (payloadLen <= 4 || origBuf == null || payloadOff + payloadLen > origLen) return;
@@ -719,11 +739,75 @@ namespace NetPulse.Bypass
                     byte segFlags = isFinal
                         ? (byte)(pkt.TcpFlags | TcpFlagAck | TcpFlagPsh)
                         : (byte)((pkt.TcpFlags & ~TcpFlagPsh) | TcpFlagAck);
-                    pool.ActionList.Add(BuildTcpSegmentAction(origBuf, pkt, origBuf, payloadOff + curOff, chunk,
+                    actions.Add(BuildTcpSegmentAction(origBuf, pkt, origBuf, payloadOff + curOff, chunk,
                         unchecked(pkt.TcpSeq + (uint)curOff), pkt.TcpAck, segFlags, pkt.Ttl, false, idDelta++, false, false, pool));
                     curOff += chunk;
                 }
             }
+        }
+
+        /// <summary>
+        /// v6.5 RFC-standard 100% Zero-Fake, Zero-BadChecksum, Zero-Reorder In-Order 3-Segment SLD Split
+        /// for games &amp; game CDNs (DBD, AWS GameLift/EC2, Roblox, Steam, Epic, Riot, Battle.net) on Packet #1:
+        /// Cuts cleanly at byte 1 (breaking TLS header framing) and inside the SNI Second-Level Domain
+        /// with strictly ascending TCP sequence numbers, full original TTL, valid checksums, and bit-exact reassembly.
+        /// </summary>
+        public static List<DesyncPacketAction> BuildInOrderSldSplit(
+            byte[] origBuf, int origLen, in ParsedPacket pkt, bool isContinuation = false)
+        {
+            var actions = new List<DesyncPacketAction>(4);
+            BuildInOrderSldSplitCore(origBuf, origLen, pkt, isContinuation, null, actions, null);
+            return actions;
+        }
+
+        internal static void BuildInOrderSldSplitInto(
+            byte[] origBuf, int origLen, in ParsedPacket pkt, bool isContinuation, int[] preScannedSniAbs, ThreadBufferPool pool)
+        {
+            pool.Reset();
+            BuildInOrderSldSplitCore(origBuf, origLen, pkt, isContinuation, preScannedSniAbs, pool.ActionList, pool);
+        }
+
+        private static void BuildInOrderSldSplitCore(
+            byte[] origBuf, int origLen, in ParsedPacket pkt, bool isContinuation,
+            int[] preScannedSniAbs, List<DesyncPacketAction> actions, ThreadBufferPool pool)
+        {
+            int payloadOff = pkt.PayloadOffset;
+            int payloadLen = pkt.PayloadLength;
+            if (payloadLen <= 4 || origBuf == null || payloadOff + payloadLen > origLen) return;
+
+            int[] sni = preScannedSniAbs;
+            if (sni == null)
+            {
+                if (!isContinuation)
+                {
+                    sni = TlsDpiSplitter.FindTlsSniSpan(origBuf, payloadOff, payloadLen);
+                }
+                else
+                {
+                    string ignoredHost;
+                    sni = FindSniSpanInContinuation(origBuf, payloadOff, payloadLen, out ignoredHost);
+                }
+            }
+
+            int sniMid = -1;
+            int sldMid = -1;
+            if (sni != null && sni[1] > sni[0])
+            {
+                int rs = sni[0] - payloadOff;
+                int re = sni[1] - payloadOff;
+                if (rs >= 0 && re <= payloadLen && re > rs)
+                {
+                    sniMid = rs + Math.Max(1, (re - rs) / 2);
+                    int sm = TlsDpiSplitter.FindSldMidpoint(origBuf, sni[0], sni[1]) - payloadOff;
+                    sldMid = (sm > 1 && sm < payloadLen)
+                        ? JitterInsideSld(origBuf, payloadOff, sni[0], sni[1], sm, payloadLen)
+                        : PolymorphicStealthCodec.JitterSplitOffset(sniMid, Math.Max(2, rs + 1), Math.Min(payloadLen - 1, Math.Max(2, re - 1)));
+                }
+            }
+
+            int maxSegPayload = Math.Min(MaxTcpSegmentPayload, EffectiveMaxTcpPayload);
+            EmitInOrderSldSplitSegments(origBuf, pkt, payloadOff, payloadLen,
+                sniMid, sldMid, maxSegPayload, 1, actions, pool);
         }
 
         /// <summary>
@@ -797,6 +881,16 @@ namespace NetPulse.Bypass
             {
                 if (MatchesDomainSuffix(h, PassthroughGameDomains[i]))
                     return true;
+            }
+            // Match AWS GameLift & EC2 game server endpoints (e.g. gamelift.eu-central-1.amazonaws.com, ec2.eu-central-1.amazonaws.com)
+            // without matching shared AWS web API/S3 endpoints (e.g. api.amazonaws.com, s3.amazonaws.com).
+            if (MatchesDomainSuffix(h, "amazonaws.com") &&
+                (h.StartsWith("gamelift.", StringComparison.OrdinalIgnoreCase) ||
+                 h.IndexOf(".gamelift.", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 h.StartsWith("ec2.", StringComparison.OrdinalIgnoreCase) ||
+                 h.IndexOf(".ec2.", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                return true;
             }
             return false;
         }
@@ -1058,6 +1152,22 @@ namespace NetPulse.Bypass
             StrictTspuMultiFooling = 3
         }
 
+        private static byte[] BuildPolymorphicFakeContinuation(int maxSegPayload, int targetLen)
+        {
+            byte[] baseDecoy = BuildPolymorphicFakeTls(maxSegPayload, true);
+            int desired = Math.Min(maxSegPayload, Math.Max(baseDecoy.Length, targetLen));
+            if (desired <= baseDecoy.Length) return baseDecoy;
+            byte[] expanded = new byte[desired];
+            Buffer.BlockCopy(baseDecoy, 0, expanded, 0, baseDecoy.Length);
+            int extra = desired - baseDecoy.Length;
+            if (extra >= 4)
+            {
+                WriteUInt16Be(expanded, baseDecoy.Length, 0x0015); // TLS padding extension
+                WriteUInt16Be(expanded, baseDecoy.Length + 2, (ushort)(extra - 4));
+            }
+            return expanded;
+        }
+
         private static byte[] BuildPolymorphicFakeTls(int maxSegPayload, bool isContinuation)
         {
             byte[] fake = isContinuation
@@ -1221,7 +1331,7 @@ namespace NetPulse.Bypass
                 if (5 + announcedRecLen > payloadLen && announcedRecLen <= 16384)
                 {
                     isMultiSegPqHello = true;
-                    expectedContLen = Math.Min(maxSegPayload, Math.Max(64, Math.Min(512, (5 + announcedRecLen) - payloadLen)));
+                    expectedContLen = Math.Min(maxSegPayload, Math.Max(64, (5 + announcedRecLen) - payloadLen));
                 }
             }
             uint contSeq = unchecked(pkt.TcpSeq + (uint)payloadLen);
@@ -1243,7 +1353,7 @@ namespace NetPulse.Bypass
                         pkt.TcpSeq, badAck, ackPshFlags, pkt.Ttl, false, 1, false, true, pool));
                     if (isMultiSegPqHello)
                     {
-                        byte[] fakeCont = BuildPolymorphicFakeTls(maxSegPayload, true);
+                        byte[] fakeCont = BuildPolymorphicFakeContinuation(maxSegPayload, expectedContLen);
                         int fcLen = Math.Min(expectedContLen, fakeCont.Length);
                         actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont, 0, fcLen,
                             contSeq, badAck, ackPshFlags, pkt.Ttl, false, 2, false, true, pool));
@@ -1262,7 +1372,7 @@ namespace NetPulse.Bypass
                         pkt.TcpSeq, pkt.TcpAck, ackPshFlags, pkt.Ttl, false, 1, true, true, pool));
                     if (isMultiSegPqHello)
                     {
-                        byte[] fakeCont = BuildPolymorphicFakeTls(maxSegPayload, true);
+                        byte[] fakeCont = BuildPolymorphicFakeContinuation(maxSegPayload, expectedContLen);
                         int fcLen = Math.Min(expectedContLen, fakeCont.Length);
                         actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont, 0, fcLen,
                             contSeq, pkt.TcpAck, ackPshFlags, pkt.Ttl, false, 2, true, true, pool));
@@ -1292,7 +1402,7 @@ namespace NetPulse.Bypass
                     }
                     if (isMultiSegPqHello)
                     {
-                        byte[] fakeCont = BuildPolymorphicFakeTls(maxSegPayload, true);
+                        byte[] fakeCont = BuildPolymorphicFakeContinuation(maxSegPayload, expectedContLen);
                         int fcLen = Math.Min(expectedContLen, fakeCont.Length);
                         actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont, 0, fcLen,
                             contSeq, badAck, ackPshFlags, pkt.Ttl, false, 2, false, true, pool));
@@ -1312,7 +1422,7 @@ namespace NetPulse.Bypass
                         pkt.TcpSeq, pkt.TcpAck, noAckFlags, pkt.Ttl, true, 1, false, true, pool));
                     if (isMultiSegPqHello)
                     {
-                        byte[] fakeCont = BuildPolymorphicFakeTls(maxSegPayload, true);
+                        byte[] fakeCont = BuildPolymorphicFakeContinuation(maxSegPayload, expectedContLen);
                         int fcLen = Math.Min(expectedContLen, fakeCont.Length);
                         actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont, 0, fcLen,
                             contSeq, pkt.TcpAck, noAckFlags, pkt.Ttl, true, 2, false, true, pool));
@@ -1353,7 +1463,7 @@ namespace NetPulse.Bypass
                     }
                     if (isMultiSegPqHello)
                     {
-                        byte[] fakeCont = BuildPolymorphicFakeTls(maxSegPayload, true);
+                        byte[] fakeCont = BuildPolymorphicFakeContinuation(maxSegPayload, expectedContLen);
                         int fcLen = Math.Min(expectedContLen, fakeCont.Length);
                         actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont, 0, fcLen,
                             contSeq, pkt.TcpAck, ackPshFlags, pkt.Ttl, false, 5, true, true, pool));

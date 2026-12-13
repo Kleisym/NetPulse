@@ -688,26 +688,11 @@ namespace NetPulse.Bypass
 
         private static bool IsVpnOrOwnTunnelInterface(string name, string description)
         {
+            if (NetworkAccelerator.IsExcludedTunnelOrVpnAdapter(name, description)) return true;
             string combined = ((name ?? "") + " " + (description ?? "")).ToLowerInvariant();
-            return combined.Contains("netpulse") ||
-                   combined.Contains("wintun") ||
-                   combined.Contains("wireguard") ||
-                   combined.Contains("openvpn") ||
-                   combined.Contains("tap-windows") ||
-                   combined.Contains("tailscale") ||
-                   combined.Contains("zerotier") ||
-                   combined.Contains("radmin") ||
-                   combined.Contains("hamachi") ||
-                   combined.Contains("nordlynx") ||
-                   combined.Contains("amnezia") ||
-                   combined.Contains("sing-box") ||
-                   combined.Contains("clash") ||
-                   combined.Contains("v2ray") ||
-                   combined.Contains("xray") ||
-                   combined.Contains("warp") ||
-                   combined.Contains("outline") ||
-                   combined.Contains("teredo") ||
+            return combined.Contains("teredo") ||
                    combined.Contains("isatap") ||
+                   combined.Contains("6to4") ||
                    combined.Contains("wsl") ||
                    combined.Contains("docker");
         }
@@ -811,6 +796,95 @@ namespace NetPulse.Bypass
                 }
             }
             return map;
+        }
+
+        /// <summary>
+        /// Returns the IPv4 interface index holding the winning lowest-metric default route
+        /// (recognizing both 0.0.0.0/0 and full-cover split-default 0.0.0.0/1 + 128.0.0.0/1 used by OpenVPN/Hiddify/sing-box).
+        /// </summary>
+        public static uint QueryLowestMetricDefaultIpv4IfIndex()
+        {
+            IntPtr tbl = IntPtr.Zero;
+            try
+            {
+                if (WintunNative.GetIpForwardTable2(WintunNative.AfInet, out tbl) != 0 || tbl == IntPtr.Zero)
+                    return 0;
+
+                var zeroRoutes = new Dictionary<uint, uint>();
+                var halfLowRoutes = new Dictionary<uint, uint>();
+                var halfHighRoutes = new Dictionary<uint, uint>();
+                uint halfHighNetOrder = unchecked((uint)IPAddress.HostToNetworkOrder(unchecked((int)0x80000000u)));
+
+                uint num = (uint)Marshal.ReadInt32(tbl, 0);
+                int rowSize = Marshal.SizeOf(typeof(WintunNative.MIB_IPFORWARD_ROW2));
+                int maxScan = (int)Math.Min(num, 4096u);
+                for (int i = 0; i < maxScan; i++)
+                {
+                    IntPtr rowPtr = new IntPtr(tbl.ToInt64() + 8 + (long)i * rowSize);
+                    var row = (WintunNative.MIB_IPFORWARD_ROW2)Marshal.PtrToStructure(rowPtr, typeof(WintunNative.MIB_IPFORWARD_ROW2));
+                    if (row.DestinationPrefix.Prefix.Family != WintunNative.AfInet || row.InterfaceIndex == 0)
+                        continue;
+
+                    if (row.DestinationPrefix.PrefixLength == 0 && row.DestinationPrefix.Prefix.Ipv4Addr == 0)
+                    {
+                        uint cur;
+                        if (!zeroRoutes.TryGetValue(row.InterfaceIndex, out cur) || row.Metric < cur)
+                            zeroRoutes[row.InterfaceIndex] = row.Metric;
+                    }
+                    else if (row.DestinationPrefix.PrefixLength == 1)
+                    {
+                        if (row.DestinationPrefix.Prefix.Ipv4Addr == 0)
+                        {
+                            uint cur;
+                            if (!halfLowRoutes.TryGetValue(row.InterfaceIndex, out cur) || row.Metric < cur)
+                                halfLowRoutes[row.InterfaceIndex] = row.Metric;
+                        }
+                        else if (row.DestinationPrefix.Prefix.Ipv4Addr == halfHighNetOrder)
+                        {
+                            uint cur;
+                            if (!halfHighRoutes.TryGetValue(row.InterfaceIndex, out cur) || row.Metric < cur)
+                                halfHighRoutes[row.InterfaceIndex] = row.Metric;
+                        }
+                    }
+                }
+
+                // Longest-prefix-match: a /1 pair (0.0.0.0/1 + 128.0.0.0/1) overrides 0.0.0.0/0 on Windows!
+                uint bestSplitIf = 0;
+                long bestSplitScore = long.MaxValue;
+                foreach (var kv in halfLowRoutes)
+                {
+                    uint hiMetric;
+                    if (!halfHighRoutes.TryGetValue(kv.Key, out hiMetric)) continue;
+                    long total = QueryIpv4InterfaceMetric(kv.Key) + Math.Max(kv.Value, hiMetric);
+                    if (total < bestSplitScore)
+                    {
+                        bestSplitScore = total;
+                        bestSplitIf = kv.Key;
+                    }
+                }
+                if (bestSplitIf > 0) return bestSplitIf;
+
+                uint bestZeroIf = 0;
+                long bestZeroScore = long.MaxValue;
+                foreach (var kv in zeroRoutes)
+                {
+                    long total = QueryIpv4InterfaceMetric(kv.Key) + kv.Value;
+                    if (total < bestZeroScore)
+                    {
+                        bestZeroScore = total;
+                        bestZeroIf = kv.Key;
+                    }
+                }
+                return bestZeroIf;
+            }
+            catch { return 0; }
+            finally
+            {
+                if (tbl != IntPtr.Zero)
+                {
+                    try { WintunNative.FreeMibTable(tbl); } catch { }
+                }
+            }
         }
     }
 }

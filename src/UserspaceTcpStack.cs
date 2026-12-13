@@ -139,7 +139,7 @@ namespace NetPulse.Bypass
     /// </summary>
     public sealed class UserspaceTcpStack : IDisposable
     {
-        private const int MaxFlows = 512;
+        private const int MaxFlows = 1024;
         private const int RxRingCapacity = 524288;    // 512 KB per flow
         private const int MaxUnackedBytes = 262144;   // 256 KB in-flight per flow
         private const int MaxOooSegments = 16;
@@ -162,7 +162,7 @@ namespace NetPulse.Bypass
             public byte[] Data;
         }
 
-        private const int MaxPooledRxRings = 16;
+        private const int MaxPooledRxRings = 24;
         private static readonly ConcurrentStack<byte[]> _rxRingPool = new ConcurrentStack<byte[]>();
         private static long _leasedRxRings;
 

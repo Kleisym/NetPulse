@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $OutExe = Join-Path $DistDir "NetPulse.exe"
-$OutZip = Join-Path $DistDir "NetPulse-v6.4.0-Portable.zip"
+$OutZip = Join-Path $DistDir "NetPulse-v6.5.0-Portable.zip"
 $GuideTxt = Join-Path $DistDir "HOW_TO_USE_RU.txt"
 $Manifest = Join-Path $SrcDir "app.manifest"
 $AppIcon = Join-Path $SrcDir "netpulse.ico"
@@ -54,7 +54,7 @@ if (Test-Path $LegacyLockedDir) {
     }
 }
 
-foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip")) {
+foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip")) {
     $p = Join-Path $DistDir $oldArtifact
     if (Test-Path $p) {
         try {
@@ -188,7 +188,7 @@ function Invoke-NetPulseCompile {
 $StageExe = Join-Path $DistDir "NetPulse.stage.exe"
 if (Test-Path $StageExe) { Remove-Item -Force $StageExe -ErrorAction SilentlyContinue }
 
-Write-Host "Compiling clean standalone single-file NetPulse.exe v6.4.0.0 (requireAdministrator, zero UPX/obfuscation)..."
+Write-Host "Compiling clean standalone single-file NetPulse.exe v6.5.0.0 (requireAdministrator, zero UPX/obfuscation)..."
 Invoke-NetPulseCompile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe"
 
 if (Test-Path $OutExe) {
@@ -222,61 +222,54 @@ $FileInfo = Get-Item $OutExe
 $Sha256 = Get-Sha256Hex $OutExe
 Write-Host "Successfully built: $($FileInfo.FullName) ($($FileInfo.Length) bytes, SHA256=$Sha256)"
 
-# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v6.4
+# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v6.5
 $GuideLines = @(
     "======================================================================",
-    "  NetPulse v6.4 — Универсальный, лёгкий и безопасный обход блокировок",
-    "  (1 единый .exe · YouTube & Shorts 4K · Discord + Voice · Telegram · Сайты · Игры 0ms)",
+    "  NetPulse v6.5 — Полный обход блокировок и ускорение интернета",
+    "  (1 файл .exe · YouTube и Shorts · Discord · Telegram · Игры · Все сайты)",
     "======================================================================",
     "",
-    "NetPulse 6.4 (NetPulse.exe) — полностью автономная программа в ОДНОМ",
-    "файле для Windows 7/8/8.1/10/11 (x64 / x86 / ARM64) без установки,",
-    "без выбора режимов и с околонулевой нагрузкой на ПК в простое.",
+    "NetPulse 6.5 (NetPulse.exe) — простая программа в одном файле для Windows,",
+    "которая убирает блокировки и ускоряет соединение сразу для всего:",
+    "YouTube и Shorts, Discord (включая голос), Telegram, любых зарубежных",
+    "сайтов и онлайн-игр (Dead by Daylight, Roblox, Steam, Valorant и др.).",
     "",
-    "Что нового в NetPulse 6.4:",
-    "  • Единый автоматический движок без выбора режимов:",
-    "    - Всё включено из коробки: YouTube, Shorts, Discord (+ Voice),",
-    "      Telegram (WSS + MTProto) и любые зарубежные сайты;",
-    "    - Игры, античиты и российские (.ru/банки) сайты идут 0ms DIRECT;",
-    "    - При запуске античита (EasyAntiCheat / Vanguard / FACEIT) сам",
-    "      переключается на Wintun + Smart PAC и сам возвращает WinDivert",
-    "      после закрытия античита.",
-    "  • Исправления сети и длительного аптайма:",
-    "    - Полный перехват 2-го сегмента Post-Quantum ML-KEM ClientHello;",
-    "    - Перехват LAN-роутерного DNS (192.168.x.x / 10.x.x.x) и очистка",
-    "      HTTPS/SVCB записей для зарубежных сайтов;",
-    "    - Стабильный Telegram WSS без лагов при многочасовой работе и",
-    "      кнопка «Обновить сеть» для мгновенного восстановления без перезапуска.",
-    "  • Новый интерфейс Cyber-Glass и тёмное меню в системном трее:",
-    "    - 4 живых индикатора: YouTube · Shorts · Discord · Telegram;",
-    "    - Фирменное тёмное меню по правой кнопке мыши на иконке в трее;",
-    "    - Полная пауза отрисовки и сжатие ОЗУ при сворачивании в трей.",
-    "  • Чистая AV-дружественная сборка (v6.4.0.0):",
-    "    - Без UPX, без обфускации и без скрытых запусков sc/netsh/ipconfig/schtasks;",
-    "    - Официальные подписанные драйверы WinDivert 2.2.2 и Wintun 0.14.1",
-    "      извлекаются в %LOCALAPPDATA%\NetPulse\drivers\v6.4\ с проверкой SHA-256.",
+    "Главное в NetPulse 6.5:",
+    "  • Полная защита без выбора режимов и урезанных вариантов:",
+    "    - Всё работает сразу из коробки: браузеры, мессенджеры и игры;",
+    "    - Привычные российские сайты и банки открываются как обычно.",
+    "  • Ускоритель сети без замедления интернета:",
+    "    - Снижает задержки в играх, голосовых звонках и при загрузке видео;",
+    "    - Все настройки ускорителя полностью обратимы при выходе.",
+    "  • Полная совместимость с античитами и любым VPN:",
+    "    - Бесшовно работает рядом с античитами без ошибок и конфликтов;",
+    "    - При включении вашего VPN автоматически переходит в режим",
+    "      «Синхронизация с VPN», а после отключения VPN сразу возвращает",
+    "      полную защиту.",
+    "  • Тёмное меню в системном трее и минимальная нагрузка на ПК:",
+    "    - При сворачивании почти не расходует память и процессор;",
+    "    - По правому клику на значке в трее доступны статус, проверка связи,",
+    "      обновление сети, автозапуск и чистый выход.",
     "",
     "----------------------------------------------------------------------",
-    "БЫСТРЫЙ СТАРТ",
+    "БЫСТРЫЙ СТАРТ (3 ШАГА)",
     "----------------------------------------------------------------------",
-    "1. Запустите NetPulse.exe и подтвердите стандартный запрос прав",
-    "   администратора (UAC). Запускать можно до игры, после игры или во",
-    "   время работы EasyAntiCheat / Vanguard / FACEIT.",
-    "2. Настраивать режимы не требуется — защита включается автоматически.",
-    "3. Сверните окно в трей (иконка возле часов):",
+    "1. Запустите NetPulse.exe от имени администратора.",
+    "2. Ничего настраивать не нужно — полная защита и ускоритель включатся",
+    "   автоматически.",
+    "3. Сверните окно в системный трей возле часов:",
     "   - Левый клик — открыть окно NetPulse;",
-    "   - Правый клик — тёмное меню статуса, проверки сервисов, мгновенного",
-    "     обновления сети, автозапуска и безопасного выхода.",
-    "4. Если интернет на ПК перезагружался или завис Telegram — нажмите",
-    "   «Обновить сеть» в панели диагностики или в меню трея.",
-    "5. При выходе все фильтры ядра, адаптер Wintun и системный прокси",
-    "   полностью очищаются.",
+    "   - Правый клик — тёмное меню управления (вкл/выкл, проверка связи,",
+    "     обновление сети, автозапуск и безопасный выход).",
+    "",
+    "При выходе из программы все сетевые настройки Windows полностью",
+    "возвращаются в исходное состояние.",
     "======================================================================"
 )
 [System.IO.File]::WriteAllText($GuideTxt, ($GuideLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Successfully generated guide: $GuideTxt"
 
-# Package NetPulse-v6.4.0-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
+# Package NetPulse-v6.5.0-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
 if (Test-Path $OutZip) {
     Remove-Item -Force $OutZip
 }

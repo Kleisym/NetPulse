@@ -105,7 +105,9 @@ namespace NetPulse.Bypass
         private static readonly ConcurrentStack<SocketAsyncEventArgs> SaeaPool = new ConcurrentStack<SocketAsyncEventArgs>();
         private static readonly ConcurrentStack<SocketAsyncEventArgs> SendSaeaPool = new ConcurrentStack<SocketAsyncEventArgs>();
         private Timer _originReaperTimer;
+        private int _reaperTimerArmed;
         private int _reaperInFlight;
+        internal bool IsReaperTimerArmedForTest => Volatile.Read(ref _reaperTimerArmed) != 0;
 
         private sealed class HostStrategyEntry
         {
@@ -147,12 +149,12 @@ namespace NetPulse.Bypass
 
         private static readonly UserspaceDesyncStrategy[] GgcUserspaceStrategyRotation = new UserspaceDesyncStrategy[]
         {
+            UserspaceDesyncStrategy.OobSniSplit,
             UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
-            UserspaceDesyncStrategy.Micro4FullFlush,
             UserspaceDesyncStrategy.Hdr2Sni2Bulk,
+            UserspaceDesyncStrategy.Micro4FullFlush,
             UserspaceDesyncStrategy.Compact4Record,
-            UserspaceDesyncStrategy.Micro6SldFlush,
-            UserspaceDesyncStrategy.OobSniSplit
+            UserspaceDesyncStrategy.Micro6SldFlush
         };
 
         private readonly ConcurrentDictionary<string, HostStrategyEntry> _hostStrategyCache =
@@ -184,6 +186,7 @@ namespace NetPulse.Bypass
         public int SocksPort { get; private set; } = DefaultSocksPort;
         public int HttpPort { get; private set; } = DefaultHttpPort;
         public bool IsRunning => _isRunning;
+        public string BuildTelegramSocksUrl() => "tg://socks?server=127.0.0.1&port=" + SocksPort;
 
         public BypassProfile Profile
         {
@@ -313,8 +316,12 @@ namespace NetPulse.Bypass
             _lastNetworkFingerprint = DohResolver.GetActiveNetworkFingerprint();
             SubscribeNetworkEvents();
             try { _originReaperTimer?.Dispose(); } catch { }
-            int sweepPeriodMs = (IdlePipeTimeoutMsForTest > 0) ? Math.Max(150, Math.Min(5000, IdlePipeTimeoutMsForTest / 2)) : 30000;
-            _originReaperTimer = new Timer(_ => RunOriginAndPipeReaper(), null, sweepPeriodMs, sweepPeriodMs);
+            Interlocked.Exchange(ref _reaperTimerArmed, 0);
+            _originReaperTimer = new Timer(_ => RunOriginAndPipeReaper(), null, Timeout.Infinite, Timeout.Infinite);
+            if (IdlePipeTimeoutMsForTest > 0)
+            {
+                EnsureReaperTimerArmed();
+            }
             LogEvent("Движок запущен: SOCKS5 127.0.0.1:" + SocksPort + " · HTTP/PAC 127.0.0.1:" + HttpPort, true);
 
             Thread socksThread = new Thread(AcceptSocksLoop)
@@ -337,6 +344,7 @@ namespace NetPulse.Bypass
             UnsubscribeNetworkEvents();
             if (!_isRunning) return;
             _isRunning = false;
+            Interlocked.Exchange(ref _reaperTimerArmed, 0);
             try { _originReaperTimer?.Dispose(); } catch { }
             _originReaperTimer = null;
             TelegramWssFront.PrewarmedWsPool.ReleaseOwner();
@@ -441,6 +449,21 @@ namespace NetPulse.Bypass
             return true;
         }
 
+        private void EnsureReaperTimerArmed()
+        {
+            if (!_isRunning) return;
+            Timer t = _originReaperTimer;
+            if (t == null) return;
+            if (Interlocked.CompareExchange(ref _reaperTimerArmed, 1, 0) == 0)
+            {
+                int sweepPeriodMs = (IdlePipeTimeoutMsForTest > 0)
+                    ? Math.Max(150, Math.Min(5000, IdlePipeTimeoutMsForTest / 2))
+                    : 30000;
+                try { t.Change(sweepPeriodMs, sweepPeriodMs); }
+                catch { Interlocked.Exchange(ref _reaperTimerArmed, 0); }
+            }
+        }
+
         private void RunOriginAndPipeReaper()
         {
             if (!_isRunning) return;
@@ -451,6 +474,15 @@ namespace NetPulse.Bypass
                     _hostStrategyCache.Count <= 256 && _hostUserspaceStrategyCache.Count <= 256)
                 {
                     TrimIdlePools(16, 8);
+                    if (IdlePipeTimeoutMsForTest <= 0 && Interlocked.CompareExchange(ref _reaperTimerArmed, 0, 1) == 1)
+                    {
+                        try { _originReaperTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+                        if (!_keepAliveOriginPool.IsEmpty || !_activePipes.IsEmpty ||
+                            _hostStrategyCache.Count > 256 || _hostUserspaceStrategyCache.Count > 256)
+                        {
+                            EnsureReaperTimerArmed();
+                        }
+                    }
                     return;
                 }
                 if (!_keepAliveOriginPool.IsEmpty) PruneKeepAliveOriginPool();
@@ -645,8 +677,8 @@ namespace NetPulse.Bypass
             UserspaceDesyncStrategy cached;
             if (TryGetCachedUserspaceStrategy(host, out cached))
                 return cached;
-            if (IsGoogleVideoHost(host))
-                return UserspaceDesyncStrategy.SldRecord3Tcp1BFlush;
+            if (IsGoogleVideoHost(host) || PacketDesyncCodec.IsYoutubeOrGoogleVideoHost(host))
+                return UserspaceDesyncStrategy.OobSniSplit;
             return UserspaceDesyncStrategy.Compact4Record;
         }
 
@@ -681,7 +713,7 @@ namespace NetPulse.Bypass
 
         public UserspaceDesyncStrategy RecordUserspaceStrategyFailure(string host, UserspaceDesyncStrategy failedStrategy)
         {
-            UserspaceDesyncStrategy[] ladder = IsGoogleVideoHost(host)
+            UserspaceDesyncStrategy[] ladder = (IsGoogleVideoHost(host) || PacketDesyncCodec.IsYoutubeOrGoogleVideoHost(host))
                 ? GgcUserspaceStrategyRotation
                 : UserspaceStrategyRotation;
 
@@ -990,6 +1022,7 @@ namespace NetPulse.Bypass
                 LastUsedTicks = DateTime.UtcNow.Ticks
             });
             Interlocked.Increment(ref _originPoolTotal);
+            EnsureReaperTimerArmed();
         }
 
         private void PruneKeepAliveOriginPool()
@@ -1390,6 +1423,16 @@ namespace NetPulse.Bypass
                     return true;
             }
             return false;
+        }
+
+        /// <summary>
+        /// Checks ONLY pure domestic (.ru/.рф/.su/.by/.kz/VK/Yandex/Gosuslugi/Sber/Ozon/WB) and localhost/LAN/RFC1918 hosts.
+        /// Foreign game &amp; anti-cheat CDNs return false so they receive RFC-safe 0-fake TLS splitting on Packet #1.
+        /// </summary>
+        public static bool IsPureDomesticOrLocalHost(string host)
+        {
+            string h;
+            return TryNormalizeAndCheckBaseDirectHost(host, out h);
         }
 
         /// <summary>
@@ -2025,8 +2068,14 @@ namespace NetPulse.Bypass
                 Socket outSock = isV6 ? GetOrCreateUdpOut6() : _udpOut4;
                 if (outSock == null) return;
 
-                bool emitDecoy = ShouldEmitUdpVoiceDecoy(dstIp, dstPort, pkt, off, dataLen, AllowLoopbackUdpVoiceDecoyForTest) &&
-                                 TryAcquireVoiceDecoyWindow(dstEp);
+                bool emitDecoy = false;
+                if (ShouldEmitUdpVoiceDecoy(dstIp, dstPort, pkt, off, dataLen, AllowLoopbackUdpVoiceDecoyForTest))
+                {
+                    bool fullVpn = !AllowLoopbackUdpVoiceDecoyForTest &&
+                                   NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive;
+                    if (!fullVpn)
+                        emitDecoy = TryAcquireVoiceDecoyWindow(dstEp);
+                }
                 object sendLock = isV6 ? _udpOut6SendLock : _udpOut4SendLock;
                 lock (sendLock)
                 {
@@ -2065,7 +2114,7 @@ namespace NetPulse.Bypass
                             int count = Math.Min(4, decoyTtls != null ? decoyTtls.Length : 0);
                             for (int t = 0; t < count; t++)
                             {
-                                byte safeTtl = (byte)Math.Min((int)decoyTtls[t], 6);
+                                byte safeTtl = (byte)Math.Min((int)decoyTtls[t], 8);
                                 SetSocketTtl(outSock, isV6, safeTtl);
                                 byte[] decoy1 = PolymorphicStealthCodec.BuildPolymorphicQuicInitial();
                                 outSock.SendTo(decoy1, 0, decoy1.Length, SocketFlags.None, dstEp);
@@ -3430,16 +3479,33 @@ namespace NetPulse.Bypass
                     }
 
                     bool targetIsLoopback = targetIsIp && IPAddress.IsLoopback(targetIp);
+                    bool fullTunnelVpnActive = false;
                     if (!targetIsLoopback)
                     {
-                        bool fullTunnelVpnActive;
                         uint[] ignoredEx;
                         string ignoredVpnName, ignoredVpnFp;
                         NetworkAccelerator.GetVpnSymbiosisState(out fullTunnelVpnActive, out ignoredEx, out ignoredVpnName, out ignoredVpnFp);
                         if (fullTunnelVpnActive)
                             bypassDesync = true;
                     }
-                    if (bypassDesync)
+                    string rfcGameHint = !string.IsNullOrEmpty(sni) ? sni : targetHost;
+                    bool isPureDomestic = IsPureDomesticOrLocalHost(targetHost) ||
+                        (!string.IsNullOrEmpty(sni) && IsPureDomesticOrLocalHost(sni));
+                    bool isAntiCheatTls = isTlsHello && !fullTunnelVpnActive &&
+                        (!targetIsIp || targetIsLoopback || !IsPrivateNonLoopbackIp(targetIp)) &&
+                        !string.IsNullOrEmpty(rfcGameHint) &&
+                        PacketDesyncCodec.IsAntiCheatDomain(rfcGameHint);
+                    bool isGameTls = isTlsHello && !fullTunnelVpnActive && !isAntiCheatTls &&
+                        (!targetIsIp || targetIsLoopback || !IsPrivateNonLoopbackIp(targetIp)) &&
+                        !string.IsNullOrEmpty(rfcGameHint) &&
+                        PacketDesyncCodec.IsPassthroughGameDomain(rfcGameHint);
+
+                    if (isAntiCheatTls || isGameTls)
+                    {
+                        // v6.5: 100% RFC-safe 0-fake, 0-OOB split on Packet #1 for DBD/Games & Anti-Cheat CDNs!
+                        SendRfcSafeGameClientHelloSplit(remoteSocket, firstPacket, firstLen, isAntiCheatTls);
+                    }
+                    else if (bypassDesync || (!targetIsLoopback && isPureDomestic))
                     {
                         TlsDpiSplitter.SendAllSocket(remoteSocket, firstPacket, 0, firstLen);
                     }
@@ -3577,6 +3643,57 @@ namespace NetPulse.Bypass
             }
         }
 
+        /// <summary>
+        /// 100% RFC-standard, 0-fake, 0-OOB, bit-exact ClientHello split for games (DBD/BHVR/GameLift/Roblox/Steam)
+        /// and anti-cheat CDNs (EAC/BattlEye/Vanguard):
+        /// - preserveSingleTlsRecord=true (Anti-Cheat CDNs): keeps the TLS record header 100% unmodified and splits only TCP
+        ///   segments in order (2B prefix + SNI midpoint + remainder, TCP_NODELAY).
+        /// - preserveSingleTlsRecord=false (Games): splits into 2 legal RFC 5246 TLS records cleanly at the SLD midpoint
+        ///   (exact byte-for-byte handshake reassembly, 0 fakes, 0 OOB).
+        /// </summary>
+        internal static bool SendRfcSafeGameClientHelloSplit(Socket socket, byte[] buf, int len, bool preserveSingleTlsRecord)
+        {
+            if (socket == null || buf == null || len <= 0) return false;
+            try { socket.NoDelay = true; } catch { }
+
+            if (!preserveSingleTlsRecord && TlsDpiSplitter.LooksLikeClientHello(buf, len))
+            {
+                byte[][] split2 = TlsDpiSplitter.SplitTlsRecordAtSni(buf, len, 2);
+                if (split2 != null && split2.Length == 2)
+                {
+                    TlsDpiSplitter.SendAllSocket(socket, split2[0], 0, split2[0].Length);
+                    TlsDpiSplitter.WaitMicroFlush(150);
+                    TlsDpiSplitter.SendAllSocket(socket, split2[1], 0, split2[1].Length);
+                    return true;
+                }
+            }
+
+            if (len <= 6)
+            {
+                TlsDpiSplitter.SendAllSocket(socket, buf, 0, len);
+                return true;
+            }
+
+            int[] sniSpan = TlsDpiSplitter.FindTlsSniSpan(buf, len);
+            int midSplit = (sniSpan != null && sniSpan[1] - sniSpan[0] >= 2)
+                ? (sniSpan[0] + Math.Max(1, (sniSpan[1] - sniSpan[0]) / 2))
+                : Math.Max(4, len / 2);
+
+            TlsDpiSplitter.SendAllSocket(socket, buf, 0, 2);
+            TlsDpiSplitter.WaitMicroFlush(150);
+            if (midSplit > 2 && midSplit < len)
+            {
+                TlsDpiSplitter.SendAllSocket(socket, buf, 2, midSplit - 2);
+                TlsDpiSplitter.WaitMicroFlush(150);
+                TlsDpiSplitter.SendAllSocket(socket, buf, midSplit, len - midSplit);
+            }
+            else
+            {
+                TlsDpiSplitter.SendAllSocket(socket, buf, 2, len - 2);
+            }
+            return true;
+        }
+
         internal static string SendUserspaceStrategyPacket(
             Socket socket, byte[] buf, int len, UserspaceDesyncStrategy strategy, string targetHostHint, int retryAttempt = 0)
         {
@@ -3701,22 +3818,22 @@ namespace NetPulse.Bypass
             int[] legAttempts;
             if (firstLen >= 900)
             {
-                // v6.4 YouTube Shorts & PQ GGC race: diversify pure-split + Hdr2Sni2Bulk + OOB SNI+SLD so strict TSPU wins on first try (~160ms)
+                // v6.5 YouTube Shorts & PQ GGC race: fire OobSniSplit immediately on leg 0 alongside SLD + Hdr2Sni2Bulk
                 legStrategies = new UserspaceDesyncStrategy[]
                 {
+                    UserspaceDesyncStrategy.OobSniSplit,
                     UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
-                    UserspaceDesyncStrategy.Hdr2Sni2Bulk,
-                    UserspaceDesyncStrategy.OobSniSplit
+                    UserspaceDesyncStrategy.Hdr2Sni2Bulk
                 };
                 legAttempts = new int[] { 0, 0, 0 };
             }
-            else if (IsGoogleVideoHost(desyncHostHint))
+            else if (IsGoogleVideoHost(desyncHostHint) || PacketDesyncCodec.IsYoutubeOrGoogleVideoHost(desyncHostHint))
             {
                 legStrategies = new UserspaceDesyncStrategy[]
                 {
-                    UserspaceDesyncStrategy.Micro4FullFlush,
+                    UserspaceDesyncStrategy.OobSniSplit,
                     UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
-                    UserspaceDesyncStrategy.OobSniSplit
+                    UserspaceDesyncStrategy.Micro4FullFlush
                 };
                 legAttempts = new int[] { 0, 0, 0 };
             }
@@ -4516,6 +4633,7 @@ namespace NetPulse.Bypass
                 _id = Interlocked.Increment(ref owner._nextPipeId);
                 owner._activeCloseCallbacks[_id] = AbortBoth;
                 owner._activePipes[_id] = this;
+                owner.EnsureReaperTimerArmed();
                 _c2r = new DirectionState(this, clientSocket, remoteSocket, false);
                 _r2c = new DirectionState(this, remoteSocket, clientSocket, true);
             }

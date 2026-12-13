@@ -14,10 +14,10 @@ using System.Windows.Forms;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// NetPulse 6.4 — Unified Zero-Conflict Adaptive Engine UI (Dark Cyber-Glass)
+    /// NetPulse 6.5 — Full-Parity Adaptive Bypass &amp; Network Accelerator UI (Dark Cyber-Glass)
     /// and bespoke Dark Cyber-Glass system tray menu.
     /// Zero mode switching, zero idle UI timers/repaints while minimized to tray,
-    /// cached DPI-aware GDI+ resources, and 0ms DIRECT game/domestic isolation.
+    /// cached DPI-aware GDI+ resources, full-parity anti-cheat compatibility, and live VPN symbiosis.
     /// </summary>
     public sealed class MainForm : Form
     {
@@ -39,10 +39,16 @@ namespace NetPulse.Bypass
         private volatile bool _bypassActive;
         private volatile bool _exitingCleanly;
         private volatile bool _autoSwitchedDueToAntiCheat;
+        private volatile string _activeAntiCheatName = "";
+        private volatile bool _vpnSyncActive;
+        private volatile string _vpnSyncName = "";
         private volatile bool _transientResumeAttempted;
         private volatile bool _acceleratorEnabled = true;
         private volatile bool _advancedExpanded;
         private volatile bool _minimizedToTray;
+        private bool _allowShowFromMinimizedStart = true;
+        private bool _restoringFromTray;
+        private int _startupInitialized;
         private int _transitionInFlight;
         private int _refreshInFlight;
         private int _uacElevationInProgress;
@@ -53,7 +59,7 @@ namespace NetPulse.Bypass
         private int _nextEacResumeTick;
         private bool _suppressCheckboxEvents;
         private string _lastTelemetryTip = "";
-        private string _statusMessage = "Готов к запуску · Единый авто-обход · Игры 0ms DIRECT";
+        private string _statusMessage = "Готов к запуску · Полный обход и ускорение сети";
         private Color _statusColor = TextSecondary;
 
         // 4-Service Live Health State: YouTube, Shorts, Discord, Telegram
@@ -83,6 +89,7 @@ namespace NetPulse.Bypass
         private Font _fBadge;
         private Font _fSubtitle;
         private Font _fPowerMain;
+        private Font _fPowerMainCompact;
         private Font _fPowerSub;
         private Font _fPowerMeta;
         private Font _fHealthName;
@@ -112,12 +119,13 @@ namespace NetPulse.Bypass
         private StringFormat _sfLeftTrim;
         private StringFormat _sfLeftMidTrim;
 
-        // Interactive canvas hit regions (zero mode selector in v6.4)
+        // Interactive canvas hit regions (zero mode selector in v6.5)
         private Rectangle _powerBounds;
         private Rectangle _elevateBounds;
         private Rectangle _healthCardBounds;
+        private Rectangle _telegramBtnBounds;
         private Rectangle _drawerToggleBounds;
-        private int _hoverTarget; // 0=none, 1=power, 2=health, 3=drawer, 4=elevate
+        private int _hoverTarget; // 0=none, 1=power, 2=health, 3=drawer, 4=elevate, 5=telegram
 
         // Controls (Expandable Diagnostics & Settings Drawer + Tray)
         private Panel _advancedPanel;
@@ -135,15 +143,17 @@ namespace NetPulse.Bypass
         private CyberGlassTrayRenderer _trayRenderer;
         private ToolStripMenuItem _trayHeaderItem;
         private ToolStripMenuItem _trayToggleItem;
+        private ToolStripMenuItem _trayTelegramItem;
         private ToolStripMenuItem _trayProbeItem;
         private ToolStripMenuItem _trayRefreshItem;
         private ToolStripMenuItem _trayShowItem;
         private ToolStripMenuItem _trayAutostartItem;
         private ToolStripMenuItem _trayExitItem;
         private Icon _iconActive;
+        private Icon _iconVpnSync;
         private Icon _iconIdle;
 
-        // NetPulse 6.4 Cyber-Glass Palette
+        // NetPulse 6.5 Cyber-Glass Palette
         private static readonly Color BgTop = Color.FromArgb(8, 13, 24);
         private static readonly Color BgBottom = Color.FromArgb(14, 22, 38);
         private static readonly Color CardBg = Color.FromArgb(17, 26, 44);
@@ -159,9 +169,11 @@ namespace NetPulse.Bypass
         private static readonly Color TextSecondary = Color.FromArgb(148, 163, 184);
         private static readonly Color TextMuted = Color.FromArgb(100, 116, 139);
 
-        private const int CompactWidth = 444;
-        private const int CompactHeight = 386;
-        private const int ExpandedHeight = 624;
+        private const int CompactWidth = 468;
+        private const int CompactHeight = 428;
+        private const int ExpandedHeight = 668;
+        private const int WM_SYSCOMMAND = 0x0112;
+        private const int SC_MINIMIZE = 0xF020;
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyIcon(IntPtr hIcon);
@@ -210,12 +222,8 @@ namespace NetPulse.Bypass
             ApplyWindowHeight(false);
             ComputeLayoutRectangles();
 
-            if (_startMinimized)
-            {
-                WindowState = FormWindowState.Minimized;
-                ShowInTaskbar = false;
-                _minimizedToTray = true;
-            }
+            _allowShowFromMinimizedStart = !_startMinimized;
+            _minimizedToTray = _startMinimized;
 
             BuildAdvancedDrawerControls();
             BuildTrayIcon();
@@ -227,6 +235,8 @@ namespace NetPulse.Bypass
             _winDivert.OnLogEvent += OnEngineLog;
             if (_wintun != null) _wintun.OnLogEvent += OnEngineLog;
             WinDivertEngine.OnIspGameThrottlingDetected += OnIspGameThrottlingDetectedHandler;
+            NetworkAccelerator.OnVpnSymbiosisChanged += OnVpnSymbiosisChangedHandler;
+            SyncVpnSnapshotLockFree();
 
             Shown += OnFormShown;
         }
@@ -235,7 +245,9 @@ namespace NetPulse.Bypass
         private float SF(float px) => px * _dpiScale;
 
         private bool IsUiPaused =>
-            _exitingCleanly || IsDisposed || !Visible || WindowState == FormWindowState.Minimized;
+            _exitingCleanly || IsDisposed || Disposing || !IsHandleCreated || !Visible ||
+            WindowState == FormWindowState.Minimized ||
+            ClientSize.Width <= 1 || ClientSize.Height <= 1;
 
         private bool IsWintunRunning() => _wintun != null && _wintun.IsRunning;
 
@@ -276,13 +288,14 @@ namespace NetPulse.Bypass
         private void ComputeLayoutRectangles()
         {
             int margin = S(22);
-            int contentW = ClientSize.Width - margin * 2;
-            if (contentW < S(300)) contentW = S(400);
+            int width = ClientSize.Width > S(300) ? ClientSize.Width : S(CompactWidth);
+            int contentW = Math.Max(S(260), width - margin * 2);
 
-            _elevateBounds = new Rectangle(ClientSize.Width - margin - S(98) - S(6) - S(56), S(19), S(56), S(24));
+            _elevateBounds = new Rectangle(width - margin - S(98) - S(6) - S(56), S(19), S(56), S(24));
             _powerBounds = new Rectangle(margin, S(74), contentW, S(124));
             _healthCardBounds = new Rectangle(margin, S(212), contentW, S(64));
-            _drawerToggleBounds = new Rectangle(margin, S(324), contentW, S(38));
+            _telegramBtnBounds = new Rectangle(margin, S(288), contentW, S(38));
+            _drawerToggleBounds = new Rectangle(margin, S(368), contentW, S(38));
         }
 
         private void ApplyWindowHeight(bool expanded)
@@ -352,6 +365,7 @@ namespace NetPulse.Bypass
             _fBadge = CreateUiFont(7.6f, FontStyle.Regular, true);
             _fSubtitle = CreateUiFont(7.8f);
             _fPowerMain = CreateUiFont(12.8f, FontStyle.Bold);
+            _fPowerMainCompact = CreateUiFont(10.4f, FontStyle.Bold);
             _fPowerSub = CreateUiFont(8.1f);
             _fPowerMeta = CreateUiFont(7.45f);
             _fHealthName = CreateUiFont(8.5f, FontStyle.Regular, true);
@@ -395,6 +409,7 @@ namespace NetPulse.Bypass
             try { _fBadge?.Dispose(); } catch { }
             try { _fSubtitle?.Dispose(); } catch { }
             try { _fPowerMain?.Dispose(); } catch { }
+            try { _fPowerMainCompact?.Dispose(); } catch { }
             try { _fPowerSub?.Dispose(); } catch { }
             try { _fPowerMeta?.Dispose(); } catch { }
             try { _fHealthName?.Dispose(); } catch { }
@@ -443,12 +458,13 @@ namespace NetPulse.Bypass
 
             if (_iconActive == null)
             {
-                _iconActive = CreatePulseIcon(true);
+                _iconActive = CreatePulseIcon(1);
             }
-            _iconIdle = CreatePulseIcon(false);
+            _iconVpnSync = CreatePulseIcon(2);
+            _iconIdle = CreatePulseIcon(0);
         }
 
-        private static Icon CreatePulseIcon(bool active)
+        private static Icon CreatePulseIcon(int visualState)
         {
             IntPtr hIcon = IntPtr.Zero;
             using (var bmp = new Bitmap(32, 32))
@@ -457,11 +473,14 @@ namespace NetPulse.Bypass
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.Clear(Color.Transparent);
 
+                Color borderColor = visualState == 1 ? EmeraldAccent : (visualState == 2 ? CyanAccent : TextMuted);
+                Color waveColor = visualState == 1 ? EmeraldAccent : CyanAccent;
+
                 using (GraphicsPath path = CreateRoundedPath(new Rectangle(2, 2, 28, 28), 7))
                 using (var bg = new LinearGradientBrush(new Rectangle(2, 2, 28, 28),
                     Color.FromArgb(14, 24, 42), Color.FromArgb(7, 13, 24), LinearGradientMode.ForwardDiagonal))
-                using (var border = new Pen(active ? EmeraldAccent : TextMuted, 2.0f))
-                using (var wavePen = new Pen(active ? EmeraldAccent : CyanAccent, 2.5f))
+                using (var border = new Pen(borderColor, 2.0f))
+                using (var wavePen = new Pen(waveColor, 2.5f))
                 {
                     g.FillPath(bg, path);
                     g.DrawPath(border, path);
@@ -504,7 +523,7 @@ namespace NetPulse.Bypass
 
             _advancedPanel = new Panel
             {
-                Location = new Point(margin, S(372)),
+                Location = new Point(margin, S(416)),
                 Size = new Size(contentW, S(236)),
                 BackColor = Color.Transparent,
                 Visible = false
@@ -526,7 +545,7 @@ namespace NetPulse.Bypass
 
             _acceleratorCheck = new CheckBox
             {
-                Text = "Ускоритель игр (1ms · MMCSS)",
+                Text = "Ускоритель сети и игр (низкий пинг)",
                 Location = new Point(S(2), S(30)),
                 Size = new Size(contentW - S(4), S(22)),
                 BackColor = Color.Transparent,
@@ -601,11 +620,11 @@ namespace NetPulse.Bypass
             _toolTip.SetToolTip(_autostartCheck,
                 "Запускает NetPulse автоматически в системном трее при входе в Windows.");
             _toolTip.SetToolTip(_acceleratorCheck,
-                "Уменьшает джиттер системного таймера до 1ms и отключает MMCSS-троттлинг в играх и звонках.");
+                "Ускоряет отклик сети и снижает задержки в играх, звонках и видео (все изменения полностью обратимы).");
             _toolTip.SetToolTip(_refreshNetworkBtn,
-                "Сбрасывает DNS, кэши стратегий и переподключает пул Telegram WSS без перезапуска NetPulse.");
+                "Обновляет подключение, очищает сетевые кэши и переподключает Telegram без перезапуска NetPulse.");
             _toolTip.SetToolTip(_telegramConnectBtn,
-                "Открывает ссылку подключения Telegram Desktop к локальному прокси-мосту (127.0.0.1:" + _engine.SocksPort + ").");
+                "Открывает быстрое подключение Telegram Desktop к локальному мосту NetPulse (127.0.0.1:" + _engine.SocksPort + ").");
         }
 
         private Button CreateStyledButton(string text, Point location, Size size, Color backColor, Color borderColor, Color hoverColor)
@@ -630,7 +649,10 @@ namespace NetPulse.Bypass
 
         private void BuildTrayIcon()
         {
-            _trayRenderer = new CyberGlassTrayRenderer(() => _bypassActive, _dpiScale);
+            _trayRenderer = new CyberGlassTrayRenderer(
+                () => _bypassActive,
+                () => _bypassActive && _vpnSyncActive,
+                _dpiScale);
             _trayMenu = new ContextMenuStrip
             {
                 Renderer = _trayRenderer,
@@ -659,7 +681,13 @@ namespace NetPulse.Bypass
                 Padding = new Padding(0, S(4), S(12), S(4))
             };
 
-            _trayProbeItem = new ToolStripMenuItem("Проверить YouTube · Shorts · TG · Discord", null, (s, e) =>
+            _trayTelegramItem = new ToolStripMenuItem("Подключить Telegram", null, OnConnectTelegramClicked)
+            {
+                Tag = "telegram",
+                Padding = new Padding(0, S(4), S(10), S(4))
+            };
+
+            _trayProbeItem = new ToolStripMenuItem("Проверить связь", null, (s, e) =>
             {
                 ShowMainWindow();
                 ProbeServicesAsync(silent: false);
@@ -669,7 +697,7 @@ namespace NetPulse.Bypass
                 Padding = new Padding(0, S(4), S(10), S(4))
             };
 
-            _trayRefreshItem = new ToolStripMenuItem("Обновить сеть и переподключить", null, (s, e) => RefreshNetworkStateAsync())
+            _trayRefreshItem = new ToolStripMenuItem("Обновить сеть", null, (s, e) => RefreshNetworkStateAsync())
             {
                 Tag = "refresh",
                 Padding = new Padding(0, S(4), S(10), S(4))
@@ -707,6 +735,7 @@ namespace NetPulse.Bypass
             _trayMenu.Items.Add(_trayHeaderItem);
             _trayMenu.Items.Add(new ToolStripSeparator());
             _trayMenu.Items.Add(_trayToggleItem);
+            _trayMenu.Items.Add(_trayTelegramItem);
             _trayMenu.Items.Add(_trayProbeItem);
             _trayMenu.Items.Add(_trayRefreshItem);
             _trayMenu.Items.Add(_trayShowItem);
@@ -733,9 +762,113 @@ namespace NetPulse.Bypass
             _trayIcon.DoubleClick += (s, e) => ShowMainWindow();
         }
 
+        private string GetVpnSyncDisplayText()
+        {
+            string raw = _vpnSyncName;
+            string vpnName = string.IsNullOrWhiteSpace(raw) ? "VPN" : raw.Trim();
+            if (vpnName.Length > 26) vpnName = vpnName.Substring(0, 25) + "…";
+            return "Синхронизация с VPN (" + vpnName + ")";
+        }
+
+        private void SyncVpnSnapshotLockFree()
+        {
+            try
+            {
+                bool vpnFull;
+                uint[] vpnExcluded;
+                string vpnName;
+                string vpnFp;
+                NetworkAccelerator.GetVpnSymbiosisState(out vpnFull, out vpnExcluded, out vpnName, out vpnFp);
+                _vpnSyncActive = vpnFull;
+                _vpnSyncName = vpnFull ? (string.IsNullOrWhiteSpace(vpnName) ? "VPN" : vpnName.Trim()) : "";
+            }
+            catch { }
+        }
+
+        private bool IsFullParityEngineActive() => (_winDivert != null && _winDivert.IsRunning) || IsWintunRunning();
+
+        private string BuildActiveStatusMessage()
+        {
+            if (_vpnSyncActive)
+            {
+                return GetVpnSyncDisplayText() + " · Конфликты исключены";
+            }
+            if (_winDivert != null && _winDivert.IsRunning)
+            {
+                return _acceleratorEnabled
+                    ? "Полная защита и ускоритель активны · Античиты и VPN совместимы"
+                    : "Полная защита активна · Античиты и VPN совместимы";
+            }
+            if (IsWintunRunning())
+            {
+                if (_autoSwitchedDueToAntiCheat && !string.IsNullOrEmpty(_activeAntiCheatName))
+                {
+                    return "Полная защита активна (совместимость с " + _activeAntiCheatName + ") · Все сервисы и игры";
+                }
+                if (WinDivertNative.IsWindowsArm64())
+                {
+                    return "Полная защита ARM64 активна · Все сайты, игры и мессенджеры";
+                }
+                return _acceleratorEnabled
+                    ? "Полная защита и ускоритель активны · Античиты и VPN совместимы"
+                    : "Полная защита активна · Античиты и VPN совместимы";
+            }
+            return WinDivertNative.IsAdministrator()
+                ? "Резервный прокси активен (нажмите «Обновить сеть» для драйвера)"
+                : "Прокси для браузеров (нажмите «Админ» для полной защиты)";
+        }
+
+        private string BuildActiveTrayTooltip()
+        {
+            if (!_bypassActive) return NetPulseBuild.DisplayName + " — Выключен";
+            if (_vpnSyncActive) return NetPulseBuild.DisplayName + " — " + GetVpnSyncDisplayText();
+            return NetPulseBuild.DisplayName + " — Защита активна";
+        }
+
+        private void OnVpnSymbiosisChangedHandler(bool fullTunnelVpnActive, string activeVpnName)
+        {
+            if (_exitingCleanly || IsDisposed) return;
+
+            string normalized = fullTunnelVpnActive
+                ? (string.IsNullOrWhiteSpace(activeVpnName) ? "VPN" : activeVpnName.Trim())
+                : "";
+            bool prevActive = _vpnSyncActive;
+            string prevName = _vpnSyncName ?? "";
+
+            _vpnSyncActive = fullTunnelVpnActive;
+            _vpnSyncName = normalized;
+
+            if (prevActive != fullTunnelVpnActive || !string.Equals(prevName, normalized, StringComparison.Ordinal))
+            {
+                OnEngineLog(fullTunnelVpnActive
+                    ? ("Синхронизация с VPN (" + normalized + ") активна — NetPulse работает без конфликтов.")
+                    : "VPN отключён — полная защита NetPulse мгновенно восстановлена.");
+            }
+
+            SafeBeginInvoke(() =>
+            {
+                if (_exitingCleanly || IsDisposed) return;
+                if (_bypassActive &&
+                    Volatile.Read(ref _transitionInFlight) == 0 &&
+                    Volatile.Read(ref _refreshInFlight) == 0)
+                {
+                    _statusMessage = BuildActiveStatusMessage();
+                    _statusColor = _vpnSyncActive
+                        ? CyanAccent
+                        : (IsFullParityEngineActive() ? EmeraldAccent : AmberAccent);
+                    SetTrayText(BuildActiveTrayTooltip());
+                }
+                UpdateTrayVisuals();
+                RefreshTelemetrySummary();
+                SafeInvalidate();
+            });
+        }
+
         private void OnTrayMenuOpening(object sender, System.ComponentModel.CancelEventArgs e)
         {
             if (_exitingCleanly || IsDisposed) return;
+
+            SyncVpnSnapshotLockFree();
 
             long wsMb = 0;
             try
@@ -766,6 +899,10 @@ namespace NetPulse.Bypass
                 else if (Volatile.Read(ref _transitionInFlight) != 0)
                 {
                     _trayHeaderItem.Text = "◌ " + NetPulseBuild.DisplayName + " · Запуск...";
+                }
+                else if (_bypassActive && _vpnSyncActive)
+                {
+                    _trayHeaderItem.Text = "● " + GetVpnSyncDisplayText() + " · " + wsMb + " МБ";
                 }
                 else if (_bypassActive)
                 {
@@ -804,10 +941,12 @@ namespace NetPulse.Bypass
 
         private void UpdateTrayVisuals()
         {
-            if (_trayIcon == null) return;
+            if (_exitingCleanly || IsDisposed || Disposing || _trayIcon == null) return;
             try
             {
-                Icon target = _bypassActive ? _iconActive : (_iconIdle ?? _iconActive);
+                Icon target = _bypassActive
+                    ? (_vpnSyncActive ? (_iconVpnSync ?? _iconActive) : _iconActive)
+                    : (_iconIdle ?? _iconActive);
                 if (target != null && !ReferenceEquals(_trayIcon.Icon, target))
                 {
                     _trayIcon.Icon = target;
@@ -825,12 +964,27 @@ namespace NetPulse.Bypass
             }
         }
 
-        private void OnFormShown(object sender, EventArgs e)
+        protected override void SetVisibleCore(bool value)
         {
+            if (!_allowShowFromMinimizedStart)
+            {
+                value = false;
+                if (!IsHandleCreated && !_exitingCleanly && !IsDisposed && !Disposing)
+                {
+                    CreateHandle();
+                    BeginInitialStartupOnce();
+                }
+            }
+            base.SetVisibleCore(value);
+        }
+
+        private void BeginInitialStartupOnce()
+        {
+            if (Interlocked.CompareExchange(ref _startupInitialized, 1, 0) != 0)
+                return;
+
             if (_startMinimized)
             {
-                Hide();
-                ShowInTaskbar = false;
                 _minimizedToTray = true;
                 TrimWorkingSetGently();
             }
@@ -842,6 +996,7 @@ namespace NetPulse.Bypass
                 try { enabled = NetworkAccelerator.IsWindowsAutostartEnabled(); } catch { }
                 SafeBeginInvoke(() =>
                 {
+                    if (_exitingCleanly || IsDisposed || Disposing) return;
                     _suppressCheckboxEvents = true;
                     try
                     {
@@ -863,9 +1018,14 @@ namespace NetPulse.Bypass
             IspFingerprinter.StartBackgroundDiscovery(OnEngineLog);
         }
 
+        private void OnFormShown(object sender, EventArgs e)
+        {
+            BeginInitialStartupOnce();
+        }
+
         private void SafeBeginInvoke(Action action)
         {
-            if (action == null || _exitingCleanly || IsDisposed || !IsHandleCreated) return;
+            if (action == null || _exitingCleanly || IsDisposed || Disposing || !IsHandleCreated) return;
             try
             {
                 BeginInvoke(action);
@@ -916,6 +1076,8 @@ namespace NetPulse.Bypass
         {
             if (IsUiPaused) return;
 
+            SyncVpnSnapshotLockFree();
+
             EngineHealthSnapshot snap = null;
             try { snap = _engine.GetHealthSnapshot(); } catch { }
 
@@ -941,22 +1103,20 @@ namespace NetPulse.Bypass
                 string upStr = upSec >= 3600
                     ? string.Format("{0}ч {1}м", upSec / 3600, (upSec % 3600) / 60)
                     : (upSec >= 60 ? string.Format("{0}м", upSec / 60) : (upSec + "с"));
-                string coreStr = _winDivert.IsRunning
-                    ? "Ядро"
-                    : (IsWintunRunning() ? "Wintun" : (_bypassActive ? "Smart PAC" : "Выключен"));
+                string coreStr = (_bypassActive && _vpnSyncActive)
+                    ? GetVpnSyncDisplayText()
+                    : (_winDivert.IsRunning
+                        ? "Ядро"
+                        : (IsWintunRunning() ? "Wintun" : (_bypassActive ? "Резервный прокси" : "Выключен")));
                 string doh = (snap != null && !string.IsNullOrEmpty(snap.DohProvider))
                     ? snap.DohProvider
                     : (DohResolver.LastActiveProvider ?? "Авто");
                 long heals = snap != null ? snap.SelfHealCount : _winDivert.SelfHealCount;
                 string healSuffix = heals > 0 ? (" · Heal:" + heals) : "";
 
-                _telemetryLabel.Text = string.Format(
-                    "{0} · DoH: {1} · {2} МБ · {3}{4}",
-                    coreStr,
-                    doh,
-                    wsMb,
-                    upStr,
-                    healSuffix);
+                _telemetryLabel.Text = (_bypassActive && _vpnSyncActive)
+                    ? string.Format("{0} · {1} МБ · {2}", coreStr, wsMb, upStr)
+                    : string.Format("{0} · DoH: {1} · {2} МБ · {3}{4}", coreStr, doh, wsMb, upStr, healSuffix);
 
                 if (_toolTip != null && snap != null && !string.IsNullOrEmpty(snap.ActiveStrategySummary) &&
                     !string.Equals(_lastTelemetryTip, snap.ActiveStrategySummary, StringComparison.Ordinal))
@@ -965,6 +1125,22 @@ namespace NetPulse.Bypass
                     _toolTip.SetToolTip(_telemetryLabel, _lastTelemetryTip);
                 }
             }
+        }
+
+        private bool TryStartWintunFullParity(out string wtErr)
+        {
+            wtErr = null;
+            if (_wintun == null)
+            {
+                wtErr = "Wintun engine unavailable";
+                return false;
+            }
+            if (_wintun.IsRunning) return true;
+            if (_wintun.Start(out wtErr)) return true;
+
+            try { WintunHybridEngine.CleanupStaleAdapterIfPresent(); } catch { }
+            Thread.Sleep(150);
+            return _wintun.Start(out wtErr);
         }
 
         public void ToggleBypassState()
@@ -991,12 +1167,13 @@ namespace NetPulse.Bypass
             {
                 _transientResumeAttempted = false;
                 _autoSwitchedDueToAntiCheat = false;
+                _activeAntiCheatName = "";
                 _eacResumeRetryCount = 0;
             }
 
             bool accelEnabled = _acceleratorEnabled;
 
-            _statusMessage = "Запуск единого авто-подключения...";
+            _statusMessage = "Запуск полной защиты и ускорителя сети...";
             _statusColor = CyanAccent;
             SetTrayText(NetPulseBuild.DisplayName + " — Запуск...");
             SafeInvalidate();
@@ -1005,17 +1182,21 @@ namespace NetPulse.Bypass
             {
                 bool activeResult = false;
                 bool usedAntiCheat = false;
+                string detectedAcName = "";
                 bool startEacWatcher = false;
                 string statusText = "";
                 Color statusClr = EmeraldAccent;
-                string trayText = NetPulseBuild.DisplayName + " — Активен (0ms)";
+                string trayText = NetPulseBuild.DisplayName + " — Защита активна";
 
                 try
                 {
+                    try { NetworkAccelerator.RefreshVpnSymbiosisSnapshotNow(); } catch { }
+                    SyncVpnSnapshotLockFree();
+
                     string accelSummary = NetworkAccelerator.Apply(accelEnabled);
                     OnEngineLog("Ускоритель: " + accelSummary);
 
-                    // Local proxy always stays ready on 127.0.0.1:10808/10809 in SmartPAC mode
+                    // Local proxy stays ready on 127.0.0.1:10808/10809 in SmartPAC mode
                     _engine.SmartPacMode = true;
                     if (!_engine.IsRunning)
                     {
@@ -1032,18 +1213,21 @@ namespace NetPulse.Bypass
                             }
                             string wtErr = null;
                             string pacErr = null;
-                            if (_wintun != null && (_wintun.IsRunning || _wintun.Start(out wtErr)) && TryStartSystemPacProxy(out pacErr))
+                            if (TryStartWintunFullParity(out wtErr))
                             {
+                                TryStartSystemPacProxy(out pacErr);
                                 activeResult = true;
-                                statusText = "ARM64: Wintun + Smart PAC активен · Игры 0ms DIRECT";
-                                trayText = NetPulseBuild.DisplayName + " — Wintun Активен";
+                                statusText = "Полная защита ARM64 активна · Все сайты, игры и мессенджеры";
+                                statusClr = EmeraldAccent;
+                                trayText = NetPulseBuild.DisplayName + " — Защита активна";
                             }
                             else if (TryStartSystemPacProxy(out pacErr))
                             {
                                 activeResult = true;
-                                statusText = "Smart PAC активен · Игры 0ms DIRECT";
-                                trayText = NetPulseBuild.DisplayName + " — Smart PAC Активен";
-                                OnEngineLog("ARM64 Wintun fallback -> Smart PAC: " + (wtErr ?? pacErr ?? ""));
+                                statusText = "Резервный прокси активен (драйвер недоступен)";
+                                statusClr = AmberAccent;
+                                trayText = NetPulseBuild.DisplayName + " — Резервный прокси";
+                                OnEngineLog("ARM64 Wintun failed -> fallback proxy: " + (wtErr ?? pacErr ?? ""));
                             }
                             else
                             {
@@ -1063,29 +1247,33 @@ namespace NetPulse.Bypass
                                     try { _winDivert.Stop(); } catch { }
                                 }
                                 bool isTransientAc = WinDivertEngine.IsTransientGameAntiCheatActive();
+                                detectedAcName = blockingAc ?? "";
                                 string wtErr = null;
                                 string pacErr = null;
-                                if (_wintun != null && (_wintun.IsRunning || _wintun.Start(out wtErr)) && TryStartSystemPacProxy(out pacErr))
+                                if (TryStartWintunFullParity(out wtErr))
                                 {
+                                    TryStartSystemPacProxy(out pacErr);
                                     activeResult = true;
                                     usedAntiCheat = true;
                                     startEacWatcher = isTransientAc && !_transientResumeAttempted;
-                                    statusText = "Античит (" + blockingAc + "): авто-режим Wintun + PAC · Игры 0ms DIRECT";
-                                    trayText = NetPulseBuild.DisplayName + " — Античит Wintun";
-                                    OnEngineLog("Обнаружен " + blockingAc + " — авто-переход на Wintun + Smart PAC (вернём WinDivert после выхода).");
+                                    statusText = "Полная защита активна (совместимость с " + blockingAc + ") · Все сервисы и игры";
+                                    statusClr = EmeraldAccent;
+                                    trayText = NetPulseBuild.DisplayName + " — Защита активна";
+                                    OnEngineLog("Обнаружен " + blockingAc + " — включён полный WHQL-драйвер Wintun без ограничений.");
                                 }
                                 else if (TryStartSystemPacProxy(out pacErr))
                                 {
                                     activeResult = true;
                                     usedAntiCheat = true;
                                     startEacWatcher = isTransientAc && !_transientResumeAttempted;
-                                    statusText = "Античит (" + blockingAc + "): авто-режим Smart PAC · Игры 0ms DIRECT";
-                                    trayText = NetPulseBuild.DisplayName + " — Античит PAC";
-                                    OnEngineLog("Обнаружен " + blockingAc + " — авто-переход на Smart PAC.");
+                                    statusText = "Резервный прокси активен (Wintun недоступен при " + blockingAc + ")";
+                                    statusClr = AmberAccent;
+                                    trayText = NetPulseBuild.DisplayName + " — Резервный прокси";
+                                    OnEngineLog("Wintun не запустился при " + blockingAc + " (" + (wtErr ?? "unknown") + ") — временный резервный прокси.");
                                 }
                                 else
                                 {
-                                    statusText = "Ошибка прокси: " + (pacErr ?? wtErr ?? "порты заняты");
+                                    statusText = "Ошибка запуска: " + (pacErr ?? wtErr ?? "порты заняты");
                                     statusClr = RoseAccent;
                                     trayText = NetPulseBuild.DisplayName + " — Ошибка";
                                 }
@@ -1113,8 +1301,11 @@ namespace NetPulse.Bypass
                                 {
                                     _engine.Profile = BypassProfile.SmartMultiSplit;
                                     activeResult = true;
-                                    statusText = "Единый авто-обход активен · Все сайты и сервисы · Игры 0ms DIRECT";
-                                    trayText = NetPulseBuild.DisplayName + " — Активен (0ms)";
+                                    statusText = accelEnabled
+                                        ? "Полная защита и ускоритель активны · Античиты и VPN совместимы"
+                                        : "Полная защита активна · Античиты и VPN совместимы";
+                                    statusClr = EmeraldAccent;
+                                    trayText = NetPulseBuild.DisplayName + " — Защита активна";
                                 }
                                 else
                                 {
@@ -1122,30 +1313,32 @@ namespace NetPulse.Bypass
                                     bool isAcErr = IsAntiCheatOrDriverConflict(wdErr) || isTransientAc;
                                     string wtErr = null;
                                     string pacErr = null;
-                                    bool wtOk = _wintun != null && (_wintun.IsRunning || _wintun.Start(out wtErr));
-                                    if (wtOk && TryStartSystemPacProxy(out pacErr))
+                                    if (TryStartWintunFullParity(out wtErr))
                                     {
+                                        TryStartSystemPacProxy(out pacErr);
                                         activeResult = true;
                                         usedAntiCheat = isAcErr;
                                         startEacWatcher = isTransientAc && !_transientResumeAttempted;
-                                        statusText = isAcErr
-                                            ? "Античит/конфликт: авто-переход на Wintun + PAC · Игры 0ms DIRECT"
-                                            : "Wintun + Smart PAC активен · Игры 0ms DIRECT";
-                                        trayText = NetPulseBuild.DisplayName + " — Wintun Активен";
-                                        OnEngineLog("WinDivert fallback -> Wintun + PAC: " + (wdErr ?? ""));
+                                        statusText = accelEnabled
+                                            ? "Полная защита и ускоритель активны · Античиты и VPN совместимы"
+                                            : "Полная защита активна · Античиты и VPN совместимы";
+                                        statusClr = EmeraldAccent;
+                                        trayText = NetPulseBuild.DisplayName + " — Защита активна";
+                                        OnEngineLog("Переход на полный WHQL-драйвер Wintun: " + (wdErr ?? ""));
                                     }
                                     else if (TryStartSystemPacProxy(out pacErr))
                                     {
                                         activeResult = true;
                                         usedAntiCheat = isAcErr;
                                         startEacWatcher = isTransientAc && !_transientResumeAttempted;
-                                        statusText = "Smart PAC Прокси активен · Игры 0ms DIRECT";
-                                        trayText = NetPulseBuild.DisplayName + " — Smart PAC Активен";
-                                        OnEngineLog("Fallback -> Smart PAC: " + (wdErr ?? wtErr ?? ""));
+                                        statusText = "Резервный прокси активен (драйвер недоступен)";
+                                        statusClr = AmberAccent;
+                                        trayText = NetPulseBuild.DisplayName + " — Резервный прокси";
+                                        OnEngineLog("Wintun не запустился (" + (wtErr ?? wdErr ?? "") + ") — резервный прокси.");
                                     }
                                     else
                                     {
-                                        statusText = "Ошибка запуска: " + (pacErr ?? wdErr ?? "проверьте права");
+                                        statusText = "Ошибка запуска: " + (pacErr ?? wtErr ?? wdErr ?? "проверьте права");
                                         statusClr = RoseAccent;
                                         trayText = NetPulseBuild.DisplayName + " — Ошибка";
                                     }
@@ -1161,17 +1354,19 @@ namespace NetPulse.Bypass
                         if (TryStartSystemPacProxy(out pacErr))
                         {
                             activeResult = true;
-                            statusText = "Smart PAC активен (нажмите «Админ» для полного ядра) · Игры 0ms DIRECT";
+                            statusText = "Прокси для браузеров (нажмите «Админ» для полной защиты)";
                             statusClr = AmberAccent;
-                            trayText = NetPulseBuild.DisplayName + " — Smart PAC Активен";
+                            trayText = NetPulseBuild.DisplayName + " — Нужны права Админ";
                         }
                         else
                         {
-                            statusText = "Ошибка прокси: " + (pacErr ?? "порты заняты");
+                            statusText = "Ошибка запуска: " + (pacErr ?? "порты заняты");
                             statusClr = RoseAccent;
                             trayText = NetPulseBuild.DisplayName + " — Ошибка";
                         }
                     }
+
+                    SyncVpnSnapshotLockFree();
                 }
                 catch (Exception ex)
                 {
@@ -1187,7 +1382,7 @@ namespace NetPulse.Bypass
                         try { if (_winDivert != null && _winDivert.IsRunning) _winDivert.Stop(); } catch { }
                         try { if (IsWintunRunning()) _wintun.Stop(); } catch { }
                         try { SystemProxyManager.DisableSystemProxy(); } catch { }
-                        try { NetworkAccelerator.StopRuntimeBoostOnly(); } catch { }
+                        try { NetworkAccelerator.RestoreSystemTweaks(); } catch { }
                         activeResult = false;
                     }
                     Interlocked.Exchange(ref _transitionInFlight, 0);
@@ -1199,8 +1394,19 @@ namespace NetPulse.Bypass
 
                     _bypassActive = activeResult;
                     _autoSwitchedDueToAntiCheat = usedAntiCheat;
-                    _statusMessage = statusText;
-                    _statusColor = statusClr;
+                    _activeAntiCheatName = usedAntiCheat ? detectedAcName : "";
+
+                    if (_bypassActive && _vpnSyncActive)
+                    {
+                        _statusMessage = GetVpnSyncDisplayText() + " · Конфликты исключены";
+                        _statusColor = CyanAccent;
+                        trayText = NetPulseBuild.DisplayName + " — " + GetVpnSyncDisplayText();
+                    }
+                    else
+                    {
+                        _statusMessage = statusText;
+                        _statusColor = statusClr;
+                    }
 
                     if (_bypassActive)
                     {
@@ -1248,7 +1454,7 @@ namespace NetPulse.Bypass
             if (Interlocked.CompareExchange(ref _transitionInFlight, 1, 0) != 0)
                 return;
 
-            _statusMessage = "Отключение фильтров и восстановление сети...";
+            _statusMessage = "Отключение защиты и восстановление сетевых настроек...";
             _statusColor = TextSecondary;
             SafeInvalidate();
 
@@ -1258,13 +1464,14 @@ namespace NetPulse.Bypass
                 {
                     StopTransientAntiCheatWatcherSafe();
                     _autoSwitchedDueToAntiCheat = false;
+                    _activeAntiCheatName = "";
                     _transientResumeAttempted = false;
                     _eacResumeRetryCount = 0;
 
                     try { if (_winDivert != null && _winDivert.IsRunning) _winDivert.Stop(); } catch { }
                     try { if (IsWintunRunning()) _wintun.Stop(); } catch { }
                     try { SystemProxyManager.DisableSystemProxy(); } catch { }
-                    try { NetworkAccelerator.StopRuntimeBoostOnly(); } catch { }
+                    try { NetworkAccelerator.RestoreSystemTweaks(); } catch { }
                 }
                 finally
                 {
@@ -1276,7 +1483,7 @@ namespace NetPulse.Bypass
                     if (_exitingCleanly || IsDisposed) return;
 
                     _bypassActive = false;
-                    _statusMessage = "Выключен · Системная сеть полностью восстановлена";
+                    _statusMessage = "Выключен · Сетевые настройки полностью восстановлены";
                     _statusColor = TextSecondary;
                     ResetHealthDots();
                     UpdateTrayVisuals();
@@ -1299,40 +1506,49 @@ namespace NetPulse.Bypass
                 _refreshNetworkBtn.Enabled = false;
                 _refreshNetworkBtn.Text = "Обновление...";
             }
-            _statusMessage = "Сброс DNS, стратегий и переподключение Telegram WSS...";
+            _statusMessage = "Обновление сетевых маршрутов, DNS и Telegram...";
             _statusColor = CyanAccent;
             SetTrayText(NetPulseBuild.DisplayName + " — Обновление сети...");
             SafeInvalidate();
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                bool shouldAutoRestoreWinDivert = false;
+                bool shouldAutoRestoreFullDriver = false;
                 string errMsg = null;
                 try
                 {
-                    // ForceRefreshNetworkState() resets proxy/strategy caches, flushes DNS, and calls TelegramWssFront.ForceRefreshNow(true)
+                    // ForceRefreshNetworkState() resets proxy/strategy caches, flushes DNS, and refreshes Telegram WSS pool
                     _engine.ForceRefreshNetworkState();
+                    try { NetworkAccelerator.RefreshVpnSymbiosisSnapshotNow(); } catch { }
+                    SyncVpnSnapshotLockFree();
+
                     if (_winDivert != null && _winDivert.IsRunning)
                     {
-                        try { _winDivert.OnPowerResume(); } catch { }
+                        try { _winDivert.ForceRefreshNetworkState(); } catch { }
                     }
                     if (IsWintunRunning())
                     {
-                        try { _wintun.OnPowerResume(); } catch { }
+                        try { _wintun.ForceRefreshNetworkState(); } catch { }
                     }
 
-                    // If we previously fell back due to an anti-cheat that has now closed, restore WinDivert seamlessly
-                    if (_bypassActive && _autoSwitchedDueToAntiCheat && !_winDivert.IsRunning &&
-                        WinDivertNative.IsAdministrator() && !WinDivertNative.IsWindowsArm64())
+                    // If we previously fell back due to an anti-cheat that has now closed, or are on fallback proxy while Admin, upgrade seamlessly
+                    if (_bypassActive && WinDivertNative.IsAdministrator())
                     {
-                        string acStill;
-                        if (!WinDivertEngine.IsActiveGameAntiCheatBlockingWinDivert(out acStill))
+                        if (!IsFullParityEngineActive())
                         {
-                            shouldAutoRestoreWinDivert = true;
+                            shouldAutoRestoreFullDriver = true;
+                        }
+                        else if (_autoSwitchedDueToAntiCheat && !_winDivert.IsRunning && !WinDivertNative.IsWindowsArm64())
+                        {
+                            string acStill;
+                            if (!WinDivertEngine.IsActiveGameAntiCheatBlockingWinDivert(out acStill))
+                            {
+                                shouldAutoRestoreFullDriver = true;
+                            }
                         }
                     }
 
-                    OnEngineLog("Сеть обновлена: DNS, кэши стратегий и пул Telegram WSS перезапущены.");
+                    OnEngineLog("Сеть обновлена: маршруты, DNS-кэш и пул Telegram перезапущены.");
                 }
                 catch (Exception ex)
                 {
@@ -1359,25 +1575,30 @@ namespace NetPulse.Bypass
                         _statusMessage = "Ошибка обновления сети: " + errMsg;
                         _statusColor = AmberAccent;
                     }
-                    else if (shouldAutoRestoreWinDivert)
+                    else if (shouldAutoRestoreFullDriver)
                     {
                         _autoSwitchedDueToAntiCheat = false;
+                        _activeAntiCheatName = "";
                         _transientResumeAttempted = false;
                         _eacResumeRetryCount = 0;
                         StartBypassAsync(isAutoResume: true);
                         return;
                     }
+                    else if (_bypassActive && _vpnSyncActive)
+                    {
+                        _statusMessage = GetVpnSyncDisplayText() + " · Сеть обновлена";
+                        _statusColor = CyanAccent;
+                    }
                     else
                     {
                         _statusMessage = _bypassActive
-                            ? "Сеть и Telegram WSS обновлены · Проверка сервисов..."
+                            ? "Сеть и Telegram обновлены · Проверка связи..."
                             : "Сетевые кэши и DNS очищены";
                         _statusColor = EmeraldAccent;
                     }
 
-                    SetTrayText(_bypassActive
-                        ? (NetPulseBuild.DisplayName + " — Активен (0ms)")
-                        : (NetPulseBuild.DisplayName + " — Выключен"));
+                    UpdateTrayVisuals();
+                    SetTrayText(BuildActiveTrayTooltip());
                     RefreshTelemetrySummary();
                     SafeInvalidate();
 
@@ -1650,11 +1871,14 @@ namespace NetPulse.Bypass
                         (_discordHealth == UiServiceHealth.Healthy ? 1 : 0) +
                         (_tgHealth == UiServiceHealth.Healthy ? 1 : 0);
                     _statusMessage = string.Format(
-                        "Диагностика: {0}/4 ключевых ({1}/{2} узлов) · Игры 0ms DIRECT",
+                        "Проверка связи: {0}/4 ключевых ({1}/{2} узлов) · {3}",
                         servicesOk,
                         totalOk,
-                        totalCount);
-                    _statusColor = (servicesOk == 4) ? EmeraldAccent : AmberAccent;
+                        totalCount,
+                        _vpnSyncActive ? GetVpnSyncDisplayText() : "Полная защита");
+                    _statusColor = _vpnSyncActive
+                        ? CyanAccent
+                        : ((servicesOk == 4) ? EmeraldAccent : AmberAccent);
                 }
 
                 RefreshTelemetrySummary();
@@ -1673,15 +1897,23 @@ namespace NetPulse.Bypass
                 if (enable)
                 {
                     string summary = NetworkAccelerator.Apply(true);
-                    OnEngineLog("Ускоритель игр включён: " + summary);
+                    OnEngineLog("Ускоритель сети включён: " + summary);
                 }
                 else
                 {
                     NetworkAccelerator.RestoreSystemTweaks();
-                    OnEngineLog("Ускоритель игр отключён, настройки Windows восстановлены.");
+                    OnEngineLog("Ускоритель сети отключён, настройки Windows восстановлены.");
                 }
                 SafeBeginInvoke(() =>
                 {
+                    if (_exitingCleanly || IsDisposed || Disposing) return;
+                    if (_bypassActive && !_vpnSyncActive &&
+                        Volatile.Read(ref _transitionInFlight) == 0 &&
+                        Volatile.Read(ref _refreshInFlight) == 0)
+                    {
+                        _statusMessage = BuildActiveStatusMessage();
+                        _statusColor = IsFullParityEngineActive() ? EmeraldAccent : AmberAccent;
+                    }
                     RefreshTelemetrySummary();
                     SafeInvalidate();
                 });
@@ -1770,14 +2002,14 @@ namespace NetPulse.Bypass
                 }
                 string tgUrl = "tg://socks?server=127.0.0.1&port=" + _engine.SocksPort;
                 Process.Start(new ProcessStartInfo { FileName = tgUrl, UseShellExecute = true });
-                _statusMessage = "Telegram Desktop: открыта ссылка tg://socks?server=127.0.0.1&port=" + _engine.SocksPort;
+                _statusMessage = "Telegram Desktop: открыта ссылка подключения (порт " + _engine.SocksPort + ")";
                 _statusColor = CyanAccent;
                 SafeInvalidate();
             }
             catch
             {
                 try { Clipboard.SetText("tg://socks?server=127.0.0.1&port=" + _engine.SocksPort); } catch { }
-                _statusMessage = "Ссылка Telegram скопирована в буфер обмена";
+                _statusMessage = "Ссылка подключения Telegram скопирована в буфер обмена";
                 _statusColor = CyanAccent;
                 SafeInvalidate();
             }
@@ -1833,7 +2065,7 @@ namespace NetPulse.Bypass
                 {
                     if (_exitingCleanly || IsDisposed) return;
                     _statusMessage = cancelled
-                        ? "Права администратора не выданы — работаем в Smart PAC"
+                        ? "Права администратора не выданы — работаем через прокси"
                         : ("Ошибка UAC: " + err);
                     _statusColor = AmberAccent;
                     SafeInvalidate();
@@ -1930,7 +2162,7 @@ namespace NetPulse.Bypass
                         _transientResumeAttempted = true;
                     }
                     StopTransientAntiCheatWatcher();
-                    OnEngineLog("Античит завершён — автоматически возвращаю ядро WinDivert64 (попытка " + _eacResumeRetryCount + "/4)...");
+                    OnEngineLog("Античит завершён — бесшовный возврат на основной драйвер (попытка " + _eacResumeRetryCount + "/4)...");
                     StartBypassAsync(isAutoResume: true);
                 });
             });
@@ -2030,6 +2262,7 @@ namespace NetPulse.Bypass
             if (_healthCardBounds.Contains(pt)) return 2;
             if (_drawerToggleBounds.Contains(pt)) return 3;
             if (!WinDivertNative.IsAdministrator() && _elevateBounds.Contains(pt)) return 4;
+            if (_telegramBtnBounds.Contains(pt)) return 5;
             return 0;
         }
 
@@ -2078,6 +2311,24 @@ namespace NetPulse.Bypass
             {
                 TriggerManualElevation();
             }
+            else if (hit == 5)
+            {
+                OnConnectTelegramClicked(this, EventArgs.Empty);
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_SYSCOMMAND && ((m.WParam.ToInt64() & 0xFFF0L) == SC_MINIMIZE))
+            {
+                if (!_exitingCleanly && !IsDisposed && !Disposing)
+                {
+                    HideToTray();
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
+            }
+            base.WndProc(ref m);
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -2093,16 +2344,26 @@ namespace NetPulse.Bypass
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            if (WindowState == FormWindowState.Minimized)
+            if (_exitingCleanly || IsDisposed || Disposing) return;
+
+            if (WindowState == FormWindowState.Minimized && !_restoringFromTray)
             {
-                Hide();
-                ShowInTaskbar = false;
+                _minimizedToTray = true;
                 UpdateUiRefreshTimerState();
-                if (!_minimizedToTray)
+                // Never toggle ShowInTaskbar (RecreateHandle) or call Hide() synchronously inside WM_SIZE
+                SafeBeginInvoke(() =>
                 {
-                    _minimizedToTray = true;
-                    TrimWorkingSetGently();
-                }
+                    if (!_exitingCleanly && !IsDisposed && !Disposing && _minimizedToTray && !_restoringFromTray)
+                    {
+                        HideToTray();
+                    }
+                });
+                return;
+            }
+
+            if (ClientSize.Width > 1 && ClientSize.Height > 1)
+            {
+                ComputeLayoutRectangles();
             }
         }
 
@@ -2121,42 +2382,61 @@ namespace NetPulse.Bypass
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            if (IsUiPaused) return;
+            if (e == null || e.Graphics == null || _exitingCleanly || IsDisposed || Disposing ||
+                WindowState == FormWindowState.Minimized)
+                return;
+
+            Rectangle clientRect = ClientRectangle;
+            if (clientRect.Width <= 1 || clientRect.Height <= 1) return;
 
             EnsurePaintResources();
+            if (!_paintResourcesReady) return;
+            if (_powerBounds.Width <= 1 || _powerBounds.Height <= 1)
+            {
+                ComputeLayoutRectangles();
+            }
+
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
-            using (var bgBrush = new LinearGradientBrush(ClientRectangle, BgTop, BgBottom, LinearGradientMode.Vertical))
+            using (var bgBrush = new LinearGradientBrush(clientRect, BgTop, BgBottom, LinearGradientMode.Vertical))
             {
-                g.FillRectangle(bgBrush, ClientRectangle);
+                g.FillRectangle(bgBrush, clientRect);
             }
 
             // Soft ambient top glow wash
-            Rectangle glowRect = new Rectangle(-S(40), -S(90), ClientSize.Width + S(80), S(210));
-            using (var gp = new GraphicsPath())
+            Rectangle glowRect = new Rectangle(-S(40), -S(90), clientRect.Width + S(80), S(210));
+            if (glowRect.Width > 2 && glowRect.Height > 2)
             {
-                gp.AddEllipse(glowRect);
-                using (var pgb = new PathGradientBrush(gp))
+                using (var gp = new GraphicsPath())
                 {
-                    pgb.CenterColor = _bypassActive
-                        ? Color.FromArgb(26, 0, 230, 168)
-                        : Color.FromArgb(20, 56, 189, 248);
-                    pgb.SurroundColors = new[] { Color.FromArgb(0, 8, 13, 24) };
-                    g.FillPath(pgb, gp);
+                    gp.AddEllipse(glowRect);
+                    using (var pgb = new PathGradientBrush(gp))
+                    {
+                        pgb.CenterColor = (_bypassActive && !_vpnSyncActive)
+                            ? Color.FromArgb(26, 0, 230, 168)
+                            : (_bypassActive && _vpnSyncActive
+                                ? Color.FromArgb(28, 56, 189, 248)
+                                : Color.FromArgb(20, 56, 189, 248));
+                        pgb.SurroundColors = new[] { Color.FromArgb(0, 8, 13, 24) };
+                        g.FillPath(pgb, gp);
+                    }
                 }
             }
 
             DrawHeader(g);
             DrawHeroPowerCard(g);
             DrawServiceHealthBar(g);
+            DrawTelegramActionButton(g);
             DrawStatusAndDrawerToggle(g);
         }
 
         private void DrawHeader(Graphics g)
         {
             int margin = S(22);
+            bool vpnSync = _bypassActive && _vpnSyncActive;
+            bool emeraldActive = _bypassActive && !vpnSync;
 
             // Glowing vector pulse emblem
             Rectangle logoRect = new Rectangle(margin, S(18), S(32), S(32));
@@ -2164,16 +2444,18 @@ namespace NetPulse.Bypass
             {
                 Rectangle logoHalo = Rectangle.Inflate(logoRect, S(3), S(3));
                 using (var haloPath = CreateRoundedPath(logoHalo, S(11)))
-                using (var haloPen = new Pen(Color.FromArgb(40, 0, 230, 168), SF(2.5f)))
+                using (var haloPen = new Pen(
+                    vpnSync ? Color.FromArgb(44, 56, 189, 248) : Color.FromArgb(40, 0, 230, 168),
+                    SF(2.5f)))
                 {
                     g.DrawPath(haloPen, haloPath);
                 }
             }
 
             FillRoundedRect(g, logoRect, S(9),
-                _bypassActive ? Color.FromArgb(32, 0, 230, 168) : Color.FromArgb(24, 56, 189, 248),
-                _bypassActive ? EmeraldAccent : CyanAccent, SF(1.25f));
-            using (var wavePen = new Pen(_bypassActive ? EmeraldAccent : CyanAccent, SF(1.9f)))
+                emeraldActive ? Color.FromArgb(32, 0, 230, 168) : Color.FromArgb(26, 56, 189, 248),
+                emeraldActive ? EmeraldAccent : CyanAccent, SF(1.25f));
+            using (var wavePen = new Pen(emeraldActive ? EmeraldAccent : CyanAccent, SF(1.9f)))
             {
                 wavePen.StartCap = LineCap.Round;
                 wavePen.EndCap = LineCap.Round;
@@ -2194,13 +2476,13 @@ namespace NetPulse.Bypass
             int verX = S(62) + (int)Math.Ceiling(g.MeasureString(NetPulseBuild.ProductName, _fTitle).Width) + S(5);
             Rectangle verPill = new Rectangle(verX, S(19), S(34), S(19));
             FillRoundedRect(g, verPill, S(9),
-                _bypassActive ? Color.FromArgb(26, 0, 230, 168) : Color.FromArgb(26, 56, 189, 248),
-                _bypassActive ? Color.FromArgb(95, 0, 230, 168) : Color.FromArgb(95, 56, 189, 248),
+                emeraldActive ? Color.FromArgb(26, 0, 230, 168) : Color.FromArgb(26, 56, 189, 248),
+                emeraldActive ? Color.FromArgb(95, 0, 230, 168) : Color.FromArgb(95, 56, 189, 248),
                 SF(1.0f));
-            g.DrawString(NetPulseBuild.ShortVersion, _fBadge, _bypassActive ? _bEmerald : _bCyan, verPill, _sfCenter);
+            g.DrawString(NetPulseBuild.ShortVersion, _fBadge, emeraldActive ? _bEmerald : _bCyan, verPill, _sfCenter);
 
             g.DrawString(
-                "Универсальный обход · Всё включено · Игры 0ms",
+                "Полный обход и ускорение · Без режимов и конфликтов",
                 _fSubtitle,
                 _bTextMuted,
                 new RectangleF(S(62), S(41), ClientSize.Width - margin - S(62), S(18)),
@@ -2217,16 +2499,18 @@ namespace NetPulse.Bypass
             bool transitioning = Volatile.Read(ref _transitionInFlight) != 0;
             bool refreshing = Volatile.Read(ref _refreshInFlight) != 0;
             Rectangle statusPill = new Rectangle(ClientSize.Width - margin - S(98), S(19), S(98), S(24));
-            Color pillFill = (transitioning || refreshing)
+            Color pillFill = (transitioning || refreshing || vpnSync)
                 ? Color.FromArgb(34, 56, 189, 248)
-                : (_bypassActive ? Color.FromArgb(34, 0, 230, 168) : Color.FromArgb(26, 100, 116, 139));
-            Color pillBorder = (transitioning || refreshing) ? CyanAccent : (_bypassActive ? EmeraldAccent : CardBorder);
-            Brush pillTextBrush = (transitioning || refreshing) ? _bCyan : (_bypassActive ? _bEmerald : _bTextSecondary);
+                : (emeraldActive ? Color.FromArgb(34, 0, 230, 168) : Color.FromArgb(26, 100, 116, 139));
+            Color pillBorder = (transitioning || refreshing || vpnSync) ? CyanAccent : (emeraldActive ? EmeraldAccent : CardBorder);
+            Brush pillTextBrush = (transitioning || refreshing || vpnSync) ? _bCyan : (emeraldActive ? _bEmerald : _bTextSecondary);
             string pillText = refreshing
                 ? "◌ ОБНОВЛ."
                 : (transitioning
                     ? (_bypassActive ? "◌ СТОП" : "◌ ЗАПУСК")
-                    : (_bypassActive ? "● АКТИВЕН" : "○ ВЫКЛЮЧЕН"));
+                    : (vpnSync
+                        ? "● VPN SYNC"
+                        : (emeraldActive ? "● АКТИВЕН" : "○ ВЫКЛЮЧЕН")));
 
             FillRoundedRect(g, statusPill, S(12), pillFill, pillBorder, SF(1.1f));
             g.DrawString(pillText, _fBadge, pillTextBrush, statusPill, _sfCenter);
@@ -2234,32 +2518,43 @@ namespace NetPulse.Bypass
 
         private void DrawHeroPowerCard(Graphics g)
         {
+            if (_powerBounds.Width <= 2 || _powerBounds.Height <= 2) return;
             bool transitioning = Volatile.Read(ref _transitionInFlight) != 0;
             bool refreshing = Volatile.Read(ref _refreshInFlight) != 0;
             bool busy = transitioning || refreshing;
             bool hover = (_hoverTarget == 1);
+            bool vpnSync = _bypassActive && _vpnSyncActive && !busy;
+            bool emeraldActive = _bypassActive && !vpnSync && !busy;
 
-            Color gradTop = _bypassActive
-                ? (hover ? Color.FromArgb(16, 66, 58) : Color.FromArgb(12, 52, 47))
-                : (hover ? Color.FromArgb(24, 37, 62) : Color.FromArgb(18, 28, 48));
-            Color gradBottom = _bypassActive
-                ? Color.FromArgb(9, 31, 35)
-                : Color.FromArgb(12, 19, 34);
-            Color borderColor = busy
+            Color gradTop = vpnSync
+                ? (hover ? Color.FromArgb(16, 52, 76) : Color.FromArgb(12, 40, 62))
+                : (_bypassActive
+                    ? (hover ? Color.FromArgb(16, 66, 58) : Color.FromArgb(12, 52, 47))
+                    : (hover ? Color.FromArgb(24, 37, 62) : Color.FromArgb(18, 28, 48)));
+            Color gradBottom = vpnSync
+                ? Color.FromArgb(9, 24, 42)
+                : (_bypassActive
+                    ? Color.FromArgb(9, 31, 35)
+                    : Color.FromArgb(12, 19, 34));
+            Color borderColor = (busy || vpnSync)
                 ? CyanAccent
                 : (_bypassActive ? EmeraldAccent : (hover ? CyanAccent : CardBorder));
 
-            if (_bypassActive)
+            if (_bypassActive && !busy)
             {
                 Rectangle outerHalo = Rectangle.Inflate(_powerBounds, S(5), S(5));
                 using (var haloPath = CreateRoundedPath(outerHalo, S(22)))
-                using (var haloPen = new Pen(Color.FromArgb(28, 0, 230, 168), SF(5.0f)))
+                using (var haloPen = new Pen(
+                    vpnSync ? Color.FromArgb(28, 56, 189, 248) : Color.FromArgb(28, 0, 230, 168),
+                    SF(5.0f)))
                 {
                     g.DrawPath(haloPen, haloPath);
                 }
                 Rectangle innerHalo = Rectangle.Inflate(_powerBounds, S(2), S(2));
                 using (var haloPath2 = CreateRoundedPath(innerHalo, S(19)))
-                using (var haloPen2 = new Pen(Color.FromArgb(52, 0, 230, 168), SF(2.0f)))
+                using (var haloPen2 = new Pen(
+                    vpnSync ? Color.FromArgb(52, 56, 189, 248) : Color.FromArgb(52, 0, 230, 168),
+                    SF(2.0f)))
                 {
                     g.DrawPath(haloPen2, haloPath2);
                 }
@@ -2281,13 +2576,13 @@ namespace NetPulse.Bypass
             if (_bypassActive || hover || busy)
             {
                 Rectangle orbAura = Rectangle.Inflate(orb, S(6), S(6));
-                g.FillEllipse(busy ? _bCyanGlow : (_bypassActive ? _bEmeraldGlow : _bCyanGlow), orbAura);
+                g.FillEllipse((busy || vpnSync) ? _bCyanGlow : (_bypassActive ? _bEmeraldGlow : _bCyanGlow), orbAura);
             }
 
-            Color orbFill = busy
-                ? Color.FromArgb(36, 56, 189, 248)
+            Color orbFill = (busy || vpnSync)
+                ? Color.FromArgb(38, 56, 189, 248)
                 : (_bypassActive ? Color.FromArgb(42, 0, 230, 168) : Color.FromArgb(24, 56, 189, 248));
-            Color orbRing = busy ? CyanAccent : (_bypassActive ? EmeraldAccent : (hover ? CyanAccent : TextSecondary));
+            Color orbRing = (busy || vpnSync) ? CyanAccent : (_bypassActive ? EmeraldAccent : (hover ? CyanAccent : TextSecondary));
 
             using (var orbBrush = new SolidBrush(orbFill))
             using (var orbPen = new Pen(orbRing, SF(2.3f)))
@@ -2306,48 +2601,68 @@ namespace NetPulse.Bypass
                 ? "ОБНОВЛЕНИЕ СЕТИ..."
                 : (transitioning
                     ? (_bypassActive ? "ОТКЛЮЧЕНИЕ..." : "ЗАПУСК ЗАЩИТЫ...")
-                    : (_bypassActive ? "ЗАЩИТА АКТИВНА" : "ВКЛЮЧИТЬ NETPULSE"));
+                    : (vpnSync
+                        ? GetVpnSyncDisplayText()
+                        : (_bypassActive ? "ЗАЩИТА АКТИВНА" : "ВКЛЮЧИТЬ NETPULSE")));
 
             string subLine;
             string metaLine;
             if (busy)
             {
-                subLine = "Настройка адаптивных маршрутов и защиты...";
-                metaLine = "YouTube · Shorts · Discord · Telegram · Игры 0ms DIRECT";
+                subLine = "Запуск полной защиты и ускорителя сети...";
+                metaLine = "YouTube · Shorts · Discord · Telegram · Игры · Все сайты";
+            }
+            else if (vpnSync)
+            {
+                subLine = "Трафик идёт через ваш VPN без конфликтов";
+                metaLine = _acceleratorEnabled
+                    ? "Ускоритель сети активен · Авто-возврат после отключения VPN"
+                    : "Авто-возврат полной защиты после отключения VPN";
             }
             else if (_bypassActive)
             {
-                subLine = "YouTube · Shorts · Discord · Telegram · Сайты · Игры 0ms";
-                metaLine = _winDivert.IsRunning
-                    ? "Ядро WinDivert64 · Единый авто-обход · Игры 0ms DIRECT"
-                    : (IsWintunRunning()
-                        ? (_autoSwitchedDueToAntiCheat
-                            ? "Античит-режим: Wintun + Smart PAC · Игры 0ms DIRECT"
-                            : "Wintun + Smart PAC · Единый обход · Игры 0ms DIRECT")
-                        : (_autoSwitchedDueToAntiCheat
-                            ? "Античит-режим: Smart PAC · Игры 0ms DIRECT"
-                            : "Smart PAC · Браузеры и Telegram · Игры 0ms DIRECT"));
+                if (IsFullParityEngineActive())
+                {
+                    subLine = "YouTube · Shorts · Discord · Telegram · Игры · Все сайты";
+                    metaLine = _acceleratorEnabled
+                        ? "Ускоритель сети активен · Античиты и VPN совместимы"
+                        : "Полная защита активна · Античиты и VPN совместимы";
+                }
+                else
+                {
+                    subLine = "YouTube · Shorts · Discord · Telegram · Браузеры и сайты";
+                    metaLine = WinDivertNative.IsAdministrator()
+                        ? "Резервный прокси · Нажмите «Обновить сеть» для полного драйвера"
+                        : "Нажмите «Админ» для полной защиты игр и всех программ";
+                }
             }
             else
             {
-                subLine = "YouTube · Shorts · Discord · Telegram · Сайты · Игры 0ms";
-                metaLine = "Нажмите для мгновенного запуска без выбора режимов";
+                subLine = "YouTube · Shorts · Discord · Telegram · Игры · Все сайты";
+                metaLine = "Полный обход и ускорение одним нажатием · Без режимов";
             }
 
             int textX = _powerBounds.X + S(102);
             int textW = _powerBounds.Width - S(116);
-            Brush titleBrush = busy ? _bCyan : (_bypassActive ? _bEmerald : _bTextPrimary);
+            Brush titleBrush = (busy || vpnSync) ? _bCyan : (emeraldActive ? _bEmerald : _bTextPrimary);
+            Font titleFont = (g.MeasureString(mainTitle, _fPowerMain).Width <= textW)
+                ? _fPowerMain
+                : _fPowerMainCompact;
+            Font subFont = (g.MeasureString(subLine, _fPowerSub).Width <= textW)
+                ? _fPowerSub
+                : _fPowerMeta;
 
-            g.DrawString(mainTitle, _fPowerMain, titleBrush,
-                new RectangleF(textX, _powerBounds.Y + S(27), textW, S(26)), _sfLeftTrim);
-            g.DrawString(subLine, _fPowerSub, _bTextSecondary,
-                new RectangleF(textX, _powerBounds.Y + S(57), textW, S(20)), _sfLeftTrim);
+            g.DrawString(mainTitle, titleFont, titleBrush,
+                new RectangleF(textX, _powerBounds.Y + S(27), textW, S(26)), _sfLeftMidTrim);
+            g.DrawString(subLine, subFont, _bTextSecondary,
+                new RectangleF(textX, _powerBounds.Y + S(57), textW, S(20)), _sfLeftMidTrim);
             g.DrawString(metaLine, _fPowerMeta, _bypassActive ? _bCyan : _bTextMuted,
-                new RectangleF(textX, _powerBounds.Y + S(80), textW, S(18)), _sfLeftTrim);
+                new RectangleF(textX, _powerBounds.Y + S(80), textW, S(18)), _sfLeftMidTrim);
         }
 
         private void DrawServiceHealthBar(Graphics g)
         {
+            if (_healthCardBounds.Width <= 4 || _healthCardBounds.Height <= 2) return;
             bool hovered = (_hoverTarget == 2);
             using (var path = CreateRoundedPath(_healthCardBounds, S(14)))
             {
@@ -2442,17 +2757,66 @@ namespace NetPulse.Bypass
             return _bTextSecondary;
         }
 
+        private void DrawTelegramActionButton(Graphics g)
+        {
+            if (_telegramBtnBounds.Width <= 2 || _telegramBtnBounds.Height <= 2) return;
+            bool hover = (_hoverTarget == 5);
+
+            Color fillTop = hover ? Color.FromArgb(22, 54, 96) : Color.FromArgb(15, 36, 66);
+            Color fillBottom = hover ? Color.FromArgb(15, 38, 70) : Color.FromArgb(11, 26, 48);
+            Color borderColor = hover ? CyanAccent : Color.FromArgb(44, 94, 152);
+
+            using (var path = CreateRoundedPath(_telegramBtnBounds, S(12)))
+            using (var grad = new LinearGradientBrush(_telegramBtnBounds, fillTop, fillBottom, LinearGradientMode.Vertical))
+            using (var borderPen = new Pen(borderColor, SF(hover ? 1.25f : 1.0f)))
+            {
+                g.FillPath(grad, path);
+                g.DrawPath(borderPen, path);
+            }
+
+            g.DrawLine(_pTopSheen, _telegramBtnBounds.X + S(14), _telegramBtnBounds.Y + 1, _telegramBtnBounds.Right - S(14), _telegramBtnBounds.Y + 1);
+
+            string label = "Подключить Telegram";
+            SizeF labelSz = g.MeasureString(label, _fDrawerBtn);
+            int iconW = S(15);
+            int gap = S(8);
+            float totalW = iconW + gap + labelSz.Width;
+            float startX = _telegramBtnBounds.X + Math.Max(S(14), (_telegramBtnBounds.Width - totalW) * 0.5f);
+            float cy = _telegramBtnBounds.Y + _telegramBtnBounds.Height * 0.5f;
+
+            // Crisp vector Telegram paper-plane emblem in luminous cyan
+            PointF[] plane = new PointF[]
+            {
+                new PointF(startX, cy),
+                new PointF(startX + SF(13.5f), cy - SF(5.6f)),
+                new PointF(startX + SF(11.0f), cy + SF(5.6f)),
+                new PointF(startX + SF(5.8f), cy + SF(2.0f))
+            };
+            using (var planeFill = new SolidBrush(hover ? CyanAccent : Color.FromArgb(215, 56, 189, 248)))
+            using (var creasePen = new Pen(fillBottom, SF(1.1f)))
+            {
+                g.FillPolygon(planeFill, plane);
+                g.DrawLine(creasePen, startX + SF(5.8f), cy + SF(2.0f), startX + SF(11.2f), cy - SF(3.2f));
+            }
+
+            float textX = startX + iconW + gap;
+            float availW = Math.Max(S(40), _telegramBtnBounds.Right - textX - S(10));
+            g.DrawString(label, _fDrawerBtn, _bTextPrimary,
+                new RectangleF(textX, _telegramBtnBounds.Y, availW, _telegramBtnBounds.Height), _sfLeftMidTrim);
+        }
+
         private void DrawStatusAndDrawerToggle(Graphics g)
         {
             int margin = S(22);
-            int contentW = ClientSize.Width - margin * 2;
+            int contentW = Math.Max(S(200), ClientSize.Width - margin * 2);
 
             Brush stBrush = ResolveCachedBrush(_statusColor);
             int stDot = S(6);
-            g.FillEllipse(stBrush, margin + S(4), S(298), stDot, stDot);
+            g.FillEllipse(stBrush, margin + S(4), S(345), stDot, stDot);
             g.DrawString(_statusMessage, _fStatus, stBrush,
-                new RectangleF(margin + S(16), S(288), contentW - S(18), S(26)), _sfLeftMidTrim);
+                new RectangleF(margin + S(16), S(336), contentW - S(18), S(24)), _sfLeftMidTrim);
 
+            if (_drawerToggleBounds.Width <= 2 || _drawerToggleBounds.Height <= 2) return;
             bool hover = (_hoverTarget == 3);
             FillRoundedRect(g, _drawerToggleBounds, S(11), hover ? CardHover : CardBg, hover ? CardBorderHover : CardBorder, SF(1.0f));
             string drawerLabel = _advancedExpanded
@@ -2463,6 +2827,7 @@ namespace NetPulse.Bypass
 
         private static void FillRoundedRect(Graphics g, Rectangle r, int radius, Color fill, Color border, float borderWidth)
         {
+            if (g == null || r.Width <= 1 || r.Height <= 1) return;
             using (GraphicsPath path = CreateRoundedPath(r, radius))
             using (var brush = new SolidBrush(fill))
             using (var pen = new Pen(border, borderWidth))
@@ -2474,12 +2839,14 @@ namespace NetPulse.Bypass
 
         private static GraphicsPath CreateRoundedPath(Rectangle r, int radius)
         {
-            int d = Math.Max(2, Math.Min(radius * 2, Math.Min(r.Width, r.Height)));
+            int w = Math.Max(2, r.Width);
+            int h = Math.Max(2, r.Height);
+            int d = Math.Max(2, Math.Min(Math.Max(1, radius) * 2, Math.Min(w, h)));
             var path = new GraphicsPath();
             path.AddArc(r.X, r.Y, d, d, 180, 90);
-            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.AddArc(r.X + w - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.X + w - d, r.Y + h - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Y + h - d, d, d, 90, 90);
             path.CloseFigure();
             return path;
         }
@@ -2505,23 +2872,94 @@ namespace NetPulse.Bypass
             {
                 if (!_exitingCleanly && !IsDisposed)
                 {
-                    ShowMainWindow();
+                    RestoreFromTray();
                 }
             });
         }
 
-        private void ShowMainWindow()
+        public void HideToTray()
         {
-            _minimizedToTray = false;
-            ShowInTaskbar = true;
-            Show();
-            WindowState = FormWindowState.Normal;
-            Activate();
+            if (_exitingCleanly || IsDisposed || Disposing) return;
+            _minimizedToTray = true;
+            _hoverTarget = 0;
+            try { Cursor = Cursors.Default; } catch { }
+            try
+            {
+                if (Visible) Hide();
+            }
+            catch (Exception ex)
+            {
+                Program.AppendStartupLog("HideToTray recovered: " + ex.Message);
+            }
+            UpdateUiRefreshTimerState();
+            TrimWorkingSetGently();
+        }
+
+        public void RestoreFromTray()
+        {
+            if (_exitingCleanly || IsDisposed || Disposing) return;
+            if (_restoringFromTray) return;
+
+            _restoringFromTray = true;
+            try
+            {
+                _allowShowFromMinimizedStart = true;
+                _minimizedToTray = false;
+
+                if (WindowState == FormWindowState.Minimized)
+                {
+                    WindowState = FormWindowState.Normal;
+                }
+                if (!Visible)
+                {
+                    Show();
+                }
+                if (WindowState == FormWindowState.Minimized)
+                {
+                    WindowState = FormWindowState.Normal;
+                }
+                if (ClientSize.Width <= 1 || ClientSize.Height <= 1)
+                {
+                    ApplyWindowHeight(_advancedExpanded);
+                }
+                if (Left < -10000 || Top < -10000)
+                {
+                    try
+                    {
+                        Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+                        Location = new Point(
+                            wa.Left + Math.Max(0, (wa.Width - Width) / 2),
+                            wa.Top + Math.Max(0, (wa.Height - Height) / 2));
+                    }
+                    catch { }
+                }
+                ComputeLayoutRectangles();
+                BringToFront();
+                Activate();
+            }
+            catch (Exception ex)
+            {
+                Program.AppendStartupLog("RestoreFromTray recovered: " + ex.Message);
+            }
+            finally
+            {
+                _restoringFromTray = false;
+            }
+
             UpdateUiRefreshTimerState();
             if (_advancedExpanded) FlushUiLogBatch();
             RefreshTelemetrySummary();
             SafeInvalidate();
         }
+
+        private void ShowMainWindow()
+        {
+            RestoreFromTray();
+        }
+
+        internal ContextMenuStrip TrayMenuForTest => _trayMenu;
+        internal Rectangle TelegramButtonBoundsForTest => _telegramBtnBounds;
+        internal void InvokePaintForTest(Graphics g, Rectangle clip) => OnPaint(new PaintEventArgs(g, clip));
 
         public static bool IsAntiCheatOrDriverConflict(string err)
         {
@@ -2577,12 +3015,13 @@ namespace NetPulse.Bypass
             try { _wintun?.Stop(); } catch { }
             try { SystemProxyManager.DisableSystemProxy(); } catch { }
             try { _engine?.Stop(); } catch { }
-            try { NetworkAccelerator.StopRuntimeBoostOnly(); } catch { }
+            try { NetworkAccelerator.RestoreSystemTweaks(); } catch { }
         }
 
         private void CleanupUiResources()
         {
             try { SystemPowerCoordinator.UnregisterResumeHandler(OnPowerResumeUi); } catch { }
+            NetworkAccelerator.OnVpnSymbiosisChanged -= OnVpnSymbiosisChangedHandler;
             WinDivertEngine.OnIspGameThrottlingDetected -= OnIspGameThrottlingDetectedHandler;
             if (_engine != null) _engine.OnLogEvent -= OnEngineLog;
             if (_winDivert != null) _winDivert.OnLogEvent -= OnEngineLog;
@@ -2618,6 +3057,8 @@ namespace NetPulse.Bypass
             try { Icon = null; } catch { }
             try { _iconActive?.Dispose(); } catch { }
             _iconActive = null;
+            try { _iconVpnSync?.Dispose(); } catch { }
+            _iconVpnSync = null;
             try { _iconIdle?.Dispose(); } catch { }
             _iconIdle = null;
 
@@ -2651,7 +3092,7 @@ namespace NetPulse.Bypass
         }
 
         // =====================================================================
-        // Bespoke Dark Cyber-Glass Right-Click Tray Menu Renderer (v6.4)
+        // Bespoke Dark Cyber-Glass Right-Click Tray Menu Renderer (v6.5)
         // =====================================================================
 
         private sealed class CyberGlassTrayColorTable : ProfessionalColorTable
@@ -2701,6 +3142,7 @@ namespace NetPulse.Bypass
             private static readonly Color SoftRoseText = Color.FromArgb(253, 164, 175);
 
             private readonly Func<bool> _isActiveProvider;
+            private readonly Func<bool> _isVpnSyncProvider;
             private readonly float _scale;
             private readonly Font _fSemibold;
             private readonly Font _fRegular;
@@ -2714,12 +3156,14 @@ namespace NetPulse.Bypass
             private readonly Pen _pBorder;
             private readonly Pen _pSheen;
             private readonly Pen _pSep;
+            private readonly Pen _pCyanHeaderBorder;
             private bool _disposed;
 
-            public CyberGlassTrayRenderer(Func<bool> isActiveProvider, float dpiScale)
+            public CyberGlassTrayRenderer(Func<bool> isActiveProvider, Func<bool> isVpnSyncProvider, float dpiScale)
                 : base(new CyberGlassTrayColorTable())
             {
                 _isActiveProvider = isActiveProvider;
+                _isVpnSyncProvider = isVpnSyncProvider;
                 _scale = Math.Max(1.0f, dpiScale);
                 RoundedEdges = false;
 
@@ -2735,6 +3179,7 @@ namespace NetPulse.Bypass
                 _pBorder = new Pen(OuterBorder, 1.0f);
                 _pSheen = new Pen(Color.FromArgb(24, 255, 255, 255), 1.0f);
                 _pSep = new Pen(SepColor, 1.0f);
+                _pCyanHeaderBorder = new Pen(Color.FromArgb(72, 56, 189, 248), 1.0f);
             }
 
             public Font RegularFont => _fRegular;
@@ -2745,9 +3190,9 @@ namespace NetPulse.Bypass
 
             protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
             {
-                if (_disposed) return;
+                if (_disposed || e == null || e.Graphics == null || e.ToolStrip == null) return;
                 Rectangle bounds = new Rectangle(Point.Empty, e.ToolStrip.Size);
-                if (bounds.Width <= 0 || bounds.Height <= 0) return;
+                if (bounds.Width <= 1 || bounds.Height <= 1) return;
 
                 using (var bg = new LinearGradientBrush(bounds, SurfaceTop, SurfaceBottom, LinearGradientMode.Vertical))
                 {
@@ -2762,7 +3207,8 @@ namespace NetPulse.Bypass
 
             protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
             {
-                if (_disposed) return;
+                if (_disposed || e == null || e.Graphics == null || e.ToolStrip == null) return;
+                if (e.ToolStrip.Width <= 1 || e.ToolStrip.Height <= 1) return;
                 Rectangle r = new Rectangle(0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
                 e.Graphics.DrawRectangle(_pBorder, r);
                 e.Graphics.DrawLine(_pSheen, 1, 1, Math.Max(1, e.ToolStrip.Width - 2), 1);
@@ -2770,7 +3216,8 @@ namespace NetPulse.Bypass
 
             protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
             {
-                if (_disposed) return;
+                if (_disposed || e == null || e.Graphics == null || e.Item == null || e.ToolStrip == null) return;
+                if (e.ToolStrip.Width <= 2 || e.Item.Height <= 0) return;
                 int y = e.Item.ContentRectangle.Height / 2;
                 int inset = P(10);
                 int x1 = Math.Max(0, inset - e.Item.Bounds.Left);
@@ -2785,13 +3232,15 @@ namespace NetPulse.Bypass
 
             protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
             {
-                if (_disposed) return;
+                if (_disposed || e == null || e.Graphics == null || e.Item == null || e.ToolStrip == null) return;
+                if (e.ToolStrip.Width <= 2 || e.Item.Height <= 2) return;
                 Graphics g = e.Graphics;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
 
                 ToolStripMenuItem mi = e.Item as ToolStripMenuItem;
                 string tag = (e.Item.Tag as string) ?? "";
                 bool active = _isActiveProvider != null && _isActiveProvider();
+                bool vpnSync = _isVpnSyncProvider != null && _isVpnSyncProvider();
 
                 int sideInset = P(5);
                 int localX = Math.Max(0, sideInset - e.Item.Bounds.Left);
@@ -2803,9 +3252,9 @@ namespace NetPulse.Bypass
                     using (GraphicsPath hp = CreateRoundedPath(itemRect, P(6)))
                     {
                         g.FillPath(_bHeaderFill, hp);
-                        g.DrawPath(_pSep, hp);
+                        g.DrawPath(vpnSync ? _pCyanHeaderBorder : _pSep, hp);
                     }
-                    DrawTrayVectorGlyph(g, tag, e.Item.Height, active, false, false);
+                    DrawTrayVectorGlyph(g, tag, e.Item.Height, active, vpnSync, false, false);
                     return;
                 }
 
@@ -2833,18 +3282,18 @@ namespace NetPulse.Bypass
                 }
 
                 bool isChecked = mi != null && mi.Checked;
-                DrawTrayVectorGlyph(g, tag, e.Item.Height, active, selected, isChecked);
+                DrawTrayVectorGlyph(g, tag, e.Item.Height, active, vpnSync, selected, isChecked);
             }
 
-            private void DrawTrayVectorGlyph(Graphics g, string tag, int itemHeight, bool active, bool selected, bool isChecked)
+            private void DrawTrayVectorGlyph(Graphics g, string tag, int itemHeight, bool active, bool vpnSync, bool selected, bool isChecked)
             {
                 int cx = P(17);
                 int cy = itemHeight / 2;
 
                 if (tag == "header")
                 {
-                    // Mini cyber pulse badge
-                    using (var pen = new Pen(active ? Emerald : Cyan, PF(1.6f)))
+                    // Mini cyber pulse badge (calm cyan during VPN sync, emerald when active)
+                    using (var pen = new Pen((active && !vpnSync) ? Emerald : Cyan, PF(1.6f)))
                     {
                         pen.StartCap = LineCap.Round;
                         pen.EndCap = LineCap.Round;
@@ -2872,6 +3321,22 @@ namespace NetPulse.Bypass
                         int r = P(5);
                         g.DrawArc(pen, cx - r, cy - r, r * 2, r * 2, -55, 290);
                         g.DrawLine(pen, cx, cy - r - 1, cx, cy);
+                    }
+                    return;
+                }
+
+                if (tag == "telegram")
+                {
+                    PointF[] plane = new PointF[]
+                    {
+                        new PointF(cx - PF(6.2f), cy + PF(0.2f)),
+                        new PointF(cx + PF(5.8f), cy - PF(5.0f)),
+                        new PointF(cx + PF(3.6f), cy + PF(5.0f)),
+                        new PointF(cx - PF(1.0f), cy + PF(1.8f))
+                    };
+                    using (var brush = new SolidBrush(selected ? Cyan : Color.FromArgb(205, 56, 189, 248)))
+                    {
+                        g.FillPolygon(brush, plane);
                     }
                     return;
                 }
@@ -2980,9 +3445,11 @@ namespace NetPulse.Bypass
 
             protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
             {
-                if (_disposed) return;
+                if (_disposed || e == null || e.Graphics == null || e.Item == null) return;
+                if (e.Item.Width <= 1 || e.Item.Height <= 1) return;
                 string tag = (e.Item.Tag as string) ?? "";
                 bool active = _isActiveProvider != null && _isActiveProvider();
+                bool vpnSync = _isVpnSyncProvider != null && _isVpnSyncProvider();
                 bool selected = e.Item.Selected && e.Item.Enabled;
 
                 Font font = (tag == "header" || tag == "toggle") ? _fSemibold : _fRegular;
@@ -3017,7 +3484,7 @@ namespace NetPulse.Bypass
                 {
                     string prefix = e.Text.Substring(0, 2);
                     string rest = e.Text.Substring(2);
-                    Color dotColor = (e.Text[0] == '●') ? Emerald : (e.Text[0] == '◌' ? Cyan : MutedText);
+                    Color dotColor = (e.Text[0] == '●') ? (vpnSync ? Cyan : Emerald) : (e.Text[0] == '◌' ? Cyan : MutedText);
                     Size prefixSz = TextRenderer.MeasureText(e.Graphics, prefix, font, Size.Empty, flags | TextFormatFlags.NoPadding);
                     TextRenderer.DrawText(e.Graphics, prefix, font, textRect, dotColor, flags);
                     Rectangle restRect = new Rectangle(textRect.X + prefixSz.Width, textRect.Y, Math.Max(1, textRect.Width - prefixSz.Width), textRect.Height);
@@ -3050,6 +3517,7 @@ namespace NetPulse.Bypass
                 try { _pBorder?.Dispose(); } catch { }
                 try { _pSheen?.Dispose(); } catch { }
                 try { _pSep?.Dispose(); } catch { }
+                try { _pCyanHeaderBorder?.Dispose(); } catch { }
             }
         }
     }

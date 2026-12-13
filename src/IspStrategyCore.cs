@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "6.4";
-        public const string Version = "6.4.0.0";
-        public const string SemVer = "6.4.0";
+        public const string ShortVersion = "6.5";
+        public const string Version = "6.5.0.0";
+        public const string SemVer = "6.5.0";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -71,11 +71,11 @@ namespace NetPulse.Bypass
     }
 
     /// <summary>
-    /// Thread-safe, lock-free hot-path strategy matrix and per-network ISP topology cache (v6.4).
+    /// Thread-safe, lock-free hot-path strategy matrix and per-network ISP topology cache (v6.5).
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "6.4";
+        public const string CacheVersionString = "6.5";
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
 
@@ -1092,7 +1092,7 @@ namespace NetPulse.Bypass
             }
             if (string.IsNullOrWhiteSpace(baseDir)) return null;
 
-            return Path.Combine(baseDir, NetPulseBuild.DataFolderName, "isp-cache.v64.json");
+            return Path.Combine(baseDir, NetPulseBuild.DataFolderName, "isp-cache.v65.json");
         }
 
         private static string GetLegacyCacheFilePath()

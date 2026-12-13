@@ -19,9 +19,9 @@ using Microsoft.Win32;
 [assembly: AssemblyCopyright("Copyright © 2026 NetPulse")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
-[assembly: AssemblyVersion("6.4.0.0")]
-[assembly: AssemblyFileVersion("6.4.0.0")]
-[assembly: AssemblyInformationalVersion("6.4.0")]
+[assembly: AssemblyVersion("6.5.0.0")]
+[assembly: AssemblyFileVersion("6.5.0.0")]
+[assembly: AssemblyInformationalVersion("6.5.0")]
 
 namespace NetPulse.Bypass
 {
@@ -506,7 +506,7 @@ namespace NetPulse.Bypass
                              string.Equals(arg, "--autostart-proxy", StringComparison.OrdinalIgnoreCase) ||
                              string.Equals(arg, "--autostart-wintun", StringComparison.OrdinalIgnoreCase))
                     {
-                        // Backwards-compatible legacy CLI switches — v6.4 always runs the unified automatic engine
+                        // Backwards-compatible legacy CLI switches — v6.5 always runs the unified automatic engine
                         autoStart = true;
                     }
                 }
@@ -761,7 +761,7 @@ namespace NetPulse.Bypass
             try { wintun?.Stop(); } catch { }
             try { SystemProxyManager.DisableSystemProxy(); } catch { }
             try { engine?.Stop(); } catch { }
-            try { NetworkAccelerator.StopRuntimeBoostOnly(); } catch { }
+            try { NetworkAccelerator.RestoreSystemTweaks(); } catch { }
         }
 
         private sealed class DualTextWriter : TextWriter

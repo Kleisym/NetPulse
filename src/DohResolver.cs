@@ -124,7 +124,16 @@ namespace NetPulse.Bypass
             "tenor.com",
             "github.com",
             "reddit.com",
-            "twitch.tv"
+            "twitch.tv",
+            "bhvrdbd.com",
+            "prod.bhvrdbd.com",
+            "deadbydaylight.com",
+            "gamelift.eu-central-1.amazonaws.com",
+            "ec2.eu-central-1.amazonaws.com",
+            "eac-cdn.com",
+            "easyanticheat.net",
+            "roblox.com",
+            "steampowered.com"
         };
 
         private static readonly string[] KnownDohUrls = new string[]
@@ -366,6 +375,7 @@ namespace NetPulse.Bypass
         public static long DiscordAddressVersion => Interlocked.Read(ref _discordAddressVersion);
         public static event Action<string, IPAddress[]> OnDiscordAddressesResolved;
         public static event Action<string, IPAddress[]> OnBlockedGameAddressesResolved;
+        public static event Action<string, IPAddress[]> OnForeignIpsResolved;
         internal static long BackgroundRefreshCountForTest => Interlocked.Read(ref _backgroundRefreshCount);
         internal static long TlsPoolHitsForTest => Interlocked.Read(ref _tlsPoolHits);
 
@@ -686,10 +696,16 @@ namespace NetPulse.Bypass
         private static readonly ConcurrentDictionary<uint, byte> CachedDomesticOrAntiCheatIpv4s =
             new ConcurrentDictionary<uint, byte>();
 
+        private static readonly ConcurrentDictionary<uint, byte> CachedAntiCheatIpv4s =
+            new ConcurrentDictionary<uint, byte>();
+
         private static readonly ConcurrentDictionary<uint, byte> CachedPassthroughGameIpv4s =
             new ConcurrentDictionary<uint, byte>();
 
         private static readonly ConcurrentDictionary<Ipv6Key128, byte> CachedDomesticOrAntiCheatIpv6s =
+            new ConcurrentDictionary<Ipv6Key128, byte>();
+
+        private static readonly ConcurrentDictionary<Ipv6Key128, byte> CachedAntiCheatIpv6s =
             new ConcurrentDictionary<Ipv6Key128, byte>();
 
         private static readonly ConcurrentDictionary<Ipv6Key128, byte> CachedPassthroughGameIpv6s =
@@ -697,18 +713,63 @@ namespace NetPulse.Bypass
 
         internal static bool IsCachedDomesticOrGameIpv4Fast(uint dstIpHostOrder, bool ispGameThrottlingDetected)
         {
-            if (CachedDomesticOrAntiCheatIpv4s.ContainsKey(dstIpHostOrder)) return true;
-            return !ispGameThrottlingDetected && CachedPassthroughGameIpv4s.ContainsKey(dstIpHostOrder);
+            // v6.5: Only pure domestic Russian/CIS/LAN IPs stay untouched passthrough; games & anti-cheat CDNs
+            // receive 100% RFC-safe 0-fake in-order TLS splitting on Packet #1 and are NEVER skipped as domestic.
+            return CachedDomesticOrAntiCheatIpv4s.ContainsKey(dstIpHostOrder);
         }
 
         internal static bool IsCachedDomesticOrGameIpv6Fast(ulong hi, ulong lo, bool ispGameThrottlingDetected)
         {
-            bool checkDom = !CachedDomesticOrAntiCheatIpv6s.IsEmpty;
-            bool checkGame = !ispGameThrottlingDetected && !CachedPassthroughGameIpv6s.IsEmpty;
-            if (!checkDom && !checkGame) return false;
-            var key = new Ipv6Key128(hi, lo);
-            if (checkDom && CachedDomesticOrAntiCheatIpv6s.ContainsKey(key)) return true;
-            return checkGame && CachedPassthroughGameIpv6s.ContainsKey(key);
+            if (CachedDomesticOrAntiCheatIpv6s.IsEmpty) return false;
+            return CachedDomesticOrAntiCheatIpv6s.ContainsKey(new Ipv6Key128(hi, lo));
+        }
+
+        internal static bool IsCachedAntiCheatIpv4Fast(uint dstIpHostOrder)
+        {
+            return !CachedAntiCheatIpv4s.IsEmpty && CachedAntiCheatIpv4s.ContainsKey(dstIpHostOrder);
+        }
+
+        internal static bool IsCachedAntiCheatIpv6Fast(ulong hi, ulong lo)
+        {
+            return !CachedAntiCheatIpv6s.IsEmpty && CachedAntiCheatIpv6s.ContainsKey(new Ipv6Key128(hi, lo));
+        }
+
+        private static bool IsExcludedDohIp(IPAddress ip)
+        {
+            if (ip == null) return true;
+            if (ip.AddressFamily == AddressFamily.InterNetwork)
+            {
+                return WinDivertEngine.IsExcludedDoHIpv4(ReadBigEndianIpv4(ip.GetAddressBytes()));
+            }
+            if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                byte[] b = ip.GetAddressBytes();
+                ulong hi = ((ulong)b[0] << 56) | ((ulong)b[1] << 48) | ((ulong)b[2] << 40) | ((ulong)b[3] << 32) |
+                           ((ulong)b[4] << 24) | ((ulong)b[5] << 16) | ((ulong)b[6] << 8) | b[7];
+                ulong lo = ((ulong)b[8] << 56) | ((ulong)b[9] << 48) | ((ulong)b[10] << 40) | ((ulong)b[11] << 32) |
+                           ((ulong)b[12] << 24) | ((ulong)b[13] << 16) | ((ulong)b[14] << 8) | b[15];
+                return WinDivertEngine.IsExcludedDoHIpv6(hi, lo);
+            }
+            return true;
+        }
+
+        private static void NotifyForeignIpsResolved(string normalizedHost, IPAddress[] ips)
+        {
+            Action<string, IPAddress[]> handler = OnForeignIpsResolved;
+            if (handler == null || string.IsNullOrEmpty(normalizedHost) || ips == null || ips.Length == 0)
+                return;
+
+            List<IPAddress> valid = null;
+            for (int i = 0; i < ips.Length; i++)
+            {
+                IPAddress ip = ips[i];
+                if (!IsValidPublicUnicastIp(ip) || IsExcludedDohIp(ip)) continue;
+                if (valid == null) valid = new List<IPAddress>(ips.Length);
+                valid.Add(ip);
+            }
+            if (valid == null || valid.Count == 0) return;
+
+            try { handler(normalizedHost, valid.ToArray()); } catch { }
         }
 
         private static bool IsSoundCloudOrWebCdnHost(string host)
@@ -749,13 +810,41 @@ namespace NetPulse.Bypass
             if (h.StartsWith("[") && h.EndsWith("]") && h.Length > 2)
                 h = h.Substring(1, h.Length - 2);
             if (h.Length == 0) return;
-            if (PacketDesyncCodec.IsPureDomesticDomain(h) ||
-                PacketDesyncCodec.IsAntiCheatDomain(h) ||
-                PacketDesyncCodec.IsPassthroughGameDomain(h))
+            if (PacketDesyncCodec.IsPureDomesticDomain(h))
             {
-                bool isDomOrAc = PacketDesyncCodec.IsPureDomesticDomain(h) || PacketDesyncCodec.IsAntiCheatDomain(h);
-                var targetV4 = isDomOrAc ? CachedDomesticOrAntiCheatIpv4s : CachedPassthroughGameIpv4s;
-                var targetV6 = isDomOrAc ? CachedDomesticOrAntiCheatIpv6s : CachedPassthroughGameIpv6s;
+                if (CachedDomesticOrAntiCheatIpv4s.Count >= MaxBypassTargetIps) EvictHalfEntries(CachedDomesticOrAntiCheatIpv4s);
+                if (CachedDomesticOrAntiCheatIpv6s.Count >= MaxBypassTargetIps) EvictHalfEntries(CachedDomesticOrAntiCheatIpv6s);
+                for (int i = 0; i < ips.Length; i++)
+                {
+                    IPAddress ip = ips[i];
+                    if (ip == null) continue;
+                    if (ip.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        uint v4 = ReadBigEndianIpv4(ip.GetAddressBytes());
+                        CachedDomesticOrAntiCheatIpv4s[v4] = 1;
+                    }
+                    else if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+                    {
+                        byte[] b = ip.GetAddressBytes();
+                        ulong hi = ((ulong)b[0] << 56) | ((ulong)b[1] << 48) | ((ulong)b[2] << 40) | ((ulong)b[3] << 32) |
+                                   ((ulong)b[4] << 24) | ((ulong)b[5] << 16) | ((ulong)b[6] << 8) | b[7];
+                        ulong lo = ((ulong)b[8] << 56) | ((ulong)b[9] << 48) | ((ulong)b[10] << 40) | ((ulong)b[11] << 32) |
+                                   ((ulong)b[12] << 24) | ((ulong)b[13] << 16) | ((ulong)b[14] << 8) | b[15];
+                        CachedDomesticOrAntiCheatIpv6s[new Ipv6Key128(hi, lo)] = 1;
+                    }
+                }
+                return;
+            }
+
+            // v6.5 Dynamic Route Event: notify subscribers (e.g. WintunHybridEngine) for ALL non-domestic foreign domains
+            // (including newly visited sites, games, DBD/BHVR/GameLift/AWS, and anti-cheat CDNs) so /32 routes inject in real time!
+            NotifyForeignIpsResolved(h, ips);
+
+            if (PacketDesyncCodec.IsAntiCheatDomain(h) || PacketDesyncCodec.IsPassthroughGameDomain(h))
+            {
+                bool isAc = PacketDesyncCodec.IsAntiCheatDomain(h);
+                var targetV4 = isAc ? CachedAntiCheatIpv4s : CachedPassthroughGameIpv4s;
+                var targetV6 = isAc ? CachedAntiCheatIpv6s : CachedPassthroughGameIpv6s;
                 if (targetV4.Count >= MaxBypassTargetIps) EvictHalfEntries(targetV4);
                 if (targetV6.Count >= MaxBypassTargetIps) EvictHalfEntries(targetV6);
                 for (int i = 0; i < ips.Length; i++)
@@ -829,13 +918,68 @@ namespace NetPulse.Bypass
                 h = h.Substring(1, h.Length - 2);
             if (h.Length == 0) return;
 
-            if (PacketDesyncCodec.IsPureDomesticDomain(h) ||
-                PacketDesyncCodec.IsAntiCheatDomain(h) ||
-                PacketDesyncCodec.IsPassthroughGameDomain(h))
+            if (PacketDesyncCodec.IsPureDomesticDomain(h))
             {
-                bool isDomOrAc = PacketDesyncCodec.IsPureDomesticDomain(h) || PacketDesyncCodec.IsAntiCheatDomain(h);
-                var targetV4 = isDomOrAc ? CachedDomesticOrAntiCheatIpv4s : CachedPassthroughGameIpv4s;
-                var targetV6 = isDomOrAc ? CachedDomesticOrAntiCheatIpv6s : CachedPassthroughGameIpv6s;
+                if (v4Count > 0 && CachedDomesticOrAntiCheatIpv4s.Count >= MaxBypassTargetIps) EvictHalfEntries(CachedDomesticOrAntiCheatIpv4s);
+                if (v6Count > 0 && CachedDomesticOrAntiCheatIpv6s.Count >= MaxBypassTargetIps) EvictHalfEntries(CachedDomesticOrAntiCheatIpv6s);
+                for (int i = 0; i < v4Count; i++)
+                {
+                    if (ipv4s[i] != 0) CachedDomesticOrAntiCheatIpv4s[ipv4s[i]] = 1;
+                }
+                for (int i = 0; i < v6Count; i++)
+                {
+                    if (ipv6Hi[i] != 0 || ipv6Lo[i] != 0) CachedDomesticOrAntiCheatIpv6s[new Ipv6Key128(ipv6Hi[i], ipv6Lo[i])] = 1;
+                }
+                return;
+            }
+
+            Action<string, IPAddress[]> foreignHandler = OnForeignIpsResolved;
+            if (foreignHandler != null)
+            {
+                List<IPAddress> foreignList = null;
+                for (int i = 0; i < v4Count; i++)
+                {
+                    uint ipV4 = ipv4s[i];
+                    if (PacketDesyncCodec.IsSinkholeOrBogonIpv4(ipV4)) continue;
+                    uint b0 = (ipV4 >> 24) & 0xFF;
+                    if (b0 == 25 || b0 == 26 || WinDivertEngine.IsExcludedDoHIpv4(ipV4)) continue;
+                    byte[] raw4 = new byte[]
+                    {
+                        (byte)((ipV4 >> 24) & 0xFF),
+                        (byte)((ipV4 >> 16) & 0xFF),
+                        (byte)((ipV4 >> 8) & 0xFF),
+                        (byte)(ipV4 & 0xFF)
+                    };
+                    if (foreignList == null) foreignList = new List<IPAddress>(v4Count + v6Count);
+                    foreignList.Add(new IPAddress(raw4));
+                }
+                for (int i = 0; i < v6Count; i++)
+                {
+                    if (PacketDesyncCodec.IsSinkholeOrBogonIpv6(ipv6Hi[i], ipv6Lo[i]) ||
+                        WinDivertEngine.IsExcludedDoHIpv6(ipv6Hi[i], ipv6Lo[i]))
+                        continue;
+                    byte[] raw6 = new byte[16];
+                    ulong hi = ipv6Hi[i];
+                    ulong lo = ipv6Lo[i];
+                    for (int k = 0; k < 8; k++)
+                    {
+                        raw6[k] = (byte)((hi >> ((7 - k) * 8)) & 0xFF);
+                        raw6[8 + k] = (byte)((lo >> ((7 - k) * 8)) & 0xFF);
+                    }
+                    if (foreignList == null) foreignList = new List<IPAddress>(v4Count + v6Count);
+                    foreignList.Add(new IPAddress(raw6));
+                }
+                if (foreignList != null && foreignList.Count > 0)
+                {
+                    try { foreignHandler(h, foreignList.ToArray()); } catch { }
+                }
+            }
+
+            if (PacketDesyncCodec.IsAntiCheatDomain(h) || PacketDesyncCodec.IsPassthroughGameDomain(h))
+            {
+                bool isAc = PacketDesyncCodec.IsAntiCheatDomain(h);
+                var targetV4 = isAc ? CachedAntiCheatIpv4s : CachedPassthroughGameIpv4s;
+                var targetV6 = isAc ? CachedAntiCheatIpv6s : CachedPassthroughGameIpv6s;
                 if (v4Count > 0 && targetV4.Count >= MaxBypassTargetIps) EvictHalfEntries(targetV4);
                 if (v6Count > 0 && targetV6.Count >= MaxBypassTargetIps) EvictHalfEntries(targetV6);
                 for (int i = 0; i < v4Count; i++)
@@ -1022,8 +1166,10 @@ namespace NetPulse.Bypass
             StrictTspuIpv4s.Clear();
             StrictTspuIpv6s.Clear();
             CachedDomesticOrAntiCheatIpv4s.Clear();
+            CachedAntiCheatIpv4s.Clear();
             CachedPassthroughGameIpv4s.Clear();
             CachedDomesticOrAntiCheatIpv6s.Clear();
+            CachedAntiCheatIpv6s.Clear();
             CachedPassthroughGameIpv6s.Clear();
             TcpReachableRttV4.Clear();
             TcpProbeInFlight.Clear();
@@ -1148,12 +1294,42 @@ namespace NetPulse.Bypass
             public string Provider;
         }
 
+        internal static void ClearCachesAndFlushOsDns(bool triggerFullNetworkReset)
+        {
+            if (triggerFullNetworkReset)
+            {
+                OnNetworkChanged();
+                return;
+            }
+            Interlocked.Increment(ref _networkEpoch);
+            Cache.Clear();
+            AddressCache.Clear();
+            DiscordAddressCache.Clear();
+            DiscordAddressExpiresAt.Clear();
+            BypassTargetIpv4s.Clear();
+            BypassTargetIpv6s.Clear();
+            StrictTspuIpv4s.Clear();
+            StrictTspuIpv6s.Clear();
+            CachedDomesticOrAntiCheatIpv4s.Clear();
+            CachedAntiCheatIpv4s.Clear();
+            CachedPassthroughGameIpv4s.Clear();
+            CachedDomesticOrAntiCheatIpv6s.Clear();
+            CachedAntiCheatIpv6s.Clear();
+            CachedPassthroughGameIpv6s.Clear();
+            WireCache.Clear();
+            MetaEnrichedCache.Clear();
+            MetaEnrichInFlight.Clear();
+            ClearDohTlsPool();
+            Interlocked.Increment(ref _discordAddressVersion);
+            FlushWindowsDnsCache();
+        }
+
         private static bool ShouldTriggerSwr(long createdAtTicks, long expiresAtTicks, long nowTicks)
         {
             if (createdAtTicks <= 0 || expiresAtTicks <= createdAtTicks) return false;
             long ttlTicks = expiresAtTicks - createdAtTicks;
-            long ageTicks = nowTicks - createdAtTicks;
-            return ageTicks * 10L >= ttlTicks * 6L; // >= 60% of TTL
+            long remainingTicks = expiresAtTicks - nowTicks;
+            return remainingTicks * 4L <= ttlTicks; // <= 25% TTL remaining (>= 75% elapsed)
         }
 
         private static void TriggerBackgroundHostRefresh(string cleanHost, long expectedEpoch)
@@ -1249,11 +1425,11 @@ namespace NetPulse.Bypass
             };
         }
 
-        internal static bool TryGetCachedAddresses(string hostname, out IPAddress[] ips)
+        public static bool TryGetCachedAddresses(string hostname, out IPAddress[] ips)
         {
             ips = null;
             if (string.IsNullOrWhiteSpace(hostname)) return false;
-            string clean = hostname.Trim().TrimEnd('.');
+            string clean = hostname.Trim().TrimEnd('.').ToLowerInvariant();
             if (clean.StartsWith("[") && clean.EndsWith("]") && clean.Length > 2)
             {
                 clean = clean.Substring(1, clean.Length - 2);
@@ -1261,13 +1437,23 @@ namespace NetPulse.Bypass
 
             long nowTicks = DateTime.UtcNow.Ticks;
             CacheEntry cached;
-            if (Cache.TryGetValue(clean, out cached) &&
-                cached.ExpiresAtTicks > nowTicks &&
-                !cached.IsNegative &&
-                cached.Addresses != null && cached.Addresses.Length > 0)
+            if (Cache.TryGetValue(clean, out cached) && cached != null)
             {
-                ips = cached.Addresses;
-                return true;
+                if (cached.ExpiresAtTicks > nowTicks)
+                {
+                    if (cached.IsNegative || cached.Addresses == null || cached.Addresses.Length == 0)
+                        return false;
+
+                    // Proactive Stale-While-Revalidate (<25% TTL remaining -> immediate <0.05ms return + 1 async background refresh)
+                    if (ShouldTriggerSwr(cached.CreatedAtTicks, cached.ExpiresAtTicks, nowTicks) &&
+                        Interlocked.CompareExchange(ref cached.RefreshStarted, 1, 0) == 0)
+                    {
+                        TriggerBackgroundHostRefresh(clean, Interlocked.Read(ref _networkEpoch));
+                    }
+                    ips = cached.Addresses;
+                    return true;
+                }
+                return false;
             }
 
             IPAddress[] addrIps;

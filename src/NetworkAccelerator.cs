@@ -13,18 +13,20 @@ using Microsoft.Win32;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// Safe, reversible Windows Network &amp; Game Latency Accelerator + Zero-Config Autostart Manager:
+    /// Safe, reversible Windows Network &amp; Game Latency Accelerator + Zero-Config Autostart &amp; VPN Symbiosis Manager:
     /// - Sets 1ms system timer resolution (winmm timeBeginPeriod) while active to cut packet-pacing jitter.
-    /// - Disables Windows MMCSS background audio network throttling (NetworkThrottlingIndex = 0xFFFFFFFF)
+    /// - Disables Windows MMCSS background audio network throttling (NetworkThrottlingIndex = 0xFFFFFFFF, SystemResponsiveness = 0)
     ///   so active Discord Voice audio NEVER throttles DBD/Fortnite/FPS game packets.
-    /// - Enables per-NIC TcpAckFrequency=1 &amp; TCPNoDelay=1 on active gateway adapters (with full backup/restore).
-    /// - Detects active Path-MTU (Ethernet 1500 / PPPoE 1492 / L2TP 1400-1460 / LTE 1380-1420) so WinDivert
-    ///   desync segments never fragment or blackhole on alternative ISPs.
-    /// - Manages silent Windows autostart (elevated Scheduled Task when Admin -> zero UAC on reboot; HKCU Run fallback).
+    /// - Sets AFD FastSendDatagramThreshold = 65536 &amp; FastCopyReceiveThreshold = 65536 to cut small-packet kernel copy overhead.
+    /// - Enables per-NIC TcpAckFrequency = 1 &amp; TCPNoDelay = 1 on active gateway adapters (with full backup/restore on Stop/Exit).
+    /// - Detects active Path-MTU (Ethernet 1500 / PPPoE 1492 / L2TP 1400-1460 / LTE 1380-1420) so desync segments never fragment.
+    /// - Tracks Full-Tunnel vs Split-Tunnel / Overlay VPNs in &lt;200ms via NetworkAddressChanged/NetworkAvailabilityChanged.
+    /// - Manages silent Windows autostart (elevated Scheduled Task via COM when Admin; HKCU Run fallback; zero CLI spawns).
     /// </summary>
     public static class NetworkAccelerator
     {
         private const string MmcssKeyPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
+        private const string AfdParametersKeyPath = @"SYSTEM\CurrentControlSet\Services\AFD\Parameters";
         private const string TcpInterfacesKeyPath = @"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces";
         private const string BackupRootPath = @"Software\NetPulse\NetAccelBackup";
         private const string LegacyBackupRootPath = @"Software\NetPulseBypass\NetAccelBackup";
@@ -33,6 +35,10 @@ namespace NetPulse.Bypass
         private const string LegacyRunValueName = "NetPulseBypass";
         private const string ScheduledTaskName = "NetPulseAutoStart";
         private const string LegacyScheduledTaskName = "NetPulseBypassAutoStart";
+
+        public const int AfdFastThresholdBytes = 65536;
+        public const int MmcssSystemResponsivenessTarget = 0;
+        public const int VpnChangeDebounceMs = 75;
 
         [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
         private static extern uint NativeTimeBeginPeriod(uint uPeriod);
@@ -167,10 +173,14 @@ namespace NetPulse.Bypass
                    combined.Contains("tap_windows") ||
                    combined.Contains("hiddify") ||
                    combined.Contains("sing-box") ||
+                   combined.Contains("singbox") ||
                    combined.Contains("clash") ||
                    combined.Contains("mihomo") ||
                    combined.Contains("nekoray") ||
+                   combined.Contains("nekobox") ||
+                   combined.Contains("throne") ||
                    combined.Contains("v2ray") ||
+                   combined.Contains("xray") ||
                    combined.Contains("mullvad") ||
                    combined.Contains("expressvpn") ||
                    combined.Contains("windscribe") ||
@@ -239,10 +249,14 @@ namespace NetPulse.Bypass
                    combined.Contains("tunnel") ||
                    combined.Contains("hiddify") ||
                    combined.Contains("sing-box") ||
+                   combined.Contains("singbox") ||
                    combined.Contains("clash") ||
                    combined.Contains("mihomo") ||
                    combined.Contains("nekoray") ||
+                   combined.Contains("nekobox") ||
+                   combined.Contains("throne") ||
                    combined.Contains("v2ray") ||
+                   combined.Contains("xray") ||
                    combined.Contains("mullvad") ||
                    combined.Contains("expressvpn") ||
                    combined.Contains("windscribe") ||
@@ -277,6 +291,15 @@ namespace NetPulse.Bypass
             string combined = ((name ?? "") + " " + (description ?? "")).ToLowerInvariant();
             if (combined.Length == 0) return false;
             return combined.Contains("netpulse") || IsThirdPartyVpnAdapter(name, description);
+        }
+
+        public static bool IsOverlayOnlyMeshVpnAdapter(string name, string description)
+        {
+            string combined = ((name ?? "") + " " + (description ?? "")).ToLowerInvariant();
+            if (combined.Length == 0) return false;
+            return combined.Contains("radmin") ||
+                   combined.Contains("hamachi") ||
+                   combined.Contains("zerotier");
         }
 
         public struct VpnAdapterProbeInfo
@@ -318,11 +341,21 @@ namespace NetPulse.Bypass
         private static readonly object _vpnCacheLock = new object();
         private static VpnSymbiosisSnapshot _vpnSnapshot = VpnSymbiosisSnapshot.Empty;
         private static VpnSymbiosisSnapshot _testOverrideSnapshot;
+        private static bool _lastNotifiedFullTunnel;
+        private static string _lastNotifiedVpnName = "";
         private static int _vpnMonitorStarted;
         private static int _vpnRefreshInFlight;
         private static int _vpnHasRefreshedOnce;
         private static long _vpnOsProbeCount;
         private static Timer _vpnRefreshTimer;
+        private static Timer _vpnDebounceTimer;
+
+        /// <summary>
+        /// Fires whenever the active VPN symbiosis state changes (FullTunnelVpnActive or ActiveVpnName transition).
+        /// Args: (bool fullTunnelVpnActive, string activeVpnName).
+        /// Refreshes within &lt;200ms on NetworkAddressChanged / NetworkAvailabilityChanged.
+        /// </summary>
+        public static event Action<bool, string> OnVpnSymbiosisChanged;
 
         public static long VpnOsProbeCount => Volatile.Read(ref _vpnOsProbeCount);
 
@@ -331,13 +364,48 @@ namespace NetPulse.Bypass
             if (Interlocked.CompareExchange(ref _vpnMonitorStarted, 1, 0) != 0)
                 return;
 
-            try { NetworkChange.NetworkAddressChanged += (_, __) => { try { TriggerVpnRefreshAsync(false); } catch { } }; } catch { }
+            try { NetworkChange.NetworkAddressChanged += OnNetworkAddressChangedForVpn; } catch { }
+            try { NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChangedForVpn; } catch { }
             try
             {
-                _vpnRefreshTimer = new Timer(_ => { try { TriggerVpnRefreshAsync(true); } catch { } }, null, 30000, 30000);
+                _vpnDebounceTimer = new Timer(_ => { try { TriggerVpnRefreshAsync(false); } catch { } },
+                    null, Timeout.Infinite, Timeout.Infinite);
+            }
+            catch { }
+            try
+            {
+                _vpnRefreshTimer = new Timer(_ => { try { TriggerVpnRefreshAsync(true); } catch { } },
+                    null, 5000, 5000);
             }
             catch { }
 
+            TriggerVpnRefreshAsync(false);
+        }
+
+        private static void OnNetworkAddressChangedForVpn(object sender, EventArgs e)
+        {
+            ScheduleFastVpnRefresh();
+        }
+
+        private static void OnNetworkAvailabilityChangedForVpn(object sender, NetworkAvailabilityEventArgs e)
+        {
+            ScheduleFastVpnRefresh();
+        }
+
+        private static void ScheduleFastVpnRefresh()
+        {
+            if (Volatile.Read(ref _testOverrideSnapshot) != null)
+                return;
+            try
+            {
+                Timer t = _vpnDebounceTimer;
+                if (t != null)
+                {
+                    t.Change(VpnChangeDebounceMs, Timeout.Infinite);
+                    return;
+                }
+            }
+            catch { }
             TriggerVpnRefreshAsync(false);
         }
 
@@ -345,7 +413,8 @@ namespace NetPulse.Bypass
         {
             if (Volatile.Read(ref _testOverrideSnapshot) != null)
                 return;
-            if (fromTimer && Volatile.Read(ref _vpnHasRefreshedOnce) != 0 && !WinDivertEngine.IsAnyInstanceRunning)
+            if (fromTimer && Volatile.Read(ref _vpnHasRefreshedOnce) != 0 &&
+                !WinDivertEngine.IsAnyInstanceRunning && !WintunHybridEngine.IsAnyInstanceRunning)
                 return;
             if (Interlocked.CompareExchange(ref _vpnRefreshInFlight, 1, 0) != 0)
                 return;
@@ -377,20 +446,59 @@ namespace NetPulse.Bypass
             return Volatile.Read(ref _vpnSnapshot) ?? VpnSymbiosisSnapshot.Empty;
         }
 
+        private static void NotifyVpnSymbiosisIfChangedLocked(VpnSymbiosisSnapshot effective, out bool shouldFire, out bool fireFull, out string fireName)
+        {
+            bool nextFull = effective != null && effective.FullTunnelVpnActive;
+            string nextName = effective != null ? (effective.ActiveVpnName ?? "") : "";
+            // P0 #5: Only emit OnVpnSymbiosisChanged when FullTunnelVpnActive transitions (or active full-tunnel VPN switches).
+            // Harmless interface churn or split-tunnel adapter ordering changes while FullTunnelVpnActive stays false MUST NOT fire spurious UI/engine resets!
+            shouldFire = (_lastNotifiedFullTunnel != nextFull) ||
+                         (nextFull && !string.Equals(_lastNotifiedVpnName, nextName, StringComparison.Ordinal));
+            if (shouldFire)
+            {
+                _lastNotifiedFullTunnel = nextFull;
+                _lastNotifiedVpnName = nextFull ? nextName : "";
+            }
+            fireFull = nextFull;
+            fireName = nextFull ? nextName : "";
+        }
+
+        private static void RaiseVpnSymbiosisChangedSafe(bool fullTunnel, string vpnName)
+        {
+            Action<bool, string> handler = OnVpnSymbiosisChanged;
+            if (handler != null)
+            {
+                try { handler(fullTunnel, vpnName ?? ""); } catch { }
+            }
+        }
+
         public static void SetVpnSymbiosisOverrideForTest(bool? fullTunnelActive, uint[] excludedIfIndices = null, string vpnName = null)
         {
-            if (fullTunnelActive.HasValue)
+            bool shouldFire = false;
+            bool fireFull = false;
+            string fireName = "";
+            lock (_vpnCacheLock)
             {
-                string name = vpnName ?? (fullTunnelActive.Value ? "TestVpn" : "");
-                uint[] ex = excludedIfIndices ?? new uint[0];
-                bool hasVpn = fullTunnelActive.Value || !string.IsNullOrEmpty(name);
-                string fp = (fullTunnelActive.Value ? "full:" : "split:") + name + ":" + string.Join(",", ex);
-                Volatile.Write(ref _testOverrideSnapshot,
-                    new VpnSymbiosisSnapshot(fullTunnelActive.Value, hasVpn, ex, name, fp));
+                if (fullTunnelActive.HasValue)
+                {
+                    string name = vpnName ?? (fullTunnelActive.Value ? "TestVpn" : "");
+                    uint[] ex = excludedIfIndices ?? new uint[0];
+                    bool hasVpn = fullTunnelActive.Value || !string.IsNullOrEmpty(name);
+                    string fp = (fullTunnelActive.Value ? "full:" : "split:") + name + ":" + string.Join(",", ex);
+                    var ov = new VpnSymbiosisSnapshot(fullTunnelActive.Value, hasVpn, ex, name, fp);
+                    Volatile.Write(ref _testOverrideSnapshot, ov);
+                    NotifyVpnSymbiosisIfChangedLocked(ov, out shouldFire, out fireFull, out fireName);
+                }
+                else
+                {
+                    Volatile.Write(ref _testOverrideSnapshot, null);
+                    VpnSymbiosisSnapshot cur = Volatile.Read(ref _vpnSnapshot) ?? VpnSymbiosisSnapshot.Empty;
+                    NotifyVpnSymbiosisIfChangedLocked(cur, out shouldFire, out fireFull, out fireName);
+                }
             }
-            else
+            if (shouldFire)
             {
-                Volatile.Write(ref _testOverrideSnapshot, null);
+                RaiseVpnSymbiosisChangedSafe(fireFull, fireName);
             }
         }
 
@@ -398,13 +506,29 @@ namespace NetPulse.Bypass
         {
             if (Volatile.Read(ref _testOverrideSnapshot) != null)
                 return;
-            TriggerVpnRefreshAsync();
+            ScheduleFastVpnRefresh();
         }
 
         public static void EvaluateVpnAdapters(
             VpnAdapterProbeInfo[] adapters,
             uint bestIfIndex8,
             uint bestIfIndex1,
+            out bool fullTunnelVpnActive,
+            out string activeVpnName,
+            out uint[] excludedIfIndices,
+            out string fingerprintToken)
+        {
+            EvaluateVpnAdapters(
+                adapters, bestIfIndex8, bestIfIndex1, 0u, 0u,
+                out fullTunnelVpnActive, out activeVpnName, out excludedIfIndices, out fingerprintToken);
+        }
+
+        public static void EvaluateVpnAdapters(
+            VpnAdapterProbeInfo[] adapters,
+            uint bestIfIndex8,
+            uint bestIfIndex1,
+            uint bestIfIndexWeb,
+            uint defaultRouteOwnerIf,
             out bool fullTunnelVpnActive,
             out string activeVpnName,
             out uint[] excludedIfIndices,
@@ -433,9 +557,38 @@ namespace NetPulse.Bypass
                         string label = !string.IsNullOrWhiteSpace(a.Name) ? a.Name.Trim() : (a.Description ?? "VPN").Trim();
                         if (!activeNames.Contains(label)) activeNames.Add(label);
 
-                        bool ownsBestRoute = a.Ipv4IfIndex > 0 &&
-                            ((bestIfIndex8 > 0 && a.Ipv4IfIndex == bestIfIndex8) ||
-                             (bestIfIndex1 > 0 && a.Ipv4IfIndex == bestIfIndex1));
+                        bool ownsBestRoute = false;
+                        if (a.Ipv4IfIndex > 0)
+                        {
+                            bool isOverlayMesh = IsOverlayOnlyMeshVpnAdapter(a.Name, a.Description);
+                            bool ownsDefault = defaultRouteOwnerIf > 0 && a.Ipv4IfIndex == defaultRouteOwnerIf;
+                            bool owns8 = bestIfIndex8 > 0 && a.Ipv4IfIndex == bestIfIndex8;
+                            bool owns1 = bestIfIndex1 > 0 && a.Ipv4IfIndex == bestIfIndex1;
+                            bool ownsWeb = bestIfIndexWeb > 0 && a.Ipv4IfIndex == bestIfIndexWeb;
+
+                            if (bestIfIndexWeb > 0 || defaultRouteOwnerIf > 0)
+                            {
+                                // Full-tunnel VPN holds the active lowest-metric default route (0.0.0.0/0 or 0.0.0.0/1+128.0.0.0/1)
+                                // or captures both general web traffic and DNS traffic. Split-tunnel/overlay VPNs hold only specific subnets.
+                                if (isOverlayMesh)
+                                {
+                                    ownsBestRoute = ownsDefault && ownsWeb && (owns8 || owns1);
+                                }
+                                else
+                                {
+                                    ownsBestRoute = ownsDefault || (ownsWeb && (owns8 || owns1));
+                                }
+                            }
+                            else
+                            {
+                                // Legacy 2-probe evaluation: require agreement when both DNS probes are valid so DNS-only split VPN stays split.
+                                if (bestIfIndex8 > 0 && bestIfIndex1 > 0)
+                                    ownsBestRoute = owns8 && owns1 && !isOverlayMesh;
+                                else
+                                    ownsBestRoute = (owns8 || owns1) && !isOverlayMesh;
+                            }
+                        }
+
                         if (ownsBestRoute)
                         {
                             fullTunnelVpnActive = true;
@@ -445,13 +598,12 @@ namespace NetPulse.Bypass
                 }
             }
 
+            excluded.Sort();
+            activeNames.Sort(StringComparer.OrdinalIgnoreCase);
             if (!fullTunnelVpnActive && activeNames.Count > 0)
             {
                 activeVpnName = activeNames[0];
             }
-
-            excluded.Sort();
-            activeNames.Sort(StringComparer.OrdinalIgnoreCase);
             excludedIfIndices = excluded.ToArray();
             if (activeNames.Count == 0 && excludedIfIndices.Length == 0)
             {
@@ -459,9 +611,9 @@ namespace NetPulse.Bypass
             }
             else
             {
+                // Canonical noise-free fingerprint (depends only on full/split mode, sorted VPN names, and sorted excluded ifIndices)
                 fingerprintToken = (fullTunnelVpnActive ? "full:" : "split:") +
-                                   string.Join(",", activeNames) + "|if=" + string.Join(",", excludedIfIndices) +
-                                   "|best=" + bestIfIndex8 + ":" + bestIfIndex1;
+                                   string.Join(",", activeNames) + "|if=" + string.Join(",", excludedIfIndices);
             }
         }
 
@@ -472,9 +624,13 @@ namespace NetPulse.Bypass
 
             Interlocked.Increment(ref _vpnOsProbeCount);
             var list = new List<VpnAdapterProbeInfo>(8);
-            uint bestIf8 = 0, bestIf1 = 0;
+            uint bestIf8 = 0, bestIf1 = 0, bestIfWeb = 0;
+            uint webProbeNetOrder = unchecked((uint)IPAddress.HostToNetworkOrder(
+                unchecked((int)((93u << 24) | (184u << 16) | (216u << 8) | 34u)))); // 93.184.216.34
             try { WintunNative.GetBestInterface(0x08080808u, out bestIf8); } catch { bestIf8 = 0; }
             try { WintunNative.GetBestInterface(0x01010101u, out bestIf1); } catch { bestIf1 = 0; }
+            try { WintunNative.GetBestInterface(webProbeNetOrder, out bestIfWeb); } catch { bestIfWeb = 0; }
+            uint defaultRouteOwnerIf = PhysicalInterfaceRouter.QueryLowestMetricDefaultIpv4IfIndex();
 
             try
             {
@@ -525,16 +681,26 @@ namespace NetPulse.Bypass
             bool evalFull;
             string evalName, evalFp;
             uint[] evalExcluded;
-            EvaluateVpnAdapters(list.ToArray(), bestIf8, bestIf1, out evalFull, out evalName, out evalExcluded, out evalFp);
+            EvaluateVpnAdapters(
+                list.ToArray(), bestIf8, bestIf1, bestIfWeb, defaultRouteOwnerIf,
+                out evalFull, out evalName, out evalExcluded, out evalFp);
 
             bool hasAnyVpn = evalFull || !string.IsNullOrEmpty(evalName);
             var nextSnap = new VpnSymbiosisSnapshot(evalFull, hasAnyVpn, evalExcluded, evalName, evalFp);
+            bool shouldFire = false;
+            bool fireFull = false;
+            string fireName = "";
             lock (_vpnCacheLock)
             {
                 if (Volatile.Read(ref _testOverrideSnapshot) != null)
                     return;
                 Volatile.Write(ref _vpnSnapshot, nextSnap);
                 Volatile.Write(ref _vpnHasRefreshedOnce, 1);
+                NotifyVpnSymbiosisIfChangedLocked(nextSnap, out shouldFire, out fireFull, out fireName);
+            }
+            if (shouldFire)
+            {
+                RaiseVpnSymbiosisChangedSafe(fireFull, fireName);
             }
         }
 
@@ -620,8 +786,9 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// Applies safe low-latency game/network optimizations (1ms timer, Path-MTU sync, and when Admin:
-        /// MMCSS NetworkThrottlingIndex=0xFFFFFFFF + per-NIC TcpAckFrequency=1 / TCPNoDelay=1).
+        /// Applies safe low-latency network &amp; game optimizations (1ms timer, Path-MTU sync, and when Admin:
+        /// MMCSS NetworkThrottlingIndex=0xFFFFFFFF + SystemResponsiveness=0, AFD FastSendDatagramThreshold/FastCopyReceiveThreshold=65536,
+        /// and per-NIC TcpAckFrequency=1 + TCPNoDelay=1 — all backed up for 100% clean restore on Stop/Exit).
         /// </summary>
         public static string Apply(bool enableSystemTweaks)
         {
@@ -642,7 +809,7 @@ namespace NetPulse.Bypass
                     {
                         ReleaseAllTimerResolution();
                     }
-                    _lastSummary = "MTU " + mtu + " · Игры DIRECT";
+                    _lastSummary = "MTU " + mtu;
                     return _lastSummary;
                 }
 
@@ -655,21 +822,23 @@ namespace NetPulse.Bypass
                 bool isAdmin = WinDivertNative.IsAdministrator();
                 int tunedNics = 0;
                 bool mmcssOk = false;
+                bool afdOk = false;
 
                 if (isAdmin)
                 {
                     mmcssOk = ApplyMmcssLowLatency();
+                    afdOk = ApplyAfdLowLatency();
                     tunedNics = ApplyNicLowLatency(activeNics);
-                    _kernelTweaksApplied = mmcssOk || tunedNics > 0;
+                    _kernelTweaksApplied = mmcssOk || afdOk || tunedNics > 0;
                 }
 
                 if (_kernelTweaksApplied)
                 {
-                    _lastSummary = "1ms таймер · MMCSS+NoDelay (" + Math.Max(1, tunedNics) + " NIC) · MTU " + mtu;
+                    _lastSummary = "1ms · AFD 64KB · MMCSS · NoDelay (" + Math.Max(1, tunedNics) + " NIC) · MTU " + mtu;
                 }
                 else
                 {
-                    _lastSummary = "1ms таймер · MTU " + mtu + " · Игры DIRECT";
+                    _lastSummary = "1ms таймер · MTU " + mtu;
                 }
                 return _lastSummary;
             }
@@ -685,7 +854,7 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// Restores any backed-up Windows MMCSS and per-NIC registry values cleanly if user disables the accelerator.
+        /// Restores any backed-up Windows MMCSS, AFD, and per-NIC registry values cleanly on Stop/Exit or when disabled.
         /// </summary>
         public static void RestoreSystemTweaks()
         {
@@ -706,31 +875,13 @@ namespace NetPulse.Bypass
                         if (backup != null)
                         {
                             using (RegistryKey mmcss = Registry.LocalMachine.OpenSubKey(MmcssKeyPath, true))
+                            using (RegistryKey afd = Registry.LocalMachine.OpenSubKey(AfdParametersKeyPath, true))
                             {
-                                if (mmcss != null)
-                                {
-                                    RestoreDwordValue(mmcss, backup, "NetworkThrottlingIndex");
-                                    RestoreDwordValue(mmcss, backup, "SystemResponsiveness");
-                                }
-                            }
-
-                            using (RegistryKey nicBackup = backup.OpenSubKey("Nics", false))
-                            {
-                                if (nicBackup != null)
-                                {
-                                    foreach (string nicId in nicBackup.GetSubKeyNames())
-                                    {
-                                        using (RegistryKey nb = nicBackup.OpenSubKey(nicId, false))
-                                        using (RegistryKey nicKey = Registry.LocalMachine.OpenSubKey(TcpInterfacesKeyPath + "\\" + nicId, true))
-                                        {
-                                            if (nb != null && nicKey != null)
-                                            {
-                                                RestoreDwordValue(nicKey, nb, "TcpAckFrequency");
-                                                RestoreDwordValue(nicKey, nb, "TCPNoDelay");
-                                            }
-                                        }
-                                    }
-                                }
+                                RestoreFromBackupKeys(
+                                    mmcss,
+                                    afd,
+                                    nicId => Registry.LocalMachine.OpenSubKey(TcpInterfacesKeyPath + "\\" + nicId, true),
+                                    backup);
                             }
                         }
                     }
@@ -738,6 +889,55 @@ namespace NetPulse.Bypass
                 }
                 catch { }
                 _kernelTweaksApplied = false;
+            }
+        }
+
+        private static void RestoreFromBackupKeys(
+            RegistryKey mmcss,
+            RegistryKey afd,
+            Func<string, RegistryKey> openNicKey,
+            RegistryKey backup)
+        {
+            if (backup == null) return;
+
+            if (mmcss != null)
+            {
+                RestoreDwordValue(mmcss, backup, "NetworkThrottlingIndex");
+                RestoreDwordValue(mmcss, backup, "SystemResponsiveness");
+            }
+
+            if (afd != null)
+            {
+                using (RegistryKey afdBackup = backup.OpenSubKey("Afd", false))
+                {
+                    if (afdBackup != null)
+                    {
+                        RestoreDwordValue(afd, afdBackup, "FastSendDatagramThreshold");
+                        RestoreDwordValue(afd, afdBackup, "FastCopyReceiveThreshold");
+                    }
+                }
+            }
+
+            if (openNicKey != null)
+            {
+                using (RegistryKey nicBackup = backup.OpenSubKey("Nics", false))
+                {
+                    if (nicBackup != null)
+                    {
+                        foreach (string nicId in nicBackup.GetSubKeyNames())
+                        {
+                            using (RegistryKey nb = nicBackup.OpenSubKey(nicId, false))
+                            using (RegistryKey nicKey = openNicKey(nicId))
+                            {
+                                if (nb != null && nicKey != null)
+                                {
+                                    RestoreDwordValue(nicKey, nb, "TcpAckFrequency");
+                                    RestoreDwordValue(nicKey, nb, "TCPNoDelay");
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -775,6 +975,31 @@ namespace NetPulse.Bypass
             }
         }
 
+        private static void ApplyMmcssValuesToKey(RegistryKey mmcss, RegistryKey backup)
+        {
+            BackupIfUnset(backup, mmcss, "NetworkThrottlingIndex");
+            BackupIfUnset(backup, mmcss, "SystemResponsiveness");
+            // 0xFFFFFFFF disables Windows multimedia audio network throttling; SystemResponsiveness=0 removes background cap
+            mmcss.SetValue("NetworkThrottlingIndex", unchecked((int)0xFFFFFFFF), RegistryValueKind.DWord);
+            mmcss.SetValue("SystemResponsiveness", MmcssSystemResponsivenessTarget, RegistryValueKind.DWord);
+        }
+
+        private static void ApplyAfdValuesToKey(RegistryKey afd, RegistryKey afdBackup)
+        {
+            BackupIfUnset(afdBackup, afd, "FastSendDatagramThreshold");
+            BackupIfUnset(afdBackup, afd, "FastCopyReceiveThreshold");
+            afd.SetValue("FastSendDatagramThreshold", AfdFastThresholdBytes, RegistryValueKind.DWord);
+            afd.SetValue("FastCopyReceiveThreshold", AfdFastThresholdBytes, RegistryValueKind.DWord);
+        }
+
+        private static void ApplyNicValuesToKey(RegistryKey nicKey, RegistryKey nicBackup)
+        {
+            BackupIfUnset(nicBackup, nicKey, "TcpAckFrequency");
+            BackupIfUnset(nicBackup, nicKey, "TCPNoDelay");
+            nicKey.SetValue("TcpAckFrequency", 1, RegistryValueKind.DWord);
+            nicKey.SetValue("TCPNoDelay", 1, RegistryValueKind.DWord);
+        }
+
         private static bool ApplyMmcssLowLatency()
         {
             try
@@ -783,11 +1008,25 @@ namespace NetPulse.Bypass
                 using (RegistryKey backup = Registry.CurrentUser.CreateSubKey(BackupRootPath))
                 {
                     if (mmcss == null || backup == null) return false;
-                    BackupIfUnset(backup, mmcss, "NetworkThrottlingIndex");
-                    BackupIfUnset(backup, mmcss, "SystemResponsiveness");
-                    // 0xFFFFFFFF disables Windows multimedia audio network throttling (prevents Discord Voice throttling DBD/games!)
-                    mmcss.SetValue("NetworkThrottlingIndex", unchecked((int)0xFFFFFFFF), RegistryValueKind.DWord);
-                    mmcss.SetValue("SystemResponsiveness", 10, RegistryValueKind.DWord);
+                    ApplyMmcssValuesToKey(mmcss, backup);
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool ApplyAfdLowLatency()
+        {
+            try
+            {
+                using (RegistryKey afd = Registry.LocalMachine.CreateSubKey(AfdParametersKeyPath))
+                using (RegistryKey afdBackup = Registry.CurrentUser.CreateSubKey(BackupRootPath + @"\Afd"))
+                {
+                    if (afd == null || afdBackup == null) return false;
+                    ApplyAfdValuesToKey(afd, afdBackup);
                     return true;
                 }
             }
@@ -818,11 +1057,10 @@ namespace NetPulse.Bypass
                                 {
                                     if (nb != null)
                                     {
-                                        BackupIfUnset(nb, nicKey, "TCPNoDelay");
+                                        ApplyNicValuesToKey(nicKey, nb);
+                                        count++;
                                     }
                                 }
-                                nicKey.SetValue("TCPNoDelay", 1, RegistryValueKind.DWord);
-                                count++;
                             }
                         }
                         catch { }
@@ -831,6 +1069,96 @@ namespace NetPulse.Bypass
             }
             catch { }
             return count;
+        }
+
+        /// <summary>
+        /// Verifies the full MMCSS + AFD + per-NIC TCP backup &amp; restore contract in an isolated HKCU sandbox key
+        /// without modifying real HKLM system keys during automated self-tests.
+        /// </summary>
+        internal static bool VerifyRegistryBackupRestoreContractForTest(out string error)
+        {
+            error = null;
+            string testRoot = @"Software\NetPulse\SelfTest_NetAccel_" + Process.GetCurrentProcess().Id + "_" + Guid.NewGuid().ToString("N").Substring(0, 6);
+            try
+            {
+                using (RegistryKey root = Registry.CurrentUser.CreateSubKey(testRoot))
+                using (RegistryKey mmcss = root.CreateSubKey("Mmcss"))
+                using (RegistryKey afd = root.CreateSubKey("Afd"))
+                using (RegistryKey nics = root.CreateSubKey("Nics"))
+                using (RegistryKey nic1 = nics.CreateSubKey("{TEST-NIC-0001}"))
+                using (RegistryKey backup = root.CreateSubKey("Backup"))
+                using (RegistryKey afdBackup = backup.CreateSubKey("Afd"))
+                using (RegistryKey nicBackupRoot = backup.CreateSubKey("Nics"))
+                using (RegistryKey nic1Backup = nicBackupRoot.CreateSubKey("{TEST-NIC-0001}"))
+                {
+                    // Seed mixed pre-existing & absent values to verify BOTH restore-original and delete-added!
+                    mmcss.SetValue("NetworkThrottlingIndex", 10, RegistryValueKind.DWord);
+                    mmcss.SetValue("SystemResponsiveness", 20, RegistryValueKind.DWord);
+                    afd.SetValue("FastSendDatagramThreshold", 1024, RegistryValueKind.DWord);
+                    // FastCopyReceiveThreshold intentionally absent
+                    nic1.SetValue("TcpAckFrequency", 2, RegistryValueKind.DWord);
+                    // TCPNoDelay intentionally absent
+
+                    ApplyMmcssValuesToKey(mmcss, backup);
+                    ApplyAfdValuesToKey(afd, afdBackup);
+                    ApplyNicValuesToKey(nic1, nic1Backup);
+
+                    // Second idempotent apply must NOT overwrite saved original backup!
+                    ApplyMmcssValuesToKey(mmcss, backup);
+                    ApplyAfdValuesToKey(afd, afdBackup);
+                    ApplyNicValuesToKey(nic1, nic1Backup);
+
+                    if (Convert.ToInt32(mmcss.GetValue("NetworkThrottlingIndex")) != unchecked((int)0xFFFFFFFF) ||
+                        Convert.ToInt32(mmcss.GetValue("SystemResponsiveness")) != 0)
+                    {
+                        error = "MMCSS values not applied (expected 0xFFFFFFFF and 0)";
+                        return false;
+                    }
+                    if (Convert.ToInt32(afd.GetValue("FastSendDatagramThreshold")) != 65536 ||
+                        Convert.ToInt32(afd.GetValue("FastCopyReceiveThreshold")) != 65536)
+                    {
+                        error = "AFD 65536 thresholds not applied";
+                        return false;
+                    }
+                    if (Convert.ToInt32(nic1.GetValue("TcpAckFrequency")) != 1 ||
+                        Convert.ToInt32(nic1.GetValue("TCPNoDelay")) != 1)
+                    {
+                        error = "Per-NIC TcpAckFrequency=1 / TCPNoDelay=1 not applied";
+                        return false;
+                    }
+
+                    RestoreFromBackupKeys(mmcss, afd, id => nics.OpenSubKey(id, true), backup);
+
+                    if (Convert.ToInt32(mmcss.GetValue("NetworkThrottlingIndex")) != 10 ||
+                        Convert.ToInt32(mmcss.GetValue("SystemResponsiveness")) != 20)
+                    {
+                        error = "MMCSS original values not restored";
+                        return false;
+                    }
+                    if (Convert.ToInt32(afd.GetValue("FastSendDatagramThreshold")) != 1024 ||
+                        afd.GetValue("FastCopyReceiveThreshold") != null)
+                    {
+                        error = "AFD original/absent values not restored cleanly";
+                        return false;
+                    }
+                    if (Convert.ToInt32(nic1.GetValue("TcpAckFrequency")) != 2 ||
+                        nic1.GetValue("TCPNoDelay") != null)
+                    {
+                        error = "Per-NIC original/absent values not restored cleanly";
+                        return false;
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+            finally
+            {
+                try { Registry.CurrentUser.DeleteSubKeyTree(testRoot, false); } catch { }
+            }
         }
 
         public static bool IsWindowsAutostartEnabled()
