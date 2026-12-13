@@ -297,7 +297,7 @@ namespace NetPulse.Bypass
             }
         }
 
-        public const string NativeCacheVersion = "v6.3";
+        public const string NativeCacheVersion = "v" + NetPulseBuild.ShortVersion;
 
         public static string ActiveNativeDir
         {
@@ -363,7 +363,7 @@ namespace NetPulse.Bypass
 
         /// <summary>
         /// Silently extracts embedded signed WinDivert 2.2.2 native binaries (WinDivert.dll, WinDivert64.sys,
-        /// WinDivert32.sys) into %LOCALAPPDATA%\NetPulse\drivers\v6.3\ (or pure-ASCII %ProgramData% on
+        /// WinDivert32.sys) into %LOCALAPPDATA%\NetPulse\drivers\v{NetPulseBuild.ShortVersion}\ (or pure-ASCII %ProgramData% on
         /// Cyrillic/Unicode user profiles so SYSTEM/SCM can always load the kernel driver), verifies SHA-256 +
         /// file size before reusing existing files, and loads WinDivert.dll by full path via SetDllDirectoryW + LoadLibraryW.
         /// </summary>

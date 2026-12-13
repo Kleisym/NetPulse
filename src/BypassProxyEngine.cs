@@ -105,6 +105,7 @@ namespace NetPulse.Bypass
         private static readonly ConcurrentStack<SocketAsyncEventArgs> SaeaPool = new ConcurrentStack<SocketAsyncEventArgs>();
         private static readonly ConcurrentStack<SocketAsyncEventArgs> SendSaeaPool = new ConcurrentStack<SocketAsyncEventArgs>();
         private Timer _originReaperTimer;
+        private int _reaperInFlight;
 
         private sealed class HostStrategyEntry
         {
@@ -313,13 +314,7 @@ namespace NetPulse.Bypass
             SubscribeNetworkEvents();
             try { _originReaperTimer?.Dispose(); } catch { }
             int sweepPeriodMs = (IdlePipeTimeoutMsForTest > 0) ? Math.Max(150, Math.Min(5000, IdlePipeTimeoutMsForTest / 2)) : 30000;
-            _originReaperTimer = new Timer(_ =>
-            {
-                PruneKeepAliveOriginPool();
-                if (_hostStrategyCache.Count > 256) PruneHostStrategyCache();
-                if (_hostUserspaceStrategyCache.Count > 256) PruneUserspaceStrategyCache();
-                SweepIdlePipes();
-            }, null, sweepPeriodMs, sweepPeriodMs);
+            _originReaperTimer = new Timer(_ => RunOriginAndPipeReaper(), null, sweepPeriodMs, sweepPeriodMs);
             LogEvent("Движок запущен: SOCKS5 127.0.0.1:" + SocksPort + " · HTTP/PAC 127.0.0.1:" + HttpPort, true);
 
             Thread socksThread = new Thread(AcceptSocksLoop)
@@ -446,6 +441,48 @@ namespace NetPulse.Bypass
             return true;
         }
 
+        private void RunOriginAndPipeReaper()
+        {
+            if (!_isRunning) return;
+            if (Interlocked.CompareExchange(ref _reaperInFlight, 1, 0) != 0) return;
+            try
+            {
+                if (_keepAliveOriginPool.IsEmpty && _activePipes.IsEmpty &&
+                    _hostStrategyCache.Count <= 256 && _hostUserspaceStrategyCache.Count <= 256)
+                {
+                    TrimIdlePools(16, 8);
+                    return;
+                }
+                if (!_keepAliveOriginPool.IsEmpty) PruneKeepAliveOriginPool();
+                if (_hostStrategyCache.Count > 256) PruneHostStrategyCache();
+                if (_hostUserspaceStrategyCache.Count > 256) PruneUserspaceStrategyCache();
+                if (!_activePipes.IsEmpty) SweepIdlePipes(false);
+                if (_activePipes.IsEmpty) TrimIdlePools(16, 8);
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref _reaperInFlight, 0);
+            }
+        }
+
+        private static void TrimIdlePools(int maxBuffers, int maxSaea)
+        {
+            byte[] droppedBuf;
+            while (PumpBufferPool.Count > maxBuffers && PumpBufferPool.TryPop(out droppedBuf)) { }
+            SocketAsyncEventArgs droppedSaea;
+            while (SaeaPool.Count > maxSaea && SaeaPool.TryPop(out droppedSaea))
+            {
+                try { droppedSaea.SetBuffer(null, 0, 0); } catch { }
+                try { droppedSaea.Dispose(); } catch { }
+            }
+            while (SendSaeaPool.Count > maxSaea && SendSaeaPool.TryPop(out droppedSaea))
+            {
+                try { droppedSaea.SetBuffer(null, 0, 0); } catch { }
+                try { droppedSaea.Dispose(); } catch { }
+            }
+        }
+
         private void HandleDebouncedNetworkChange()
         {
             if (!_isRunning) return;
@@ -464,6 +501,39 @@ namespace NetPulse.Bypass
                 string netFp = IspFingerprinter.GetCurrentNetworkFingerprint();
                 IspFingerprinter.OnNetworkChanged(netFp, msg => LogEvent(msg, false));
                 LogEvent("Смена сети: кэш DNS/DoH, адаптивная топология и пул соединений обновлены.", true);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// One-click v6.4 recovery: resets stale proxy/userspace caches, origin keep-alive sockets,
+        /// half-dead pipes, Telegram WSS pools/bridges, DoH + Windows DNS cache, MTU, VPN symbiosis,
+        /// and ISP topology state cleanly without restarting NetPulse.exe.
+        /// </summary>
+        public void ForceRefreshNetworkState()
+        {
+            try
+            {
+                ClearHostStrategyCache();
+                ClearKeepAliveOriginPool();
+                SweepIdlePipes(true);
+                try { NetworkAccelerator.RefreshVpnSymbiosisSnapshotNow(); } catch { }
+                try { NetworkAccelerator.RefreshActiveMtu(); } catch { }
+                try { TelegramWssFront.ForceRefreshNow(true); } catch { }
+                try { DohResolver.OnNetworkChanged(); } catch { }
+                string currentFp = DohResolver.GetActiveNetworkFingerprint();
+                lock (_networkChangeLock)
+                {
+                    _lastNetworkFingerprint = currentFp;
+                }
+                try { IspStrategyCore.HandleNetworkChanged(currentFp); } catch { }
+                try
+                {
+                    string netFp = IspFingerprinter.GetCurrentNetworkFingerprint();
+                    IspFingerprinter.OnNetworkChanged(netFp, msg => LogEvent(msg, false));
+                }
+                catch { }
+                LogEvent("Принудительное обновление сети: DNS/DoH, стратегии и Telegram WSS переподключены.", true);
             }
             catch { }
         }
@@ -503,6 +573,12 @@ namespace NetPulse.Bypass
             if (string.IsNullOrEmpty(host)) return false;
             return host.EndsWith(".googlevideo.com", StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(host, "googlevideo.com", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsGoogleOrYouTubeProxyRaceHost(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            return IsGoogleVideoHost(host) || TlsDpiSplitter.IsGoogleOrYouTubeDomain(host);
         }
 
         private static bool IsLoopbackTargetHost(string host)
@@ -954,17 +1030,21 @@ namespace NetPulse.Bypass
             }
         }
 
-        internal void SweepIdlePipesForTest() => SweepIdlePipes();
+        internal void SweepIdlePipesForTest() => SweepIdlePipes(false);
 
-        private void SweepIdlePipes()
+        private void SweepIdlePipes(bool forceCheckDead = false)
         {
             if (_activePipes.IsEmpty) return;
+            long nowTicks = DateTime.UtcNow.Ticks;
             int timeoutMs = IdlePipeTimeoutMsForTest > 0 ? IdlePipeTimeoutMsForTest : 300000;
-            long cutoffTicks = DateTime.UtcNow.Ticks - TimeSpan.FromMilliseconds(timeoutMs).Ticks;
+            long cutoffTicks = nowTicks - TimeSpan.FromMilliseconds(timeoutMs).Ticks;
+            long deadPeerCutoffTicks = forceCheckDead
+                ? nowTicks
+                : (nowTicks - TimeSpan.FromSeconds(60).Ticks);
             foreach (var kv in _activePipes)
             {
                 BidirectionalSaeaPipe pipe = kv.Value;
-                if (pipe != null && pipe.IsIdleExpired(cutoffTicks))
+                if (pipe != null && (pipe.IsIdleExpired(cutoffTicks) || pipe.IsHalfDeadIdle(deadPeerCutoffTicks)))
                 {
                     try { pipe.AbortBoth(); } catch { }
                 }
@@ -1351,6 +1431,7 @@ namespace NetPulse.Bypass
                 catch
                 {
                     if (!_isRunning) break;
+                    try { Thread.Sleep(50); } catch { }
                 }
             }
         }
@@ -1367,6 +1448,7 @@ namespace NetPulse.Bypass
                 catch
                 {
                     if (!_isRunning) break;
+                    try { Thread.Sleep(50); } catch { }
                 }
             }
         }
@@ -1708,13 +1790,18 @@ namespace NetPulse.Bypass
             {
                 _idleTimer = new Timer(_ =>
                 {
-                    int idle = unchecked(Environment.TickCount - Volatile.Read(ref _lastActivityTick));
-                    if (idle >= HardIdleTimeoutMs || (idle >= IdleTimeoutMs && !IsTcpControlAlive()))
+                    try
                     {
-                        Dispose();
-                        return;
+                        if (Volatile.Read(ref _disposed) != 0) return;
+                        int idle = unchecked(Environment.TickCount - Volatile.Read(ref _lastActivityTick));
+                        if (idle >= HardIdleTimeoutMs || (idle >= IdleTimeoutMs && !IsTcpControlAlive()))
+                        {
+                            Dispose();
+                            return;
+                        }
+                        PruneNatTable();
                     }
-                    PruneNatTable();
+                    catch { }
                 }, null, 30000, 30000);
 
                 BeginRecvLocal();
@@ -2004,10 +2091,9 @@ namespace NetPulse.Bypass
                         PacketDesyncCodec.IsAntiCheatDomain(dstHost) ||
                         PacketDesyncCodec.IsPassthroughGameDomain(dstHost))
                         return false;
-                    if (PacketDesyncCodec.IsStrictTspuTargetHost(dstHost) ||
-                        PacketDesyncCodec.IsYoutubeOrGoogleVideoHost(dstHost) ||
-                        DohResolver.NeedsDohOverride(dstHost))
-                        return true;
+                    // Unified v6.4 QUIC fast-fallback: when ISP blocks QUIC, force instant <1ms HTTP/2 fallback
+                    // for ALL non-domestic, non-anti-cheat, non-game foreign websites (including YouTube Shorts & Cloudflare)!
+                    return true;
                 }
                 if (dstIp == null) return false;
                 byte[] b = dstIp.GetAddressBytes();
@@ -2162,24 +2248,30 @@ namespace NetPulse.Bypass
 
             private void PruneNatTable()
             {
+                if (_natPeers.IsEmpty && _voiceDecoyLastTicks.IsEmpty && _voiceLastInboundTicks.IsEmpty &&
+                    _voiceFirstUnansweredTicks.IsEmpty && _dnsMicroCache.IsEmpty)
+                    return;
                 long nowTicks = DateTime.UtcNow.Ticks;
-                long cutoff = nowTicks - TimeSpan.FromSeconds(120).Ticks;
-                foreach (var kv in _natPeers)
+                if (!_natPeers.IsEmpty)
                 {
-                    if (kv.Value < cutoff)
+                    long cutoff = nowTicks - TimeSpan.FromSeconds(120).Ticks;
+                    foreach (var kv in _natPeers)
                     {
-                        long ignored;
-                        _natPeers.TryRemove(kv.Key, out ignored);
+                        if (kv.Value < cutoff)
+                        {
+                            long ignored;
+                            _natPeers.TryRemove(kv.Key, out ignored);
+                        }
                     }
-                }
-                if (_natPeers.Count > MaxNatPeers)
-                {
-                    int removeTarget = Math.Max(1, _natPeers.Count / 2);
-                    foreach (var nk in _natPeers.Keys)
+                    if (_natPeers.Count > MaxNatPeers)
                     {
-                        if (removeTarget-- <= 0) break;
-                        long rem;
-                        _natPeers.TryRemove(nk, out rem);
+                        int removeTarget = Math.Max(1, _natPeers.Count / 2);
+                        foreach (var nk in _natPeers.Keys)
+                        {
+                            if (removeTarget-- <= 0) break;
+                            long rem;
+                            _natPeers.TryRemove(nk, out rem);
+                        }
                     }
                 }
 
@@ -3393,7 +3485,7 @@ namespace NetPulse.Bypass
                             pipeUsStrategy = UserspaceDesyncStrategy.SldRecord3Tcp1BFlush;
                             SendSingleRecordTcpSplit(remoteSocket, firstPacket, firstLen, 1);
                         }
-                        else if (IsGoogleVideoHost(desyncHostHint) && !IsLoopbackTargetHost(targetHost))
+                        else if (!hasCachedUs && IsGoogleOrYouTubeProxyRaceHost(desyncHostHint) && !IsLoopbackTargetHost(targetHost))
                         {
                             Socket primarySock = remoteSocket;
                             remoteSocket = null;
@@ -3417,7 +3509,7 @@ namespace NetPulse.Bypass
                             else
                             {
                                 pipeUsStrategy = RecordUserspaceStrategyFailure(
-                                    desyncHostHint, UserspaceDesyncStrategy.SldRecord3Tcp1BFlush);
+                                    desyncHostHint, pipeUsStrategy);
                                 remoteSocket = EstablishOutboundSocket(targetHost, targetPort, isDomestic, 3);
                                 if (remoteSocket == null)
                                 {
@@ -3429,14 +3521,14 @@ namespace NetPulse.Bypass
                                     return;
                                 }
                                 ConfigureHighSpeedSocket(remoteSocket);
-                                TlsDpiSplitter.SendFirstPacketUserspaceV4(
+                                SendUserspaceStrategyPacket(
                                     remoteSocket, firstPacket, firstLen, pipeUsStrategy, desyncHostHint, 0);
                             }
                         }
                         else
                         {
-                            TlsDpiSplitter.SendFirstPacketUserspaceV4(
-                                remoteSocket, firstPacket, firstLen, pipeUsStrategy, desyncHostHint);
+                            SendUserspaceStrategyPacket(
+                                remoteSocket, firstPacket, firstLen, pipeUsStrategy, desyncHostHint, 0);
                         }
                     }
                     else if (TlsDpiSplitter.FindHttpHostSplit(firstPacket, firstLen) > 0)
@@ -3485,6 +3577,108 @@ namespace NetPulse.Bypass
             }
         }
 
+        internal static string SendUserspaceStrategyPacket(
+            Socket socket, byte[] buf, int len, UserspaceDesyncStrategy strategy, string targetHostHint, int retryAttempt = 0)
+        {
+            if (strategy == UserspaceDesyncStrategy.OobSniSplit &&
+                socket != null && buf != null && len > 0 &&
+                TlsDpiSplitter.LooksLikeClientHello(buf, len))
+            {
+                string sni;
+                if (TrySendOobSniAndSldSplit(socket, buf, len, out sni))
+                    return sni;
+            }
+            return TlsDpiSplitter.SendFirstPacketUserspaceV4(socket, buf, len, strategy, targetHostHint, retryAttempt);
+        }
+
+        /// <summary>
+        /// Splits a TLS ClientHello into MSS-safe (&lt;=512B) RFC 5246 records cutting BOTH the first SNI subdomain
+        /// label (sniStart + 1..3, breaking e.g. "you|tubei.googleapis.com") AND the SLD midpoint ("googl|evideo.com"),
+        /// injecting a single polymorphic non-zero TCP OOB (URG) byte right at the first SNI cut.
+        /// </summary>
+        private static bool TrySendOobSniAndSldSplit(Socket socket, byte[] buf, int len, out string detectedSni)
+        {
+            detectedSni = null;
+            int recEnd = TlsDpiSplitter.ExpectedClientHelloLength(buf, len);
+            if (recEnd < 45 || recEnd > len) return false;
+
+            int[] sni = TlsDpiSplitter.FindTlsSniSpan(buf, recEnd);
+            if (sni == null) return false;
+            int sniStart = sni[0];
+            int sniEnd = sni[1];
+            int sniLen = sniEnd - sniStart;
+            if (sniLen < 2) return false;
+
+            detectedSni = TlsDpiSplitter.ExtractSniHostname(buf, recEnd);
+            int cut1 = sniStart + Math.Min(3, Math.Max(1, sniLen / 2));
+            if (cut1 <= 6 || cut1 >= recEnd - 1) return false;
+            int sldMid = TlsDpiSplitter.FindSldMidpoint(buf, sniStart, sniEnd);
+
+            byte recType = buf[0];
+            byte verMaj = buf[1];
+            byte verMin = buf[2];
+            int trailingLen = len - recEnd;
+
+            try { socket.NoDelay = true; } catch { }
+
+            // 1. Emit pre-cut1 payload [5 .. cut1) in <=512B TLS records (with 2B header prefix on first record)
+            EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, 5, cut1, splitFirstHeader2B: true, trailingLen: 0, trailingOff: 0);
+
+            // 2. Inject polymorphic non-zero TCP OutOfBand (URG) byte at cut1 (desyncs TSPU before subdomain OR SLD completes)
+            byte oobByte = PolymorphicStealthCodec.NextNonZeroOobByte();
+            socket.Send(new byte[] { oobByte }, 0, 1, SocketFlags.OutOfBand);
+
+            // 3. Emit post-cut1 payload, also splitting at SLD midpoint when distinct from cut1
+            if (sldMid > cut1 + 1 && sldMid < recEnd - 1)
+            {
+                EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, cut1, sldMid, splitFirstHeader2B: false, trailingLen: 0, trailingOff: 0);
+                EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, sldMid, recEnd, splitFirstHeader2B: false, trailingLen: trailingLen, trailingOff: recEnd);
+            }
+            else
+            {
+                EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, cut1, recEnd, splitFirstHeader2B: false, trailingLen: trailingLen, trailingOff: recEnd);
+            }
+            return true;
+        }
+
+        private static void EmitChunkedTlsRecords(
+            Socket socket, byte[] src, byte recType, byte verMaj, byte verMin,
+            int startOff, int endOff, bool splitFirstHeader2B, int trailingLen, int trailingOff)
+        {
+            const int MaxRecordPayload = 512;
+            int pos = startOff;
+            bool isFirst = true;
+            while (pos < endOff)
+            {
+                int chunkLen = Math.Min(MaxRecordPayload, endOff - pos);
+                bool isLast = (pos + chunkLen >= endOff);
+                int extraTail = (isLast && trailingLen > 0) ? trailingLen : 0;
+                byte[] rec = new byte[5 + chunkLen + extraTail];
+                rec[0] = recType;
+                rec[1] = verMaj;
+                rec[2] = verMin;
+                rec[3] = (byte)((chunkLen >> 8) & 0xFF);
+                rec[4] = (byte)(chunkLen & 0xFF);
+                Buffer.BlockCopy(src, pos, rec, 5, chunkLen);
+                if (extraTail > 0)
+                {
+                    Buffer.BlockCopy(src, trailingOff, rec, 5 + chunkLen, extraTail);
+                }
+
+                if (isFirst && splitFirstHeader2B && rec.Length > 2)
+                {
+                    TlsDpiSplitter.SendAllSocket(socket, rec, 0, 2);
+                    TlsDpiSplitter.SendAllSocket(socket, rec, 2, rec.Length - 2);
+                }
+                else
+                {
+                    TlsDpiSplitter.SendAllSocket(socket, rec, 0, rec.Length);
+                }
+                isFirst = false;
+                pos += chunkLen;
+            }
+        }
+
         private Socket TryRaceGgcTlsHandshake(
             Socket primaryRemote, string targetHost, int targetPort, string desyncHostHint,
             byte[] firstPacket, int firstLen, int timeoutMs,
@@ -3507,12 +3701,22 @@ namespace NetPulse.Bypass
             int[] legAttempts;
             if (firstLen >= 900)
             {
-                // v6.3 YouTube Shorts & PQ GGC race: diversify all 3 legs so a single blocked split never stalls Shorts!
+                // v6.4 YouTube Shorts & PQ GGC race: diversify pure-split + Hdr2Sni2Bulk + OOB SNI+SLD so strict TSPU wins on first try (~160ms)
                 legStrategies = new UserspaceDesyncStrategy[]
                 {
                     UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
                     UserspaceDesyncStrategy.Hdr2Sni2Bulk,
-                    UserspaceDesyncStrategy.Compact4Record
+                    UserspaceDesyncStrategy.OobSniSplit
+                };
+                legAttempts = new int[] { 0, 0, 0 };
+            }
+            else if (IsGoogleVideoHost(desyncHostHint))
+            {
+                legStrategies = new UserspaceDesyncStrategy[]
+                {
+                    UserspaceDesyncStrategy.Micro4FullFlush,
+                    UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
+                    UserspaceDesyncStrategy.OobSniSplit
                 };
                 legAttempts = new int[] { 0, 0, 0 };
             }
@@ -3520,11 +3724,11 @@ namespace NetPulse.Bypass
             {
                 legStrategies = new UserspaceDesyncStrategy[]
                 {
-                    UserspaceDesyncStrategy.Micro4FullFlush,
-                    UserspaceDesyncStrategy.Micro4FullFlush,
-                    UserspaceDesyncStrategy.SldRecord3Tcp1BFlush
+                    UserspaceDesyncStrategy.Compact4Record,
+                    UserspaceDesyncStrategy.Hdr2Sni2Bulk,
+                    UserspaceDesyncStrategy.OobSniSplit
                 };
-                legAttempts = new int[] { 0, 1, 0 };
+                legAttempts = new int[] { 0, 0, 0 };
             }
 
             const int legCount = 3;
@@ -3576,7 +3780,7 @@ namespace NetPulse.Bypass
                         }
 
                         ConfigureHighSpeedSocket(sock);
-                        TlsDpiSplitter.SendFirstPacketUserspaceV4(
+                        SendUserspaceStrategyPacket(
                             sock, helloCopy, helloCopy.Length, legStrategies[legIdx], desyncHostHint, legAttempts[legIdx]);
 
                         recvBuf = RentPumpBuffer();
@@ -4026,8 +4230,12 @@ namespace NetPulse.Bypass
         {
             public static readonly EventHandler<SocketAsyncEventArgs> OnStaticIoCompleted = (sender, e) =>
             {
-                var dir = e.UserToken as DirectionState;
-                dir?.ProcessIoCompletion(e);
+                try
+                {
+                    var dir = e?.UserToken as DirectionState;
+                    dir?.ProcessIoCompletion(e);
+                }
+                catch { }
             };
 
             private sealed class DirectionState
@@ -4204,7 +4412,7 @@ namespace NetPulse.Bypass
                         // Send completed! Transition back to async ReceiveAsync (yield every 16 contiguous turns)
                         if (++syncTurns >= 16)
                         {
-                            ThreadPool.UnsafeQueueUserWorkItem(_ => ArmOrPump(), null);
+                            ThreadPool.UnsafeQueueUserWorkItem(_ => { try { ArmOrPump(); } catch { } }, null);
                             return;
                         }
 
@@ -4319,6 +4527,28 @@ namespace NetPulse.Bypass
                        Interlocked.Read(ref _lastActivityUtcTicks) < cutoffUtcTicks;
             }
 
+            public bool IsHalfDeadIdle(long deadCheckCutoffUtcTicks)
+            {
+                if (Volatile.Read(ref _aborted) != 0 || Volatile.Read(ref _directionsDone) >= 2)
+                    return false;
+                if (Interlocked.Read(ref _lastActivityUtcTicks) > deadCheckCutoffUtcTicks)
+                    return false;
+                try
+                {
+                    if (_clientSocket == null || !_clientSocket.Connected || _clientSocket.Poll(0, SelectMode.SelectError))
+                        return true;
+                    Socket rs;
+                    lock (_retryLock) { rs = _remoteSocket; }
+                    if (rs == null || !rs.Connected || rs.Poll(0, SelectMode.SelectError))
+                        return true;
+                }
+                catch
+                {
+                    return true;
+                }
+                return false;
+            }
+
             private int GetFirstReplyWatchdogMs()
             {
                 int r = Volatile.Read(ref _retryCount);
@@ -4378,21 +4608,25 @@ namespace NetPulse.Bypass
 
             private void OnFirstReplyWatchdog(object state)
             {
-                Socket sockToCancel = null;
-                lock (_retryLock)
+                try
                 {
-                    if (_watchdogArmed == 0 || Volatile.Read(ref _firstReplyValidated) != 0 || Volatile.Read(ref _aborted) != 0)
-                        return;
-                    if (DateTime.UtcNow.Ticks + (TimeSpan.TicksPerMillisecond * 25) < _watchdogDeadlineTicks)
-                        return;
-                    _watchdogArmed = 0;
-                    sockToCancel = _remoteSocket;
+                    Socket sockToCancel = null;
+                    lock (_retryLock)
+                    {
+                        if (_watchdogArmed == 0 || Volatile.Read(ref _firstReplyValidated) != 0 || Volatile.Read(ref _aborted) != 0)
+                            return;
+                        if (DateTime.UtcNow.Ticks + (TimeSpan.TicksPerMillisecond * 25) < _watchdogDeadlineTicks)
+                            return;
+                        _watchdogArmed = 0;
+                        sockToCancel = _remoteSocket;
+                    }
+                    if (sockToCancel != null)
+                    {
+                        // Closing remote socket cancels pending _r2c.ReceiveAsync so IOCP enters TryRetryOnFirstReplyFailure safely
+                        SafeCloseOutboundSocket(sockToCancel);
+                    }
                 }
-                if (sockToCancel != null)
-                {
-                    // Closing remote socket cancels pending _r2c.ReceiveAsync so IOCP enters TryRetryOnFirstReplyFailure safely
-                    SafeCloseOutboundSocket(sockToCancel);
-                }
+                catch { }
             }
 
             internal static KernelTlsStrategy MapUserspaceToKernelStrategy(UserspaceDesyncStrategy us)
@@ -4486,11 +4720,11 @@ namespace NetPulse.Bypass
                 {
                     UserspaceDesyncStrategy.Compact4Record,
                     UserspaceDesyncStrategy.Hdr2Sni2Bulk,
+                    UserspaceDesyncStrategy.OobSniSplit,
                     UserspaceDesyncStrategy.Micro4FullFlush,
                     UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
                     UserspaceDesyncStrategy.Micro6SldFlush
                 };
-                if (attempt >= 4) return UserspaceDesyncStrategy.OobSniSplit;
                 int idx = Array.IndexOf(safeLadder, cur);
                 return safeLadder[(idx >= 0 ? idx + 1 : attempt) % safeLadder.Length];
             }
@@ -4502,10 +4736,7 @@ namespace NetPulse.Bypass
                 {
                     if (_useUserspaceV4)
                     {
-                        UserspaceDesyncStrategy failedForCache = (_usStrategy == UserspaceDesyncStrategy.OobSniSplit)
-                            ? UserspaceDesyncStrategy.Hdr2Sni2Bulk
-                            : _usStrategy;
-                        _owner.RecordUserspaceStrategyFailure(_strategyHost, failedForCache);
+                        _owner.RecordUserspaceStrategyFailure(_strategyHost, _usStrategy);
                     }
                     else
                     {
@@ -4575,7 +4806,7 @@ namespace NetPulse.Bypass
                             }
                             else
                             {
-                                TlsDpiSplitter.SendFirstPacketUserspaceV4(
+                                SendUserspaceStrategyPacket(
                                     newRemote, hello, hello.Length, nextUs, _strategyHost, attempt);
                             }
                         }
@@ -4622,6 +4853,14 @@ namespace NetPulse.Bypass
                 if (Interlocked.Exchange(ref _aborted, 1) == 0)
                 {
                     DisarmFirstReplyWatchdog(true);
+                    lock (_timerLock)
+                    {
+                        if (_drainTimer != null)
+                        {
+                            try { _drainTimer.Dispose(); } catch { }
+                            _drainTimer = null;
+                        }
+                    }
                     Action ignoredCb;
                     BidirectionalSaeaPipe ignoredPipe;
                     _owner._activeCloseCallbacks.TryRemove(_id, out ignoredCb);
@@ -4654,22 +4893,26 @@ namespace NetPulse.Bypass
                     if (Volatile.Read(ref _directionsDone) >= 2 || _drainTimer != null) return;
                     _drainTimer = new Timer(_ =>
                     {
-                        int idleMs = unchecked(Environment.TickCount - Volatile.Read(ref _lastActivityTick));
-                        if (idleMs >= HalfCloseDrainTimeoutMs)
+                        try
                         {
-                            AbortBoth();
-                        }
-                        else
-                        {
-                            int rem = Math.Max(250, HalfCloseDrainTimeoutMs - idleMs);
-                            lock (_timerLock)
+                            int idleMs = unchecked(Environment.TickCount - Volatile.Read(ref _lastActivityTick));
+                            if (idleMs >= HalfCloseDrainTimeoutMs)
                             {
-                                if (Volatile.Read(ref _directionsDone) < 2 && _drainTimer != null)
+                                AbortBoth();
+                            }
+                            else
+                            {
+                                int rem = Math.Max(250, HalfCloseDrainTimeoutMs - idleMs);
+                                lock (_timerLock)
                                 {
-                                    try { _drainTimer.Change(rem, Timeout.Infinite); } catch { }
+                                    if (Volatile.Read(ref _directionsDone) < 2 && _drainTimer != null)
+                                    {
+                                        try { _drainTimer.Change(rem, Timeout.Infinite); } catch { }
+                                    }
                                 }
                             }
                         }
+                        catch { }
                     }, null, HalfCloseDrainTimeoutMs, Timeout.Infinite);
                 }
             }

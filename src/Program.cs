@@ -19,16 +19,16 @@ using Microsoft.Win32;
 [assembly: AssemblyCopyright("Copyright © 2026 NetPulse")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
-[assembly: AssemblyVersion("6.3.0.0")]
-[assembly: AssemblyFileVersion("6.3.0.0")]
-[assembly: AssemblyInformationalVersion("6.3.0")]
+[assembly: AssemblyVersion("6.4.0.0")]
+[assembly: AssemblyFileVersion("6.4.0.0")]
+[assembly: AssemblyInformationalVersion("6.4.0")]
 
 namespace NetPulse.Bypass
 {
     internal static class Program
     {
         private const int ATTACH_PARENT_PROCESS = -1;
-        internal const string AppVersionString = "6.3.0.0";
+        internal const string AppVersionString = NetPulseBuild.Version;
         internal const string SingleInstanceMutexName = @"Local\NetPulse_SingleInstance_Mutex";
         internal const string LegacyInstanceMutexName = @"Local\NetPulseBypass_SingleInstance_Mutex";
         internal const string ShowWindowEventName = @"Local\NetPulse_ShowWindow_Event";
@@ -422,7 +422,6 @@ namespace NetPulse.Bypass
             }
             catch { }
 
-            int initialStrategy = 0;
             bool autoStart = true;
             bool startMinimized = false;
             int handoffParentPid = 0;
@@ -501,38 +500,21 @@ namespace NetPulse.Bypass
                     {
                         autoStart = false;
                     }
-                    else if (string.Equals(arg, "--autostart-windivert", StringComparison.OrdinalIgnoreCase))
+                    else if (string.Equals(arg, "--autostart-windivert", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(arg, "--autostart-aggressive", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(arg, "--autostart-pac", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(arg, "--autostart-proxy", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(arg, "--autostart-wintun", StringComparison.OrdinalIgnoreCase))
                     {
-                        initialStrategy = 0;
-                        autoStart = true;
-                    }
-                    else if (string.Equals(arg, "--autostart-aggressive", StringComparison.OrdinalIgnoreCase))
-                    {
-                        initialStrategy = 1;
-                        autoStart = true;
-                    }
-                    else if (string.Equals(arg, "--autostart-pac", StringComparison.OrdinalIgnoreCase))
-                    {
-                        initialStrategy = 2;
-                        autoStart = true;
-                    }
-                    else if (string.Equals(arg, "--autostart-proxy", StringComparison.OrdinalIgnoreCase))
-                    {
-                        initialStrategy = 3;
-                        autoStart = true;
-                    }
-                    else if (string.Equals(arg, "--autostart-wintun", StringComparison.OrdinalIgnoreCase))
-                    {
-                        initialStrategy = 4;
+                        // Backwards-compatible legacy CLI switches — v6.4 always runs the unified automatic engine
                         autoStart = true;
                     }
                 }
             }
 
-            AppendStartupLog("Starting NetPulse v" + AppVersionString + " (pid=" + Process.GetCurrentProcess().Id +
+            AppendStartupLog("Starting " + NetPulseBuild.DisplayName + " (v" + AppVersionString + ", pid=" + Process.GetCurrentProcess().Id +
                 ", admin=" + WinDivertNative.IsAdministrator() + ", autoStart=" + autoStart +
                 ", minimized=" + startMinimized + ", replace=" + replaceExisting +
-                ", strategy=" + initialStrategy +
                 (handoffParentPid > 0 ? (", handoffPid=" + handoffParentPid) : "") + ")");
 
             if (handoffParentPid > 0 && handoffParentPid != Process.GetCurrentProcess().Id)
@@ -694,14 +676,14 @@ namespace NetPulse.Bypass
                             {
                                 MessageBox.Show(
                                     "Не удалось занять локальные порты 10808 / 10809:\r\n" + ex.Message,
-                                    "NetPulse 6.3",
+                                    NetPulseBuild.DisplayName,
                                     MessageBoxButtons.OK,
                                     MessageBoxIcon.Warning);
                             }
                         }
                     }
 
-                    using (var mainForm = new MainForm(engine, winDivert, wintun, initialStrategy, autoStart, startMinimized))
+                    using (var mainForm = new MainForm(engine, winDivert, wintun, autoStart, startMinimized))
                     using (var showListenerCts = new CancellationTokenSource())
                     {
                         StartShowWindowListener(mainForm, showListenerCts.Token);
@@ -721,7 +703,7 @@ namespace NetPulse.Bypass
                     MessageBox.Show(
                         "Ошибка запуска NetPulse:\r\n" + ex.Message +
                         "\r\n\r\nПодробности: %LOCALAPPDATA%\\NetPulse\\startup.log",
-                        "NetPulse 6.3",
+                        NetPulseBuild.DisplayName,
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Error);
                 }

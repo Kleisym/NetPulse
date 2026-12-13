@@ -415,13 +415,20 @@ namespace NetPulse.Bypass
 
             return h.EndsWith(".ru", StringComparison.Ordinal) ||
                    h.EndsWith(".xn--p1ai", StringComparison.Ordinal) ||
+                   h.EndsWith(".рф", StringComparison.Ordinal) ||
                    h.EndsWith(".su", StringComparison.Ordinal) ||
                    h.EndsWith(".by", StringComparison.Ordinal) ||
                    h.EndsWith(".kz", StringComparison.Ordinal) ||
                    h.EndsWith(".local", StringComparison.Ordinal) ||
                    h.EndsWith(".lan", StringComparison.Ordinal) ||
+                   h.EndsWith(".home", StringComparison.Ordinal) ||
+                   h.EndsWith(".internal", StringComparison.Ordinal) ||
+                   h.EndsWith(".mshome.net", StringComparison.Ordinal) ||
+                   h.EndsWith(".localdomain", StringComparison.Ordinal) ||
                    h.EndsWith(".arpa", StringComparison.Ordinal) ||
                    h == "vk.com" || h.EndsWith(".vk.com", StringComparison.Ordinal) ||
+                   h == "vk.me" || h.EndsWith(".vk.me", StringComparison.Ordinal) ||
+                   h == "vk-cdn.net" || h.EndsWith(".vk-cdn.net", StringComparison.Ordinal) ||
                    h == "userapi.com" || h.EndsWith(".userapi.com", StringComparison.Ordinal) ||
                    h == "vkuseraudio.net" || h.EndsWith(".vkuseraudio.net", StringComparison.Ordinal) ||
                    h == "vkuservideo.net" || h.EndsWith(".vkuservideo.net", StringComparison.Ordinal) ||
@@ -459,7 +466,14 @@ namespace NetPulse.Bypass
                    h == "ok.ru" || h.EndsWith(".ok.ru", StringComparison.Ordinal) ||
                    h == "ya.ru" || h.EndsWith(".ya.ru", StringComparison.Ordinal) ||
                    h == "rutube.ru" || h.EndsWith(".rutube.ru", StringComparison.Ordinal) ||
+                   h == "vk.me" || h.EndsWith(".vk.me", StringComparison.Ordinal) ||
+                   h == "vk-cdn.net" || h.EndsWith(".vk-cdn.net", StringComparison.Ordinal) ||
+                   h.EndsWith(".рф", StringComparison.Ordinal) ||
                    h.EndsWith(".lan", StringComparison.Ordinal) ||
+                   h.EndsWith(".home", StringComparison.Ordinal) ||
+                   h.EndsWith(".internal", StringComparison.Ordinal) ||
+                   h.EndsWith(".mshome.net", StringComparison.Ordinal) ||
+                   h.EndsWith(".localdomain", StringComparison.Ordinal) ||
                    h.EndsWith(".arpa", StringComparison.Ordinal) ||
                    !h.Contains(".");
         }
@@ -638,7 +652,10 @@ namespace NetPulse.Bypass
                    MatchesDomainSuffix(h, "cloudfront.net") ||
                    MatchesDomainSuffix(h, "discord.com") ||
                    MatchesDomainSuffix(h, "discordapp.com") ||
+                   MatchesDomainSuffix(h, "discordapp.net") ||
+                   MatchesDomainSuffix(h, "discord.gg") ||
                    MatchesDomainSuffix(h, "discord.media") ||
+                   MatchesDomainSuffix(h, "discordcdn.com") ||
                    MatchesDomainSuffix(h, "x.com") ||
                    MatchesDomainSuffix(h, "twitter.com") ||
                    MatchesDomainSuffix(h, "twimg.com") ||
@@ -646,11 +663,17 @@ namespace NetPulse.Bypass
                    MatchesDomainSuffix(h, "phncdn.com") ||
                    MatchesDomainSuffix(h, "chatgpt.com") ||
                    MatchesDomainSuffix(h, "openai.com") ||
+                   MatchesDomainSuffix(h, "oaistatic.com") ||
+                   MatchesDomainSuffix(h, "oaiusercontent.com") ||
                    MatchesDomainSuffix(h, "claude.ai") ||
                    MatchesDomainSuffix(h, "anthropic.com") ||
                    MatchesDomainSuffix(h, "twitch.tv") ||
+                   MatchesDomainSuffix(h, "ttvnw.net") ||
+                   MatchesDomainSuffix(h, "jtvnw.net") ||
                    MatchesDomainSuffix(h, "tiktok.com") ||
                    MatchesDomainSuffix(h, "spotify.com") ||
+                   MatchesDomainSuffix(h, "scdn.co") ||
+                   MatchesDomainSuffix(h, "spotifycdn.com") ||
                    MatchesDomainSuffix(h, "netflix.com") ||
                    MatchesDomainSuffix(h, "rutracker.org") ||
                    MatchesDomainSuffix(h, "ntc.party") ||
@@ -677,7 +700,11 @@ namespace NetPulse.Bypass
             int payloadLen = pkt.PayloadLength;
             if (payloadLen <= 4 || origBuf == null || payloadOff + payloadLen > origLen) return;
 
-            int cut = Math.Max(1, Math.Min(prefixBytes, payloadLen - 1));
+            int maxCut = Math.Min(4, payloadLen - 1);
+            int baseCut = Math.Max(1, Math.Min(prefixBytes, payloadLen - 1));
+            int cut = baseCut <= maxCut
+                ? PolymorphicStealthCodec.JitterSplitOffset(baseCut, 1, maxCut)
+                : baseCut;
             int maxSeg = Math.Min(MaxTcpSegmentPayload, EffectiveMaxTcpPayload);
             int curOff = 0;
             int idDelta = 1;
@@ -839,18 +866,27 @@ namespace NetPulse.Bypass
             uint[] ipv4Out, out int ipv4Count,
             ulong[] ipv6HiOut, ulong[] ipv6LoOut, out int ipv6Count)
         {
+            ExtractDnsAnswerIps(wire, 0, wireLen, ipv4Out, out ipv4Count, ipv6HiOut, ipv6LoOut, out ipv6Count);
+        }
+
+        public static void ExtractDnsAnswerIps(
+            byte[] wire, int offset, int wireLen,
+            uint[] ipv4Out, out int ipv4Count,
+            ulong[] ipv6HiOut, ulong[] ipv6LoOut, out int ipv6Count)
+        {
             ipv4Count = 0;
             ipv6Count = 0;
-            if (wire == null || wireLen < 12 || wireLen > wire.Length) return;
+            if (wire == null || offset < 0 || wireLen < 12 || offset + wireLen > wire.Length) return;
 
-            int qdCount = ((wire[4] & 0xFF) << 8) | (wire[5] & 0xFF);
-            int anCount = ((wire[6] & 0xFF) << 8) | (wire[7] & 0xFF);
+            int end = offset + wireLen;
+            int qdCount = ((wire[offset + 4] & 0xFF) << 8) | (wire[offset + 5] & 0xFF);
+            int anCount = ((wire[offset + 6] & 0xFF) << 8) | (wire[offset + 7] & 0xFF);
             if (anCount <= 0) return;
 
-            int pos = 12;
+            int pos = offset + 12;
             for (int q = 0; q < qdCount; q++)
             {
-                if (!SkipDnsName(wire, wireLen, ref pos) || pos + 4 > wireLen) return;
+                if (!SkipDnsName(wire, end, ref pos) || pos + 4 > end) return;
                 pos += 4;
             }
 
@@ -859,12 +895,12 @@ namespace NetPulse.Bypass
 
             for (int a = 0; a < anCount; a++)
             {
-                if (!SkipDnsName(wire, wireLen, ref pos) || pos + 10 > wireLen) return;
+                if (!SkipDnsName(wire, end, ref pos) || pos + 10 > end) return;
                 ushort rrType = ParsedPacket.ReadUInt16Be(wire, pos);
                 ushort rrClass = ParsedPacket.ReadUInt16Be(wire, pos + 2);
                 ushort rdLen = ParsedPacket.ReadUInt16Be(wire, pos + 8);
                 pos += 10;
-                if (pos + rdLen > wireLen) return;
+                if (pos + rdLen > end) return;
 
                 if (rrClass == 1)
                 {
@@ -881,6 +917,52 @@ namespace NetPulse.Bypass
                 }
                 pos += rdLen;
             }
+        }
+
+        public static bool IsSinkholeOrBogonIpv4(uint ipHostOrder)
+        {
+            uint b0 = (ipHostOrder >> 24) & 0xFF;
+            uint b1 = (ipHostOrder >> 16) & 0xFF;
+            if (b0 == 0 || b0 == 10 || b0 == 127 || b0 >= 224) return true;
+            if (b0 == 100 && b1 >= 64 && b1 <= 127) return true;
+            if (b0 == 169 && b1 == 254) return true;
+            if (b0 == 172 && b1 >= 16 && b1 <= 31) return true;
+            if (b0 == 192 && b1 == 168) return true;
+            if (b0 == 198 && (b1 == 18 || b1 == 19)) return true;
+            return false;
+        }
+
+        public static bool IsSinkholeOrBogonIpv6(ulong hi, ulong lo)
+        {
+            if (hi == 0 && lo <= 1) return true; // :: or ::1
+            byte a0 = (byte)((hi >> 56) & 0xFF);
+            byte a1 = (byte)((hi >> 48) & 0xFF);
+            if (a0 == 0xFF) return true;                        // ff00::/8 multicast
+            if ((a0 & 0xFE) == 0xFC) return true;               // fc00::/7 ULA
+            if (a0 == 0xFE && (a1 & 0xC0) == 0x80) return true; // fe80::/10 link-local
+            return false;
+        }
+
+        public static bool HasSinkholeOrBogonDnsAnswer(byte[] wire, int offset, int wireLen, string qname)
+        {
+            if (wire == null || offset < 0 || wireLen < 12 || offset + wireLen > wire.Length) return false;
+            if (!string.IsNullOrEmpty(qname) && (IsPureDomesticDomain(qname) || IsAntiCheatDomain(qname)))
+                return false;
+
+            uint[] v4 = new uint[8];
+            ulong[] v6Hi = new ulong[8];
+            ulong[] v6Lo = new ulong[8];
+            int c4, c6;
+            ExtractDnsAnswerIps(wire, offset, wireLen, v4, out c4, v6Hi, v6Lo, out c6);
+            for (int i = 0; i < c4; i++)
+            {
+                if (IsSinkholeOrBogonIpv4(v4[i])) return true;
+            }
+            for (int i = 0; i < c6; i++)
+            {
+                if (IsSinkholeOrBogonIpv6(v6Hi[i], v6Lo[i])) return true;
+            }
+            return false;
         }
 
         private static bool SkipDnsName(byte[] wire, int len, ref int pos)

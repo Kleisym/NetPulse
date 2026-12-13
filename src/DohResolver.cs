@@ -820,6 +820,82 @@ namespace NetPulse.Bypass
             }
         }
 
+        internal static void TrackResolvedHostIpsFromWire(
+            string host, uint[] ipv4s, int v4Count, ulong[] ipv6Hi, ulong[] ipv6Lo, int v6Count)
+        {
+            if (string.IsNullOrEmpty(host) || (v4Count <= 0 && v6Count <= 0)) return;
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (h.StartsWith("[") && h.EndsWith("]") && h.Length > 2)
+                h = h.Substring(1, h.Length - 2);
+            if (h.Length == 0) return;
+
+            if (PacketDesyncCodec.IsPureDomesticDomain(h) ||
+                PacketDesyncCodec.IsAntiCheatDomain(h) ||
+                PacketDesyncCodec.IsPassthroughGameDomain(h))
+            {
+                bool isDomOrAc = PacketDesyncCodec.IsPureDomesticDomain(h) || PacketDesyncCodec.IsAntiCheatDomain(h);
+                var targetV4 = isDomOrAc ? CachedDomesticOrAntiCheatIpv4s : CachedPassthroughGameIpv4s;
+                var targetV6 = isDomOrAc ? CachedDomesticOrAntiCheatIpv6s : CachedPassthroughGameIpv6s;
+                if (v4Count > 0 && targetV4.Count >= MaxBypassTargetIps) EvictHalfEntries(targetV4);
+                if (v6Count > 0 && targetV6.Count >= MaxBypassTargetIps) EvictHalfEntries(targetV6);
+                for (int i = 0; i < v4Count; i++)
+                {
+                    if (ipv4s[i] != 0) targetV4[ipv4s[i]] = 1;
+                }
+                for (int i = 0; i < v6Count; i++)
+                {
+                    if (ipv6Hi[i] != 0 || ipv6Lo[i] != 0) targetV6[new Ipv6Key128(ipv6Hi[i], ipv6Lo[i])] = 1;
+                }
+                return;
+            }
+
+            bool trackable = NeedsDohOverride(h) ||
+                             IsGoogleOrYouTubeDomain(h) ||
+                             IsMetaDomain(h) ||
+                             IsSoundCloudOrWebCdnHost(h) ||
+                             IsDiscordCacheHost(h) ||
+                             PacketDesyncCodec.IsStrictTspuTargetHost(h);
+            if (!trackable) return;
+
+            bool isStrictTspu = PacketDesyncCodec.IsStrictTspuTargetHost(h) ||
+                                IsGoogleOrYouTubeDomain(h) ||
+                                IsMetaDomain(h) ||
+                                IsSoundCloudOrWebCdnHost(h) ||
+                                IsDiscordCacheHost(h);
+            long expiresAt = DateTime.UtcNow.AddMinutes(30).Ticks;
+            if (BypassTargetIpv4s.Count > MaxBypassTargetIps || BypassTargetIpv6s.Count > MaxBypassTargetIps)
+            {
+                PruneBypassTargetMaps(DateTime.UtcNow.Ticks);
+            }
+            if (StrictTspuIpv4s.Count > MaxBypassTargetIps) EvictHalfEntries(StrictTspuIpv4s);
+            if (StrictTspuIpv6s.Count > MaxBypassTargetIps) EvictHalfEntries(StrictTspuIpv6s);
+
+            for (int i = 0; i < v4Count; i++)
+            {
+                uint ipV4 = ipv4s[i];
+                if (PacketDesyncCodec.IsSinkholeOrBogonIpv4(ipV4)) continue;
+                uint b0 = (ipV4 >> 24) & 0xFF;
+                if (b0 == 25 || b0 == 26) continue;
+                BypassTargetIpv4s[ipV4] = expiresAt;
+                if (isStrictTspu) StrictTspuIpv4s[ipV4] = expiresAt;
+            }
+            for (int i = 0; i < v6Count; i++)
+            {
+                if (PacketDesyncCodec.IsSinkholeOrBogonIpv6(ipv6Hi[i], ipv6Lo[i])) continue;
+                byte[] addrBytes = new byte[16];
+                ulong hi = ipv6Hi[i];
+                ulong lo = ipv6Lo[i];
+                for (int k = 0; k < 8; k++)
+                {
+                    addrBytes[k] = (byte)((hi >> ((7 - k) * 8)) & 0xFF);
+                    addrBytes[8 + k] = (byte)((lo >> ((7 - k) * 8)) & 0xFF);
+                }
+                string ipStr = new IPAddress(addrBytes).ToString();
+                BypassTargetIpv6s[ipStr] = expiresAt;
+                if (isStrictTspu) StrictTspuIpv6s[ipStr] = expiresAt;
+            }
+        }
+
         public static bool IsStrictTspuDestination(byte[] packet, int packetLen, bool isV6)
         {
             if (packet == null) return false;
@@ -2014,6 +2090,10 @@ namespace NetPulse.Bypass
             }
             try { PruneDohTlsPool(); } catch { }
             try { PruneAddressCaches(NowUtcTicks(), forceDiscordTtlPrune: true); } catch { }
+            if (!WireCache.IsEmpty)
+            {
+                try { PruneWireCache(DateTime.UtcNow.Ticks); } catch { }
+            }
         }
 
         private static void PruneAddressCaches(long nowTicks, bool forceDiscordTtlPrune = false)
@@ -2025,7 +2105,7 @@ namespace NetPulse.Bypass
                 long wallNowTicks = DateTime.UtcNow.Ticks;
                 foreach (var kv in Cache)
                 {
-                    if (kv.Value.ExpiresAtTicks <= wallNowTicks)
+                    if (kv.Value == null || kv.Value.ExpiresAtTicks <= wallNowTicks)
                     {
                         CacheEntry removed;
                         if (Cache.TryRemove(kv.Key, out removed))
@@ -2955,7 +3035,7 @@ namespace NetPulse.Bypass
             {
                 foreach (var kv in WireCache)
                 {
-                    if (kv.Value.ExpiresAtTicks <= nowTicks)
+                    if (kv.Value == null || kv.Value.ExpiresAtTicks <= nowTicks)
                     {
                         WireCacheEntry removed;
                         WireCache.TryRemove(kv.Key, out removed);

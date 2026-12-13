@@ -77,20 +77,34 @@ namespace NetPulse.Bypass
         private static readonly ConcurrentDictionary<string, long> _edgeFailureCooldownUntil =
             new ConcurrentDictionary<string, long>();
 
+        private static readonly ConcurrentDictionary<string, long> _edgeLastFailureTicks =
+            new ConcurrentDictionary<string, long>();
+
         private static readonly ConcurrentDictionary<int, string> _preferredEdgeByDc =
             new ConcurrentDictionary<int, string>();
 
         private static readonly ConcurrentDictionary<int, long> _dcWssDeadUntil =
             new ConcurrentDictionary<int, long>();
 
+        private static long _nextBridgeId;
+        private static readonly ConcurrentDictionary<long, Action> _activeBridgeTeardowns =
+            new ConcurrentDictionary<long, Action>();
+
         private static readonly RNGCryptoServiceProvider SharedRng = new RNGCryptoServiceProvider();
-        private static readonly byte[] WssTcpKeepAliveVals = BuildWssTcpKeepAliveValues(1u, 20000u, 5000u);
+        private static readonly byte[] WssTcpKeepAliveVals = BuildWssTcpKeepAliveValues(1u, 15000u, 3000u);
 
         private static long _lastTelegramProxyActivityTicks;
         private static long _transparentRetryCount;
+        private static long _activeBridgeDeadPeerCloses;
+        internal static int ActiveBridgePingIntervalMsForTest;
+        internal static int ActiveBridgePongTimeoutMsForTest;
+        internal static int ActiveBridgeUnansweredWritePingMsForTest;
+        internal static int ActiveBridgeWatchdogPeriodMsForTest;
 
         public static long LastTelegramProxyActivityTicks => Interlocked.Read(ref _lastTelegramProxyActivityTicks);
         public static long TransparentRetryCount => Interlocked.Read(ref _transparentRetryCount);
+        public static long ActiveBridgeDeadPeerCloses => Interlocked.Read(ref _activeBridgeDeadPeerCloses);
+        public static int ActiveBridgeCount => _activeBridgeTeardowns.Count;
         public static int PoolReadyCount => PrewarmedWsPool.Count;
 
         private static byte[] BuildWssTcpKeepAliveValues(uint onOff, uint keepAliveTimeMs, uint keepAliveIntervalMs)
@@ -106,9 +120,11 @@ namespace NetPulse.Bypass
         {
             long now = DateTime.UtcNow.Ticks;
             long prev = Interlocked.Exchange(ref _lastTelegramProxyActivityTicks, now);
-            if (prev == 0 || (now - prev) > TimeSpan.FromMinutes(9).Ticks)
+            if (prev == 0 ||
+                (now - prev) >= TimeSpan.FromMilliseconds(PrewarmedWsPool.IdleBackoffThresholdMs).Ticks ||
+                PrewarmedWsPool.CurrentMaintenanceIntervalMs > PrewarmedWsPool.ActiveMaintenanceIntervalMs)
             {
-                PrewarmedWsPool.EnsureActiveFloors();
+                PrewarmedWsPool.WakeFromIdleAndEnsureActiveFloors();
             }
         }
 
@@ -116,10 +132,42 @@ namespace NetPulse.Bypass
         {
             _edgeFailureCooldownUntil.Clear();
             _edgeConsecutiveFailures.Clear();
+            _edgeLastFailureTicks.Clear();
             _preferredEdgeByDc.Clear();
             _dcWssDeadUntil.Clear();
             _dohWssEdgesByDc.Clear();
             _dohWssEdgeRefreshTicks.Clear();
+            PrewarmedWsPool.HandleNetworkChanged();
+        }
+
+        public static void ForceRefreshNow()
+        {
+            ForceRefreshNow(true);
+        }
+
+        /// <summary>
+        /// Immediately resets all Telegram WSS edge/DC caches, wakes the pre-warmed pool from idle backoff,
+        /// rebuilds fresh pooled WSS sessions, and optionally tears down stuck active bridges so Telegram Desktop
+        /// reconnects in &lt;50ms without restarting NetPulse.
+        /// </summary>
+        public static void ForceRefreshNow(bool disconnectActiveBridges)
+        {
+            _edgeFailureCooldownUntil.Clear();
+            _edgeConsecutiveFailures.Clear();
+            _edgeLastFailureTicks.Clear();
+            _preferredEdgeByDc.Clear();
+            _dcWssDeadUntil.Clear();
+            _dohWssEdgesByDc.Clear();
+            _dohWssEdgeRefreshTicks.Clear();
+
+            if (disconnectActiveBridges && !_activeBridgeTeardowns.IsEmpty)
+            {
+                foreach (var kv in _activeBridgeTeardowns)
+                {
+                    try { kv.Value?.Invoke(); } catch { }
+                }
+            }
+
             PrewarmedWsPool.HandleNetworkChanged();
         }
 
@@ -413,12 +461,16 @@ namespace NetPulse.Bypass
         {
             int dc = (dcId >= 1 && dcId <= 5) ? dcId : 2;
             var merged = new List<string>(8);
-            string[] hosts = CandidateWssHostsForDc(dc, false);
-            for (int h = 0; h < hosts.Length; h++)
+            string[] baseHosts = CandidateWssHostsForDc(dc, false);
+            var discoveryHosts = new List<string>(baseHosts.Length + 1);
+            discoveryHosts.AddRange(baseHosts);
+            discoveryHosts.Add("zws" + dc + ".web.telegram.org");
+
+            for (int h = 0; h < discoveryHosts.Count; h++)
             {
                 try
                 {
-                    IPAddress[] resolved = DohResolver.Resolve(hosts[h], timeoutMs);
+                    IPAddress[] resolved = DohResolver.Resolve(discoveryHosts[h], timeoutMs);
                     if (resolved == null) continue;
                     for (int i = 0; i < resolved.Length; i++)
                     {
@@ -479,7 +531,10 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (missedCache && PrewarmedWsPool.IsActive)
+            long lastDohRefresh;
+            bool staleDohRefresh = !_dohWssEdgeRefreshTicks.TryGetValue(dc, out lastDohRefresh) ||
+                                   (DateTime.UtcNow.Ticks - lastDohRefresh) > TimeSpan.FromMinutes(10).Ticks;
+            if ((missedCache || staleDohRefresh) && PrewarmedWsPool.IsActive && !PrewarmedWsPool.IsDeepIdle(DateTime.UtcNow.Ticks))
             {
                 TriggerBackgroundDohWssEdgeRefresh(dc);
             }
@@ -918,7 +973,16 @@ namespace NetPulse.Bypass
 
         private static void MarkEdgeCooldown(string ip, int seconds)
         {
-            int fails = _edgeConsecutiveFailures.AddOrUpdate(ip, 1, (_, cur) => cur + 1);
+            long nowTicks = DateTime.UtcNow.Ticks;
+            long prevFailTicks;
+            bool staleStreak = _edgeLastFailureTicks.TryGetValue(ip, out prevFailTicks) &&
+                               (nowTicks - prevFailTicks) > TimeSpan.FromMinutes(5).Ticks;
+            _edgeLastFailureTicks[ip] = nowTicks;
+
+            int fails = staleStreak
+                ? (_edgeConsecutiveFailures[ip] = 1)
+                : _edgeConsecutiveFailures.AddOrUpdate(ip, 1, (_, cur) => cur + 1);
+
             // Protect only proven primary edge .220 against 1st transient jitter; immediately cool down dead/blackholed
             // edges (including .99 and DC1/3/5 edges) for 60s -> 180s on SYN fail so zero stalls occur.
             int effectiveSec;
@@ -932,8 +996,38 @@ namespace NetPulse.Bypass
             }
             if (effectiveSec > 0)
             {
-                _edgeFailureCooldownUntil[ip] = DateTime.UtcNow.AddSeconds(effectiveSec).Ticks;
+                _edgeFailureCooldownUntil[ip] = nowTicks + TimeSpan.FromSeconds(effectiveSec).Ticks;
+                ClearPreferredEdgeIfMatches(ip);
             }
+        }
+
+        private static void ClearPreferredEdgeIfMatches(string ip)
+        {
+            if (string.IsNullOrEmpty(ip) || _preferredEdgeByDc.IsEmpty) return;
+            foreach (var kv in _preferredEdgeByDc)
+            {
+                if (string.Equals(kv.Value, ip, StringComparison.Ordinal))
+                {
+                    string removed;
+                    _preferredEdgeByDc.TryRemove(kv.Key, out removed);
+                }
+            }
+        }
+
+        private static void DemoteBrokenPreferredEdge(int dcId, string ip)
+        {
+            if (string.IsNullOrEmpty(ip)) return;
+            string cur;
+            if (_preferredEdgeByDc.TryGetValue(dcId, out cur) && string.Equals(cur, ip, StringComparison.Ordinal))
+            {
+                string removed;
+                _preferredEdgeByDc.TryRemove(dcId, out removed);
+            }
+            if (!IsPrimaryHealthyWssEdge(ip))
+            {
+                _edgeFailureCooldownUntil[ip] = DateTime.UtcNow.AddSeconds(15).Ticks;
+            }
+            TriggerBackgroundDohWssEdgeRefresh(dcId);
         }
 
         private static void ClearEdgeCooldown(string ip)
@@ -942,6 +1036,7 @@ namespace NetPulse.Bypass
             int ignoredFails;
             _edgeFailureCooldownUntil.TryRemove(ip, out ignored);
             _edgeConsecutiveFailures.TryRemove(ip, out ignoredFails);
+            _edgeLastFailureTicks.TryRemove(ip, out ignored);
         }
 
         /// <summary>
@@ -1044,6 +1139,14 @@ namespace NetPulse.Bypass
             {
                 WsFrameBufferPool.Push(buf);
             }
+        }
+
+        internal static void TrimIdleWsBufferPools(int maxRetain)
+        {
+            byte[] dropped;
+            while (WsBufferPool.Count > maxRetain && WsBufferPool.TryPop(out dropped)) { }
+            while (WsFrameBufferPool.Count > maxRetain && WsFrameBufferPool.TryPop(out dropped)) { }
+            while (_httpHeaderBufPool.Count > maxRetain && _httpHeaderBufPool.TryPop(out dropped)) { }
         }
 
         /// <summary>
@@ -1164,6 +1267,10 @@ namespace NetPulse.Bypass
                             {
                                 MarkEdgeCooldown(ipToDial, 60);
                             }
+                            else if (tcpOk && !raceToken.IsCancellationRequested)
+                            {
+                                DemoteBrokenPreferredEdge(dcId, ipToDial);
+                            }
                         }
                         catch { }
                         finally
@@ -1218,6 +1325,9 @@ namespace NetPulse.Bypass
             public const int MaxAgeMs = 35000;
             public const int RefreshBeforeExpiryMs = 24000;
             public const int PoolKeepalivePingIntervalMs = 18000;
+            public const int IdleBackoffThresholdMs = 300000;
+            public const int ActiveMaintenanceIntervalMs = 5000;
+            public const int IdleMaintenanceIntervalMs = 60000;
             public const int MaxPerBucket = 6;
             public const int MaxTotalEntries = 32;
 
@@ -1256,7 +1366,8 @@ namespace NetPulse.Bypass
                 }
                 try
                 {
-                    byte[] pingPayload = new byte[] { 0x4E, 0x42, 0x50, 0x4B }; // "NBPK"
+                    byte[] pingPayload = new byte[4];
+                    SharedRng.GetBytes(pingPayload);
                     WriteMaskedWsFrame(ssl, null, 0x09, pingPayload, 0, pingPayload.Length, true);
                     Interlocked.Increment(ref _poolKeepalivePingsSent);
 
@@ -1382,6 +1493,50 @@ namespace NetPulse.Bypass
             private static RefCountedCts _poolCtsRef;
             private static Timer _maintenanceTimer;
             private static int _maintainInFlight;
+            private static long _lastStartOrRefreshTicks;
+            private static int _currentMaintenanceIntervalMs = ActiveMaintenanceIntervalMs;
+            internal static Func<long> UtcNowTicksOverrideForTest;
+
+            private static long NowUtcTicks()
+            {
+                var ov = UtcNowTicksOverrideForTest;
+                return ov != null ? ov() : DateTime.UtcNow.Ticks;
+            }
+
+            public static int CurrentMaintenanceIntervalMs => Volatile.Read(ref _currentMaintenanceIntervalMs);
+
+            internal static bool IsDeepIdle(long nowTicks)
+            {
+                long lastAct = Math.Max(LastTelegramProxyActivityTicks, Interlocked.Read(ref _lastStartOrRefreshTicks));
+                return lastAct > 0 && (nowTicks - lastAct) >= TimeSpan.FromMilliseconds(IdleBackoffThresholdMs).Ticks;
+            }
+
+            internal static int ComputeNextMaintenanceIntervalMs(long nowTicks)
+            {
+                return IsDeepIdle(nowTicks) ? IdleMaintenanceIntervalMs : ActiveMaintenanceIntervalMs;
+            }
+
+            internal static void SetIdleStateForTest(long lastActivityTicks, long lastStartTicks)
+            {
+                Interlocked.Exchange(ref _lastTelegramProxyActivityTicks, lastActivityTicks);
+                Interlocked.Exchange(ref _lastStartOrRefreshTicks, lastStartTicks);
+            }
+
+            internal static void TriggerMaintainPoolForTest() => MaintainPool();
+
+            private static void ScheduleMaintenanceLocked(int delayMs)
+            {
+                Volatile.Write(ref _currentMaintenanceIntervalMs, delayMs);
+                if (!_active) return;
+                if (_maintenanceTimer == null)
+                {
+                    _maintenanceTimer = new Timer(_ => { try { MaintainPool(); } catch { } }, null, delayMs, Timeout.Infinite);
+                }
+                else
+                {
+                    try { _maintenanceTimer.Change(delayMs, Timeout.Infinite); } catch { }
+                }
+            }
 
             private static int MakeBucketKey(int dcId, bool isMedia)
             {
@@ -1453,10 +1608,12 @@ namespace NetPulse.Bypass
                 int epoch;
                 lock (PoolLock)
                 {
+                    Interlocked.Exchange(ref _lastStartOrRefreshTicks, NowUtcTicks());
                     if (_active && _poolCtsRef != null && !_poolCtsRef.Cts.IsCancellationRequested)
                     {
                         tokenToWarm = _poolCtsRef.Cts.Token;
                         epoch = _epoch;
+                        ScheduleMaintenanceLocked(ActiveMaintenanceIntervalMs);
                     }
                     else
                     {
@@ -1471,10 +1628,7 @@ namespace NetPulse.Bypass
                             try { oldRef.Cts.Cancel(); } catch { }
                             oldRef.Release();
                         }
-                        if (_maintenanceTimer == null)
-                        {
-                            _maintenanceTimer = new Timer(_ => MaintainPool(), null, 5000, 5000);
-                        }
+                        ScheduleMaintenanceLocked(ActiveMaintenanceIntervalMs);
                     }
                 }
                 WarmDefaultTargetsAsync(epoch, tokenToWarm);
@@ -1533,11 +1687,13 @@ namespace NetPulse.Bypass
                     newEpoch = _epoch;
                     oldCtsRef = _poolCtsRef;
                     activeNow = _active;
+                    Interlocked.Exchange(ref _lastStartOrRefreshTicks, NowUtcTicks());
                     if (activeNow)
                     {
                         newCtsRef = new RefCountedCts();
                         _poolCtsRef = newCtsRef;
                         newToken = newCtsRef.Cts.Token;
+                        ScheduleMaintenanceLocked(ActiveMaintenanceIntervalMs);
                     }
                     else
                     {
@@ -1651,6 +1807,21 @@ namespace NetPulse.Bypass
                 return tgRecentlyActive ? 3 : 1;
             }
 
+            public static void WakeFromIdleAndEnsureActiveFloors()
+            {
+                if (!_active) return;
+                lock (PoolLock)
+                {
+                    if (!_active) return;
+                    Interlocked.Exchange(ref _lastStartOrRefreshTicks, NowUtcTicks());
+                    if (Volatile.Read(ref _currentMaintenanceIntervalMs) != ActiveMaintenanceIntervalMs)
+                    {
+                        ScheduleMaintenanceLocked(ActiveMaintenanceIntervalMs);
+                    }
+                }
+                EnsureActiveFloors();
+            }
+
             public static void EnsureActiveFloors()
             {
                 if (!_active) return;
@@ -1696,7 +1867,15 @@ namespace NetPulse.Bypass
                 lock (PoolLock)
                 {
                     shouldReplenish = _active;
-                    long nowTicks = DateTime.UtcNow.Ticks;
+                    long nowTicks = NowUtcTicks();
+                    if (_active)
+                    {
+                        Interlocked.Exchange(ref _lastStartOrRefreshTicks, nowTicks);
+                        if (Volatile.Read(ref _currentMaintenanceIntervalMs) != ActiveMaintenanceIntervalMs)
+                        {
+                            ScheduleMaintenanceLocked(ActiveMaintenanceIntervalMs);
+                        }
+                    }
                     LinkedList<PooledWsEntry> bucket;
                     if (Buckets.TryGetValue(key, out bucket))
                     {
@@ -1772,7 +1951,8 @@ namespace NetPulse.Bypass
                 List<PooledWsEntry> probeList = null;
                 lock (PoolLock)
                 {
-                    long nowTicks = DateTime.UtcNow.Ticks;
+                    if (Buckets.Count == 0) return 0;
+                    long nowTicks = NowUtcTicks();
                     var emptyKeys = new List<int>();
                     foreach (var kv in Buckets)
                     {
@@ -1878,7 +2058,7 @@ namespace NetPulse.Bypass
                         SslStream ssl = OpenFreshWssSession(dc, isMedia, BypassProfile.SmartMultiSplit, token,
                             (p, s) => InFlightSockets[p] = s,
                             p => { Socket ignored; InFlightSockets.TryRemove(p, out ignored); },
-                            out sock, out sni, out port, 2000, false);
+                            out sock, out sni, out port, 2000, true);
 
                         if (port != 0)
                         {
@@ -1889,7 +2069,7 @@ namespace NetPulse.Bypass
                         if (ssl != null)
                         {
                             ClearDcWssDead(dc);
-                            long createdTicks = DateTime.UtcNow.Ticks;
+                            long createdTicks = NowUtcTicks();
                             var entry = new PooledWsEntry
                             {
                                 Ssl = ssl,
@@ -1930,16 +2110,20 @@ namespace NetPulse.Bypass
                                 bool dirty = DirtyReplenishKeys.Remove(key);
                                 if (_active)
                                 {
-                                    LinkedList<PooledWsEntry> list;
-                                    int curCount = Buckets.TryGetValue(key, out list) ? list.Count : 0;
-                                    long lastTgTicks = LastTelegramProxyActivityTicks;
-                                    bool tgRecentlyActive = lastTgTicks != 0 &&
-                                        (DateTime.UtcNow.Ticks - lastTgTicks) < TimeSpan.FromMinutes(10).Ticks;
-                                    int floor = DesiredBucketFloor(dc, isMedia, tgRecentlyActive);
-                                    if ((dirty || (storedSuccess && curCount < floor)) &&
-                                        curCount < MaxPerBucket && _totalCount < MaxTotalEntries)
+                                    long nowTicks = NowUtcTicks();
+                                    if (!IsDeepIdle(nowTicks))
                                     {
-                                        kickAgain = true;
+                                        LinkedList<PooledWsEntry> list;
+                                        int curCount = Buckets.TryGetValue(key, out list) ? list.Count : 0;
+                                        long lastTgTicks = LastTelegramProxyActivityTicks;
+                                        bool tgRecentlyActive = lastTgTicks != 0 &&
+                                            (nowTicks - lastTgTicks) < TimeSpan.FromMilliseconds(IdleBackoffThresholdMs).Ticks;
+                                        int floor = DesiredBucketFloor(dc, isMedia, tgRecentlyActive);
+                                        if ((dirty || (storedSuccess && curCount < floor)) &&
+                                            curCount < MaxPerBucket && _totalCount < MaxTotalEntries)
+                                        {
+                                            kickAgain = true;
+                                        }
                                     }
                                 }
                             }
@@ -1964,7 +2148,7 @@ namespace NetPulse.Bypass
                     if ((!_active && !allowWhenInactive) || entry.Epoch != _epoch)
                         return false;
 
-                    long nowTicks = DateTime.UtcNow.Ticks;
+                    long nowTicks = NowUtcTicks();
                     LinkedList<PooledWsEntry> bucket;
                     if (!Buckets.TryGetValue(bucketKey, out bucket))
                     {
@@ -2042,17 +2226,45 @@ namespace NetPulse.Bypass
             {
                 if (!_active) return;
                 if (Interlocked.CompareExchange(ref _maintainInFlight, 1, 0) != 0) return;
+                int nextIntervalMs = ActiveMaintenanceIntervalMs;
                 try
                 {
                     EvictExpired();
-                    SendIdleKeepalivePings();
                     PruneCooldownMaps();
 
-                    long nowTicks = DateTime.UtcNow.Ticks;
-                    long refreshAgeTicks = TimeSpan.FromMilliseconds(RefreshBeforeExpiryMs).Ticks;
+                    long nowTicks = NowUtcTicks();
+                    bool deepIdle = IsDeepIdle(nowTicks);
+                    nextIntervalMs = ComputeNextMaintenanceIntervalMs(nowTicks);
 
+                    if (deepIdle)
+                    {
+                        // Adaptive v6.4 idle backoff: Telegram inactive > 5 min -> ZERO periodic TLS handshake churn!
+                        // Expire stale on-demand targets and trim excess pooled buffers until Telegram activity resumes.
+                        if (!OnDemandTargets.IsEmpty)
+                        {
+                            long demandCutoffIdle = nowTicks - TimeSpan.FromSeconds(120).Ticks;
+                            foreach (var kv in OnDemandTargets)
+                            {
+                                if (kv.Value < demandCutoffIdle)
+                                {
+                                    long ignored;
+                                    OnDemandTargets.TryRemove(kv.Key, out ignored);
+                                }
+                            }
+                        }
+                        if (_activeBridgeTeardowns.IsEmpty)
+                        {
+                            TrimIdleWsBufferPools(8);
+                        }
+                        return;
+                    }
+
+                    SendIdleKeepalivePings();
+
+                    long refreshAgeTicks = TimeSpan.FromMilliseconds(RefreshBeforeExpiryMs).Ticks;
                     long lastTgTicks = LastTelegramProxyActivityTicks;
-                    bool tgRecentlyActive = lastTgTicks != 0 && (nowTicks - lastTgTicks) < TimeSpan.FromMinutes(10).Ticks;
+                    bool tgRecentlyActive = lastTgTicks != 0 &&
+                        (nowTicks - lastTgTicks) < TimeSpan.FromMilliseconds(IdleBackoffThresholdMs).Ticks;
 
                     for (int i = 0; i < DefaultBucketKeys.Length; i++)
                     {
@@ -2062,8 +2274,6 @@ namespace NetPulse.Bypass
                         DecodeBucketKey(key, out dc, out media);
 
                         bool needsWarm = false;
-                        // Passive pool sockets stay verified via 18s Ping/Pong keepalive and <= 35s max age:
-                        // keep 1 warm socket per chat & media bucket when idle, and 3 per bucket (incl. kws2-1/4-1) when active!
                         int targetFloor = DesiredBucketFloor(dc, media, tgRecentlyActive);
                         if (targetFloor == 0) continue;
                         lock (PoolLock)
@@ -2108,15 +2318,23 @@ namespace NetPulse.Bypass
                         if (needsWarm) ReplenishAsync(dc, media);
                     }
                 }
+                catch { }
                 finally
                 {
                     Interlocked.Exchange(ref _maintainInFlight, 0);
+                    lock (PoolLock)
+                    {
+                        if (_active)
+                        {
+                            ScheduleMaintenanceLocked(nextIntervalMs);
+                        }
+                    }
                 }
             }
 
             private static void PruneCooldownMaps()
             {
-                long nowTicks = DateTime.UtcNow.Ticks;
+                long nowTicks = NowUtcTicks();
                 if (!_edgeFailureCooldownUntil.IsEmpty)
                 {
                     foreach (var kv in _edgeFailureCooldownUntil)
@@ -2127,11 +2345,30 @@ namespace NetPulse.Bypass
                             int igF;
                             _edgeFailureCooldownUntil.TryRemove(kv.Key, out igU);
                             _edgeConsecutiveFailures.TryRemove(kv.Key, out igF);
+                            _edgeLastFailureTicks.TryRemove(kv.Key, out igU);
                         }
                     }
                     if (_edgeFailureCooldownUntil.Count > 256)
                     {
                         _edgeFailureCooldownUntil.Clear();
+                    }
+                }
+                if (!_edgeLastFailureTicks.IsEmpty)
+                {
+                    long failCutoff = nowTicks - TimeSpan.FromMinutes(10).Ticks;
+                    foreach (var kv in _edgeLastFailureTicks)
+                    {
+                        if (kv.Value <= failCutoff)
+                        {
+                            long igT;
+                            int igF;
+                            _edgeLastFailureTicks.TryRemove(kv.Key, out igT);
+                            _edgeConsecutiveFailures.TryRemove(kv.Key, out igF);
+                        }
+                    }
+                    if (_edgeLastFailureTicks.Count > 256)
+                    {
+                        _edgeLastFailureTicks.Clear();
                     }
                 }
                 if (_edgeConsecutiveFailures.Count > 256)
@@ -2154,7 +2391,7 @@ namespace NetPulse.Bypass
             internal static void SendIdleKeepalivePings()
             {
                 if (!_active) return;
-                long nowTicks = DateTime.UtcNow.Ticks;
+                long nowTicks = NowUtcTicks();
                 long pingIntervalTicks = TimeSpan.FromMilliseconds(PoolKeepalivePingIntervalMs).Ticks;
                 long maxEligibleAgeTicks = TimeSpan.FromMilliseconds(Math.Max(1000, MaxAgeMs - 2500)).Ticks;
                 List<PooledWsEntry> due = null;
@@ -2226,7 +2463,7 @@ namespace NetPulse.Bypass
                 int key = MakeBucketKey(dcId, isMedia);
                 int epoch;
                 lock (PoolLock) { epoch = _epoch; }
-                long createdTicks = DateTime.UtcNow.Ticks - TimeSpan.FromMilliseconds(ageOffsetMs).Ticks;
+                long createdTicks = NowUtcTicks() - TimeSpan.FromMilliseconds(ageOffsetMs).Ticks;
                 var entry = new PooledWsEntry
                 {
                     Ssl = ssl,
@@ -2338,44 +2575,49 @@ namespace NetPulse.Bypass
             // for fastFailDc (DC1/3/5), only try unattempted edges >2 to avoid stalling on already-dead IPs.
             int startIdx = singleAttemptForBackground ? 0 : (fastFailDc ? 2 : (orderedIps.Count <= 2 ? 0 : 2));
             int maxIdx = singleAttemptForBackground ? Math.Min(2, orderedIps.Count) : orderedIps.Count;
-            for (int i = startIdx; i < maxIdx && !ct.IsCancellationRequested; i++)
+            int bgMaxPasses = (singleAttemptForBackground && !fastFailDc) ? 2 : 1;
+            for (int pass = 0; pass < bgMaxPasses && !ct.IsCancellationRequested; pass++)
             {
-                string ip = orderedIps[i];
-                int synRetryCount = IsPrimaryHealthyWssEdge(ip) ? 4 : 1;
-                string spoofSni = NextWhitelistSni();
-                string wssHost = candidateHosts[0];
-                Socket sock;
-                ushort localPort;
-                int httpStatus;
-                bool tcpOk;
-                SslStream ssl = TrySingleWssHandshake(ip, wssHost, spoofSni,
-                    synBudgetMs, synRetryCount, tlsBudgetMs, ct, onTrackSocket, onUntrackSocket,
-                    out sock, out localPort, out httpStatus, out tcpOk);
-                if (!tcpOk)
+                for (int i = startIdx; i < maxIdx && !ct.IsCancellationRequested; i++)
                 {
-                    MarkEdgeCooldown(ip, 60);
-                    continue;
-                }
-                anyTcpConnected = true;
-                ClearEdgeCooldown(ip);
-
-                if (ssl == null && httpStatus != 0 && httpStatus != 101 && candidateHosts.Length > 1 && !ct.IsCancellationRequested)
-                {
-                    wssHost = candidateHosts[1];
-                    spoofSni = NextWhitelistSni();
-                    ssl = TrySingleWssHandshake(ip, wssHost, spoofSni,
+                    string ip = orderedIps[i];
+                    int synRetryCount = IsPrimaryHealthyWssEdge(ip) ? 4 : 1;
+                    string spoofSni = NextWhitelistSni();
+                    string wssHost = candidateHosts[0];
+                    Socket sock;
+                    ushort localPort;
+                    int httpStatus;
+                    bool tcpOk;
+                    SslStream ssl = TrySingleWssHandshake(ip, wssHost, spoofSni,
                         synBudgetMs, synRetryCount, tlsBudgetMs, ct, onTrackSocket, onUntrackSocket,
                         out sock, out localPort, out httpStatus, out tcpOk);
-                }
+                    if (!tcpOk)
+                    {
+                        MarkEdgeCooldown(ip, 60);
+                        continue;
+                    }
+                    anyTcpConnected = true;
+                    ClearEdgeCooldown(ip);
 
-                if (ssl != null)
-                {
-                    edgeSocket = sock;
-                    trackedLocalPort = localPort;
-                    usedSni = spoofSni + " -> " + wssHost;
-                    _preferredEdgeByDc[dcId] = ip;
-                    ClearDcWssDead(dcId);
-                    return ssl;
+                    if (ssl == null && httpStatus != 0 && httpStatus != 101 && candidateHosts.Length > 1 && !ct.IsCancellationRequested)
+                    {
+                        wssHost = candidateHosts[1];
+                        spoofSni = NextWhitelistSni();
+                        ssl = TrySingleWssHandshake(ip, wssHost, spoofSni,
+                            synBudgetMs, synRetryCount, tlsBudgetMs, ct, onTrackSocket, onUntrackSocket,
+                            out sock, out localPort, out httpStatus, out tcpOk);
+                    }
+
+                    if (ssl != null)
+                    {
+                        edgeSocket = sock;
+                        trackedLocalPort = localPort;
+                        usedSni = spoofSni + " -> " + wssHost;
+                        _preferredEdgeByDc[dcId] = ip;
+                        ClearDcWssDead(dcId);
+                        return ssl;
+                    }
+                    DemoteBrokenPreferredEdge(dcId, ip);
                 }
             }
 
@@ -2637,11 +2879,15 @@ namespace NetPulse.Bypass
                 int wdMs = Math.Max(50, firstReplyWatchdogMs);
                 pooledReplyWatchdog = new Timer(_ =>
                 {
-                    if (Interlocked.Read(ref serverPayloadBytes) != 0) return;
-                    if (Volatile.Read(ref teardownStarted) != 0 || clientReadEndedOrErrored) return;
-                    if (!ReferenceEquals(Volatile.Read(ref activeWss), armedWss)) return;
-                    try { armedSock?.Close(); } catch { }
-                    try { armedWss?.Close(); } catch { }
+                    try
+                    {
+                        if (Interlocked.Read(ref serverPayloadBytes) != 0) return;
+                        if (Volatile.Read(ref teardownStarted) != 0 || clientReadEndedOrErrored) return;
+                        if (!ReferenceEquals(Volatile.Read(ref activeWss), armedWss)) return;
+                        try { armedSock?.Close(); } catch { }
+                        try { armedWss?.Close(); } catch { }
+                    }
+                    catch { }
                 }, null, wdMs, Timeout.Infinite);
             };
 
@@ -2839,14 +3085,46 @@ namespace NetPulse.Bypass
             var clientUploadDone = new ManualResetEventSlim(false);
             int sharedResourceRefs = 2; // 1 for upload worker + 1 for main read loop
             long lastBridgeActivityUtcTicks = DateTime.UtcNow.Ticks;
+            long lastClientWriteUtcTicks = initialLen > 0 ? lastBridgeActivityUtcTicks : 0L;
+            long bridgeId = Interlocked.Increment(ref _nextBridgeId);
+            _activeBridgeTeardowns[bridgeId] = () => triggerTeardown(true);
+
+            int watchdogPeriodMs = ActiveBridgeWatchdogPeriodMsForTest > 0
+                ? Math.Max(40, ActiveBridgeWatchdogPeriodMsForTest)
+                : 5000;
+            int pingIntervalMs = ActiveBridgePingIntervalMsForTest > 0
+                ? ActiveBridgePingIntervalMsForTest
+                : KeepalivePingIntervalMs;
+            int pongTimeoutMs = ActiveBridgePongTimeoutMsForTest > 0
+                ? ActiveBridgePongTimeoutMsForTest
+                : KeepalivePongTimeoutMs;
+            int unansweredWritePingMs = ActiveBridgeUnansweredWritePingMsForTest > 0
+                ? ActiveBridgeUnansweredWritePingMsForTest
+                : 12000;
+            long pingIntervalTicks = TimeSpan.FromMilliseconds(pingIntervalMs).Ticks;
+            long pongTimeoutTicks = TimeSpan.FromMilliseconds(pongTimeoutMs).Ticks;
+            long unansweredWritePingTicks = TimeSpan.FromMilliseconds(unansweredWritePingMs).Ticks;
+            long activeReplyPongTimeoutTicks = ActiveBridgePongTimeoutMsForTest > 0
+                ? pongTimeoutTicks
+                : Math.Min(pongTimeoutTicks, TimeSpan.FromSeconds(10).Ticks);
+            int idleWatchdogInFlight = 0;
+
             Timer bridgeIdleWatchdog = null;
             bridgeIdleWatchdog = new Timer(_ =>
             {
                 if (Volatile.Read(ref teardownStarted) != 0) return;
-                long idleTicks = DateTime.UtcNow.Ticks - Interlocked.Read(ref lastBridgeActivityUtcTicks);
-                bool deadPeer = false;
-                if (idleTicks >= TimeSpan.FromSeconds(60).Ticks)
+                if (Interlocked.CompareExchange(ref idleWatchdogInFlight, 1, 0) != 0) return;
+                try
                 {
+                    if (Volatile.Read(ref teardownStarted) != 0) return;
+                    long nowTicks = DateTime.UtcNow.Ticks;
+                    long lastSrvTicks = Interlocked.Read(ref readState.LastServerActivityTicks);
+                    long lastCliTicks = Interlocked.Read(ref lastClientWriteUtcTicks);
+                    long pendingPingTicks = Interlocked.Read(ref readState.PendingPingSentTicks);
+                    long srvSilentTicks = nowTicks - lastSrvTicks;
+                    long idleTicks = nowTicks - Interlocked.Read(ref lastBridgeActivityUtcTicks);
+
+                    bool deadPeer = false;
                     try
                     {
                         Socket rs = Volatile.Read(ref activeWssSock);
@@ -2854,12 +3132,70 @@ namespace NetPulse.Bypass
                         if (clientSocket != null && (!clientSocket.Connected || clientSocket.Poll(0, SelectMode.SelectError))) deadPeer = true;
                     }
                     catch { deadPeer = true; }
+
+                    if (deadPeer)
+                    {
+                        Interlocked.Increment(ref _activeBridgeDeadPeerCloses);
+                        triggerTeardown(true);
+                        return;
+                    }
+
+                    bool clientWaitingForReply = lastCliTicks > lastSrvTicks &&
+                        (nowTicks - lastCliTicks) >= unansweredWritePingTicks;
+
+                    // 1. If a liveness Ping is already pending and NO server frame/Pong arrived in time -> dead upstream!
+                    if (pendingPingTicks != 0)
+                    {
+                        long limitTicks = clientWaitingForReply ? activeReplyPongTimeoutTicks : pongTimeoutTicks;
+                        if ((nowTicks - pendingPingTicks) >= limitTicks)
+                        {
+                            Interlocked.Increment(ref _activeBridgeDeadPeerCloses);
+                            triggerTeardown(true);
+                            return;
+                        }
+                    }
+                    // 2. Otherwise, probe upstream WSS with an RFC 6455 masked Ping (0x09) during idle OR unanswered client write
+                    else if (!clientReadEndedOrErrored &&
+                             (Interlocked.Read(ref serverPayloadBytes) > 0 || !canFailover) &&
+                             (clientWaitingForReply || srvSilentTicks >= pingIntervalTicks))
+                    {
+                        SslStream probeWss = Volatile.Read(ref activeWss);
+                        if (probeWss != null && Volatile.Read(ref teardownStarted) == 0)
+                        {
+                            byte[] pingNonce = new byte[4];
+                            SharedRng.GetBytes(pingNonce);
+                            bool sentPing = false;
+                            try
+                            {
+                                sentPing = TryWriteMaskedWsFrameWithTimeout(probeWss, writeLock, 0x09, pingNonce, 0, 4, true, 1200);
+                            }
+                            catch { sentPing = false; }
+
+                            if (!sentPing && Volatile.Read(ref teardownStarted) == 0)
+                            {
+                                Interlocked.Increment(ref _activeBridgeDeadPeerCloses);
+                                triggerTeardown(true);
+                                return;
+                            }
+                            if (sentPing)
+                            {
+                                Interlocked.CompareExchange(ref readState.PendingPingSentTicks, nowTicks, 0);
+                            }
+                        }
+                    }
+
+                    // 3. Hard total-idle cap (10 min completely silent on both ends) prevents zombie sockets over days of uptime
+                    if (idleTicks >= TimeSpan.FromMinutes(10).Ticks)
+                    {
+                        triggerTeardown(false);
+                    }
                 }
-                if (deadPeer || idleTicks >= TimeSpan.FromMinutes(5).Ticks)
+                catch { }
+                finally
                 {
-                    triggerTeardown(false);
+                    Interlocked.Exchange(ref idleWatchdogInFlight, 0);
                 }
-            }, null, 30000, 30000);
+            }, null, watchdogPeriodMs, watchdogPeriodMs);
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
@@ -2870,7 +3206,9 @@ namespace NetPulse.Bypass
                     int n;
                     while ((n = clientStream.Read(buf, 0, buf.Length)) > 0)
                     {
-                        Interlocked.Exchange(ref lastBridgeActivityUtcTicks, DateTime.UtcNow.Ticks);
+                        long writeNowTicks = DateTime.UtcNow.Ticks;
+                        Interlocked.Exchange(ref lastBridgeActivityUtcTicks, writeNowTicks);
+                        Interlocked.Exchange(ref lastClientWriteUtcTicks, writeNowTicks);
                         // Coalesce small sequential socket chunks already buffered by kernel into one masked WS frame
                         while (clientSocket != null && clientSocket.Available > 0 && n < 32768)
                         {
@@ -3018,6 +3356,8 @@ namespace NetPulse.Bypass
             finally
             {
                 Interlocked.Exchange(ref teardownStarted, 1);
+                Action ignoredBridgeCb;
+                _activeBridgeTeardowns.TryRemove(bridgeId, out ignoredBridgeCb);
                 disarmWatchdog();
                 try { bridgeIdleWatchdog?.Dispose(); } catch { }
                 Timer wdDone = Interlocked.Exchange(ref pooledReplyWatchdog, null);
@@ -3115,17 +3455,27 @@ namespace NetPulse.Bypass
         private static bool TryWriteMaskedWsFrameWithTimeout(Stream wsOut, SemaphoreSlim writeLock, byte opcode,
             byte[] payload, int offset, int length, bool fin, int lockTimeoutMs)
         {
+            if (wsOut == null || writeLock == null) return false;
             byte[] frame = BuildMaskedWsFrameBytes(opcode, payload, offset, length, fin);
-            if (!writeLock.Wait(lockTimeoutMs)) return false;
+            bool acquired = false;
             try
             {
+                acquired = writeLock.Wait(lockTimeoutMs);
+                if (!acquired) return false;
                 wsOut.Write(frame, 0, frame.Length);
                 wsOut.Flush();
                 return true;
             }
+            catch
+            {
+                return false;
+            }
             finally
             {
-                writeLock.Release();
+                if (acquired)
+                {
+                    try { writeLock.Release(); } catch { }
+                }
             }
         }
 
@@ -3404,6 +3754,8 @@ namespace NetPulse.Bypass
 
                 clientOut.Write(ioBuf, 0, r);
                 remaining -= (ulong)r;
+                Interlocked.Exchange(ref state.LastServerActivityTicks, DateTime.UtcNow.Ticks);
+                Interlocked.Exchange(ref state.PendingPingSentTicks, 0);
                 onBytes?.Invoke(r);
             }
 
@@ -3897,6 +4249,7 @@ namespace NetPulse.Bypass
                 catch
                 {
                     if (!_running) break;
+                    try { Thread.Sleep(50); } catch { }
                 }
             }
         }

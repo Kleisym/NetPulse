@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "6.3";
-        public const string Version = "6.3.0.0";
-        public const string SemVer = "6.3.0";
+        public const string ShortVersion = "6.4";
+        public const string Version = "6.4.0.0";
+        public const string SemVer = "6.4.0";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -71,11 +71,11 @@ namespace NetPulse.Bypass
     }
 
     /// <summary>
-    /// Thread-safe, lock-free hot-path strategy matrix and per-network ISP topology cache (v6.3).
+    /// Thread-safe, lock-free hot-path strategy matrix and per-network ISP topology cache (v6.4).
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "6.3";
+        public const string CacheVersionString = "6.4";
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
 
@@ -663,16 +663,25 @@ namespace NetPulse.Bypass
 
         public static int PruneStaleEntries()
         {
+            if (_hotSnapshots.IsEmpty)
+            {
+                lock (SyncLock)
+                {
+                    if (_targets.Count == 0) return 0;
+                }
+            }
             long now = NowUtcTicks();
             int changed = 0;
             lock (SyncLock)
             {
-                var toRemove = new List<string>();
+                if (_targets.Count == 0) return 0;
+                List<string> toRemove = null;
                 foreach (var kv in _targets)
                 {
                     TargetStrategyEntry e = kv.Value;
                     if (e == null)
                     {
+                        if (toRemove == null) toRemove = new List<string>();
                         toRemove.Add(kv.Key);
                         continue;
                     }
@@ -687,18 +696,31 @@ namespace NetPulse.Bypass
                     }
                     if (!e.Locked && e.LastUsedTicks > 0 && (now - e.LastUsedTicks) > LockedEntryTtlTicks)
                     {
+                        if (toRemove == null) toRemove = new List<string>();
                         toRemove.Add(kv.Key);
                     }
                 }
-                StrategySnapshot ignored;
-                for (int i = 0; i < toRemove.Count; i++)
+                if (toRemove != null)
                 {
-                    _targets.Remove(toRemove[i]);
-                    _hotSnapshots.TryRemove(toRemove[i], out ignored);
-                    changed++;
+                    StrategySnapshot ignored;
+                    for (int i = 0; i < toRemove.Count; i++)
+                    {
+                        _targets.Remove(toRemove[i]);
+                        _hotSnapshots.TryRemove(toRemove[i], out ignored);
+                        changed++;
+                    }
                 }
             }
             return changed;
+        }
+
+        public static void ClearRuntimeStrategies()
+        {
+            lock (SyncLock)
+            {
+                _targets.Clear();
+                _hotSnapshots.Clear();
+            }
         }
 
         public static void RecordStrategySuccess(string hostKey, string ipKey, KernelTlsStrategy strategy)
@@ -1034,7 +1056,7 @@ namespace NetPulse.Bypass
 
             return string.Format(
                 CultureInfo.InvariantCulture,
-                "v6.3 Net={0} CoreHop={1} TspuHop={2} MTU={3} QuicBlk={4} Cap16K={5} DnsPoison={6} Clean={7} Locked={8}/{9} Wins={10} Rot={11} SldHits={12} Cap16KDet={13}",
+                "v" + NetPulseBuild.ShortVersion + " Net={0} CoreHop={1} TspuHop={2} MTU={3} QuicBlk={4} Cap16K={5} DnsPoison={6} Clean={7} Locked={8}/{9} Wins={10} Rot={11} SldHits={12} Cap16KDet={13}",
                 p.NetworkFingerprint ?? "default",
                 p.IspCoreMaxHop,
                 p.EstimatedTspuHop,
@@ -1070,7 +1092,7 @@ namespace NetPulse.Bypass
             }
             if (string.IsNullOrWhiteSpace(baseDir)) return null;
 
-            return Path.Combine(baseDir, NetPulseBuild.DataFolderName, "isp-cache.v63.json");
+            return Path.Combine(baseDir, NetPulseBuild.DataFolderName, "isp-cache.v64.json");
         }
 
         private static string GetLegacyCacheFilePath()

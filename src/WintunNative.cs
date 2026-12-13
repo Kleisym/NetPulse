@@ -12,7 +12,7 @@ namespace NetPulse.Bypass
 {
     public static class WintunNative
     {
-        public const string NativeCacheVersion = "v6.3";
+        public const string NativeCacheVersion = "v" + NetPulseBuild.ShortVersion;
         public const int ErrorNoMoreItems = 259;
         public const int ErrorBufferOverflow = 111;
         public const int ErrorAlreadyExists = 183;

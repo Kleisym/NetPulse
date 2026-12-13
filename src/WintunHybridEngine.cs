@@ -261,9 +261,20 @@ namespace NetPulse.Bypass
                 }
             }
 
+            public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
             public void Dispose()
             {
                 if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+                try
+                {
+                    UdpRelaySession cur;
+                    if (_owner._udpSessions.TryGetValue(Key, out cur) && ReferenceEquals(cur, this))
+                    {
+                        _owner._udpSessions.TryRemove(Key, out cur);
+                    }
+                }
+                catch { }
                 try { OutSocket.Close(); } catch { }
             }
         }
@@ -275,6 +286,7 @@ namespace NetPulse.Bypass
         private uint _adapterIfIndex;
         private Thread _rxThread;
         private Timer _cleanupTimer;
+        private int _cleanupInFlight;
         private Timer _networkChangeTimer;
         private UserspaceTcpStack _tcpStack;
         private volatile bool _running;
@@ -495,7 +507,7 @@ namespace NetPulse.Bypass
                     WinDivertEngine.StartBackgroundGameIspProbe(Log);
                     SubscribeNetworkEvents();
 
-                    _cleanupTimer = new Timer(_ => SweepUdpAndVoiceState(), null, 15000, 15000);
+                    _cleanupTimer = new Timer(_ => { try { SweepUdpAndVoiceState(); } catch { } }, null, 30000, 30000);
                     _rxThread = new Thread(RxLoop)
                     {
                         IsBackground = true,
@@ -904,38 +916,46 @@ namespace NetPulse.Bypass
 
             while (_running)
             {
-                bool drainedAny = false;
-                while (_running)
+                try
                 {
-                    uint pktLen;
-                    IntPtr pktPtr = WintunNative.WintunReceivePacket(_session, out pktLen);
-                    if (pktPtr == IntPtr.Zero)
+                    bool drainedAny = false;
+                    while (_running)
                     {
-                        int err = Marshal.GetLastWin32Error();
-                        if (err == WintunNative.ErrorNoMoreItems)
+                        uint pktLen;
+                        IntPtr pktPtr = WintunNative.WintunReceivePacket(_session, out pktLen);
+                        if (pktPtr == IntPtr.Zero)
+                        {
+                            int err = Marshal.GetLastWin32Error();
+                            if (err == WintunNative.ErrorNoMoreItems)
+                                break;
+                            if (!_running) return;
+                            Thread.Sleep(1);
                             break;
-                        if (!_running) return;
-                        Thread.Sleep(1);
-                        break;
+                        }
+
+                        drainedAny = true;
+                        int len = (int)pktLen;
+                        if (len > 0 && len <= rxBuf.Length)
+                        {
+                            Marshal.Copy(pktPtr, rxBuf, 0, len);
+                        }
+                        WintunNative.WintunReleaseReceivePacket(_session, pktPtr);
+
+                        if (len < 20 || len > rxBuf.Length) continue;
+                        DispatchTunPacket(rxBuf, len);
                     }
 
-                    drainedAny = true;
-                    int len = (int)pktLen;
-                    if (len > 0 && len <= rxBuf.Length)
+                    if (!_running) break;
+                    if (!drainedAny)
                     {
-                        Marshal.Copy(pktPtr, rxBuf, 0, len);
+                        uint w = WintunNative.WaitForMultipleObjects(2, waitHandles, false, 1000);
+                        if (w == WintunNative.WaitObject0 + 1) break;
                     }
-                    WintunNative.WintunReleaseReceivePacket(_session, pktPtr);
-
-                    if (len < 20 || len > rxBuf.Length) continue;
-                    DispatchTunPacket(rxBuf, len);
                 }
-
-                if (!_running) break;
-                if (!drainedAny)
+                catch
                 {
-                    uint w = WintunNative.WaitForMultipleObjects(2, waitHandles, false, 1000);
-                    if (w == WintunNative.WaitObject0 + 1) break;
+                    if (!_running) break;
+                    try { Thread.Sleep(5); } catch { }
                 }
             }
         }
@@ -1027,8 +1047,13 @@ namespace NetPulse.Bypass
 
             var natKey = new UdpNatKey(pkt.IPv4SrcAddr, pkt.SrcPort);
             UdpRelaySession session;
-            if (!_udpSessions.TryGetValue(natKey, out session))
+            if (!_udpSessions.TryGetValue(natKey, out session) || session.IsDisposed)
             {
+                if (session != null && session.IsDisposed)
+                {
+                    UdpRelaySession stale;
+                    _udpSessions.TryRemove(natKey, out stale);
+                }
                 if (_udpSessions.Count >= MaxUdpSessions) SweepUdpAndVoiceState();
                 var created = new UdpRelaySession(this, natKey);
                 if (_udpSessions.TryAdd(natKey, created))
@@ -1039,7 +1064,7 @@ namespace NetPulse.Bypass
                 else
                 {
                     created.Dispose();
-                    if (!_udpSessions.TryGetValue(natKey, out session)) return;
+                    if (!_udpSessions.TryGetValue(natKey, out session) || session.IsDisposed) return;
                 }
             }
 
@@ -1226,10 +1251,28 @@ namespace NetPulse.Bypass
                 }
                 remoteSock.EndConnect(ar);
 
-                byte[] firstBuf = new byte[16384];
+                byte[] firstBuf = new byte[16389];
                 try { tunStream.ReadTimeout = 1500; } catch { }
                 int firstLen = 0;
                 try { firstLen = tunStream.Read(firstBuf, 0, firstBuf.Length); } catch { }
+                if (firstLen > 0 && TlsDpiSplitter.LooksLikeClientHello(firstBuf, firstLen))
+                {
+                    int expectedHelloLen = TlsDpiSplitter.ExpectedClientHelloLength(firstBuf, firstLen);
+                    if (expectedHelloLen > firstLen && expectedHelloLen <= firstBuf.Length)
+                    {
+                        try
+                        {
+                            tunStream.ReadTimeout = 250;
+                            while (firstLen < expectedHelloLen)
+                            {
+                                int more = tunStream.Read(firstBuf, firstLen, expectedHelloLen - firstLen);
+                                if (more <= 0) break;
+                                firstLen += more;
+                            }
+                        }
+                        catch { }
+                    }
+                }
                 try { tunStream.ReadTimeout = Timeout.Infinite; } catch { }
 
                 if (firstLen > 0)
@@ -1249,11 +1292,11 @@ namespace NetPulse.Bypass
                         else
                         {
                             UserspaceDesyncStrategy tunStrat =
-                                (!string.IsNullOrEmpty(sni) && sni.EndsWith(".googlevideo.com", StringComparison.OrdinalIgnoreCase))
-                                    ? UserspaceDesyncStrategy.Hdr2Sni2Bulk
+                                (!string.IsNullOrEmpty(sni) && PacketDesyncCodec.IsYoutubeOrGoogleVideoHost(sni))
+                                    ? UserspaceDesyncStrategy.OobSniSplit
                                     : UserspaceDesyncStrategy.Compact4Record;
-                            TlsDpiSplitter.SendFirstPacketUserspaceV4(remoteSock, firstBuf, firstLen,
-                                tunStrat, sni ?? dstIpStr);
+                            BypassProxyEngine.SendUserspaceStrategyPacket(remoteSock, firstBuf, firstLen,
+                                tunStrat, sni ?? dstIpStr, 0);
                         }
                     }
                     else
@@ -1290,46 +1333,66 @@ namespace NetPulse.Bypass
 
         private void SweepUdpAndVoiceState()
         {
-            long now = DateTime.UtcNow.Ticks;
-            long udpCutoff = now - TimeSpan.FromSeconds(UdpSessionIdleSeconds).Ticks;
-            foreach (var kv in _udpSessions)
+            if (!_running) return;
+            if (_udpSessions.IsEmpty && _voiceFlows.IsEmpty && _gameUdpFlows.IsEmpty &&
+                _dynamicDiscordVoiceIps.IsEmpty && _addedDynamicRouteIps.IsEmpty)
+                return;
+            if (Interlocked.CompareExchange(ref _cleanupInFlight, 1, 0) != 0) return;
+
+            try
             {
-                if (Interlocked.Read(ref kv.Value.LastActivityTicks) < udpCutoff)
+                long now = DateTime.UtcNow.Ticks;
+                if (!_udpSessions.IsEmpty)
                 {
-                    UdpRelaySession removed;
-                    if (_udpSessions.TryRemove(kv.Key, out removed))
+                    long udpCutoff = now - TimeSpan.FromSeconds(UdpSessionIdleSeconds).Ticks;
+                    foreach (var kv in _udpSessions)
                     {
-                        try { removed.Dispose(); } catch { }
+                        if (kv.Value.IsDisposed || Interlocked.Read(ref kv.Value.LastActivityTicks) < udpCutoff)
+                        {
+                            UdpRelaySession removed;
+                            if (_udpSessions.TryRemove(kv.Key, out removed))
+                            {
+                                try { removed.Dispose(); } catch { }
+                            }
+                        }
+                    }
+                }
+
+                if (_voiceFlows.Count > 512)
+                {
+                    long voiceCutoff = now - TimeSpan.FromMinutes(30).Ticks;
+                    foreach (var kv in _voiceFlows)
+                    {
+                        if (Interlocked.Read(ref kv.Value.LastSeenTicks) < voiceCutoff)
+                        {
+                            VoiceFlowState ignored;
+                            _voiceFlows.TryRemove(kv.Key, out ignored);
+                        }
+                    }
+                }
+
+                if (!_dynamicDiscordVoiceIps.IsEmpty || !_addedDynamicRouteIps.IsEmpty)
+                {
+                    PruneExpiredDynamicDiscordRoutes(now);
+                }
+
+                if (_gameUdpFlows.Count > 512)
+                {
+                    long gameCutoff = now - TimeSpan.FromMinutes(5).Ticks;
+                    foreach (var kv in _gameUdpFlows)
+                    {
+                        if (Interlocked.Read(ref kv.Value.LastSeenTicks) < gameCutoff)
+                        {
+                            GameUdpFlowState ignored;
+                            _gameUdpFlows.TryRemove(kv.Key, out ignored);
+                        }
                     }
                 }
             }
-
-            if (_voiceFlows.Count > 512)
+            catch { }
+            finally
             {
-                long voiceCutoff = now - TimeSpan.FromMinutes(30).Ticks;
-                foreach (var kv in _voiceFlows)
-                {
-                    if (Interlocked.Read(ref kv.Value.LastSeenTicks) < voiceCutoff)
-                    {
-                        VoiceFlowState ignored;
-                        _voiceFlows.TryRemove(kv.Key, out ignored);
-                    }
-                }
-            }
-
-            PruneExpiredDynamicDiscordRoutes(now);
-
-            if (_gameUdpFlows.Count > 512)
-            {
-                long gameCutoff = now - TimeSpan.FromMinutes(5).Ticks;
-                foreach (var kv in _gameUdpFlows)
-                {
-                    if (Interlocked.Read(ref kv.Value.LastSeenTicks) < gameCutoff)
-                    {
-                        GameUdpFlowState ignored;
-                        _gameUdpFlows.TryRemove(kv.Key, out ignored);
-                    }
-                }
+                Interlocked.Exchange(ref _cleanupInFlight, 0);
             }
         }
 

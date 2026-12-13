@@ -42,6 +42,8 @@ namespace NetPulse.Bypass
 
         private static readonly object SyncLock = new object();
         private static int _timerRefCount;
+        private static int _processExitHooked;
+        private static bool _applyOwnsTimer;
         private static bool _kernelTweaksApplied;
         private static int _lastDetectedMtu = 1500;
         private static string _lastSummary = "Готов к ускорению";
@@ -51,8 +53,24 @@ namespace NetPulse.Bypass
         public static bool IsTimerBoostActive => Volatile.Read(ref _timerRefCount) > 0;
         public static bool AreKernelTweaksApplied => _kernelTweaksApplied;
 
+        private static void EnsureProcessExitCleanupHooked()
+        {
+            if (Interlocked.CompareExchange(ref _processExitHooked, 1, 0) == 0)
+            {
+                try
+                {
+                    AppDomain.CurrentDomain.ProcessExit += (_, __) =>
+                    {
+                        try { ReleaseAllTimerResolution(); } catch { }
+                    };
+                }
+                catch { }
+            }
+        }
+
         public static void AcquireTimerResolution()
         {
+            EnsureProcessExitCleanupHooked();
             if (Interlocked.Increment(ref _timerRefCount) == 1)
             {
                 try { NativeTimeBeginPeriod(1); } catch { }
@@ -73,6 +91,15 @@ namespace NetPulse.Bypass
                     }
                     return;
                 }
+            }
+        }
+
+        public static void ReleaseAllTimerResolution()
+        {
+            int prev = Interlocked.Exchange(ref _timerRefCount, 0);
+            if (prev > 0)
+            {
+                try { NativeTimeEndPeriod(1); } catch { }
             }
         }
 
@@ -304,10 +331,10 @@ namespace NetPulse.Bypass
             if (Interlocked.CompareExchange(ref _vpnMonitorStarted, 1, 0) != 0)
                 return;
 
-            try { NetworkChange.NetworkAddressChanged += (_, __) => TriggerVpnRefreshAsync(false); } catch { }
+            try { NetworkChange.NetworkAddressChanged += (_, __) => { try { TriggerVpnRefreshAsync(false); } catch { } }; } catch { }
             try
             {
-                _vpnRefreshTimer = new Timer(_ => TriggerVpnRefreshAsync(true), null, 30000, 30000);
+                _vpnRefreshTimer = new Timer(_ => { try { TriggerVpnRefreshAsync(true); } catch { } }, null, 30000, 30000);
             }
             catch { }
 
@@ -606,12 +633,24 @@ namespace NetPulse.Bypass
 
                 if (!enableSystemTweaks)
                 {
-                    ReleaseTimerResolution();
+                    if (_applyOwnsTimer)
+                    {
+                        _applyOwnsTimer = false;
+                        ReleaseTimerResolution();
+                    }
+                    else
+                    {
+                        ReleaseAllTimerResolution();
+                    }
                     _lastSummary = "MTU " + mtu + " · Игры DIRECT";
                     return _lastSummary;
                 }
 
-                AcquireTimerResolution();
+                if (!_applyOwnsTimer)
+                {
+                    _applyOwnsTimer = true;
+                    AcquireTimerResolution();
+                }
 
                 bool isAdmin = WinDivertNative.IsAdministrator();
                 int tunedNics = 0;
@@ -640,7 +679,8 @@ namespace NetPulse.Bypass
         {
             lock (SyncLock)
             {
-                ReleaseTimerResolution();
+                _applyOwnsTimer = false;
+                ReleaseAllTimerResolution();
             }
         }
 
@@ -651,7 +691,8 @@ namespace NetPulse.Bypass
         {
             lock (SyncLock)
             {
-                ReleaseTimerResolution();
+                _applyOwnsTimer = false;
+                ReleaseAllTimerResolution();
                 if (!WinDivertNative.IsAdministrator())
                 {
                     _kernelTweaksApplied = false;
@@ -1087,7 +1128,10 @@ namespace NetPulse.Bypass
         {
             if (e == null || e.Mode != PowerModes.Resume)
                 return;
-            Task.Run(() => DispatchPowerResume(bypassDebounce: false));
+            Task.Run(() =>
+            {
+                try { DispatchPowerResume(bypassDebounce: false); } catch { }
+            });
         }
 
         public static void DispatchPowerResume(bool bypassDebounce)
@@ -1123,6 +1167,7 @@ namespace NetPulse.Bypass
                     try { snapshot[i]?.Invoke(); } catch { }
                 }
             }
+            catch { }
             finally
             {
                 Interlocked.Exchange(ref _resumeInFlight, 0);

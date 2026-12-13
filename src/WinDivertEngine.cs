@@ -272,33 +272,29 @@ namespace NetPulse.Bypass
         private const string PublicIpv6SrcFilter =
             "(ipv6.SrcAddr >= 2000:: and ipv6.SrcAddr <= 3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff)";
 
-        // Excludes 10.0.0.0/8, Hamachi 25.0.0.0/8, Radmin 26.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, Fake-IP 198.18.0.0/15
+        // Captures ALL non-loopback, non-multicast, non-broadcast UDP:53 traffic including LAN routers
+        // (192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 100.64.0.0/10, fe80::/10) while excluding TTL=117 reinjections,
+        // loopback (127/8, ::1), multicast (224+/4, ff00::/8), Hamachi (25/8), Radmin (26/8), and Fake-IP (198.18/15).
         public const string DnsCaptureFilter =
             "!loopback and !impostor and !fragment and (" +
             "(outbound and udp and udp.DstPort == 53 and udp.PayloadLength >= 17 and " +
-            "((ip and ip.TTL != 117 and (" +
-             "(ip.DstAddr >= 1.0.0.0 and ip.DstAddr <= 9.255.255.255) or " +
-             "(ip.DstAddr >= 11.0.0.0 and ip.DstAddr <= 24.255.255.255) or " +
-             "(ip.DstAddr >= 27.0.0.0 and ip.DstAddr <= 100.63.255.255) or " +
-             "(ip.DstAddr >= 100.128.0.0 and ip.DstAddr <= 126.255.255.255) or " +
-             "(ip.DstAddr >= 128.0.0.0 and ip.DstAddr <= 172.15.255.255) or " +
-             "(ip.DstAddr >= 172.32.0.0 and ip.DstAddr <= 192.167.255.255) or " +
-             "(ip.DstAddr >= 192.169.0.0 and ip.DstAddr <= 198.17.255.255) or " +
-             "(ip.DstAddr >= 198.20.0.0 and ip.DstAddr <= 223.255.255.255))) or " +
-            "(ipv6 and ipv6.HopLimit != 117 and ipv6.DstAddr >= 2:: and ipv6.DstAddr <= feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff)))" +
+            "((ip and ip.TTL != 117 and ip.DstAddr >= 1.0.0.0 and ip.DstAddr < 224.0.0.0 and " +
+             "(ip.DstAddr < 127.0.0.0 or ip.DstAddr > 127.255.255.255) and " +
+             "(ip.DstAddr < 25.0.0.0 or ip.DstAddr > 26.255.255.255) and " +
+             "(ip.DstAddr < 198.18.0.0 or ip.DstAddr > 198.19.255.255)) or " +
+            "(ipv6 and ipv6.HopLimit != 117 and ipv6.DstAddr >= 2:: and ipv6.DstAddr < ff00::)))" +
             " or " +
             "(inbound and udp and udp.SrcPort == 53 and udp.PayloadLength >= 12 and " +
-            "((ip and ip.TTL != 117 and (" +
-             "(ip.SrcAddr >= 1.0.0.0 and ip.SrcAddr <= 9.255.255.255) or " +
-             "(ip.SrcAddr >= 11.0.0.0 and ip.SrcAddr <= 24.255.255.255) or " +
-             "(ip.SrcAddr >= 27.0.0.0 and ip.SrcAddr <= 100.63.255.255) or " +
-             "(ip.SrcAddr >= 100.128.0.0 and ip.SrcAddr <= 126.255.255.255) or " +
-             "(ip.SrcAddr >= 128.0.0.0 and ip.SrcAddr <= 172.15.255.255) or " +
-             "(ip.SrcAddr >= 172.32.0.0 and ip.SrcAddr <= 192.167.255.255) or " +
-             "(ip.SrcAddr >= 192.169.0.0 and ip.SrcAddr <= 198.17.255.255) or " +
-             "(ip.SrcAddr >= 198.20.0.0 and ip.SrcAddr <= 223.255.255.255))) or " +
-            "(ipv6 and ipv6.HopLimit != 117 and ipv6.SrcAddr >= 2:: and ipv6.SrcAddr <= feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff)))" +
+            "((ip and ip.TTL != 117 and ip.SrcAddr >= 1.0.0.0 and ip.SrcAddr < 224.0.0.0 and " +
+             "(ip.SrcAddr < 127.0.0.0 or ip.SrcAddr > 127.255.255.255) and " +
+             "(ip.SrcAddr < 25.0.0.0 or ip.SrcAddr > 26.255.255.255) and " +
+             "(ip.SrcAddr < 198.18.0.0 or ip.SrcAddr > 198.19.255.255)) or " +
+            "(ipv6 and ipv6.HopLimit != 117 and ipv6.SrcAddr >= 2:: and ipv6.SrcAddr < ff00::)))" +
             ")";
+
+        private const string PqContinuationCaptureClause =
+            "(tcp.Psh and tcp.PayloadLength >= 16 and tcp.PayloadLength <= 1380 and " +
+            "(tcp.Payload[1] != 0x03 or tcp.Payload[0] < 0x14 or tcp.Payload[0] > 0x17))";
 
         public const string MainCaptureFilter =
             "!loopback and !impostor and !fragment and (" +
@@ -315,8 +311,9 @@ namespace NetPulse.Bypass
               "(udp.Payload[0] == 0x16 and udp.Payload[1] == 0xFE and (udp.Payload[2] == 0xFD or udp.Payload[2] == 0xFF))))))" +
             " or " +
             "(outbound and ((ip and ip.TTL != 117 and " + PublicIpv4DstFilter + " and " + DoHIpv4ExcludeFilter + ") or (ipv6 and ipv6.HopLimit != 117 and " + PublicIpv6DstFilter + " and " + DoHIpv6ExcludeFilter + ")) and (" +
-            "(tcp and ((tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443 or tcp.DstPort == 8080 or tcp.DstPort == 8880) and " +
-             "(tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01))) or " +
+            "(tcp and (tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443 or tcp.DstPort == 8080 or tcp.DstPort == 8880) and (" +
+             "(tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01) or " +
+             PqContinuationCaptureClause + ")) or " +
             "(tcp and tcp.DstPort == 80 and tcp.PayloadLength >= 16 and (tcp.Payload[0] == 0x47 or tcp.Payload[0] == 0x50 or tcp.Payload[0] == 0x48 or tcp.Payload[0] == 0x4F or tcp.Payload[0] == 0x44)) or " +
             "(udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and udp.Payload[0] >= 0xC0 and udp.Payload[0] <= 0xDF) or " +
             "(udp and ip and ((ip.DstAddr >= 66.22.192.0 and ip.DstAddr <= 66.22.255.255 and udp.DstPort >= 1024) or (udp.DstPort >= 50000 and udp.DstPort <= 65535)) and (" +
@@ -338,7 +335,7 @@ namespace NetPulse.Bypass
               "(udp.PayloadLength >= 20 and udp.Payload[4] == 0x21 and udp.Payload[5] == 0x12 and udp.Payload[6] == 0xA4 and udp.Payload[7] == 0x42) or " +
               "(udp.Payload[0] == 0x16 and udp.Payload[1] == 0xFE and (udp.Payload[2] == 0xFD or udp.Payload[2] == 0xFF)))))) or " +
             "(outbound and ((ip and ip.TTL != 117 and " + PublicIpv4DstFilter + " and " + DoHIpv4ExcludeFilter + ") or (ipv6 and ipv6.HopLimit != 117 and " + PublicIpv6DstFilter + " and " + DoHIpv6ExcludeFilter + ")) and (" +
-            "(tcp and tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and (tcp.DstPort == 443 or tcp.DstPort == 8443)) or " +
+            "(tcp and (tcp.DstPort == 443 or tcp.DstPort == 8443) and ((tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01) or " + PqContinuationCaptureClause + ")) or " +
             "(tcp and tcp.DstPort == 80 and tcp.PayloadLength >= 16) or " +
             "(udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and udp.Payload[0] >= 0xC0 and udp.Payload[0] <= 0xDF) or " +
             "(udp and ip and ((ip.DstAddr >= 66.22.192.0 and ip.DstAddr <= 66.22.255.255 and udp.DstPort >= 1024) or (udp.DstPort >= 50000 and udp.DstPort <= 65535)) and (" +
@@ -468,6 +465,7 @@ namespace NetPulse.Bypass
         private int _logQueueCount;
         private int _droppedLogCountForTest;
         private Timer _logFlushTimer;
+        private int _logTimerArmed;
         private readonly object _logTimerLock = new object();
         private readonly byte[] _mainPassBuf = new byte[65536];
         private readonly byte[] _mainPassFallbackScratch = new byte[65536];
@@ -635,6 +633,15 @@ namespace NetPulse.Bypass
             public string Qname;
             public ushort Qtype;
             public long SentTicks;
+            public bool IsDohFallback;
+        }
+
+        internal enum DnsQueryAction
+        {
+            Passthrough = 0,
+            StripEmptyNoError = 1,
+            ResolveViaDoh = 2,
+            PassthroughAndTrackGameRescue = 3
         }
 
         private const int VoiceFlowIdleEvictionMinutes = 240;
@@ -989,8 +996,8 @@ namespace NetPulse.Bypass
 
             ThreadPool.QueueUserWorkItem(_ => DohResolver.FlushWindowsDnsCache());
 
-            Log("WinDivert64 v6.3 активен (" + (mode == KernelBypassMode.Aggressive ? "Усиленный DPI" : "Авто-DPI") +
-                " · Polymorphic/PQ-Safe · QUIC-VN · TG WSS :" + (tgBridgeOk ? activeTgPort.ToString() : "off") + ")");
+            Log("WinDivert64 v" + NetPulseBuild.ShortVersion + " активен (Универсальный Авто-DPI · Polymorphic/PQ-Safe · QUIC-VN · DoH · TG WSS :" +
+                (tgBridgeOk ? activeTgPort.ToString() : "off") + ")");
             return true;
         }
 
@@ -1544,6 +1551,57 @@ namespace NetPulse.Bypass
             }
         }
 
+        public void ForceRefreshNetworkState()
+        {
+            try
+            {
+                NetworkAccelerator.InvalidateVpnCache();
+                RefreshVpnSymbiosisIfNeeded(true);
+                NetworkAccelerator.RefreshActiveMtu();
+                string currentFp = DohResolver.GetActiveNetworkFingerprint();
+                lock (_networkChangeLock)
+                {
+                    _lastNetworkFingerprint = currentFp;
+                }
+                _autoTtlCache.Clear();
+                _measuredHopsCache.Clear();
+                _discordVoiceIps.Clear();
+                _antiCheatIps.Clear();
+                _domesticOrGameIps.Clear();
+                _autoLearnedBlockedIps.Clear();
+                _autoLearnedBlockedHosts.Clear();
+                _hostStrategyTiers.Clear();
+                _recentUnknownHellos.Clear();
+                _lastClientHelloSeqByFlow.Clear();
+                _multiSegHelloEnds.Clear();
+                _voiceFlowStates.Clear();
+                _gameUdpHandshakeStates.Clear();
+                _pendingGameDnsQueries.Clear();
+                _rescuedGameDnsHosts.Clear();
+                _recentRstHostWindows.Clear();
+                _ispGameThrottlingSetUtcTicks = 0;
+                IspGameThrottlingDetected = false;
+                GameBypassAutoTriggered = false;
+                Interlocked.Exchange(ref _lastGameIspProbeTicks, 0);
+                Interlocked.Exchange(ref _gameProbeLogEmitted, 0);
+                Interlocked.Exchange(ref _lastSyncedDiscordVersion, 0);
+                Interlocked.Exchange(ref _lastDiscordIpSyncTicks, 0);
+                IspStrategyCore.ClearRuntimeStrategies();
+                DohResolver.OnNetworkChanged();
+                TelegramWssFront.OnNetworkChanged();
+                if (_running)
+                {
+                    StartBackgroundGameIspProbe(msg =>
+                    {
+                        GameBypassAutoTriggered = true;
+                        Log(msg);
+                    });
+                }
+                Log("Сеть обновлена: кэши AutoTTL, DNS/DoH, стратегий и пулов сброшены без перезапуска ядра.");
+            }
+            catch { }
+        }
+
         private void HandleDebouncedNetworkChange()
         {
             if (!_running) return;
@@ -1751,63 +1809,123 @@ namespace NetPulse.Bypass
 
                         if (!addr.Outbound && pkt.SrcPort == 53)
                         {
-                            if (!_pendingGameDnsQueries.IsEmpty &&
-                                PacketDesyncCodec.TryInspectDnsReplyHeader(buf, pkt.PayloadOffset, pkt.PayloadLength,
-                                    out ushort respTxId, out int respRcode, out string respQname, out ushort respQtype))
+                            ushort respTxId, respQtype;
+                            int respRcode;
+                            string respQname;
+                            if (PacketDesyncCodec.TryInspectDnsReplyHeader(buf, pkt.PayloadOffset, pkt.PayloadLength,
+                                out respTxId, out respRcode, out respQname, out respQtype))
                             {
-                                PendingGameDnsQuery pendingQ;
-                                if (_pendingGameDnsQueries.TryRemove(respTxId, out pendingQ) &&
-                                    string.Equals(pendingQ.Qname, respQname, StringComparison.OrdinalIgnoreCase) &&
-                                    ShouldRescueGameDnsReplyForTest(respQname, respRcode))
+                                uint[] v4 = _tsDnsIpv4 ?? (_tsDnsIpv4 = new uint[16]);
+                                ulong[] v6Hi = _tsDnsIpv6Hi ?? (_tsDnsIpv6Hi = new ulong[16]);
+                                ulong[] v6Lo = _tsDnsIpv6Lo ?? (_tsDnsIpv6Lo = new ulong[16]);
+                                int v4Count = 0, v6Count = 0;
+                                bool hasSinkhole = false;
+                                if (respRcode == 0)
                                 {
-                                    MarkRescuedGameDnsHost(respQname, DateTime.UtcNow.Ticks);
-                                    GameBypassAutoTriggered = true;
-                                    if (_running && !IspGameThrottlingDetected)
+                                    PacketDesyncCodec.ExtractDnsAnswerIps(buf, pkt.PayloadOffset, pkt.PayloadLength,
+                                        v4, out v4Count, v6Hi, v6Lo, out v6Count);
+                                    if (!PacketDesyncCodec.IsPureDomesticDomain(respQname) &&
+                                        !PacketDesyncCodec.IsAntiCheatDomain(respQname))
                                     {
-                                        IspGameThrottlingDetected = true;
-                                        if (Interlocked.Exchange(ref _gameProbeLogEmitted, 1) == 0)
+                                        for (int i = 0; i < v4Count; i++)
                                         {
-                                            Log("Авто-детектор ТСПУ: DNS провайдера блокирует игру (" + respQname +
-                                                ", RCODE=" + respRcode + ") — включён Google DoH ECS");
+                                            if (PacketDesyncCodec.IsSinkholeOrBogonIpv4(v4[i])) { hasSinkhole = true; break; }
+                                        }
+                                        if (!hasSinkhole)
+                                        {
+                                            for (int i = 0; i < v6Count; i++)
+                                            {
+                                                if (PacketDesyncCodec.IsSinkholeOrBogonIpv6(v6Hi[i], v6Lo[i])) { hasSinkhole = true; break; }
+                                            }
                                         }
                                     }
+                                }
 
-                                    if (Interlocked.Increment(ref _pendingDnsTasks) <= 96)
+                                PendingGameDnsQuery pendingQ;
+                                if (!_pendingGameDnsQueries.IsEmpty &&
+                                    _pendingGameDnsQueries.TryRemove(respTxId, out pendingQ) &&
+                                    string.Equals(pendingQ.Qname, respQname, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    bool needGameRescue = !pendingQ.IsDohFallback &&
+                                        (ShouldRescueGameDnsReplyForTest(respQname, respRcode) ||
+                                         (respRcode == 0 && hasSinkhole && DohResolver.ShouldRescueGameDns(respQname)));
+                                    bool needDohFallbackRescue = pendingQ.IsDohFallback &&
+                                        (respRcode == 3 || respRcode == 2 || (respRcode == 0 && hasSinkhole));
+
+                                    if (needGameRescue || needDohFallbackRescue)
                                     {
-                                        WinDivertAddress queryAddr = pendingQ.Addr;
-                                        byte[] origQueryBuf = pendingQ.OrigQueryPacket;
-                                        ParsedPacket origQueryPkt = pendingQ.OrigQueryParsed;
-                                        byte[] querySlice = pendingQ.QuerySlice;
-                                        ushort origTxId = respTxId;
-
-                                        Task.Run(async () =>
+                                        if (needGameRescue)
                                         {
-                                            try
+                                            MarkRescuedGameDnsHost(respQname, DateTime.UtcNow.Ticks);
+                                            GameBypassAutoTriggered = true;
+                                            if (_running && !IspGameThrottlingDetected)
                                             {
-                                                byte[] wireResp = await DohResolver.ResolveDnsPacketWireAsync(querySlice, respQname, respQtype, 2400).ConfigureAwait(false);
-                                                if (wireResp != null)
+                                                MarkIspGameThrottlingDetected(DateTime.UtcNow.Ticks);
+                                                if (Interlocked.Exchange(ref _gameProbeLogEmitted, 1) == 0)
                                                 {
-                                                    byte[] replyPkt = PacketDesyncCodec.BuildInboundDnsReplyPacket(origQueryBuf, origQueryPkt, wireResp, origTxId);
-                                                    if (replyPkt != null)
+                                                    Log("Авто-детектор ТСПУ: DNS провайдера блокирует игру (" + respQname +
+                                                        ", RCODE=" + respRcode + ") — включён Google DoH ECS");
+                                                }
+                                            }
+                                        }
+
+                                        if (Interlocked.Increment(ref _pendingDnsTasks) <= 96)
+                                        {
+                                            WinDivertAddress queryAddr = pendingQ.Addr;
+                                            byte[] origQueryBuf = pendingQ.OrigQueryPacket;
+                                            ParsedPacket origQueryPkt = pendingQ.OrigQueryParsed;
+                                            byte[] querySlice = pendingQ.QuerySlice;
+                                            ushort origTxId = respTxId;
+                                            bool isDiscordRescue = PacketDesyncCodec.IsDiscordHost(respQname);
+                                            bool wasSinkhole = hasSinkhole;
+                                            byte[] origReplyCopy = wasSinkhole ? null : new byte[singleLen];
+                                            if (origReplyCopy != null) Buffer.BlockCopy(buf, 0, origReplyCopy, 0, singleLen);
+                                            WinDivertAddress origReplyAddr = addr;
+
+                                            Task.Run(async () =>
+                                            {
+                                                try
+                                                {
+                                                    byte[] wireResp = await DohResolver.ResolveDnsPacketWireAsync(querySlice, respQname, respQtype, 3000).ConfigureAwait(false);
+                                                    if (wireResp != null)
                                                     {
-                                                        InjectInboundDnsReply(_dnsHandle, _dnsSendLock, replyPkt, replyPkt.Length, origQueryPkt.IsIPv6, ref queryAddr);
-                                                        return;
+                                                        if (isDiscordRescue)
+                                                        {
+                                                            RegisterDiscordVoiceIpsFromDns(wireResp, wireResp.Length);
+                                                        }
+                                                        byte[] replyPkt = PacketDesyncCodec.BuildInboundDnsReplyPacket(origQueryBuf, origQueryPkt, wireResp, origTxId);
+                                                        if (replyPkt != null)
+                                                        {
+                                                            InjectInboundDnsReply(_dnsHandle, _dnsSendLock, replyPkt, replyPkt.Length, origQueryPkt.IsIPv6, ref queryAddr);
+                                                            return;
+                                                        }
+                                                    }
+                                                    if (origReplyCopy != null)
+                                                    {
+                                                        SendRaw(_dnsHandle, _dnsSendLock, origReplyCopy, (uint)origReplyCopy.Length, ref origReplyAddr);
                                                     }
                                                 }
-                                                InjectServFailOrPassthrough(origQueryBuf, origQueryBuf.Length, origQueryPkt, origTxId, ref queryAddr);
-                                            }
-                                            catch
-                                            {
-                                                InjectServFailOrPassthrough(origQueryBuf, origQueryBuf.Length, origQueryPkt, origTxId, ref queryAddr);
-                                            }
-                                            finally
-                                            {
-                                                Interlocked.Decrement(ref _pendingDnsTasks);
-                                            }
-                                        });
-                                        continue;
+                                                catch
+                                                {
+                                                    if (origReplyCopy != null)
+                                                    {
+                                                        try { SendRaw(_dnsHandle, _dnsSendLock, origReplyCopy, (uint)origReplyCopy.Length, ref origReplyAddr); } catch { }
+                                                    }
+                                                }
+                                                finally
+                                                {
+                                                    Interlocked.Decrement(ref _pendingDnsTasks);
+                                                }
+                                            });
+                                            continue;
+                                        }
+                                        Interlocked.Decrement(ref _pendingDnsTasks);
                                     }
-                                    Interlocked.Decrement(ref _pendingDnsTasks);
+                                }
+
+                                if (respRcode == 0 && !hasSinkhole && (v4Count > 0 || v6Count > 0))
+                                {
+                                    ObserveInboundDnsAnswerIps(respQname, v4, v4Count, v6Hi, v6Lo, v6Count, DateTime.UtcNow.Ticks);
                                 }
                             }
 
@@ -1829,23 +1947,27 @@ namespace NetPulse.Bypass
                             out txId, out qname, out qtype, out qclass) && qclass == 1)
                         {
                             long dnsNowTicks = DateTime.UtcNow.Ticks;
-                            bool forceDoh = DohResolver.NeedsDohOverride(qname) ||
-                                (DohResolver.ShouldRescueGameDns(qname) &&
-                                 (IspGameThrottlingDetected || IsRescuedGameDnsHost(qname, dnsNowTicks)));
+                            DnsQueryAction dnsAction = ClassifyOutboundDnsQuery(
+                                qname, qtype, DohResolver.HasGlobalIpv6Connectivity(),
+                                IspGameThrottlingDetected, IsRescuedGameDnsHost(qname, dnsNowTicks));
 
-                            if (forceDoh)
+                            if (dnsAction == DnsQueryAction.StripEmptyNoError)
                             {
-                                byte[] fastWire = null;
-                                if (qtype == 65 || qtype == 64 || (qtype == 28 && !DohResolver.HasGlobalIpv6Connectivity()))
+                                byte[] emptyWire = PacketDesyncCodec.BuildEmptyNoErrorDnsWire(buf, pkt.PayloadOffset, pkt.PayloadLength);
+                                if (emptyWire != null)
                                 {
-                                    fastWire = PacketDesyncCodec.BuildEmptyNoErrorDnsWire(buf, pkt.PayloadOffset, pkt.PayloadLength);
+                                    int replyLen = PacketDesyncCodec.BuildInboundDnsReplyPacketInto(buf, pkt, emptyWire, txId, _dnsScratchReply);
+                                    if (replyLen > 0)
+                                    {
+                                        InjectInboundDnsReply(_dnsHandle, _dnsSendLock, _dnsScratchReply, replyLen, pkt.IsIPv6, ref addr);
+                                        continue;
+                                    }
                                 }
-                                else
-                                {
-                                    DohResolver.TryGetCachedDnsWire(qname, qtype, out fastWire);
-                                }
-
-                                if (fastWire != null)
+                            }
+                            else if (dnsAction == DnsQueryAction.ResolveViaDoh)
+                            {
+                                byte[] fastWire;
+                                if (DohResolver.TryGetCachedDnsWire(qname, qtype, out fastWire) && fastWire != null)
                                 {
                                     if (PacketDesyncCodec.IsDiscordHost(qname))
                                     {
@@ -1867,6 +1989,8 @@ namespace NetPulse.Bypass
                                     WinDivertAddress addrCopy = addr;
                                     ParsedPacket pktMeta = pkt;
                                     bool isDiscordQuery = PacketDesyncCodec.IsDiscordHost(qname);
+                                    string reqQname = qname;
+                                    ushort reqQtype = qtype;
 
                                     Task.Run(async () =>
                                     {
@@ -1874,7 +1998,7 @@ namespace NetPulse.Bypass
                                         {
                                             byte[] querySlice = new byte[pktMeta.PayloadLength];
                                             Buffer.BlockCopy(pktCopy, pktMeta.PayloadOffset, querySlice, 0, pktMeta.PayloadLength);
-                                            byte[] wireResp = await DohResolver.ResolveDnsPacketWireAsync(querySlice, qname, qtype, 2400).ConfigureAwait(false);
+                                            byte[] wireResp = await DohResolver.ResolveDnsPacketWireAsync(querySlice, reqQname, reqQtype, 2400).ConfigureAwait(false);
                                             if (wireResp != null)
                                             {
                                                 if (isDiscordQuery)
@@ -1888,11 +2012,11 @@ namespace NetPulse.Bypass
                                                     return;
                                                 }
                                             }
-                                            InjectServFailOrPassthrough(pktCopy, copyLen, pktMeta, txId, ref addrCopy);
+                                            FallbackDnsQueryPassthrough(pktCopy, copyLen, pktMeta, txId, reqQname, reqQtype, ref addrCopy);
                                         }
                                         catch
                                         {
-                                            InjectServFailOrPassthrough(pktCopy, copyLen, pktMeta, txId, ref addrCopy);
+                                            FallbackDnsQueryPassthrough(pktCopy, copyLen, pktMeta, txId, reqQname, reqQtype, ref addrCopy);
                                         }
                                         finally
                                         {
@@ -1905,13 +2029,13 @@ namespace NetPulse.Bypass
                                 else
                                 {
                                     Interlocked.Decrement(ref _pendingDnsTasks);
-                                    InjectServFailOrPassthrough(buf, singleLen, pkt, txId, ref addr);
+                                    FallbackDnsQueryPassthrough(buf, singleLen, pkt, txId, qname, qtype, ref addr);
                                     continue;
                                 }
                             }
-                            else if (qtype == 1 && DohResolver.ShouldRescueGameDns(qname))
+                            else if (dnsAction == DnsQueryAction.PassthroughAndTrackGameRescue)
                             {
-                                TrackPendingGameDnsQuery(txId, buf, singleLen, pkt, addr, qname, qtype, dnsNowTicks);
+                                TrackPendingGameDnsQuery(txId, buf, singleLen, pkt, addr, qname, qtype, dnsNowTicks, false);
                             }
                         }
 
@@ -1925,19 +2049,110 @@ namespace NetPulse.Bypass
             }
         }
 
-        private void InjectServFailOrPassthrough(byte[] queryBuf, int queryLen, in ParsedPacket pkt, ushort txId, ref WinDivertAddress addr)
+        internal static DnsQueryAction ClassifyOutboundDnsQuery(
+            string qname, ushort qtype, bool hasGlobalIpv6, bool ispGameThrottling, bool isRescuedGameHost)
+        {
+            if (string.IsNullOrWhiteSpace(qname)) return DnsQueryAction.Passthrough;
+
+            // Tier 0: Pure domestic (.ru, .рф, .su, .by, .kz, .local, .lan, .home, .internal, single-label,
+            // VK/Yandex/Sber/Ozon/WB/Gosuslugi) & kernel Anti-Cheat ALWAYS go straight to the LAN/OS router untouched!
+            if (PacketDesyncCodec.IsPureDomesticDomain(qname) || PacketDesyncCodec.IsAntiCheatDomain(qname))
+                return DnsQueryAction.Passthrough;
+
+            bool forceDoh = DohResolver.NeedsDohOverride(qname) ||
+                (DohResolver.ShouldRescueGameDns(qname) && (ispGameThrottling || isRescuedGameHost));
+
+            // Strip HTTPS (65) & SVCB (64) for ALL non-domestic foreign domains (kills forced HTTP/3 QUIC & ECH cloudflare-ech.com stalls!),
+            // and strip AAAA (28) on IPv4-only networks so browsers never stall on dead IPv6 routes.
+            bool stripEligible = forceDoh || DohResolver.ShouldStripSvcbHttpsRecord(qname);
+            if (stripEligible && (qtype == 65 || qtype == 64 || (qtype == 28 && !hasGlobalIpv6)))
+            {
+                return DnsQueryAction.StripEmptyNoError;
+            }
+
+            if (forceDoh)
+            {
+                return DnsQueryAction.ResolveViaDoh;
+            }
+
+            if (qtype == 1 && DohResolver.ShouldRescueGameDns(qname))
+            {
+                return DnsQueryAction.PassthroughAndTrackGameRescue;
+            }
+
+            return DnsQueryAction.Passthrough;
+        }
+
+        internal static bool IsSinkholeOrBogonDnsAnswerForTest(byte[] dnsWire, int wireLen, string qname)
+        {
+            return PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(dnsWire, 0, wireLen, qname);
+        }
+
+        private void ObserveInboundDnsAnswerIps(
+            string qname, uint[] ipv4s, int v4Count, ulong[] ipv6Hi, ulong[] ipv6Lo, int v6Count, long nowTicks)
+        {
+            if (string.IsNullOrEmpty(qname) || (v4Count <= 0 && v6Count <= 0)) return;
+            DohResolver.TrackResolvedHostIpsFromWire(qname, ipv4s, v4Count, ipv6Hi, ipv6Lo, v6Count);
+
+            long domExp = nowTicks + TimeSpan.FromMinutes(30).Ticks;
+            if (PacketDesyncCodec.IsAntiCheatDomain(qname))
+            {
+                for (int i = 0; i < v4Count; i++)
+                {
+                    if (ipv4s[i] == 0) continue;
+                    IpAddrKey k = IpAddrKey.FromIPv4(ipv4s[i]);
+                    _antiCheatIps.Put(k, domExp, nowTicks);
+                    _domesticOrGameIps.Put(k, domExp, nowTicks);
+                }
+                for (int i = 0; i < v6Count; i++)
+                {
+                    IpAddrKey k = IpAddrKey.FromIPv6(ipv6Hi[i], ipv6Lo[i]);
+                    _antiCheatIps.Put(k, domExp, nowTicks);
+                    _domesticOrGameIps.Put(k, domExp, nowTicks);
+                }
+                return;
+            }
+
+            if (PacketDesyncCodec.IsPureDomesticDomain(qname) ||
+                (!IspGameThrottlingDetected && PacketDesyncCodec.IsPassthroughGameDomain(qname)))
+            {
+                for (int i = 0; i < v4Count; i++)
+                {
+                    if (ipv4s[i] != 0) _domesticOrGameIps.Put(IpAddrKey.FromIPv4(ipv4s[i]), domExp, nowTicks);
+                }
+                for (int i = 0; i < v6Count; i++)
+                {
+                    _domesticOrGameIps.Put(IpAddrKey.FromIPv6(ipv6Hi[i], ipv6Lo[i]), domExp, nowTicks);
+                }
+                return;
+            }
+
+            if (PacketDesyncCodec.IsDiscordHost(qname))
+            {
+                long voiceExp = nowTicks + TimeSpan.FromMinutes(VoiceFlowIdleEvictionMinutes).Ticks;
+                for (int i = 0; i < v4Count; i++)
+                {
+                    if (!PacketDesyncCodec.IsSinkholeOrBogonIpv4(ipv4s[i]))
+                        _discordVoiceIps.Put(IpAddrKey.FromIPv4(ipv4s[i]), voiceExp, nowTicks);
+                }
+                for (int i = 0; i < v6Count; i++)
+                {
+                    if (!PacketDesyncCodec.IsSinkholeOrBogonIpv6(ipv6Hi[i], ipv6Lo[i]))
+                        _discordVoiceIps.Put(IpAddrKey.FromIPv6(ipv6Hi[i], ipv6Lo[i]), voiceExp, nowTicks);
+                }
+            }
+        }
+
+        private void FallbackDnsQueryPassthrough(
+            byte[] queryBuf, int queryLen, in ParsedPacket pkt, ushort txId, string qname, ushort qtype, ref WinDivertAddress addr)
         {
             try
             {
-                byte[] servFailWire = PacketDesyncCodec.BuildDnsServFailWire(queryBuf, pkt.PayloadOffset, pkt.PayloadLength);
-                if (servFailWire != null)
+                // v6.4: NEVER fabricate SERVFAIL on DoH cold-boot timeout — pass original UDP:53 query straight to OS/router DNS
+                // while arming inbound reply inspection so ISP sinkholes (127.0.0.1/0.0.0.0/10.x) or NXDOMAIN still get rescued!
+                if ((qtype == 1 || qtype == 28) && !string.IsNullOrEmpty(qname))
                 {
-                    byte[] replyPkt = PacketDesyncCodec.BuildInboundDnsReplyPacket(queryBuf, pkt, servFailWire, txId);
-                    if (replyPkt != null)
-                    {
-                        InjectInboundPacket(_dnsHandle, _dnsSendLock, replyPkt, replyPkt.Length, pkt.IsIPv6, 17, ref addr);
-                        return;
-                    }
+                    TrackPendingGameDnsQuery(txId, queryBuf, queryLen, pkt, addr, qname, qtype, DateTime.UtcNow.Ticks, true);
                 }
                 SendRaw(_dnsHandle, _dnsSendLock, queryBuf, (uint)queryLen, ref addr);
             }
@@ -2568,6 +2783,7 @@ namespace NetPulse.Bypass
 
         private void PruneTelegramNatTable()
         {
+            if (_telegramNatTable.IsEmpty) return;
             long now = DateTime.UtcNow.Ticks;
             long idleCutoff = now - TimeSpan.FromMinutes(TelegramNatIdleEvictionMinutes).Ticks;
             long finGraceCutoff = now - TimeSpan.FromSeconds(TelegramNatFinGraceSeconds).Ticks;
@@ -2688,7 +2904,7 @@ namespace NetPulse.Bypass
         }
 
         private void TrackPendingGameDnsQuery(ushort txId, byte[] buf, int singleLen, in ParsedPacket pkt, in WinDivertAddress addr,
-            string qname, ushort qtype, long nowTicks)
+            string qname, ushort qtype, long nowTicks, bool isDohFallback = false)
         {
             if (_pendingGameDnsQueries.Count >= 128)
             {
@@ -2716,7 +2932,8 @@ namespace NetPulse.Bypass
                 Addr = addr,
                 Qname = qname,
                 Qtype = qtype,
-                SentTicks = nowTicks
+                SentTicks = nowTicks,
+                IsDohFallback = isDohFallback
             };
         }
 
@@ -2737,11 +2954,24 @@ namespace NetPulse.Bypass
             if (!_running) return;
             try
             {
-                long nowTicks = DateTime.UtcNow.Ticks;
-                PruneTelegramNatTable();
-                if (_telegramNatTable.Count > 4096)
+                if (_telegramNatTable.IsEmpty && _hostStrategyTiers.IsEmpty && _autoLearnedBlockedHosts.IsEmpty &&
+                    _rescuedGameDnsHosts.IsEmpty && _multiSegHelloEnds.IsEmpty && _lastClientHelloSeqByFlow.IsEmpty &&
+                    _voiceFlowStates.IsEmpty && _gameUdpHandshakeStates.IsEmpty && _pendingGameDnsQueries.IsEmpty &&
+                    _recentUnknownHellos.IsEmpty && _recentRstHostWindows.IsEmpty && !IspGameThrottlingDetected)
                 {
-                    EvictOldestHalfBy(_telegramNatTable, e => e.LastActivityTicks, 2048);
+                    IspStrategyCore.PruneStaleEntries();
+                    Interlocked.Increment(ref _lastReaperRunCountForTest);
+                    return;
+                }
+
+                long nowTicks = DateTime.UtcNow.Ticks;
+                if (!_telegramNatTable.IsEmpty)
+                {
+                    PruneTelegramNatTable();
+                    if (_telegramNatTable.Count > 4096)
+                    {
+                        EvictOldestHalfBy(_telegramNatTable, e => e.LastActivityTicks, 2048);
+                    }
                 }
 
                 if (!_hostStrategyTiers.IsEmpty)
@@ -3291,7 +3521,8 @@ namespace NetPulse.Bypass
                     bool hasSynAckHops = _measuredHopsCache.TryGet(pending.DstIp, out synAckHops, out ignoredHopsTs);
                     byte rstHops = PacketDesyncCodec.ComputeMeasuredHops(pkt.Ttl);
                     bool ttlMismatch = hasSynAckHops && synAckHops > 0 && rstHops > 0 && Math.Abs((int)rstHops - (int)synAckHops) >= 2;
-                    bool signatureFakeRst = (pkt.TcpFlags & PacketDesyncCodec.TcpFlagAck) == 0 && (pkt.TcpWindow == 0 || pkt.IpId == 0);
+                    bool signatureFakeRst = ((pkt.TcpFlags & PacketDesyncCodec.TcpFlagAck) == 0 && (pkt.TcpWindow == 0 || pkt.IpId == 0)) ||
+                        (pkt.TcpWindow == 0 && pkt.IpId == 0);
                     bool confirmedDpiRst = ttlMismatch || signatureFakeRst;
 
                     string ipStr = FormatFlowIpKey(pending.DstIp);
@@ -3531,6 +3762,30 @@ namespace NetPulse.Bypass
             return false;
         }
 
+        internal static bool IsKnownRussianDomesticQuicIpv4(uint ip)
+        {
+            uint b0 = (ip >> 24) & 0xFF;
+            uint b1 = (ip >> 16) & 0xFF;
+            uint b2 = (ip >> 8) & 0xFF;
+            // Yandex (77.88.0.0/18, 5.255.255.0/24, 87.250.250.0/24, 213.180.193.0/24)
+            if (b0 == 77 && b1 == 88 && b2 <= 63) return true;
+            if (b0 == 5 && b1 == 255 && b2 == 255) return true;
+            if (b0 == 87 && b1 == 250 && b2 == 250) return true;
+            if (b0 == 213 && b1 == 180 && b2 == 193) return true;
+            // VK (87.240.128.0/18, 95.142.192.0/20)
+            if (b0 == 87 && b1 == 240 && b2 >= 128 && b2 <= 191) return true;
+            if (b0 == 95 && b1 == 142 && b2 >= 192 && b2 <= 207) return true;
+            // Mail.ru / VK Group (217.69.128.0/20, 94.100.180.0/24)
+            if (b0 == 217 && b1 == 69 && b2 >= 128 && b2 <= 143) return true;
+            if (b0 == 94 && b1 == 100 && b2 == 180) return true;
+            return false;
+        }
+
+        internal bool ShouldBlockQuicForDestinationForTest(byte[] buf, int recvLen, in ParsedPacket pkt)
+        {
+            return ShouldBlockQuicForDestination(buf, recvLen, pkt);
+        }
+
         private bool ShouldBlockQuicForDestination(byte[] buf, int recvLen, in ParsedPacket pkt)
         {
             long nowTicks = DateTime.UtcNow.Ticks;
@@ -3547,15 +3802,16 @@ namespace NetPulse.Bypass
             if (pkt.IsIPv6 && IsKnownGoogleOrDiscordQuicIpv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo))
                 return true;
 
-            if (_mode == KernelBypassMode.Aggressive)
+            // v6.4 Unified Always-On Engine: block QUIC Initial (<1ms VN + ICMP fallback to TCP)
+            // for ALL non-domestic, non-anti-cheat, non-game foreign destinations whenever ISP blocks direct QUIC!
+            IspTopologyProfile prof = IspStrategyCore.ActiveProfile;
+            if (prof == null || prof.DirectQuicBlocked)
             {
-                IspTopologyProfile prof = IspStrategyCore.ActiveProfile;
-                if (prof == null || prof.DirectQuicBlocked)
-                {
-                    if (IsCachedDomesticOrGameAddress(pkt, nowTicks))
-                        return false;
-                    return true;
-                }
+                if (IsCachedDomesticOrGameAddress(pkt, nowTicks))
+                    return false;
+                if (!pkt.IsIPv6 && IsKnownRussianDomesticQuicIpv4(pkt.IPv4DstAddr))
+                    return false;
+                return true;
             }
             return false;
         }
@@ -3674,6 +3930,23 @@ namespace NetPulse.Bypass
                         _lastClientHelloSeqByFlow.TryRemove(flowKey, out ignoredSeq);
                     }
                     return false; // Hard Tier 0: 100% untouched passthrough for Russian domestic & kernel Anti-Cheat (NEVER touched even if ISP throttles games!)
+                }
+
+                // Tier 0 fast guard for SNI-less PQ Seg 1 targeting a known Anti-Cheat or domestic/game IP learned via DNS/prior handshake
+                if (string.IsNullOrEmpty(sni))
+                {
+                    if (IsAntiCheatIp(pkt, nowTicks))
+                        return false;
+                    bool knownBlockedDst = DohResolver.IsStrictTspuDestination(buf, recvLen, pkt.IsIPv6) ||
+                        DohResolver.IsBypassTargetDestination(buf, recvLen, pkt.IsIPv6) ||
+                        (!pkt.IsIPv6 && IsKnownGoogleOrDiscordQuicIpv4(pkt.IPv4DstAddr)) ||
+                        (pkt.IsIPv6 && IsKnownGoogleOrDiscordQuicIpv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo)) ||
+                        IsAutoLearnedIp(pkt, nowTicks);
+                    if (!knownBlockedDst &&
+                        (IsDomesticOrGameIp(pkt, nowTicks) || IsCachedDomesticOrGameAddress(pkt, nowTicks)))
+                    {
+                        return false;
+                    }
                 }
 
                 if (!flowKeyComputed)
@@ -3826,33 +4099,12 @@ namespace NetPulse.Bypass
                 bool isKnownQuicBypassIp = !pkt.IsIPv6 && IsKnownGoogleOrDiscordQuicIpv4(pkt.IPv4DstAddr);
                 bool isKnownDohHost = !string.IsNullOrEmpty(sni) && DohResolver.NeedsDohOverride(sni);
                 bool isKnownBypassIp = DohResolver.IsBypassTargetDestination(buf, recvLen, pkt.IsIPv6);
-                bool isKnownTargetHostOrIp = isKnownStrictHost ||
-                    isKnownQuicBypassIp ||
-                    isKnownDohHost ||
-                    isKnownBypassIp ||
-                    isAutoLearned ||
-                    learnedTier > 1 ||
-                    isRetransmit ||
-                    (hasPrevPending && prevPending.TierUsed > 0);
 
-                if (_mode != KernelBypassMode.Aggressive && !isKnownTargetHostOrIp)
-                {
-                    PruneRecentUnknownHellosIfNeeded(nowTicks);
-                    TrackLastClientHelloSeq(flowKey, pkt.TcpSeq, nowTicks);
-                    _recentUnknownHellos[flowKey] = new PendingUnknownHello
-                    {
-                        Host = sni,
-                        HostKey = hostKey,
-                        DstIp = dstIpKey,
-                        LastSeq = pkt.TcpSeq,
-                        TierUsed = 0,
-                        SentTicks = nowTicks,
-                        StrategyUsed = KernelTlsStrategy.FakeLessCompactDisorder
-                    };
-                    Volatile.Write(ref _lastEvaluatedStrategy, (int)KernelTlsStrategy.FakeLessCompactDisorder);
-                    return false;
-                }
-
+                // v6.4 Unified Always-On Engine (Tier 1 & Tier 2):
+                // Tier 0 (domestic/banks/VK/Yandex/Ozon/WB/Gosuslugi, Anti-Cheat, LAN/DoH, non-throttled games) already returned untouched above.
+                // ALL other non-domestic foreign sites NEVER sit passive on packet #1:
+                // they immediately receive 100% RFC-valid, zero-fake FakeLessCompactDisorder (or clean 2B in-order prefix split on SNI-less PQ Seg 1),
+                // and escalate on the VERY FIRST confirmed DPI RST or TCP retransmit!
                 string effectiveSni = !string.IsNullOrEmpty(sni)
                     ? sni
                     : (hasPrevPending ? prevPending.Host : null);
@@ -3886,10 +4138,16 @@ namespace NetPulse.Bypass
                     isKnownBypassIp ||
                     IsAutoLearnedIp(pkt, nowTicks);
 
-                // v6.3 PQ ML-KEM ClientHello fix: when Packet 1 has no SNI (BoringSSL placed SNI in Packet 2)
-                // and targets a known strict/Google/bypass IP, 0-fake S0 leaves Packet 2's SNI completely exposed.
-                // Promote to S1 ExactSeqBadAckSplit so BOTH Packet 1 (seq=S0) and Packet 2 (seq=S0+L1) get RFC-safe decoys!
+                // v6.4 PQ ML-KEM ClientHello full Seg 1 + Seg 2 protection:
+                // - Packet 1 (SNI-less) to known strict/Google/bypass IP -> promote S0 to S1 ExactSeqBadAckSplit (decoy at S0 + preemptive decoy at S0+L1).
+                // - Packet 2 continuation revealing strict TSPU SNI (e.g. ISP-local GGC node where Seg 1 had no decoys) -> promote S0 to S1 ExactSeqBadAckSplit.
                 if (isSniLessMultiSeg && knownTarget && strategy == KernelTlsStrategy.FakeLessCompactDisorder)
+                {
+                    strategy = KernelTlsStrategy.ExactSeqBadAckSplit;
+                }
+                else if (isContinuation && isKnownStrictHost && !isRetransmit &&
+                         strategy == KernelTlsStrategy.FakeLessCompactDisorder &&
+                         (!hasPrevPending || prevPending.StrategyUsed == KernelTlsStrategy.FakeLessCompactDisorder))
                 {
                     strategy = KernelTlsStrategy.ExactSeqBadAckSplit;
                 }
@@ -5232,19 +5490,29 @@ namespace NetPulse.Bypass
 
         private void EnsureLogFlushTimer()
         {
-            if (Volatile.Read(ref _logFlushTimer) != null) return;
+            if (Volatile.Read(ref _logTimerArmed) != 0) return;
             lock (_logTimerLock)
             {
-                if (_logFlushTimer == null && _running)
+                if (!_running) return;
+                if (_logFlushTimer == null)
                 {
                     _logFlushTimer = new Timer(_ => DrainLogQueue(), null, 250, 250);
                 }
+                else
+                {
+                    try { _logFlushTimer.Change(250, 250); } catch { }
+                }
+                Volatile.Write(ref _logTimerArmed, 1);
             }
         }
 
         private void DrainLogQueue()
         {
-            if (Volatile.Read(ref _logQueueCount) <= 0 && _logQueue.IsEmpty) return;
+            if (Volatile.Read(ref _logQueueCount) <= 0 && _logQueue.IsEmpty)
+            {
+                PauseIdleLogTimer();
+                return;
+            }
             string line;
             int drained = 0;
             while (drained < 128 && _logQueue.TryDequeue(out line))
@@ -5252,6 +5520,23 @@ namespace NetPulse.Bypass
                 Interlocked.Decrement(ref _logQueueCount);
                 drained++;
                 try { OnLogEvent?.Invoke(line); } catch { }
+            }
+            if (_logQueue.IsEmpty)
+            {
+                PauseIdleLogTimer();
+            }
+        }
+
+        private void PauseIdleLogTimer()
+        {
+            if (Volatile.Read(ref _logTimerArmed) == 0) return;
+            lock (_logTimerLock)
+            {
+                if (_logQueue.IsEmpty && _logFlushTimer != null)
+                {
+                    try { _logFlushTimer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+                    Volatile.Write(ref _logTimerArmed, 0);
+                }
             }
         }
 
@@ -5261,6 +5546,7 @@ namespace NetPulse.Bypass
             {
                 try { _logFlushTimer?.Dispose(); } catch { }
                 _logFlushTimer = null;
+                Volatile.Write(ref _logTimerArmed, 0);
             }
             DrainLogQueue();
         }
