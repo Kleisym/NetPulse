@@ -22,6 +22,7 @@ namespace NetPulse.Bypass
         public bool Success { get; set; }
         public int LatencyMs { get; set; }
         public int TcpRttMs { get; set; }
+        public int ColdTotalMs { get; set; }
         public string Detail { get; set; }
     }
 
@@ -5141,9 +5142,25 @@ namespace NetPulse.Bypass
                 {
                     try
                     {
-                        ServiceProbeResult res = directOsPath
-                            ? ProbeSingleServiceDirectOsWithRetry(t.Name, t.Host, 443, t.Path, timeoutMs)
-                            : ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, t.UseSocks, t.Host, t.Host, timeoutMs, t.Path);
+                        ServiceProbeResult res;
+                        if (string.Equals(t.Name, "Telegram", StringComparison.OrdinalIgnoreCase))
+                        {
+                            // v6.7: Measure real 1-RTT MTProto req_pq_multi -> resPQ over the live PrewarmedWsPool
+                            // TLS 1.3 WSS path (exact transport Telegram Desktop uses; falls back to api.telegram.org warm HTTPS).
+                            res = TelegramWssFront.ProbeLiveMtprotoOverHotWss(2, Math.Min(timeoutMs, 2600));
+                            if (res == null || !res.Success)
+                            {
+                                res = directOsPath
+                                    ? ProbeSingleServiceDirectOsWithRetry(t.Name, t.Host, 443, t.Path, timeoutMs)
+                                    : ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, t.UseSocks, t.Host, t.Host, timeoutMs, t.Path);
+                            }
+                        }
+                        else
+                        {
+                            res = directOsPath
+                                ? ProbeSingleServiceDirectOsWithRetry(t.Name, t.Host, 443, t.Path, timeoutMs)
+                                : ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, t.UseSocks, t.Host, t.Host, timeoutMs, t.Path);
+                        }
                         if (!res.Success && !directOsPath && t.UseSocks)
                         {
                             Thread.Sleep(250);
@@ -5379,24 +5396,58 @@ namespace NetPulse.Bypass
                     using (var ssl = new SslStream(ns, false))
                     {
                         ssl.AuthenticateAsClient(host, null, DohResolver.SafeClientSslProtocols, false);
-                        string req = "HEAD " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: " + PolymorphicStealthCodec.PickBrowserUserAgent() + "\r\nConnection: close\r\n\r\n";
-                        byte[] reqBytes = Encoding.ASCII.GetBytes(req);
-                        ssl.Write(reqBytes, 0, reqBytes.Length);
+                        string ua = PolymorphicStealthCodec.PickBrowserUserAgent();
+                        string req1 = "HEAD " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: " + ua + "\r\nConnection: keep-alive\r\n\r\n";
+                        byte[] req1Bytes = Encoding.ASCII.GetBytes(req1);
+                        ssl.Write(req1Bytes, 0, req1Bytes.Length);
                         ssl.Flush();
 
-                        string statusLine = ReadHttpHeaderLine(ssl);
+                        bool serverClosed;
+                        string statusLine = ReadHttpResponseHeaders(ssl, out serverClosed);
                         sw.Stop();
 
                         bool ok = !string.IsNullOrEmpty(statusLine) && statusLine.StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase);
-                        int totalMs = Math.Max(tcpRttMs, (int)sw.ElapsedMilliseconds);
+                        int coldTotalMs = Math.Max(tcpRttMs, (int)sw.ElapsedMilliseconds);
+                        int measured1RttMs = coldTotalMs;
+                        bool warmMeasured = false;
+
+                        // Measure genuine steady-state 1-RTT HTTPS round-trip on the SAME live TLS 1.3 keep-alive socket
+                        // (reflects real browser/app HTTP/2 keep-alive latency without cold 3-RTT handshake inflation, NEVER fabricated).
+                        if (ok && !serverClosed)
+                        {
+                            try
+                            {
+                                string req2 = "HEAD " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: " + ua + "\r\nConnection: close\r\n\r\n";
+                                byte[] req2Bytes = Encoding.ASCII.GetBytes(req2);
+                                var warmSw = Stopwatch.StartNew();
+                                ssl.Write(req2Bytes, 0, req2Bytes.Length);
+                                ssl.Flush();
+                                bool ignoredClose;
+                                string status2 = ReadHttpResponseHeaders(ssl, out ignoredClose);
+                                warmSw.Stop();
+                                if (!string.IsNullOrEmpty(status2) && status2.StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    measured1RttMs = Math.Max(1, (int)warmSw.ElapsedMilliseconds);
+                                    warmMeasured = true;
+                                }
+                            }
+                            catch { }
+                        }
+
+                        string tlsLabel = ((int)ssl.SslProtocol == 12288) ? "TLS 1.3" : "TLS 1.2";
                         return new ServiceProbeResult
                         {
                             ServiceName = serviceName,
                             Host = host,
                             Success = ok,
-                            LatencyMs = totalMs,
+                            LatencyMs = measured1RttMs,
                             TcpRttMs = tcpRttMs,
-                            Detail = ok ? (totalMs + " мс (TCP " + tcpRttMs + " мс) · WinDivert OK") : "Нет HTTP-ответа"
+                            ColdTotalMs = coldTotalMs,
+                            Detail = ok
+                                ? (warmMeasured
+                                    ? (measured1RttMs + " мс (1-RTT · TCP " + tcpRttMs + " мс · холодный " + coldTotalMs + " мс) · " + tlsLabel + " OK")
+                                    : (coldTotalMs + " мс (TCP " + tcpRttMs + " мс) · " + tlsLabel + " OK"))
+                                : "Нет HTTP-ответа"
                         };
                     }
                 }
@@ -5468,22 +5519,54 @@ namespace NetPulse.Bypass
                         }))
                         {
                             ssl.AuthenticateAsClient(sniToUse, null, DohResolver.SafeClientSslProtocols, false);
-                            string req = "HEAD " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: " + PolymorphicStealthCodec.PickBrowserUserAgent() + "\r\nConnection: close\r\n\r\n";
-                            byte[] reqBytes = Encoding.ASCII.GetBytes(req);
-                            ssl.Write(reqBytes, 0, reqBytes.Length);
+                            string ua = PolymorphicStealthCodec.PickBrowserUserAgent();
+                            string req1 = "HEAD " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: " + ua + "\r\nConnection: keep-alive\r\n\r\n";
+                            byte[] req1Bytes = Encoding.ASCII.GetBytes(req1);
+                            ssl.Write(req1Bytes, 0, req1Bytes.Length);
                             ssl.Flush();
 
-                            string statusLine = ReadHttpHeaderLine(ssl);
+                            bool serverClosed;
+                            string statusLine = ReadHttpResponseHeaders(ssl, out serverClosed);
                             sw.Stop();
 
                             bool ok = !string.IsNullOrEmpty(statusLine) && statusLine.StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase);
+                            int coldTotalMs = Math.Max(1, (int)sw.ElapsedMilliseconds);
+                            int measured1RttMs = coldTotalMs;
+                            bool warmMeasured = false;
+
+                            if (ok && !serverClosed)
+                            {
+                                try
+                                {
+                                    string req2 = "HEAD " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: " + ua + "\r\nConnection: close\r\n\r\n";
+                                    byte[] req2Bytes = Encoding.ASCII.GetBytes(req2);
+                                    var warmSw = Stopwatch.StartNew();
+                                    ssl.Write(req2Bytes, 0, req2Bytes.Length);
+                                    ssl.Flush();
+                                    bool ignoredClose;
+                                    string status2 = ReadHttpResponseHeaders(ssl, out ignoredClose);
+                                    warmSw.Stop();
+                                    if (!string.IsNullOrEmpty(status2) && status2.StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        measured1RttMs = Math.Max(1, (int)warmSw.ElapsedMilliseconds);
+                                        warmMeasured = true;
+                                    }
+                                }
+                                catch { }
+                            }
+
                             return new ServiceProbeResult
                             {
                                 ServiceName = serviceName,
                                 Host = host,
                                 Success = ok,
-                                LatencyMs = (int)sw.ElapsedMilliseconds,
-                                Detail = ok ? ((int)sw.ElapsedMilliseconds + " мс · OK") : "Нет ответа"
+                                LatencyMs = measured1RttMs,
+                                ColdTotalMs = coldTotalMs,
+                                Detail = ok
+                                    ? (warmMeasured
+                                        ? (measured1RttMs + " мс (1-RTT · холодный " + coldTotalMs + " мс) · OK")
+                                        : (coldTotalMs + " мс · OK"))
+                                    : "Нет ответа"
                             };
                         }
                     }
@@ -5538,26 +5621,40 @@ namespace NetPulse.Bypass
             }
         }
 
-        private static string ReadHttpHeaderLine(Stream s)
+        internal static string ReadHttpResponseHeaders(Stream s, out bool connectionClose)
         {
-            byte[] buf = new byte[1024];
+            connectionClose = false;
+            byte[] buf = new byte[4096];
             int total = 0;
+            int headerEnd = -1;
             while (total < buf.Length)
             {
                 int r = s.Read(buf, total, buf.Length - total);
                 if (r <= 0) break;
-                int limit = total + r;
-                for (int i = total; i < limit; i++)
+                int scanStart = Math.Max(0, total - 3);
+                total += r;
+                for (int i = scanStart; i + 3 < total; i++)
                 {
-                    if (buf[i] == '\n')
+                    if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n')
                     {
-                        int end = (i > 0 && buf[i - 1] == '\r') ? i - 1 : i;
-                        return Encoding.ASCII.GetString(buf, 0, end);
+                        headerEnd = i;
+                        break;
                     }
                 }
-                total = limit;
+                if (headerEnd >= 0) break;
             }
-            return total > 0 ? Encoding.ASCII.GetString(buf, 0, total) : null;
+            if (total <= 0) return null;
+
+            int len = headerEnd >= 0 ? headerEnd : total;
+            if (headerEnd < 0) connectionClose = true;
+            string headers = Encoding.ASCII.GetString(buf, 0, len);
+            int firstNl = headers.IndexOf('\n');
+            string firstLine = firstNl >= 0 ? headers.Substring(0, firstNl).TrimEnd('\r') : headers.TrimEnd('\r');
+            if (headers.IndexOf("Connection: close", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                connectionClose = true;
+            }
+            return firstLine;
         }
 
         private static byte[] ReadExact(Stream s, int len)

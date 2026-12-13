@@ -96,6 +96,7 @@ namespace NetPulse.Bypass
         private static long _lastTelegramProxyActivityTicks;
         private static long _transparentRetryCount;
         private static long _activeBridgeDeadPeerCloses;
+        private static int _lastMeasuredWssRttMs;
         internal static int ActiveBridgePingIntervalMsForTest;
         internal static int ActiveBridgePongTimeoutMsForTest;
         internal static int ActiveBridgeUnansweredWritePingMsForTest;
@@ -104,8 +105,20 @@ namespace NetPulse.Bypass
         public static long LastTelegramProxyActivityTicks => Interlocked.Read(ref _lastTelegramProxyActivityTicks);
         public static long TransparentRetryCount => Interlocked.Read(ref _transparentRetryCount);
         public static long ActiveBridgeDeadPeerCloses => Interlocked.Read(ref _activeBridgeDeadPeerCloses);
+        public static int LastMeasuredWssRttMs => Volatile.Read(ref _lastMeasuredWssRttMs);
         public static int ActiveBridgeCount => _activeBridgeTeardowns.Count;
         public static int PoolReadyCount => PrewarmedWsPool.Count;
+
+        /// <summary>
+        /// Telegram's /apiws nginx gateway immediately closes WebSocket connections with FIN/EOF upon receiving
+        /// client-initiated RFC 6455 Ping (0x09) frames. Live sessions rely on OS TCP KeepAlive (15s/3s),
+        /// socket error polling, proactive pool rotation (24s/35s), and Telegram's native MTProto keepalive;
+        /// client-initiated WS Ping is only armed when loopback SelfTests explicitly override ActiveBridgePingIntervalMsForTest.
+        /// </summary>
+        internal static bool ShouldSendClientInitiatedWsPing(int testOverrideIntervalMs)
+        {
+            return testOverrideIntervalMs > 0;
+        }
 
         private static byte[] BuildWssTcpKeepAliveValues(uint onOff, uint keepAliveTimeMs, uint keepAliveIntervalMs)
         {
@@ -1330,6 +1343,7 @@ namespace NetPulse.Bypass
             public const int IdleMaintenanceIntervalMs = 60000;
             public const int MaxPerBucket = 6;
             public const int MaxTotalEntries = 32;
+            internal static readonly bool UseNonDestructivePoolMaintenance = true;
 
             private sealed class PooledWsEntry
             {
@@ -2259,7 +2273,13 @@ namespace NetPulse.Bypass
                         return;
                     }
 
-                    SendIdleKeepalivePings();
+                    // v6.7: Live Telegram /apiws nginx terminates idle WebSockets with EOF on client-initiated RFC 6455
+                    // Ping (0x09). Keep hot pooled sockets alive cleanly via OS TCP KeepAlive (15s/3s), non-blocking
+                    // EvictExpired() socket polling, and proactive background refresh at RefreshBeforeExpiryMs (24s).
+                    if (!UseNonDestructivePoolMaintenance)
+                    {
+                        SendIdleKeepalivePings();
+                    }
 
                     long refreshAgeTicks = TimeSpan.FromMilliseconds(RefreshBeforeExpiryMs).Ticks;
                     long lastTgTicks = LastTelegramProxyActivityTicks;
@@ -3142,6 +3162,7 @@ namespace NetPulse.Bypass
 
                     bool clientWaitingForReply = lastCliTicks > lastSrvTicks &&
                         (nowTicks - lastCliTicks) >= unansweredWritePingTicks;
+                    bool allowClientWsPing = ShouldSendClientInitiatedWsPing(ActiveBridgePingIntervalMsForTest);
 
                     // 1. If a liveness Ping is already pending and NO server frame/Pong arrived in time -> dead upstream!
                     if (pendingPingTicks != 0)
@@ -3154,8 +3175,10 @@ namespace NetPulse.Bypass
                             return;
                         }
                     }
-                    // 2. Otherwise, probe upstream WSS with an RFC 6455 masked Ping (0x09) during idle OR unanswered client write
-                    else if (!clientReadEndedOrErrored &&
+                    // 2. Client-initiated RFC 6455 Ping (0x09) is ONLY used when explicitly requested by loopback tests;
+                    //    live Telegram /apiws nginx drops connections with FIN/EOF upon receiving 0x09 Ping frames.
+                    else if (allowClientWsPing &&
+                             !clientReadEndedOrErrored &&
                              (Interlocked.Read(ref serverPayloadBytes) > 0 || !canFailover) &&
                              (clientWaitingForReply || srvSilentTicks >= pingIntervalTicks))
                     {
@@ -3799,6 +3822,22 @@ namespace NetPulse.Bypass
         internal static List<string> ResolveHttpsEdgeCandidates(string detectedSni, string origDstIp)
         {
             var candidates = new List<string>(6);
+            string sniLower = string.IsNullOrEmpty(detectedSni) ? "" : detectedSni.Trim().ToLowerInvariant();
+            bool isTelegramCoreWeb =
+                sniLower == "api.telegram.org" ||
+                sniLower == "web.telegram.org" ||
+                sniLower.EndsWith(".web.telegram.org", StringComparison.Ordinal) ||
+                sniLower == "telegram.org" ||
+                sniLower == "t.me" ||
+                sniLower.EndsWith(".t.me", StringComparison.Ordinal);
+
+            // For Telegram core web/API hosts (NOT cdn*.telesco.pe which must hit its resolved media POP),
+            // prefer proven low-loss edge 149.154.167.220 first when healthy to avoid TSPU retry stalls on .110/.99.
+            if (isTelegramCoreWeb && !IsEdgeOnCooldown("149.154.167.220"))
+            {
+                candidates.Add("149.154.167.220");
+            }
+
             bool resolveBySni = string.IsNullOrEmpty(origDstIp) ||
                 (!string.IsNullOrEmpty(detectedSni) &&
                  (IsOfficialTelegramName(detectedSni) ||
@@ -3809,7 +3848,15 @@ namespace NetPulse.Bypass
             {
                 try
                 {
-                    IPAddress[] resolved = DohResolver.Resolve(detectedSni, 1000);
+                    // Prefer 0ms zero-RTT RAM DNS cache first; only fall back to live DoH if we have no candidates yet
+                    IPAddress[] resolved;
+                    if (!DohResolver.TryGetCachedAddresses(detectedSni, out resolved) || resolved == null || resolved.Length == 0)
+                    {
+                        if (candidates.Count == 0)
+                        {
+                            resolved = DohResolver.Resolve(detectedSni, 800);
+                        }
+                    }
                     if (resolved != null)
                     {
                         for (int i = 0; i < resolved.Length; i++)
@@ -3828,15 +3875,291 @@ namespace NetPulse.Bypass
                 candidates.Add(origDstIp);
             }
 
-            if (candidates.Count == 0 ||
-                (!string.IsNullOrEmpty(detectedSni) &&
-                 (detectedSni.EndsWith(".web.telegram.org", StringComparison.OrdinalIgnoreCase) ||
-                  string.Equals(detectedSni, "web.telegram.org", StringComparison.OrdinalIgnoreCase))))
+            if (candidates.Count == 0 || isTelegramCoreWeb)
             {
                 if (!candidates.Contains("149.154.167.220"))
                     candidates.Add("149.154.167.220");
             }
             return candidates;
+        }
+
+        private static void ApplyAes256CtrStream(byte[] key, byte[] iv, int skipBytes, byte[] data, int offset, int count)
+        {
+            byte[] counter = new byte[16];
+            Buffer.BlockCopy(iv, 0, counter, 0, 16);
+            int fullBlocksToSkip = skipBytes / 16;
+            int intraBlockSkip = skipBytes % 16;
+            for (int b = 0; b < fullBlocksToSkip; b++) IncrementCounterBe(counter);
+
+            using (var aes = Aes.Create())
+            {
+                aes.Mode = CipherMode.ECB;
+                aes.Padding = PaddingMode.None;
+                aes.Key = key;
+                using (ICryptoTransform enc = aes.CreateEncryptor())
+                {
+                    byte[] ks = new byte[16];
+                    int ksPos = 16;
+                    if (intraBlockSkip > 0)
+                    {
+                        enc.TransformBlock(counter, 0, 16, ks, 0);
+                        IncrementCounterBe(counter);
+                        ksPos = intraBlockSkip;
+                    }
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (ksPos >= 16)
+                        {
+                            enc.TransformBlock(counter, 0, 16, ks, 0);
+                            IncrementCounterBe(counter);
+                            ksPos = 0;
+                        }
+                        data[offset + i] ^= ks[ksPos++];
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Builds a genuine 64-byte MTProto Obfuscated2 (abridged 0xEFEFEFEF) init header + encrypted
+        /// unencrypted-MTProto req_pq_multi (0xbe7e8ef1) packet with random 16-byte nonce for real 1-RTT live probing.
+        /// </summary>
+        internal static byte[] BuildMtprotoObfuscated2ReqPqProbe(short dcId, out byte[] nonce16, out byte[] decKey, out byte[] decIv)
+        {
+            byte[] init = new byte[64];
+            for (int guard = 0; guard < 16; guard++)
+            {
+                SharedRng.GetBytes(init);
+                bool badPrefix = init[0] == 0xEF ||
+                    (init[0] == 0x48 && init[1] == 0x45 && init[2] == 0x41 && init[3] == 0x44) ||
+                    (init[0] == 0x50 && init[1] == 0x4F && init[2] == 0x53 && init[3] == 0x54) ||
+                    (init[0] == 0x47 && init[1] == 0x45 && init[2] == 0x54 && init[3] == 0x20) ||
+                    (init[0] == 0x4F && init[1] == 0x50 && init[2] == 0x54 && init[3] == 0x49) ||
+                    (init[0] == 0xEE && init[1] == 0xEE && init[2] == 0xEE && init[3] == 0xEE) ||
+                    (init[0] == 0xDD && init[1] == 0xDD && init[2] == 0xDD && init[3] == 0xDD) ||
+                    (init[0] == 0x16 && init[1] == 0x03 && init[2] == 0x01 && init[3] == 0x02) ||
+                    (init[4] == 0 && init[5] == 0 && init[6] == 0 && init[7] == 0);
+                if (!badPrefix) break;
+            }
+            init[56] = 0xEF; init[57] = 0xEF; init[58] = 0xEF; init[59] = 0xEF;
+            init[60] = (byte)(dcId & 0xFF);
+            init[61] = (byte)((dcId >> 8) & 0xFF);
+            init[62] = 0;
+            init[63] = 0;
+
+            byte[] encKey = new byte[32];
+            byte[] encIv = new byte[16];
+            Buffer.BlockCopy(init, 8, encKey, 0, 32);
+            Buffer.BlockCopy(init, 40, encIv, 0, 16);
+
+            byte[] rev = new byte[48];
+            for (int i = 0; i < 48; i++) rev[i] = init[55 - i];
+            decKey = new byte[32];
+            decIv = new byte[16];
+            Buffer.BlockCopy(rev, 0, decKey, 0, 32);
+            Buffer.BlockCopy(rev, 32, decIv, 0, 16);
+
+            ApplyAes256CtrStream(encKey, encIv, 56, init, 56, 8);
+
+            // Unencrypted MTProto req_pq_multi: 1B abridged len (10 = 40/4) + auth_key_id(8=0) + msg_id(8) + msg_len(4=20) + ctor(0xbe7e8ef1) + nonce(16) = 41B
+            nonce16 = new byte[16];
+            SharedRng.GetBytes(nonce16);
+            byte[] reqPq = new byte[41];
+            reqPq[0] = 10;
+            long unixSec = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+            long msgId = (unixSec << 32) & ~3L;
+            BitConverter.GetBytes(msgId).CopyTo(reqPq, 9);
+            BitConverter.GetBytes(20).CopyTo(reqPq, 17);
+            BitConverter.GetBytes(unchecked((int)0xbe7e8ef1)).CopyTo(reqPq, 21);
+            Buffer.BlockCopy(nonce16, 0, reqPq, 25, 16);
+
+            ApplyAes256CtrStream(encKey, encIv, 64, reqPq, 0, reqPq.Length);
+
+            byte[] combined = new byte[64 + reqPq.Length];
+            Buffer.BlockCopy(init, 0, combined, 0, 64);
+            Buffer.BlockCopy(reqPq, 0, combined, 64, reqPq.Length);
+            return combined;
+        }
+
+        /// <summary>
+        /// Decrypts a Telegram server MTProto Obfuscated2 abridged payload and cryptographically verifies
+        /// the resPQ#05162463 constructor and exact 16-byte client nonce echo.
+        /// </summary>
+        internal static bool VerifyMtprotoResPqReply(byte[] encryptedPayload, int offset, int length,
+            byte[] decKey, byte[] decIv, byte[] expectedNonce16)
+        {
+            if (encryptedPayload == null || decKey == null || decIv == null || expectedNonce16 == null || expectedNonce16.Length != 16)
+                return false;
+            if (offset < 0 || length < 41 || offset + length > encryptedPayload.Length)
+                return false;
+
+            byte[] plain = new byte[length];
+            Buffer.BlockCopy(encryptedPayload, offset, plain, 0, length);
+            ApplyAes256CtrStream(decKey, decIv, 0, plain, 0, length);
+
+            int hdrOffset = plain[0] == 0x7F ? 4 : 1;
+            if (hdrOffset + 40 > length) return false;
+            uint ctor = BitConverter.ToUInt32(plain, hdrOffset + 20);
+            if (ctor != 0x05162463u) return false;
+
+            for (int i = 0; i < 16; i++)
+            {
+                if (plain[hdrOffset + 24 + i] != expectedNonce16[i])
+                    return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Measures genuine 1-RTT Telegram messaging latency over the live PrewarmedWsPool TLS 1.3 WSS path
+        /// using a real MTProto Obfuscated2 req_pq_multi -> resPQ#05162463 cryptographic exchange.
+        /// Eliminates 5-RTT cold-connect and api.telegram.org double-NAT inflation without ever fabricating numbers.
+        /// </summary>
+        public static ServiceProbeResult ProbeLiveMtprotoOverHotWss(int dcId = 2, int timeoutMs = 2600)
+        {
+            int dc = (dcId >= 1 && dcId <= 5) ? dcId : 2;
+            string wsHost = PrimaryWssHostForDc(dc, false);
+            var totalSw = System.Diagnostics.Stopwatch.StartNew();
+            string lastErr = "WSS недоступен";
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                SslStream wss = null;
+                Socket sock = null;
+                string usedSni = null;
+                ushort trackedPort = 0;
+                bool fromPool = false;
+
+                try
+                {
+                    if (attempt == 0)
+                    {
+                        wss = OpenSpoofedWssSession(dc, false, BypassProfile.SmartMultiSplit,
+                            out sock, out usedSni, out trackedPort, out fromPool, Math.Min(timeoutMs, 2200));
+                    }
+                    else
+                    {
+                        wss = OpenFreshWssSession(dc, false, BypassProfile.SmartMultiSplit,
+                            CancellationToken.None, null, null, out sock, out usedSni, out trackedPort,
+                            Math.Min(timeoutMs, 2200), false);
+                    }
+                    if (wss == null)
+                    {
+                        lastErr = "Нет WSS-соединения";
+                        continue;
+                    }
+
+                    int ioBudget = Math.Max(900, Math.Min(timeoutMs, 2200));
+                    SetStreamReadTimeout(wss, sock, ioBudget);
+                    if (sock != null) { try { sock.SendTimeout = ioBudget; } catch { } }
+
+                    byte[] nonce16, decKey, decIv;
+                    byte[] probeWire = BuildMtprotoObfuscated2ReqPqProbe((short)dc, out nonce16, out decKey, out decIv);
+
+                    var rttSw = System.Diagnostics.Stopwatch.StartNew();
+                    WriteMaskedWsFrame(wss, null, 0x02, probeWire, 0, 64, true);
+                    WriteMaskedWsFrame(wss, null, 0x02, probeWire, 64, probeWire.Length - 64, true);
+
+                    byte[] hdr = new byte[16];
+                    byte[] scratch = new byte[256];
+                    var wsState = new WsReadState();
+                    AttachPendingLeftover(wss, wsState);
+                    bool verified = false;
+
+                    for (int frameGuard = 0; frameGuard < 4; frameGuard++)
+                    {
+                        if (!ReadExactInto(wss, hdr, 0, 2, wsState)) break;
+                        int opcode = hdr[0] & 0x0F;
+                        bool masked = (hdr[1] & 0x80) != 0;
+                        ulong plen = (ulong)(hdr[1] & 0x7F);
+                        if (plen == 126)
+                        {
+                            if (!ReadExactInto(wss, hdr, 2, 2, wsState)) break;
+                            plen = (ulong)(((hdr[2] & 0xFF) << 8) | (hdr[3] & 0xFF));
+                        }
+                        else if (plen == 127)
+                        {
+                            if (!ReadExactInto(wss, hdr, 2, 8, wsState)) break;
+                            if ((hdr[2] & 0x80) != 0) break;
+                            plen = 0;
+                            for (int i = 0; i < 8; i++) plen = (plen << 8) | hdr[2 + i];
+                        }
+                        byte m0 = 0, m1 = 0, m2 = 0, m3 = 0;
+                        if (masked)
+                        {
+                            if (!ReadExactInto(wss, hdr, 10, 4, wsState)) break;
+                            m0 = hdr[10]; m1 = hdr[11]; m2 = hdr[12]; m3 = hdr[13];
+                        }
+
+                        if (opcode == 0x02 && plen >= 41 && plen <= 4096)
+                        {
+                            int lenInt = (int)plen;
+                            byte[] payload = new byte[lenInt];
+                            if (!ReadExactInto(wss, payload, 0, lenInt, wsState)) break;
+                            if (masked) XorMaskCopy(payload, 0, payload, 0, lenInt, m0, m1, m2, m3);
+                            rttSw.Stop();
+                            verified = VerifyMtprotoResPqReply(payload, 0, lenInt, decKey, decIv, nonce16);
+                            break;
+                        }
+                        if (opcode == 0x09 && plen <= 125)
+                        {
+                            int take = (int)plen;
+                            byte[] pingData = take > 0 ? new byte[take] : Array.Empty<byte>();
+                            if (take > 0 && !ReadExactInto(wss, pingData, 0, take, wsState)) break;
+                            if (masked && take > 0) XorMaskCopy(pingData, 0, pingData, 0, take, m0, m1, m2, m3);
+                            WriteMaskedWsFrame(wss, null, 0x0A, pingData, 0, pingData.Length, true);
+                            continue;
+                        }
+                        if (plen > 0 && !SkipBytes(wss, plen, scratch, wsState)) break;
+                        if (opcode == 0x08) break;
+                    }
+
+                    if (verified)
+                    {
+                        totalSw.Stop();
+                        int rttMs = Math.Max(1, (int)rttSw.ElapsedMilliseconds);
+                        int coldMs = Math.Max(rttMs, (int)totalSw.ElapsedMilliseconds);
+                        Volatile.Write(ref _lastMeasuredWssRttMs, rttMs);
+                        MarkTelegramProxyActivity();
+                        return new ServiceProbeResult
+                        {
+                            ServiceName = "Telegram",
+                            Host = wsHost,
+                            Success = true,
+                            LatencyMs = rttMs,
+                            TcpRttMs = rttMs,
+                            ColdTotalMs = coldMs,
+                            Detail = string.Format("{0} мс (MTProto 1-RTT · {1}) · TLS 1.3 WSS OK",
+                                rttMs, fromPool ? "горячий пул 0 мс" : ("холодный " + coldMs + " мс"))
+                        };
+                    }
+                    lastErr = fromPool ? "Устаревший сокет пула (повтор)" : "Нет resPQ от DC" + dc;
+                }
+                catch (Exception ex)
+                {
+                    lastErr = ex.InnerException != null ? ex.InnerException.Message : ex.Message;
+                }
+                finally
+                {
+                    try { wss?.Dispose(); } catch { }
+                    try { sock?.Close(); } catch { }
+                    if (trackedPort != 0) ReleaseTrackedLocalPort(trackedPort);
+                }
+
+                // Only retry on attempt 0 if the pooled socket was stale
+                if (!fromPool) break;
+            }
+
+            return new ServiceProbeResult
+            {
+                ServiceName = "Telegram",
+                Host = wsHost,
+                Success = false,
+                LatencyMs = -1,
+                TcpRttMs = -1,
+                ColdTotalMs = -1,
+                Detail = "Ошибка WSS (" + lastErr + ")"
+            };
         }
 
         private static bool LooksLikePlainHttpPrefix(byte[] buf, int len)

@@ -2950,10 +2950,15 @@ namespace NetPulse.Bypass
 
         internal static bool IsStandardNonDiscordGameUdpPort(ushort dstPort)
         {
+            // Cover ALL major online game UDP gameplay port blocks so Wintun fast-path and WinDivert voice detection
+            // keep 0% overhead on real-time matches: Xbox/CoD (3074), Riot/LoL (5000-5500), Valorant + DBD/Unreal
+            // (7000-8500 incl. 7777-7999), Fortnite/Epic (9000-9100), Steam SDR/CS2/Dota2 (27000-27200), Apex/EA (37000-40000).
             return dstPort == 3074 ||
-                   (dstPort >= 7777 && dstPort <= 7800) ||
+                   (dstPort >= 5000 && dstPort <= 5500) ||
+                   (dstPort >= 7000 && dstPort <= 8500) ||
                    (dstPort >= 9000 && dstPort <= 9100) ||
-                   (dstPort >= 27000 && dstPort <= 27200);
+                   (dstPort >= 27000 && dstPort <= 27200) ||
+                   (dstPort >= 37000 && dstPort <= 40000);
         }
 
         internal int DiscordCacheSyncCountForTest => Volatile.Read(ref _discordCacheSyncCountForTest);

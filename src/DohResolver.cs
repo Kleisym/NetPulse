@@ -138,6 +138,9 @@ namespace NetPulse.Bypass
             "github.com",
             "reddit.com",
             "twitch.tv",
+            "gql.twitch.tv",
+            "spotify.com",
+            "apresolve.spotify.com",
             "bhvrdbd.com",
             "prod.bhvrdbd.com",
             "deadbydaylight.com",
@@ -145,8 +148,16 @@ namespace NetPulse.Bypass
             "ec2.eu-central-1.amazonaws.com",
             "eac-cdn.com",
             "easyanticheat.net",
+            "battleye.com",
             "roblox.com",
-            "steampowered.com"
+            "rbxcdn.com",
+            "apis.roblox.com",
+            "steampowered.com",
+            "store.steampowered.com",
+            "steamcommunity.com",
+            "steamstatic.com",
+            "epicgames.com",
+            "riotgames.com"
         };
 
         private static readonly string[] KnownDohUrls = new string[]
@@ -615,7 +626,12 @@ namespace NetPulse.Bypass
                             byte[] aWire = BuildDnsARecordWire(qA, domain, ips, (uint)ClampTtlSeconds(domain, 120));
                             if (aWire != null)
                             {
+                                aWire = ReorderDnsWireARecordsByRtt(aWire);
                                 StoreWireCache(domain, 1, aWire, ClampTtlSeconds(domain, 120), epoch);
+                            }
+                            if (ips.Length > 1)
+                            {
+                                TriggerAsyncPopRttProbeForWire(FastNormalizeHost(domain), ips);
                             }
                         }
                     }
@@ -1604,7 +1620,14 @@ namespace NetPulse.Bypass
                     {
                         TriggerBackgroundHostRefresh(clean, Interlocked.Read(ref _networkEpoch));
                     }
-                    ips = cached.Addresses;
+                    IPAddress[] curAddrs = cached.Addresses;
+                    if (curAddrs.Length > 1 && NeedsAddressRerank(curAddrs))
+                    {
+                        curAddrs = SortCandidatesByReachabilityCache(new List<IPAddress>(curAddrs));
+                        cached.Addresses = curAddrs;
+                        AddressCache[clean] = curAddrs;
+                    }
+                    ips = curAddrs;
                     return true;
                 }
                 return false;
@@ -1615,6 +1638,19 @@ namespace NetPulse.Bypass
             {
                 ips = addrIps;
                 return true;
+            }
+            return false;
+        }
+
+        private static bool NeedsAddressRerank(IPAddress[] addrs)
+        {
+            if (addrs == null || addrs.Length < 2) return false;
+            int prev = GetCachedReachabilityRank(addrs[0]);
+            for (int i = 1; i < addrs.Length; i++)
+            {
+                int cur = GetCachedReachabilityRank(addrs[i]);
+                if (cur < prev) return true;
+                prev = cur;
             }
             return false;
         }
@@ -3110,8 +3146,10 @@ namespace NetPulse.Bypass
             if (PacketDesyncCodec.IsPureDomesticDomain(cleanHost) || PacketDesyncCodec.IsAntiCheatDomain(cleanHost)) return;
             if (!TcpProbeInFlight.TryAdd("wire:" + cleanHost, 1)) return;
 
-            var snapshot = new List<IPAddress>(Math.Min(parsedIps.Length, 4));
-            for (int i = 0; i < parsedIps.Length && snapshot.Count < 4; i++)
+            // Universal v6.7 POP RTT probe: measure up to 8 candidate IPv4 POPs in parallel (Google/YouTube/ytimg/Discord/Games
+            // commonly return 5-8 A records) so the true lowest-RTT healthy node is promoted to index 0 in Cache AND WireCache.
+            var snapshot = new List<IPAddress>(Math.Min(parsedIps.Length, 8));
+            for (int i = 0; i < parsedIps.Length && snapshot.Count < 8; i++)
             {
                 if (parsedIps[i] != null && parsedIps[i].AddressFamily == AddressFamily.InterNetwork)
                     snapshot.Add(parsedIps[i]);
@@ -3127,7 +3165,7 @@ namespace NetPulse.Bypass
             {
                 try
                 {
-                    await ProbeTcpReachableIpsAsync(snapshot, 443, 350, waitForAll: true).ConfigureAwait(false);
+                    await ProbeTcpReachableIpsAsync(snapshot, 443, 300, waitForAll: true).ConfigureAwait(false);
                     CacheEntry ce;
                     if (Cache.TryGetValue(cleanHost, out ce) && ce != null && ce.Addresses != null && ce.Addresses.Length > 1)
                     {
@@ -3158,16 +3196,22 @@ namespace NetPulse.Bypass
             if (!string.IsNullOrEmpty(hostKey) && TcpProbeInFlight.TryAdd(hostKey, 1))
             {
                 var snapshot = new List<IPAddress>(immediate);
+                int boundedBudgetMs = Math.Min(Math.Max(150, timeoutMs), 300);
                 Task.Run(async () =>
                 {
                     try
                     {
-                        await ProbeTcpReachableIpsAsync(snapshot, port, timeoutMs).ConfigureAwait(false);
+                        await ProbeTcpReachableIpsAsync(snapshot, port, boundedBudgetMs, waitForAll: true).ConfigureAwait(false);
                         CacheEntry ce;
                         if (Cache.TryGetValue(hostKey, out ce) && ce != null && ce.Addresses != null && ce.Addresses.Length > 1)
                         {
                             ce.Addresses = SortCandidatesByReachabilityCache(new List<IPAddress>(ce.Addresses));
                             AddressCache[hostKey] = ce.Addresses;
+                        }
+                        WireCacheEntry wce;
+                        if (WireCache.TryGetValue(hostKey + "|1", out wce) && wce != null && wce.WireResponse != null)
+                        {
+                            wce.WireResponse = ReorderDnsWireARecordsByRtt(wce.WireResponse);
                         }
                     }
                     catch { }
@@ -3186,7 +3230,7 @@ namespace NetPulse.Bypass
             if (candidates == null || candidates.Count == 0) return;
             if (TcpReachableRttV4.Count >= MaxTcpReachableEntries) EvictHalfEntries(TcpReachableRttV4);
 
-            int checkCount = Math.Min(candidates.Count, 6);
+            int checkCount = Math.Min(candidates.Count, 8);
             using (var cts = new CancellationTokenSource(timeoutMs))
             {
                 var tasks = new List<Task<bool>>(checkCount);
@@ -3359,6 +3403,14 @@ namespace NetPulse.Bypass
                         {
                             if (isGoogle || clusterPinnedGgc || googleTasks.Count == 0)
                             {
+                                // Multi-resolver POP merge: when Cloudflare/fallback already returned additional healthy POPs
+                                // (e.g. redirector.googlevideo.com 67ms edge vs 78ms single IP), union unique IPv4s so the
+                                // real-time POP RTT ranker measures and promotes the globally lowest-RTT POP automatically.
+                                if (isGoogle && outcome.Rcode == 0 && fallbackWinner != null && fallbackWinner.Rcode == 0 &&
+                                    outcome.Addresses != null && fallbackWinner.Addresses != null && fallbackWinner.Addresses.Length > 0)
+                                {
+                                    outcome = MergeDohCandidateOutcomes(outcome, fallbackWinner);
+                                }
                                 cts.Cancel();
                                 return outcome;
                             }
@@ -3572,6 +3624,45 @@ namespace NetPulse.Bypass
             return false;
         }
 
+        internal static IPAddress[] MergeUniqueCandidateIps(IPAddress[] primary, IPAddress[] secondary, int maxCount = 8)
+        {
+            int cap = Math.Max(1, Math.Min(maxCount, 16));
+            var merged = new List<IPAddress>(cap);
+            if (primary != null)
+            {
+                for (int i = 0; i < primary.Length && merged.Count < cap; i++)
+                {
+                    if (primary[i] != null && !merged.Contains(primary[i]))
+                        merged.Add(primary[i]);
+                }
+            }
+            if (secondary != null)
+            {
+                for (int i = 0; i < secondary.Length && merged.Count < cap; i++)
+                {
+                    if (secondary[i] != null && !merged.Contains(secondary[i]))
+                        merged.Add(secondary[i]);
+                }
+            }
+            return merged.ToArray();
+        }
+
+        private static DohResolveOutcome MergeDohCandidateOutcomes(DohResolveOutcome primary, DohResolveOutcome secondary)
+        {
+            if (primary == null) return secondary;
+            if (secondary == null || secondary.Addresses == null || secondary.Addresses.Length == 0) return primary;
+            IPAddress[] merged = MergeUniqueCandidateIps(primary.Addresses, secondary.Addresses, 8);
+            if (merged.Length <= (primary.Addresses != null ? primary.Addresses.Length : 0))
+                return primary;
+            return new DohResolveOutcome
+            {
+                Addresses = merged,
+                Rcode = primary.Rcode,
+                TtlSeconds = primary.TtlSeconds,
+                Provider = primary.Provider
+            };
+        }
+
         public static bool TryGetCachedDnsWire(string qname, ushort qtype, out byte[] wireResponse)
         {
             wireResponse = null;
@@ -3586,6 +3677,16 @@ namespace NetPulse.Bypass
                 if (wireResponse != null && wireResponse.Length >= 12)
                 {
                     int rcode = wireResponse[3] & 0x0F;
+                    if (rcode == 0 && qtype == 1)
+                    {
+                        // Live zero-allocation re-rank if a newer POP RTT or RST penalty arrived since caching (<5 us!)
+                        byte[] ranked = ReorderDnsWireARecordsByRtt(wireResponse);
+                        if (!ReferenceEquals(ranked, wireResponse))
+                        {
+                            entry.WireResponse = ranked;
+                            wireResponse = ranked;
+                        }
+                    }
                     if (rcode == 0 && qtype != 64 && qtype != 65 &&
                         ShouldTriggerSwr(entry.CreatedAtTicks, entry.ExpiresAtTicks, nowTicks) &&
                         Interlocked.CompareExchange(ref entry.RefreshStarted, 1, 0) == 0)

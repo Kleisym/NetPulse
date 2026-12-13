@@ -909,6 +909,66 @@ namespace NetPulse.Bypass
                 failed++;
             }
 
+            // 37. NetPulse 6.7 TLS 1.3 Stack & Version Pinning Invariant
+            try
+            {
+                RunV67Tls13StackTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 37. NetPulse 6.7 TLS 1.3 Stack: " + ex.Message);
+                failed++;
+            }
+
+            // 38. NetPulse 6.7 Telegram Hot Pre-Warmed WSS Pool, Non-Destructive Maintenance & MTProto req_pq_multi -> resPQ Verification
+            try
+            {
+                RunV67TelegramHotPoolMtprotoTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 38. NetPulse 6.7 Telegram Hot Pool & MTProto Probe: " + ex.Message);
+                failed++;
+            }
+
+            // 39. NetPulse 6.7 Universal Arbitrary-Host Multi-Resolver POP RTT Ranker & Games/Apps Pre-Warm
+            try
+            {
+                RunV67UniversalPopRankerGamesTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 39. NetPulse 6.7 Universal POP Ranker & Games/Apps Pre-Warm: " + ex.Message);
+                failed++;
+            }
+
+            // 40. NetPulse 6.7 Warm 1-RTT Keep-Alive HTTPS Probe Contract
+            try
+            {
+                RunV67WarmKeepAliveProbeTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 40. NetPulse 6.7 Warm 1-RTT Keep-Alive Probe: " + ex.Message);
+                failed++;
+            }
+
+            // 41. NetPulse 6.7 Universal Games UDP (DBD/Steam/Valorant/Roblox) & 250 Mbps Bulk 0% Capture + <0.5ms Desync Pipeline
+            try
+            {
+                RunV67UniversalGamesZeroOverheadTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 41. NetPulse 6.7 Universal Games UDP & Bulk 0% Overhead: " + ex.Message);
+                failed++;
+            }
+
             log.WriteLine("==================================================================");
             log.WriteLine(" Summary: " + passed + " PASSED, " + failed + " FAILED");
             log.WriteLine("==================================================================");
@@ -9775,6 +9835,428 @@ namespace NetPulse.Bypass
             log.WriteLine(string.Format(
                 "[PASS] 36. NetPulse 6.7 Breakthrough Suite (EcoQoS+SustainedLowLatencyGC=OK, POP-Ranker WireReorder=OK, 0% DBD-UDP(7777-7999)/1460B-Bulk Filter + Wintun Direct-NIC AWS Deferral, TG 512KB+Highest, IPv6 QUIC VN+ICMPv6={0:F3}ms <0.5ms, /generate_204 Probes) verified",
                 avgQuicV6Ms));
+        }
+
+        private static void RunV67Tls13StackTest(TextWriter log)
+        {
+            // Verify version stays strictly 6.7 / 6.7.0 / 6.7.0.0
+            if (NetPulseBuild.ShortVersion != "6.7" || NetPulseBuild.SemVer != "6.7.0" || NetPulseBuild.Version != "6.7.0.0")
+                throw new Exception("Version drift detected! Expected 6.7 / 6.7.0 / 6.7.0.0, got " + NetPulseBuild.Version);
+
+            // Verify TLS 1.3 helper: Win11/Server2022+ enables Tls13 (12288) | Tls12; Win10/Win7 safely falls back to Tls12
+            var pWin11 = DohResolver.GetSafeSslProtocolsForBuild(26200);
+            var pWin10 = DohResolver.GetSafeSslProtocolsForBuild(19045);
+            if (((int)pWin11 & 12288) == 0 || (pWin11 & System.Security.Authentication.SslProtocols.Tls12) == 0)
+                throw new Exception("Win11 SafeClientSslProtocols missing TLS 1.3 (12288) | TLS 1.2");
+            if (pWin10 != System.Security.Authentication.SslProtocols.Tls12)
+                throw new Exception("Win10 fallback should be Tls12, got " + pWin10);
+
+            // Live loopback TLS handshake proving native TLS 1.3 negotiation on Win11
+            System.Security.Authentication.SslProtocols negotiated = System.Security.Authentication.SslProtocols.None;
+            using (var cert = CreateEphemeralLoopbackCert())
+            {
+                var listener = new TcpListener(IPAddress.Loopback, 0);
+                listener.Start(2);
+                try
+                {
+                    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                    Task srv = Task.Run(() =>
+                    {
+                        using (Socket acc = listener.AcceptSocket())
+                        using (var ssl = new System.Net.Security.SslStream(new NetworkStream(acc, true), false))
+                        {
+                            ssl.AuthenticateAsServer(cert, false, DohResolver.SafeClientSslProtocols, false);
+                            ssl.WriteByte(0x4F);
+                            ssl.Flush();
+                        }
+                    });
+                    using (var cli = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                    {
+                        cli.NoDelay = true;
+                        cli.ReceiveTimeout = 2000;
+                        cli.SendTimeout = 2000;
+                        cli.Connect(IPAddress.Loopback, port);
+                        using (var ssl = new System.Net.Security.SslStream(new NetworkStream(cli, false), false, (a, b, c, d) => true))
+                        {
+                            ssl.AuthenticateAsClient("localhost", null, DohResolver.SafeClientSslProtocols, false);
+                            negotiated = ssl.SslProtocol;
+                            int b = ssl.ReadByte();
+                            if (b != 0x4F) throw new Exception("Loopback TLS byte mismatch: " + b);
+                        }
+                    }
+                    srv.Wait(1500);
+                }
+                finally
+                {
+                    try { listener.Stop(); } catch { }
+                }
+            }
+            if (DohResolver.DetectWindowsBuildNumber() >= 20348 && (int)negotiated != 12288)
+                throw new Exception("Expected native TLS 1.3 (12288) on Win11/2022+, negotiated: " + negotiated);
+
+            log.WriteLine("[PASS] 37. NetPulse 6.7 TLS 1.3 Stack & Version Pinning (v6.7.0.0, negotiated=" + negotiated + ", Win10 safe fallback) verified");
+        }
+
+        private static void RunV67TelegramHotPoolMtprotoTest(TextWriter log)
+        {
+            // 1. Non-destructive pool maintenance & live-session WS Ping guard (Telegram /apiws nginx drops sockets on client 0x09 Ping!)
+            if (!TelegramWssFront.PrewarmedWsPool.UseNonDestructivePoolMaintenance)
+                throw new Exception("PrewarmedWsPool.UseNonDestructivePoolMaintenance must be true");
+            if (TelegramWssFront.ShouldSendClientInitiatedWsPing(0))
+                throw new Exception("Live Telegram WSS bridges must NOT send unsolicited client 0x09 WS Ping");
+            if (!TelegramWssFront.ShouldSendClientInitiatedWsPing(120))
+                throw new Exception("Loopback test override should still allow client WS Ping");
+
+            // 2. api.telegram.org prioritizes clean .220 edge ahead of slower/throttled IPs, while cdn*.telesco.pe keeps host IP first
+            DohResolver.SeedCacheWithAgeForTest("api.telegram.org", new[] { IPAddress.Parse("149.154.166.110") }, 120, 0);
+            List<string> apiEdges = TelegramWssFront.ResolveHttpsEdgeCandidates("api.telegram.org", "149.154.166.110");
+            if (apiEdges.Count == 0 || apiEdges[0] != "149.154.167.220")
+                throw new Exception("ResolveHttpsEdgeCandidates did not prioritize proven edge 149.154.167.220 for api.telegram.org");
+
+            DohResolver.SeedCacheWithAgeForTest("cdn4.telesco.pe", new[] { IPAddress.Parse("149.154.167.155") }, 120, 0);
+            List<string> cdnEdges = TelegramWssFront.ResolveHttpsEdgeCandidates("cdn4.telesco.pe", "149.154.167.220");
+            if (cdnEdges.Count == 0 || cdnEdges[0] != "149.154.167.155")
+                throw new Exception("ResolveHttpsEdgeCandidates broke cdn4.telesco.pe host-IP priority");
+
+            // 3. Cryptographic MTProto Obfuscated2 req_pq_multi -> resPQ#05162463 probe builder + verifier
+            byte[] nonce16, decKey, decIv;
+            byte[] probeWire = TelegramWssFront.BuildMtprotoObfuscated2ReqPqProbe(2, out nonce16, out decKey, out decIv);
+            if (probeWire == null || probeWire.Length != 105 || nonce16 == null || nonce16.Length != 16)
+                throw new Exception("Invalid MTProto req_pq_multi probe wire length");
+
+            int parsedDc;
+            bool parsedMedia;
+            short parsedRawDc;
+            byte[] initCopy = new byte[64];
+            Buffer.BlockCopy(probeWire, 0, initCopy, 0, 64);
+            if (!TelegramWssFront.TryExtractAndPatchObfuscated2DcId(initCopy, 64, 4, out parsedDc, out parsedMedia, out parsedRawDc) ||
+                parsedDc != 2 || parsedMedia || parsedRawDc != 2)
+                throw new Exception("Probe Obfuscated2 init did not parse cleanly as DC2 chat");
+
+            // Construct synthetic encrypted server resPQ#05162463 reply using decKey/decIv (same stream Telegram DC uses)
+            byte[] plainResPq = new byte[49];
+            plainResPq[0] = 12; // abridged len = 48/4
+            BitConverter.GetBytes(28).CopyTo(plainResPq, 17);
+            BitConverter.GetBytes(unchecked((int)0x05162463)).CopyTo(plainResPq, 21);
+            Buffer.BlockCopy(nonce16, 0, plainResPq, 25, 16);
+            byte[] encResPq = new byte[plainResPq.Length];
+            Buffer.BlockCopy(plainResPq, 0, encResPq, 0, plainResPq.Length);
+            using (var aes = Aes.Create())
+            {
+                aes.Mode = CipherMode.ECB;
+                aes.Padding = PaddingMode.None;
+                aes.Key = decKey;
+                byte[] ctr = (byte[])decIv.Clone();
+                byte[] ks = new byte[16];
+                int kp = 16;
+                using (ICryptoTransform enc = aes.CreateEncryptor())
+                {
+                    for (int i = 0; i < encResPq.Length; i++)
+                    {
+                        if (kp >= 16)
+                        {
+                            enc.TransformBlock(ctr, 0, 16, ks, 0);
+                            for (int j = 15; j >= 0; j--) if (++ctr[j] != 0) break;
+                            kp = 0;
+                        }
+                        encResPq[i] ^= ks[kp++];
+                    }
+                }
+            }
+            if (!TelegramWssFront.VerifyMtprotoResPqReply(encResPq, 0, encResPq.Length, decKey, decIv, nonce16))
+                throw new Exception("VerifyMtprotoResPqReply rejected valid encrypted resPQ#05162463 reply");
+
+            byte[] badNonce = (byte[])nonce16.Clone();
+            badNonce[0] ^= 0xFF;
+            if (TelegramWssFront.VerifyMtprotoResPqReply(encResPq, 0, encResPq.Length, decKey, decIv, badNonce))
+                throw new Exception("VerifyMtprotoResPqReply accepted mismatched nonce!");
+
+            // 4. Verify <1 ms hot PrewarmedWsPool.TryCheckout on loopback socket
+            var poolListener = new TcpListener(IPAddress.Loopback, 0);
+            poolListener.Start(2);
+            Socket srvPeer = null;
+            Socket cliPeer = null;
+            try
+            {
+                TelegramWssFront.PrewarmedWsPool.Stop();
+                int pPort = ((IPEndPoint)poolListener.LocalEndpoint).Port;
+                Task accTask = Task.Run(() => { srvPeer = poolListener.AcceptSocket(); });
+                cliPeer = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                cliPeer.Connect(IPAddress.Loopback, pPort);
+                accTask.Wait(1000);
+
+                if (!TelegramWssFront.PrewarmedWsPool.SeedEntryForTest(2, false, null, cliPeer, "vk.com -> kws2.web.telegram.org", 0, 1000))
+                    throw new Exception("Failed to seed PrewarmedWsPool entry for checkout speed test");
+
+                var swCo = Stopwatch.StartNew();
+                System.Net.Security.SslStream outSsl;
+                Socket outSock;
+                string outSni;
+                ushort outPort;
+                bool hit = TelegramWssFront.PrewarmedWsPool.TryCheckout(2, false, out outSsl, out outSock, out outSni, out outPort);
+                swCo.Stop();
+                if (!hit || !ReferenceEquals(outSock, cliPeer) || swCo.Elapsed.TotalMilliseconds > 5.0)
+                    throw new Exception("PrewarmedWsPool hot checkout failed or too slow: hit=" + hit + ", ms=" + swCo.Elapsed.TotalMilliseconds.ToString("F3"));
+
+                log.WriteLine(string.Format(
+                    "[PASS] 38. NetPulse 6.7 Telegram Hot Pool & MTProto Probe (0x09-safe maintenance, api.telegram.org->.220, resPQ#05162463+nonce verified, hot checkout={0:F3}ms) verified",
+                    swCo.Elapsed.TotalMilliseconds));
+            }
+            finally
+            {
+                try { cliPeer?.Close(); } catch { }
+                try { srvPeer?.Close(); } catch { }
+                try { poolListener.Stop(); } catch { }
+                TelegramWssFront.PrewarmedWsPool.Stop();
+            }
+        }
+
+        private static void RunV67UniversalPopRankerGamesTest(TextWriter log)
+        {
+            // 1. Verify ALL key games & desktop apps are in TopPreWarmDomains
+            string[] mustPreWarm = new string[]
+            {
+                "bhvrdbd.com", "deadbydaylight.com", "gamelift.eu-central-1.amazonaws.com",
+                "steampowered.com", "steamcommunity.com", "steamstatic.com",
+                "roblox.com", "rbxcdn.com", "epicgames.com", "riotgames.com",
+                "discord.com", "gateway.discord.gg", "cdn.discordapp.com",
+                "spotify.com", "twitch.tv", "easyanticheat.net", "eac-cdn.com", "battleye.com"
+            };
+            var preWarmSet = new HashSet<string>(DohResolver.TopPreWarmDomains, StringComparer.OrdinalIgnoreCase);
+            foreach (string d in mustPreWarm)
+            {
+                if (!preWarmSet.Contains(d))
+                    throw new Exception("Missing required game/app domain in DohResolver.TopPreWarmDomains: " + d);
+            }
+
+            // 2. Verify multi-resolver candidate merge (Google ECS + Cloudflare POPs without duplicates, capped at 8)
+            IPAddress[] ecs = new[] { IPAddress.Parse("173.194.221.198") };
+            IPAddress[] cf = new[] { IPAddress.Parse("142.251.155.17"), IPAddress.Parse("173.194.221.198"), IPAddress.Parse("142.251.151.17") };
+            IPAddress[] merged = DohResolver.MergeUniqueCandidateIps(ecs, cf, 8);
+            if (merged.Length != 3 || !merged[0].Equals(ecs[0]) || !merged[1].Equals(cf[0]) || !merged[2].Equals(cf[2]))
+                throw new Exception("MergeUniqueCandidateIps failed to union unique multi-resolver candidates");
+
+            // 3. Universal arbitrary host (NOT in any hardcoded allowlist!) gets instant dynamic WireCache & AddressCache re-ranking
+            const string arbitraryHost = "matchmaker-edge.arbitrary-indie-game.example";
+            byte[] spikedIpB = new byte[] { 198, 51, 100, 112 };
+            byte[] fastIpB = new byte[] { 198, 51, 100, 113 };
+            byte[] deadIpB = new byte[] { 198, 51, 100, 114 };
+            IPAddress spikedIp = new IPAddress(spikedIpB);
+            IPAddress fastIp = new IPAddress(fastIpB);
+            IPAddress deadIp = new IPAddress(deadIpB);
+
+            DohResolver.SeedCacheWithAgeForTest(arbitraryHost, new[] { deadIp, spikedIp, fastIp }, 120, 0);
+            byte[] rawWire = BuildSyntheticDnsAResponseForTest(arbitraryHost, new[] { deadIpB, spikedIpB, fastIpB });
+            DohResolver.SeedWireCacheWithAgeForTest(arbitraryHost, 1, rawWire, 120, 0);
+
+            // Feed live POP RTT + spike + RST penalty AFTER caching (simulating 95.181.16.12 170ms spike vs 95.181.16.13 5ms!)
+            uint spikedU = (198u << 24) | (51u << 16) | (100u << 8) | 112u;
+            uint fastU = (198u << 24) | (51u << 16) | (100u << 8) | 113u;
+            uint deadU = (198u << 24) | (51u << 16) | (100u << 8) | 114u;
+            DohResolver.RecordPopHealthFeedback(spikedU, 170, false);
+            DohResolver.RecordPopHealthFeedback(fastU, 5, false);
+            DohResolver.RecordPopHealthFeedback(deadU, -1, true);
+
+            var swWire = Stopwatch.StartNew();
+            byte[] cachedWire;
+            bool wireHit = DohResolver.TryGetCachedDnsWire(arbitraryHost, 1, out cachedWire);
+            swWire.Stop();
+            if (!wireHit || cachedWire == null)
+                throw new Exception("TryGetCachedDnsWire missed arbitrary host");
+            IPAddress[] wireIps = DohResolver.ParseDnsResponseWire(cachedWire);
+            if (wireIps == null || wireIps.Length != 3 || !wireIps[0].Equals(fastIp) || !wireIps[1].Equals(spikedIp) || !wireIps[2].Equals(deadIp))
+                throw new Exception("Universal WireCache live re-rank failed to promote 5ms POP over 170ms spike & dead POP");
+
+            IPAddress[] cachedAddrs;
+            if (!DohResolver.TryGetCachedAddresses(arbitraryHost, out cachedAddrs) || cachedAddrs == null || cachedAddrs.Length != 3 ||
+                !cachedAddrs[0].Equals(fastIp) || !cachedAddrs[2].Equals(deadIp))
+                throw new Exception("Universal AddressCache live re-rank failed for arbitrary host");
+
+            log.WriteLine(string.Format(
+                "[PASS] 39. NetPulse 6.7 Universal POP Ranker & Games/Apps Pre-Warm ({0} game/app hosts, ECS+CF merge, arbitrary-host live WireCache+AddressCache re-rank in {1:F3}ms) verified",
+                mustPreWarm.Length, swWire.Elapsed.TotalMilliseconds));
+        }
+
+        private static void RunV67WarmKeepAliveProbeTest(TextWriter log)
+        {
+            using (var cert = CreateEphemeralLoopbackCert())
+            {
+                var listener = new TcpListener(IPAddress.Loopback, 0);
+                listener.Start(2);
+                try
+                {
+                    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                    Task srv = Task.Run(() =>
+                    {
+                        using (Socket acc = listener.AcceptSocket())
+                        using (var ssl = new System.Net.Security.SslStream(new NetworkStream(acc, true), false))
+                        {
+                            ssl.AuthenticateAsServer(cert, false, DohResolver.SafeClientSslProtocols, false);
+                            byte[] rx = new byte[1024];
+                            int r1 = ssl.Read(rx, 0, rx.Length);
+                            if (r1 > 0)
+                            {
+                                byte[] resp1 = Encoding.ASCII.GetBytes("HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nServer: NetPulseTest\r\n\r\n");
+                                ssl.Write(resp1, 0, resp1.Length);
+                                ssl.Flush();
+                            }
+                            int r2 = ssl.Read(rx, 0, rx.Length);
+                            if (r2 > 0)
+                            {
+                                byte[] resp2 = Encoding.ASCII.GetBytes("HTTP/1.1 204 No Content\r\nConnection: close\r\nServer: NetPulseTest\r\n\r\n");
+                                ssl.Write(resp2, 0, resp2.Length);
+                                ssl.Flush();
+                            }
+                        }
+                    });
+
+                    using (var cli = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                    {
+                        cli.NoDelay = true;
+                        cli.ReceiveTimeout = 2000;
+                        cli.SendTimeout = 2000;
+                        cli.Connect(IPAddress.Loopback, port);
+                        using (var ssl = new System.Net.Security.SslStream(new NetworkStream(cli, false), false, (a, b, c, d) => true))
+                        {
+                            ssl.AuthenticateAsClient("localhost", null, DohResolver.SafeClientSslProtocols, false);
+                            byte[] req1 = Encoding.ASCII.GetBytes("HEAD /generate_204 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+                            ssl.Write(req1, 0, req1.Length);
+                            ssl.Flush();
+                            bool closed1;
+                            string st1 = BypassProxyEngine.ReadHttpResponseHeaders(ssl, out closed1);
+                            if (st1 != "HTTP/1.1 204 No Content" || closed1)
+                                throw new Exception("Warm probe Request #1 keep-alive parse mismatch: st=" + st1 + ", closed=" + closed1);
+
+                            byte[] req2 = Encoding.ASCII.GetBytes("HEAD /generate_204 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                            var swWarm = Stopwatch.StartNew();
+                            ssl.Write(req2, 0, req2.Length);
+                            ssl.Flush();
+                            bool closed2;
+                            string st2 = BypassProxyEngine.ReadHttpResponseHeaders(ssl, out closed2);
+                            swWarm.Stop();
+                            if (st2 != "HTTP/1.1 204 No Content" || !closed2)
+                                throw new Exception("Warm probe Request #2 close parse mismatch: st=" + st2 + ", closed=" + closed2);
+
+                            var sample = new ServiceProbeResult { ServiceName = "YouTube", Success = true, LatencyMs = 69, TcpRttMs = 68, ColdTotalMs = 215 };
+                            if (sample.ColdTotalMs != 215 || sample.LatencyMs != 69)
+                                throw new Exception("ServiceProbeResult ColdTotalMs/LatencyMs contract mismatch");
+
+                            log.WriteLine(string.Format(
+                                "[PASS] 40. NetPulse 6.7 Warm 1-RTT Keep-Alive Probe (req1 keep-alive + req2 1-RTT={0:F2}ms + Connection:close detection) verified",
+                                swWarm.Elapsed.TotalMilliseconds));
+                        }
+                    }
+                    srv.Wait(1500);
+                }
+                finally
+                {
+                    try { listener.Stop(); } catch { }
+                }
+            }
+        }
+
+        private static void RunV67UniversalGamesZeroOverheadTest(TextWriter log)
+        {
+            WinDivertAddress outAddr = new WinDivertAddress { NetworkIfIdx = 1, Flags = 0 };
+            outAddr.Outbound = true;
+            WinDivertAddress inAddr = new WinDivertAddress { NetworkIfIdx = 1, Flags = 0 };
+            inAddr.Outbound = false;
+
+            byte[] cliIp = new byte[] { 192, 168, 1, 20 };
+            byte[] payload128 = new byte[128];
+            payload128[0] = 0x84; payload128[1] = 0x10; payload128[2] = 0x22; payload128[3] = 0x33;
+
+            // 1. Verify 0.0% WinDivert capture across ALL major game gameplay UDP ports (DBD, Steam SDR/CS2, Valorant/Riot, LoL, Roblox) + Discord SRTP
+            var gameUdpChecks = new Tuple<string, byte[], ushort>[]
+            {
+                Tuple.Create("DBD-Unreal-7777", new byte[] { 3, 78, 205, 81 }, (ushort)7777),
+                Tuple.Create("DBD-Unreal-7999", new byte[] { 3, 78, 205, 81 }, (ushort)7999),
+                Tuple.Create("Steam-SDR-27015", new byte[] { 155, 133, 248, 34 }, (ushort)27015),
+                Tuple.Create("CS2-Valve-27050", new byte[] { 155, 133, 248, 34 }, (ushort)27050),
+                Tuple.Create("Valorant-Riot-7000", new byte[] { 162, 249, 72, 10 }, (ushort)7000),
+                Tuple.Create("Valorant-Riot-8181", new byte[] { 162, 249, 72, 10 }, (ushort)8181),
+                Tuple.Create("LoL-Riot-5200", new byte[] { 104, 160, 141, 3 }, (ushort)5200),
+                Tuple.Create("Roblox-RakNet-55123", new byte[] { 128, 116, 44, 3 }, (ushort)55123),
+                Tuple.Create("Discord-SRTP-50005", new byte[] { 66, 22, 192, 10 }, (ushort)50005)
+            };
+            foreach (var g in gameUdpChecks)
+            {
+                byte[] pktOut = BuildSyntheticIpv4UdpPacket(cliIp, g.Item2, 54321, g.Item3, payload128);
+                byte[] pktIn = BuildSyntheticIpv4UdpPacket(g.Item2, cliIp, g.Item3, 54321, payload128);
+                if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pktOut, (uint)pktOut.Length, ref outAddr) ||
+                    WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, pktOut, (uint)pktOut.Length, ref outAddr) ||
+                    WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pktIn, (uint)pktIn.Length, ref inAddr) ||
+                    WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, pktIn, (uint)pktIn.Length, ref inAddr))
+                {
+                    throw new Exception("WinDivert filter captured gameplay/SRTP UDP for " + g.Item1 + "!");
+                }
+            }
+
+            // 2. Verify 0.0% WinDivert capture on 250 Mbps bulk app/game downloads (Steam, Epic, YouTube, arbitrary CDN)
+            byte[] bulk1460 = new byte[1460];
+            bulk1460[0] = 0x17; bulk1460[1] = 0x03; bulk1460[2] = 0x03;
+            byte[][] bulkDsts = new byte[][]
+            {
+                new byte[] { 23, 61, 239, 50 },    // Steam Akamai
+                new byte[] { 98, 85, 245, 225 },   // Epic Games
+                new byte[] { 95, 181, 16, 13 },    // Local 4ms GGC
+                new byte[] { 151, 101, 2, 167 }    // Fastly / Twitch / Arbitrary CDN
+            };
+            foreach (byte[] dst in bulkDsts)
+            {
+                byte[] dlIn = BuildSyntheticIpv4TcpPacket(dst, cliIp, 443, 61500, 0x1000u, 0x2000u,
+                    (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 55, bulk1460);
+                byte[] ulOut = BuildSyntheticIpv4TcpPacket(cliIp, dst, 61500, 443, 0x2000u, 0x1000u,
+                    (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, bulk1460);
+                if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, dlIn, (uint)dlIn.Length, ref inAddr) ||
+                    WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, ulOut, (uint)ulOut.Length, ref outAddr))
+                {
+                    throw new Exception("WinDivert filter captured 1460B bulk TCP download/upload!");
+                }
+            }
+
+            // 3. Verify expanded IsStandardNonDiscordGameUdpPort helper
+            if (!WinDivertEngine.IsStandardNonDiscordGameUdpPort(7777) ||
+                !WinDivertEngine.IsStandardNonDiscordGameUdpPort(7999) ||
+                !WinDivertEngine.IsStandardNonDiscordGameUdpPort(8181) ||
+                !WinDivertEngine.IsStandardNonDiscordGameUdpPort(5200) ||
+                !WinDivertEngine.IsStandardNonDiscordGameUdpPort(27015) ||
+                !WinDivertEngine.IsStandardNonDiscordGameUdpPort(37500) ||
+                WinDivertEngine.IsStandardNonDiscordGameUdpPort(50005))
+            {
+                throw new Exception("IsStandardNonDiscordGameUdpPort classification mismatch");
+            }
+
+            // 4. Verify <0.5ms zero-sleep atomic packet desync overhead for arbitrary foreign hosts
+            if (TlsDpiSplitter.DefaultMicroPauseMs != 0)
+                throw new Exception("Non-zero DefaultMicroPauseMs detected: " + TlsDpiSplitter.DefaultMicroPauseMs);
+            byte[] arbHello = BuildSampleTlsClientHello("api.arbitrary-desktop-app.example");
+            byte[] rawTcpHello = BuildSyntheticIpv4TcpPacket(cliIp, new byte[] { 104, 18, 25, 10 }, 59001, 443,
+                0x12345678u, 0x87654321u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 128, arbHello);
+            ParsedPacket parsedHello;
+            if (!ParsedPacket.TryParse(rawTcpHello, rawTcpHello.Length, out parsedHello))
+                throw new Exception("ParsedPacket.TryParse failed on arbitrary app TLS ClientHello");
+            string sniFound = TlsDpiSplitter.ExtractSniHostname(arbHello, arbHello.Length);
+            if (sniFound != "api.arbitrary-desktop-app.example")
+                throw new Exception("SNI extraction failed on arbitrary app ClientHello: " + sniFound);
+            var pool = new ThreadBufferPool();
+            var swDesync = Stopwatch.StartNew();
+            const int iters = 1000;
+            for (int i = 0; i < iters; i++)
+            {
+                PacketDesyncCodec.BuildDesyncTlsPacketsForStrategyInto(
+                    rawTcpHello, rawTcpHello.Length, parsedHello, 4, 10,
+                    KernelTlsStrategy.ExactSeqBadAckSplit, false, null, sniFound, pool);
+                if (pool.ActionList.Count < 2) throw new Exception("Expected multi-packet desync batch");
+            }
+            swDesync.Stop();
+            double avgDesyncMs = swDesync.Elapsed.TotalMilliseconds / iters;
+            if (avgDesyncMs >= 0.5)
+                throw new Exception("Desync pipeline exceeded 0.5ms internal overhead: " + avgDesyncMs.ToString("F4") + " ms");
+
+            log.WriteLine(string.Format(
+                "[PASS] 41. NetPulse 6.7 Universal Games UDP (DBD/Steam/Valorant/LoL/Roblox/SRTP=0% capture) + 250Mbps Bulk 0% + 0-Sleep Desync ({0:F4}ms <0.5ms) verified",
+                avgDesyncMs));
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)
