@@ -59,7 +59,7 @@ namespace NetPulse.Bypass
     {
         public const int DefaultSocksPort = 10808;
         public const int DefaultHttpPort = 10809;
-        public const int SocketKernelBufferSize = 2097152; // 2 MB kernel recv/send buffers for high-throughput burst stability
+        public const int SocketKernelBufferSize = 4194304; // 4 MB kernel recv/send buffers for 250+ Mbps high-BDP burst stability
         public const int PumpBufferSize = 81920;           // 80 KB zero-LOH buffer (< 85 KB LOH threshold)
         private const int SaeaPumpBufferSize = 262144;     // 256 KB pooled IOCP transfer buffer
 
@@ -5423,9 +5423,148 @@ namespace NetPulse.Bypass
             }
         }
 
+        private static readonly IPEndPoint[] DiscordVoiceEuProbeEndpoints = new IPEndPoint[]
+        {
+            new IPEndPoint(IPAddress.Parse("104.29.149.20"), 19300),
+            new IPEndPoint(IPAddress.Parse("35.217.56.238"), 50016),
+            new IPEndPoint(IPAddress.Parse("104.29.146.15"), 19299),
+            new IPEndPoint(IPAddress.Parse("104.29.136.194"), 19301)
+        };
+        private static int _discordVoiceProbeSsrcSeed = Environment.TickCount ^ 0x4E503701;
+
+        /// <summary>
+        /// Probes real EU Discord Voice UDP endpoints using the wire-proven L0 UDP decoy burst
+        /// (GetEscalatedUdpDecoyTtls(TtlLowRtp) + BuildEscalatedUdpDecoyPayload(TtlLowRtp)) followed by a
+        /// 74-byte Discord IP Discovery request (00 01 00 46). Returns measured round-trip ms (~70ms) or -1 on failure.
+        /// </summary>
+        public static int ProbeDiscordVoiceUdpRttMs(int timeoutMs = 1500)
+        {
+            string ignoredPop;
+            return ProbeDiscordVoiceUdpResult(timeoutMs, out ignoredPop);
+        }
+
+        private static int ProbeDiscordVoiceUdpResult(int timeoutMs, out string matchedEndpoint)
+        {
+            matchedEndpoint = null;
+            int totalBudgetMs = (timeoutMs > 0) ? Math.Max(250, timeoutMs) : 1500;
+            var totalSw = Stopwatch.StartNew();
+
+            for (int i = 0; i < DiscordVoiceEuProbeEndpoints.Length; i++)
+            {
+                int remTotal = totalBudgetMs - (int)totalSw.ElapsedMilliseconds;
+                if (remTotal < 120) break;
+
+                int remainingPops = DiscordVoiceEuProbeEndpoints.Length - i;
+                int perPopTimeoutMs = (i == 0)
+                    ? Math.Min(remTotal, Math.Max(450, totalBudgetMs / 2))
+                    : Math.Min(remTotal, Math.Max(300, remTotal / remainingPops));
+
+                IPEndPoint ep = DiscordVoiceEuProbeEndpoints[i];
+                int rttMs = ProbeSingleDiscordVoicePopUdpRttMs(ep, perPopTimeoutMs);
+                if (rttMs > 0)
+                {
+                    matchedEndpoint = ep.Address + ":" + ep.Port;
+                    return rttMs;
+                }
+            }
+            return -1;
+        }
+
+        private static int ProbeSingleDiscordVoicePopUdpRttMs(IPEndPoint dstEp, int timeoutMs)
+        {
+            if (dstEp == null || timeoutMs <= 0) return -1;
+            Socket sock = null;
+            try
+            {
+                sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                try { sock.IOControl((IOControlCode)unchecked((int)0x9800000C), new byte[] { 0, 0, 0, 0 }, null); } catch { }
+                PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, dstEp.Address);
+                sock.Bind(new IPEndPoint(IPAddress.Any, 0));
+
+                // Emit wire-proven L0 UDP decoy burst prior to 74B IP Discovery so TSPU UDP filters never blackhole the probe
+                byte[] decoyTtls = IspStrategyCore.GetEscalatedUdpDecoyTtls(UdpDesyncEscalationLevel.TtlLowRtp);
+                short lastAppliedTtl = -1;
+                try
+                {
+                    int decoyCount = decoyTtls != null ? decoyTtls.Length : 0;
+                    for (int t = 0; t < decoyCount; t++)
+                    {
+                        byte ttl = decoyTtls[t] > 0 ? decoyTtls[t] : (byte)128;
+                        if (lastAppliedTtl != ttl)
+                        {
+                            sock.Ttl = ttl;
+                            lastAppliedTtl = ttl;
+                        }
+                        byte[] decoyPayload = PolymorphicStealthCodec.BuildEscalatedUdpDecoyPayload(UdpDesyncEscalationLevel.TtlLowRtp);
+                        if (decoyPayload != null && decoyPayload.Length > 0)
+                        {
+                            sock.SendTo(decoyPayload, 0, decoyPayload.Length, SocketFlags.None, dstEp);
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (lastAppliedTtl != 128)
+                    {
+                        try { sock.Ttl = 128; } catch { }
+                    }
+                }
+
+                uint ssrc = unchecked((uint)Interlocked.Add(ref _discordVoiceProbeSsrcSeed, 0x01010103));
+                if (ssrc == 0u || ssrc == 0x2112A442u) ssrc = 0x4E503701u;
+                byte[] req = new byte[74];
+                req[0] = 0x00;
+                req[1] = 0x01; // IP Discovery Request
+                req[2] = 0x00;
+                req[3] = 0x46; // Length = 70 bytes
+                req[4] = (byte)((ssrc >> 24) & 0xFF);
+                req[5] = (byte)((ssrc >> 16) & 0xFF);
+                req[6] = (byte)((ssrc >> 8) & 0xFF);
+                req[7] = (byte)(ssrc & 0xFF);
+
+                var sw = Stopwatch.StartNew();
+                sock.SendTo(req, 0, req.Length, SocketFlags.None, dstEp);
+
+                byte[] rxBuf = new byte[256];
+                while (true)
+                {
+                    int remMs = timeoutMs - (int)sw.ElapsedMilliseconds;
+                    if (remMs <= 0) break;
+                    int pollUs = Math.Min(remMs, 250) * 1000;
+                    if (!sock.Poll(pollUs, SelectMode.SelectRead))
+                        continue;
+
+                    EndPoint fromEp = new IPEndPoint(IPAddress.Any, 0);
+                    int n = sock.ReceiveFrom(rxBuf, 0, rxBuf.Length, SocketFlags.None, ref fromEp);
+                    IPEndPoint fromIp = fromEp as IPEndPoint;
+                    if (n >= 74 &&
+                        fromIp != null &&
+                        fromIp.Address.Equals(dstEp.Address) &&
+                        rxBuf[0] == 0x00 && rxBuf[1] == 0x02 &&
+                        rxBuf[2] == 0x00 && rxBuf[3] == 0x46 &&
+                        rxBuf[4] == req[4] && rxBuf[5] == req[5] &&
+                        rxBuf[6] == req[6] && rxBuf[7] == req[7])
+                    {
+                        sw.Stop();
+                        return Math.Max(1, (int)sw.ElapsedMilliseconds);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (sock != null)
+                {
+                    try { sock.Close(); } catch { }
+                }
+            }
+            return -1;
+        }
+
         /// <summary>
         /// Tests real HTTPS connectivity (with REAL SNIs — no spoofed test SNI shortcuts!) across
-        /// Discord, Discord Gateway, YouTube, Instagram, X, and Telegram.
+        /// Discord, Discord Gateway, real EU Discord Voice UDP (74B IP Discovery), YouTube, Instagram, X, and Telegram.
         /// When directOsPath=true (WinDivert Kernel mode active), connects directly over Windows sockets
         /// to prove system-wide OS/app bypass; otherwise probes through local 127.0.0.1:10808/10809 proxy.
         /// </summary>
@@ -5435,6 +5574,7 @@ namespace NetPulse.Bypass
             {
                 new { Name = "Discord", Host = "discord.com", Path = "/api/v10/gateway", UseSocks = false },
                 new { Name = "Discord GW", Host = "gateway.discord.gg", Path = "/", UseSocks = false },
+                new { Name = "Discord Voice", Host = "104.29.149.20:19300", Path = "", UseSocks = false },
                 new { Name = "YouTube", Host = "www.youtube.com", Path = "/generate_204", UseSocks = false },
                 new { Name = "Instagram", Host = "instagram.com", Path = "/", UseSocks = false },
                 new { Name = "X", Host = "x.com", Path = "/", UseSocks = false },
@@ -5455,7 +5595,25 @@ namespace NetPulse.Bypass
                     try
                     {
                         ServiceProbeResult res;
-                        if (string.Equals(t.Name, "Telegram", StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(t.Name, "Discord Voice", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string matchedPop;
+                            int voiceUdpRtt = ProbeDiscordVoiceUdpResult(Math.Min(timeoutMs, 1500), out matchedPop);
+                            bool voiceOk = voiceUdpRtt > 0;
+                            res = new ServiceProbeResult
+                            {
+                                ServiceName = t.Name,
+                                Host = !string.IsNullOrEmpty(matchedPop) ? matchedPop : t.Host,
+                                Success = voiceOk,
+                                LatencyMs = voiceOk ? voiceUdpRtt : -1,
+                                TcpRttMs = voiceOk ? voiceUdpRtt : -1,
+                                ColdTotalMs = voiceOk ? voiceUdpRtt : 0,
+                                Detail = voiceOk
+                                    ? (voiceUdpRtt + " мс · EU UDP 74B IP-Discovery OK")
+                                    : "Нет UDP-ответа (74B IP-Discovery)"
+                            };
+                        }
+                        else if (string.Equals(t.Name, "Telegram", StringComparison.OrdinalIgnoreCase))
                         {
                             // v6.7: Measure real 1-RTT MTProto req_pq_multi -> resPQ over the live PrewarmedWsPool
                             // TLS 1.3 WSS path (exact transport Telegram Desktop uses; falls back to api.telegram.org warm HTTPS).

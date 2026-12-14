@@ -49,8 +49,11 @@ namespace NetPulse.Bypass
 
         // Window Logical Dimensions (96 DPI)
         public const int WindowLogicalWidth = 496;
-        public const int CompactLogicalHeight = 528;
-        public const int ExpandedLogicalHeight = 812;
+        public const int CompactLogicalHeight = 548;
+        public const int ExpandedLogicalHeight = 832;
+
+        // Compact Games/Anti-Cheat strip subtitle (149px <= 176px available width at 96 DPI — zero truncation)
+        public const string GamesStripSubtitle = "EAC · BattlEye · Vanguard · Steam";
 
         /// <summary>
         /// Latency quality color mapping: &lt;80ms emerald, 80-150ms cyan, &gt;150ms amber.
@@ -1566,6 +1569,26 @@ namespace NetPulse.Bypass
             }
         }
 
+        /// <summary>
+        /// Computes the exact available pixel width for the Games/Anti-Cheat strip title and subtitle
+        /// given the strip bounds and right-aligned status badge text.
+        /// </summary>
+        public static int ComputeGamesStripAvailableTitleWidth(
+            Graphics g,
+            Rectangle stripBounds,
+            string badgeText,
+            NetPulse7ResourceCache res)
+        {
+            if (g == null || res == null || !res.IsReady || stripBounds.Width <= 10) return 0;
+            int padX = res.S(12);
+            string effectiveBadge = badgeText ?? "0 мс · Прямой канал";
+            SizeF badgeSz = g.MeasureString(effectiveBadge, res.HeroPillFont);
+            int badgeW = Math.Min(stripBounds.Width / 2 + res.S(56), (int)Math.Ceiling(badgeSz.Width) + res.S(28));
+            int badgeLeft = stripBounds.Right - padX - badgeW;
+            int titleX = stripBounds.X + padX + res.S(24);
+            return Math.Max(res.S(60), badgeLeft - titleX - res.S(8));
+        }
+
         private static void DrawGamesAntiCheatStrip(
             Graphics g,
             Rectangle r,
@@ -1635,7 +1658,7 @@ namespace NetPulse.Bypass
                 new RectangleF(titleX, r.Y + res.S(5), titleW, res.S(17)),
                 res.LeftMidTrimFormat);
             g.DrawString(
-                data.SubText ?? "EAC · BattlEye · Vanguard · Steam",
+                data.SubText ?? NetPulse7Theme.GamesStripSubtitle,
                 res.TileSubFont,
                 res.TextMutedBrush,
                 new RectangleF(titleX, r.Y + res.S(22), titleW, res.S(15)),

@@ -107,6 +107,7 @@ $SrcFiles = @(
     (Join-Path $SrcDir "NetworkAccelerator.cs"),
     (Join-Path $SrcDir "UserspaceTcpStack.cs"),
     (Join-Path $SrcDir "WinDivertEngine.cs"),
+    (Join-Path $SrcDir "WarpMasqueH2Client.cs"),
     (Join-Path $SrcDir "WintunHybridEngine.cs"),
     (Join-Path $SrcDir "SystemProxyManager.cs"),
     (Join-Path $SrcDir "LiveBenchmarkRunner.cs"),
