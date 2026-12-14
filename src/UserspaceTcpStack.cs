@@ -142,6 +142,7 @@ namespace NetPulse.Bypass
         private const int MaxFlows = 1024;
         private const int RxRingCapacity = 524288;    // 512 KB per flow
         private const int MaxUnackedBytes = 262144;   // 256 KB in-flight per flow
+        private const int MaxTxBurstBytes = 32768;    // 32 KB per burst (~24 segments) to prevent Wintun ring overflow
         private const int MaxOooSegments = 16;
         private const int DefaultMss = 1460;
         private const int ServerWindowShift = 6;      // 512 KB >> 6 = 8192
@@ -313,6 +314,13 @@ namespace NetPulse.Bypass
 
         public int ActiveFlowCount => _flows.Count;
         internal bool IsSweepTimerArmedForTest => Volatile.Read(ref _sweepTimerArmed) != 0;
+        internal Func<long> UtcNowTicksOverrideForTest { get; set; }
+
+        private long NowUtcTicks()
+        {
+            var ov = UtcNowTicksOverrideForTest;
+            return ov != null ? ov() : DateTime.UtcNow.Ticks;
+        }
         internal int EffectiveMss => Math.Max(536, Math.Min(DefaultMss, Volatile.Read(ref _maxMtu) - 40));
 
         public void SetInterfaceMtu(int mtu)
@@ -389,7 +397,7 @@ namespace NetPulse.Bypass
             bool isRst = (pkt.TcpFlags & PacketDesyncCodec.TcpFlagRst) != 0;
             bool isAck = (pkt.TcpFlags & PacketDesyncCodec.TcpFlagAck) != 0;
             bool isFin = (pkt.TcpFlags & PacketDesyncCodec.TcpFlagFin) != 0;
-            long nowTicks = DateTime.UtcNow.Ticks;
+            long nowTicks = NowUtcTicks();
 
             if (isSyn)
             {
@@ -480,12 +488,22 @@ namespace NetPulse.Bypass
                     if (isAck)
                     {
                         ushort rawWnd = ParsedPacket.ReadUInt16Be(buf, pkt.L4Offset + 14);
+                        uint prevClientWnd = existing.ClientWnd;
                         uint newClientWnd = existing.ClientWsShift >= 0 ? ((uint)rawWnd << existing.ClientWsShift) : rawWnd;
                         existing.ClientWnd = newClientWnd;
                         if (newClientWnd > 0)
                         {
+                            if (prevClientWnd == 0 && existing.UnackedTx.Count > 0)
+                            {
+                                // Refresh SentTicks on zero-window reopen so an old unpaused MSE stream does not fire a spurious RTO
+                                existing.UnackedTx.First.Value.SentTicks = nowTicks;
+                            }
                             existing.ZeroWndSinceTicks = 0;
                             existing.TxReady.Set();
+                        }
+                        else if (existing.ZeroWndSinceTicks == 0)
+                        {
+                            existing.ZeroWndSinceTicks = nowTicks;
                         }
 
                         if (existing.State == TcpTcbState.SynReceived)
@@ -526,12 +544,26 @@ namespace NetPulse.Bypass
                         }
                         else if (pkt.TcpAck == existing.SndUna && pkt.PayloadLength == 0 && !isFin && existing.UnackedTx.Count > 0)
                         {
-                            if (++existing.DupAckCount == 3)
+                            // RFC 5681 §2: Pure Window-Update ACKs (newClientWnd != prevClientWnd) are NEVER duplicate ACKs!
+                            if (newClientWnd == prevClientWnd)
                             {
-                                UnackedSegment headSeg = existing.UnackedTx.First.Value;
-                                headSeg.SentTicks = nowTicks;
-                                headSeg.RetransmitCount++;
-                                fastRetransmitPkt = BuildDataPacketBytes(existing, headSeg);
+                                existing.DupAckCount++;
+                                if (existing.DupAckCount >= 3 && (existing.DupAckCount % 3 == 0))
+                                {
+                                    UnackedSegment headSeg = existing.UnackedTx.First.Value;
+                                    // Never increment RTO RetransmitCount on FastRetransmit (peer is alive and ACKing!);
+                                    // 100ms pacing avoids flooding the same segment during a high-BDP OOO dup-ACK train.
+                                    if (existing.DupAckCount == 3 ||
+                                        (nowTicks - headSeg.SentTicks) >= TimeSpan.FromMilliseconds(100).Ticks)
+                                    {
+                                        headSeg.SentTicks = nowTicks;
+                                        fastRetransmitPkt = BuildDataPacketBytes(existing, headSeg);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                existing.DupAckCount = 0;
                             }
                         }
                     }
@@ -764,7 +796,7 @@ namespace NetPulse.Bypass
                         }
                         int freeNow = Math.Max(0, RxRingCapacity - tcb.RxCount);
                         int lastAdv = tcb.LastAdvertisedFree;
-                        if ((lastAdv < 16384 && freeNow >= 32768) || (freeNow - lastAdv >= 65536))
+                        if ((lastAdv < 32768 && freeNow >= 65536) || (freeNow - lastAdv >= 65536))
                         {
                             sendWindowUpdate = true;
                             seq = tcb.SndNxt;
@@ -819,17 +851,18 @@ namespace NetPulse.Bypass
                     if (tcb.Aborted || tcb.LocalFinSent || tcb.State == TcpTcbState.Closed || Volatile.Read(ref _disposed) != 0)
                         throw new IOException("TCP connection closed");
 
-                    int inFlight = tcb.UnackedBytes;
+                    int seqInFlight = Math.Max(0, unchecked((int)(tcb.SndNxt - tcb.SndUna)));
+                    int inFlight = Math.Max(tcb.UnackedBytes, seqInFlight);
                     long winSpace = (long)tcb.ClientWnd - inFlight;
                     int canQueue = MaxUnackedBytes - inFlight;
-                    int budget = (int)Math.Min(count - written, Math.Min(Math.Max(0, winSpace), Math.Max(0, canQueue)));
+                    int budget = (int)Math.Min(MaxTxBurstBytes, Math.Min(count - written, Math.Min(Math.Max(0, winSpace), Math.Max(0, canQueue))));
 
                     if (budget > 0)
                     {
                         tcb.ZeroWndSinceTicks = 0;
                         int mss = Math.Max(536, Math.Min(tcb.PeerMss, EffectiveMss));
                         packetsToSend = new List<byte[]>(Math.Max(1, (budget / mss) + 1));
-                        long nowTicks = DateTime.UtcNow.Ticks;
+                        long nowTicks = NowUtcTicks();
                         tcb.LastActivityTicks = nowTicks;
 
                         int end = written + budget;
@@ -858,9 +891,9 @@ namespace NetPulse.Bypass
                     }
                     else
                     {
-                        if (tcb.ClientWnd <= 0 && tcb.ZeroWndSinceTicks == 0)
+                        if (tcb.ClientWnd == 0 && tcb.ZeroWndSinceTicks == 0)
                         {
-                            tcb.ZeroWndSinceTicks = DateTime.UtcNow.Ticks;
+                            tcb.ZeroWndSinceTicks = NowUtcTicks();
                         }
                         tcb.TxReady.Reset();
                     }
@@ -991,10 +1024,10 @@ namespace NetPulse.Bypass
                     }
                     return;
                 }
-                long nowTicks = DateTime.UtcNow.Ticks;
+                long nowTicks = NowUtcTicks();
                 long timeWaitCutoff = TimeSpan.FromSeconds(2).Ticks;
                 long idleCutoff = TimeSpan.FromMinutes(IdleTimeoutMinutes).Ticks;
-                long zeroWndCutoff = TimeSpan.FromMilliseconds(800).Ticks;
+                long zeroWndCutoff = TimeSpan.FromMilliseconds(500).Ticks;
 
                 foreach (var kv in _flows)
                 {
@@ -1048,13 +1081,34 @@ namespace NetPulse.Bypass
                             remove = true;
                             abortWithRst = true;
                         }
+                        else if (tcb.ClientWnd == 0)
+                        {
+                            // RFC 793 §3.7 Zero-Window Persist (MUST run BEFORE UnackedTx RTO!):
+                            // When YouTube MSE buffer fills and Chrome advertises ClientWnd == 0 while unacked
+                            // segments exist, NEVER increment RetransmitCount or RST the video flow — send a
+                            // persist probe every 500ms so playback resumes instantly without F5 when window reopens!
+                            if (tcb.ZeroWndSinceTicks == 0)
+                            {
+                                tcb.ZeroWndSinceTicks = nowTicks;
+                            }
+                            else if ((nowTicks - tcb.ZeroWndSinceTicks) >= zeroWndCutoff)
+                            {
+                                tcb.ZeroWndSinceTicks = nowTicks;
+                                tcb.LastActivityTicks = nowTicks;
+                                sendZeroWndAck = true;
+                                // SndUna - 1 matches peer RCV.NXT - 1 even when unacked data exists
+                                ackSeq = unchecked((tcb.UnackedTx.Count > 0 ? tcb.SndUna : tcb.SndNxt) - 1u);
+                                ackAck = tcb.RcvNxt;
+                                ackWnd = ComputeAdvertisedWindowLocked(tcb);
+                            }
+                        }
                         else if (tcb.UnackedTx.Count > 0)
                         {
                             UnackedSegment head = tcb.UnackedTx.First.Value;
                             long rtoTicks = TimeSpan.FromMilliseconds(250 * (1 << Math.Min(head.RetransmitCount, 4))).Ticks;
                             if ((nowTicks - head.SentTicks) >= rtoTicks)
                             {
-                                if (head.RetransmitCount >= 8)
+                                if (head.RetransmitCount >= 12)
                                 {
                                     tcb.Aborted = true;
                                     tcb.State = TcpTcbState.Closed;
@@ -1067,8 +1121,8 @@ namespace NetPulse.Bypass
                                 }
                                 else
                                 {
-                                    retransmits = new List<byte[]>(Math.Min(4, tcb.UnackedTx.Count));
-                                    int maxResend = 4;
+                                    retransmits = new List<byte[]>(Math.Min(8, tcb.UnackedTx.Count));
+                                    int maxResend = 8;
                                     foreach (var seg in tcb.UnackedTx)
                                     {
                                         if (maxResend-- <= 0) break;
@@ -1078,15 +1132,6 @@ namespace NetPulse.Bypass
                                     }
                                 }
                             }
-                        }
-                        else if (tcb.ClientWnd == 0 && tcb.ZeroWndSinceTicks != 0 && (nowTicks - tcb.ZeroWndSinceTicks) >= zeroWndCutoff)
-                        {
-                            tcb.ZeroWndSinceTicks = nowTicks;
-                            sendZeroWndAck = true;
-                            // TCP keepalive probe (SndNxt - 1) forces receiver to respond with latest Window size
-                            ackSeq = unchecked(tcb.SndNxt - 1u);
-                            ackAck = tcb.RcvNxt;
-                            ackWnd = ComputeAdvertisedWindowLocked(tcb);
                         }
                     }
 
@@ -1143,10 +1188,30 @@ namespace NetPulse.Bypass
                         tcb.UnackedBytes = Math.Max(0, tcb.UnackedBytes - head.Payload.Length);
                     }
                 }
+                else if (!head.IsFin && head.Payload != null && SeqLessThan(head.Seq, ack) && SeqLessThan(ack, segEnd))
+                {
+                    // Partial ACK inside head segment: trim acknowledged prefix so UnackedBytes & retransmits stay exact!
+                    int ackedPrefix = unchecked((int)(ack - head.Seq));
+                    int remaining = head.Payload.Length - ackedPrefix;
+                    if (ackedPrefix > 0 && remaining > 0)
+                    {
+                        byte[] tail = new byte[remaining];
+                        Buffer.BlockCopy(head.Payload, ackedPrefix, tail, 0, remaining);
+                        head.Payload = tail;
+                        head.Seq = ack;
+                        head.RetransmitCount = 0;
+                        tcb.UnackedBytes = Math.Max(0, tcb.UnackedBytes - ackedPrefix);
+                    }
+                    break;
+                }
                 else
                 {
                     break;
                 }
+            }
+            if (tcb.UnackedTx.Count == 0)
+            {
+                tcb.UnackedBytes = 0;
             }
         }
 
@@ -1315,6 +1380,11 @@ namespace NetPulse.Bypass
         private static bool SeqInAckRange(uint una, uint ack, uint nxt)
         {
             return unchecked((int)(ack - una)) > 0 && unchecked((int)(nxt - ack)) >= 0;
+        }
+
+        private static bool SeqLessThan(uint a, uint b)
+        {
+            return unchecked((int)(a - b)) < 0;
         }
 
         private static bool SeqLessOrEqual(uint a, uint b)

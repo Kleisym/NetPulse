@@ -768,6 +768,7 @@ namespace NetPulse.Bypass
             }
 
             long nowTicks = DateTime.UtcNow.Ticks;
+            long minFreshTicks = nowTicks - TimeSpan.FromMinutes(30).Ticks;
             _hostUserspaceStrategyCache[exactKey] = new UserspaceStrategyEntry
             {
                 Strategy = nextStrategy,
@@ -776,12 +777,22 @@ namespace NetPulse.Bypass
             };
             if (parentKey != null)
             {
-                _hostUserspaceStrategyCache[parentKey] = new UserspaceStrategyEntry
+                // v6.7: A single 443-blackholed Stockholm GGC cluster (e.g. rr3---sn-5go7yner.googlevideo.com)
+                // must NEVER poison the proven working parent SLD strategy for healthy local/EU GGC nodes!
+                UserspaceStrategyEntry existingParent;
+                bool keepProvenGgcParent = DohResolver.IsClusterPinnedGgcHost(host) &&
+                    _hostUserspaceStrategyCache.TryGetValue(parentKey, out existingParent) &&
+                    existingParent.FailureStreak == 0 &&
+                    existingParent.UpdatedAtTicks >= minFreshTicks;
+                if (!keepProvenGgcParent)
                 {
-                    Strategy = nextStrategy,
-                    FailureStreak = 1,
-                    UpdatedAtTicks = nowTicks
-                };
+                    _hostUserspaceStrategyCache[parentKey] = new UserspaceStrategyEntry
+                    {
+                        Strategy = nextStrategy,
+                        FailureStreak = 1,
+                        UpdatedAtTicks = nowTicks
+                    };
+                }
             }
             return nextStrategy;
         }
@@ -3757,6 +3768,12 @@ namespace NetPulse.Bypass
             return true;
         }
 
+        internal static bool ShouldUsePreHeaderOob(string hostHint, int retryAttempt)
+        {
+            if (retryAttempt != 0 || string.IsNullOrEmpty(hostHint)) return false;
+            return IsGoogleVideoHost(hostHint) || PacketDesyncCodec.IsYoutubeOrGoogleVideoHost(hostHint);
+        }
+
         internal static string SendUserspaceStrategyPacket(
             Socket socket, byte[] buf, int len, UserspaceDesyncStrategy strategy, string targetHostHint, int retryAttempt = 0)
         {
@@ -3765,7 +3782,7 @@ namespace NetPulse.Bypass
                 TlsDpiSplitter.LooksLikeClientHello(buf, len))
             {
                 string sni;
-                if (TrySendOobSniAndSldSplit(socket, buf, len, out sni))
+                if (TrySendOobSniAndSldSplit(socket, buf, len, targetHostHint, retryAttempt, out sni))
                     return sni;
             }
             return TlsDpiSplitter.SendFirstPacketUserspaceV4(socket, buf, len, strategy, targetHostHint, retryAttempt);
@@ -3773,10 +3790,14 @@ namespace NetPulse.Bypass
 
         /// <summary>
         /// Splits a TLS ClientHello into MSS-safe (&lt;=512B) RFC 5246 records cutting BOTH the first SNI subdomain
-        /// label (sniStart + 1..3, breaking e.g. "you|tubei.googleapis.com") AND the SLD midpoint ("googl|evideo.com"),
-        /// injecting a single polymorphic non-zero TCP OOB (URG) byte right at the first SNI cut.
+        /// label (sniStart + 1..3, breaking e.g. "you|tubei.googleapis.com") AND the SLD midpoint ("googl|evideo.com").
+        /// For YouTube/GGC on attempt 0 (retryAttempt == 0), injects a SINGLE polymorphic non-zero TCP OOB (URG) byte
+        /// BEFORE byte 0 (defeating local ISP GGC 2-stage TSPU blocks on 0x16 0x03 at offset 0 AND unsplit SNI while
+        /// keeping Linux kernel's single tp->urg_seq strictly pinned to byte 0); on retryAttempt &gt;= 1 or non-YouTube
+        /// hosts, falls back to injecting the single OOB byte at cut1 inside the SNI.
         /// </summary>
-        private static bool TrySendOobSniAndSldSplit(Socket socket, byte[] buf, int len, out string detectedSni)
+        private static bool TrySendOobSniAndSldSplit(
+            Socket socket, byte[] buf, int len, string targetHostHint, int retryAttempt, out string detectedSni)
         {
             detectedSni = null;
             int recEnd = TlsDpiSplitter.ExpectedClientHelloLength(buf, len);
@@ -3798,8 +3819,32 @@ namespace NetPulse.Bypass
             byte verMaj = buf[1];
             byte verMin = buf[2];
             int trailingLen = len - recEnd;
+            string effectiveHost = !string.IsNullOrEmpty(detectedSni) ? detectedSni : targetHostHint;
+            bool usePreHeaderOob = ShouldUsePreHeaderOob(effectiveHost, retryAttempt);
 
             try { socket.NoDelay = true; } catch { }
+
+            if (usePreHeaderOob)
+            {
+                // 1. Pre-header OOB (byte 0): shifts TSPU stream parser off 0x16 0x03 while server kernel discards the single URG byte.
+                //    NEVER emit a second OOB byte on the same ClientHello (a second URG overwrites Linux tp->urg_seq!).
+                byte preOobByte = PolymorphicStealthCodec.NextNonZeroOobByte();
+                socket.Send(new byte[] { preOobByte }, 0, 1, SocketFlags.OutOfBand);
+                TlsDpiSplitter.WaitMicroFlush(250);
+
+                // 2. Emit <=512B TLS records splitting BOTH cut1 and SLD midpoint cleanly across separate segments
+                EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, 5, cut1, splitFirstHeader2B: false, trailingLen: 0, trailingOff: 0);
+                if (sldMid > cut1 + 1 && sldMid < recEnd - 1)
+                {
+                    EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, cut1, sldMid, splitFirstHeader2B: false, trailingLen: 0, trailingOff: 0);
+                    EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, sldMid, recEnd, splitFirstHeader2B: false, trailingLen: trailingLen, trailingOff: recEnd);
+                }
+                else
+                {
+                    EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, cut1, recEnd, splitFirstHeader2B: false, trailingLen: trailingLen, trailingOff: recEnd);
+                }
+                return true;
+            }
 
             // 1. Emit pre-cut1 payload [5 .. cut1) in <=512B TLS records (with 2B header prefix on first record)
             EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, 5, cut1, splitFirstHeader2B: true, trailingLen: 0, trailingOff: 0);
@@ -3881,24 +3926,27 @@ namespace NetPulse.Bypass
             int[] legAttempts;
             if (firstLen >= 900)
             {
-                // v6.5 YouTube Shorts & PQ GGC race: fire OobSniSplit immediately on leg 0 alongside SLD + Hdr2Sni2Bulk
+                // v6.7 YouTube Shorts & PQ GGC race:
+                // Leg 0: pre-header OOB (attempt=0, defeats local ISP GGC 2-stage TSPU block on byte-0 0x16 0x03 + SNI)
+                // Leg 1: post-header OOB (attempt=1, fallback if edge dislikes byte-0 URG)
+                // Leg 2: 0-OOB Hdr2Sni2Bulk
                 legStrategies = new UserspaceDesyncStrategy[]
                 {
                     UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
+                    UserspaceDesyncStrategy.OobSniSplit,
                     UserspaceDesyncStrategy.Hdr2Sni2Bulk
                 };
-                legAttempts = new int[] { 0, 0, 0 };
+                legAttempts = new int[] { 0, 1, 0 };
             }
             else if (IsGoogleVideoHost(desyncHostHint) || PacketDesyncCodec.IsYoutubeOrGoogleVideoHost(desyncHostHint))
             {
                 legStrategies = new UserspaceDesyncStrategy[]
                 {
                     UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
-                    UserspaceDesyncStrategy.Micro4FullFlush
+                    UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.SldRecord3Tcp1BFlush
                 };
-                legAttempts = new int[] { 0, 0, 0 };
+                legAttempts = new int[] { 0, 1, 0 };
             }
             else
             {
@@ -4905,8 +4953,11 @@ namespace NetPulse.Bypass
 
             private static UserspaceDesyncStrategy NextSafeRetryUserspaceStrategy(string host, UserspaceDesyncStrategy cur, int attempt)
             {
-                if (IsGoogleVideoHost(host))
+                if (IsGoogleVideoHost(host) || PacketDesyncCodec.IsYoutubeOrGoogleVideoHost(host))
                 {
+                    // Attempt 0 uses pre-header OOB; attempt 1 retries OobSniSplit with post-header OOB before stepping to SLD/Hdr2
+                    if (cur == UserspaceDesyncStrategy.OobSniSplit && attempt == 1)
+                        return UserspaceDesyncStrategy.OobSniSplit;
                     UserspaceDesyncStrategy[] ggcLadder = GgcUserspaceStrategyRotation;
                     int gi = Array.IndexOf(ggcLadder, cur);
                     return ggcLadder[(gi >= 0 ? gi + 1 : attempt) % ggcLadder.Length];

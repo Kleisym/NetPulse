@@ -1553,9 +1553,11 @@ namespace NetPulse.Bypass
         {
             nodeIndex = 0;
             clusterSuffix = null;
-            if (string.IsNullOrEmpty(host) || host.Length < 26) return false;
+            if (string.IsNullOrEmpty(host) || host.Length < 22) return false;
             string h = FastNormalizeHost(host);
-            if (!h.StartsWith("rr", StringComparison.Ordinal) || !h.EndsWith(".googlevideo.com", StringComparison.Ordinal))
+            if (!h.StartsWith("rr", StringComparison.Ordinal) ||
+                (!h.EndsWith(".googlevideo.com", StringComparison.Ordinal) &&
+                 !h.EndsWith(".c.youtube.com", StringComparison.Ordinal)))
                 return false;
             int pos = 2;
             int num = 0;

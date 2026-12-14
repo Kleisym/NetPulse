@@ -137,10 +137,21 @@ namespace NetPulse.Bypass
 
         internal static bool IsTargetLockedForTest(string hostKey)
         {
-            string normHost = NormalizeHost(hostKey);
-            if (string.IsNullOrEmpty(normHost)) return false;
+            if (string.IsNullOrWhiteSpace(hostKey)) return false;
             long now = NowUtcTicks();
             StrategySnapshot snap;
+            if (hostKey.StartsWith("d:", StringComparison.OrdinalIgnoreCase) ||
+                hostKey.StartsWith("h:", StringComparison.OrdinalIgnoreCase) ||
+                hostKey.StartsWith("i:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_hotSnapshots.TryGetValue(hostKey.Trim().ToLowerInvariant(), out snap) && snap != null)
+                {
+                    return snap.Locked && (snap.LockedUntilUtcTicks <= 0 || now < snap.LockedUntilUtcTicks);
+                }
+                return false;
+            }
+            string normHost = NormalizeHost(hostKey);
+            if (string.IsNullOrEmpty(normHost)) return false;
             if (_hotSnapshots.TryGetValue("h:" + normHost, out snap) && snap != null)
             {
                 return snap.Locked && (snap.LockedUntilUtcTicks <= 0 || now < snap.LockedUntilUtcTicks);
@@ -756,6 +767,32 @@ namespace NetPulse.Bypass
             }
         }
 
+        /// <summary>
+        /// Returns cached IPv4 target addresses previously learned in IspStrategyCore (e.g. local ISP GGC 95.181.16.x)
+        /// so WintunHybridEngine can immediately seed /32 split routes on anti-cheat handoff even if browser DNS cache
+        /// already resolved those hosts before Wintun started.
+        /// </summary>
+        internal static System.Net.IPAddress[] GetCachedTargetIpv4Addresses()
+        {
+            var list = new List<System.Net.IPAddress>(16);
+            lock (SyncLock)
+            {
+                foreach (var kv in _targets)
+                {
+                    string key = kv.Key;
+                    if (key == null || !key.StartsWith("i:", StringComparison.Ordinal)) continue;
+                    string ipStr = key.Substring(2);
+                    System.Net.IPAddress ip;
+                    if (System.Net.IPAddress.TryParse(ipStr, out ip) &&
+                        ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                    {
+                        list.Add(ip);
+                    }
+                }
+            }
+            return list.ToArray();
+        }
+
         public static void RecordStrategySuccess(string hostKey, string ipKey, KernelTlsStrategy strategy)
         {
             if ((int)strategy < 0 || (int)strategy >= StrategyCount) return;
@@ -1055,8 +1092,22 @@ namespace NetPulse.Bypass
 
                     if (!string.IsNullOrEmpty(parentSld))
                     {
-                        var de = UpsertTargetLocked("d:" + parentSld, next, false, false, true, now);
-                        if (de != null) de.ProvisionalWins = 0;
+                        // v6.7 YouTube/Shorts GGC isolation: a single TSPU port-443 blackholed cluster-pinned GGC node
+                        // (e.g. rr3---sn-5go7yner.googlevideo.com / rr4---sn-5go7yner.c.youtube.com) MUST NOT unlock or
+                        // clobber a proven locked d:googlevideo.com / d:youtube.com strategy used by healthy local/EU GGC clusters!
+                        bool isolateClusterGgc = DohResolver.IsClusterPinnedGgcHost(normHost);
+                        TargetStrategyEntry parentEntry;
+                        bool preserveProvenParent = isolateClusterGgc &&
+                            _targets.TryGetValue("d:" + parentSld, out parentEntry) &&
+                            parentEntry != null &&
+                            parentEntry.Locked &&
+                            parentEntry.SuccessCount >= 3 &&
+                            (parentEntry.LockedUntilUtcTicks <= 0 || now < parentEntry.LockedUntilUtcTicks);
+                        if (!preserveProvenParent)
+                        {
+                            var de = UpsertTargetLocked("d:" + parentSld, next, false, false, true, now);
+                            if (de != null) de.ProvisionalWins = 0;
+                        }
                     }
 
                     TargetStrategyEntry iEntry;

@@ -287,6 +287,15 @@ namespace NetPulse.Bypass
             public long UpdatedAtTicks;
         }
 
+        private sealed class Dead443GgcEntry
+        {
+            public long ExpiresAtTicks;
+            public long NextProbeTicks;
+        }
+
+        private const long Dead443GgcTtlTicks = 3L * 60L * TimeSpan.TicksPerSecond;
+        private const long Dead443GgcProbeIntervalTicks = 45L * TimeSpan.TicksPerSecond;
+
         private static readonly UserspaceDesyncStrategy[] TunYoutubeLadder = new UserspaceDesyncStrategy[]
         {
             UserspaceDesyncStrategy.OobSniSplit,
@@ -391,8 +400,10 @@ namespace NetPulse.Bypass
 
         private long _voiceSilentRepunchCount;
         private long _quicFastFallbacksCount;
+        private long _blackholedGgcFastFailsCount;
         public long VoiceSilentRepunchCount => Interlocked.Read(ref _voiceSilentRepunchCount);
         public long QuicFastFallbacksCount => Interlocked.Read(ref _quicFastFallbacksCount);
+        public long BlackholedGgcFastFailsCount => Interlocked.Read(ref _blackholedGgcFastFailsCount);
 
         private struct UdpNatKey : IEquatable<UdpNatKey>
         {
@@ -612,7 +623,10 @@ namespace NetPulse.Bypass
             new ConcurrentDictionary<uint, string>();
         private readonly ConcurrentDictionary<string, TunStrategyEntry> _wintunStrategyCache =
             new ConcurrentDictionary<string, TunStrategyEntry>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<uint, Dead443GgcEntry> _dead443GgcIps =
+            new ConcurrentDictionary<uint, Dead443GgcEntry>();
 
+        internal Func<long> UtcNowTicksOverrideForTest { get; set; }
         internal Func<uint, bool> RouteAddOverrideForTest { get; set; }
         internal Action<uint> RouteDeleteOverrideForTest { get; set; }
         internal int MaxDynamicForeignRoutesForTest { get; set; }
@@ -1463,6 +1477,13 @@ namespace NetPulse.Bypass
                         AddDynamicForeignRoutes(kv.Key, kv.Value, isDiscordMedia: IsDiscordMediaHost(kv.Key));
                     }
                 }
+                // v6.7: Seed previously learned local ISP GGC IPs (e.g. 95.181.16.12/.13/.14) from IspStrategyCore
+                // so Chromium's pre-handoff DNS cache hits Wintun immediately when switching from WinDivert to Wintun!
+                IPAddress[] cachedTargets = IspStrategyCore.GetCachedTargetIpv4Addresses();
+                if (cachedTargets != null && cachedTargets.Length > 0)
+                {
+                    AddDynamicForeignRoutes(null, cachedTargets, isDiscordMedia: false);
+                }
             }
             catch { }
         }
@@ -2254,6 +2275,56 @@ namespace NetPulse.Bypass
             };
         }
 
+        private long NowUtcTicks()
+        {
+            var ov = UtcNowTicksOverrideForTest;
+            return ov != null ? ov() : DateTime.UtcNow.Ticks;
+        }
+
+        internal bool ShouldFastFailDead443Ggc(uint ipv4HostOrder)
+        {
+            Dead443GgcEntry entry;
+            if (!_dead443GgcIps.TryGetValue(ipv4HostOrder, out entry)) return false;
+            long now = NowUtcTicks();
+            if (now >= entry.ExpiresAtTicks)
+            {
+                Dead443GgcEntry ignored;
+                _dead443GgcIps.TryRemove(ipv4HostOrder, out ignored);
+                return false;
+            }
+            long probeDue = Volatile.Read(ref entry.NextProbeTicks);
+            if (now >= probeDue)
+            {
+                // Allow exactly one single recovery probe every 45s while keeping other concurrent attempts fast-failed
+                if (Interlocked.CompareExchange(ref entry.NextProbeTicks, now + Dead443GgcProbeIntervalTicks, probeDue) == probeDue)
+                    return false;
+            }
+            return true;
+        }
+
+        internal void RecordDead443GgcIp(uint ipv4HostOrder)
+        {
+            if (_dead443GgcIps.Count > 512) _dead443GgcIps.Clear();
+            long now = NowUtcTicks();
+            _dead443GgcIps[ipv4HostOrder] = new Dead443GgcEntry
+            {
+                ExpiresAtTicks = now + Dead443GgcTtlTicks,
+                NextProbeTicks = now + Dead443GgcProbeIntervalTicks
+            };
+        }
+
+        internal void ClearDead443GgcIp(uint ipv4HostOrder)
+        {
+            Dead443GgcEntry ignored;
+            _dead443GgcIps.TryRemove(ipv4HostOrder, out ignored);
+        }
+
+        internal bool IsDead443GgcIpForTest(uint ipv4HostOrder)
+        {
+            Dead443GgcEntry entry;
+            return _dead443GgcIps.TryGetValue(ipv4HostOrder, out entry) && NowUtcTicks() < entry.ExpiresAtTicks;
+        }
+
         private static UserspaceDesyncStrategy NextTunStrategy(UserspaceDesyncStrategy current, bool isYoutube)
         {
             UserspaceDesyncStrategy[] ladder = isYoutube ? TunYoutubeLadder : TunForeignLadder;
@@ -2726,9 +2797,19 @@ namespace NetPulse.Bypass
                         }
                         else
                         {
-                            // Full-parity YouTube/Shorts/GGC (immediate OobSniSplit) & all other foreign sites
-                            // (Discord WSS/API, Instagram, X, Cloudflare, ChatGPT) with transparent 4-attempt adaptive failover!
+                            // Full-parity YouTube/Shorts/GGC (immediate Pre-OOB -> Post-OOB -> SLD/Hdr2) & all other foreign sites
+                            // (Discord WSS/API, Instagram, X, Cloudflare, ChatGPT) with transparent 4-attempt adaptive failover
+                            // plus fast-fail RST for 443-blackholed GGC clusters so YouTube switches to fallback_host in <5ms!
                             bool isYt = (mode == TunTcpHandlingMode.YoutubeShortsOobSplit);
+                            bool isPinnedGgc443 = (origDstPort == 443 && !string.IsNullOrEmpty(hostHint) &&
+                                                   DohResolver.IsClusterPinnedGgcHost(hostHint));
+                            if (isPinnedGgc443 && ShouldFastFailDead443Ggc(origDstIpHostOrder))
+                            {
+                                Interlocked.Increment(ref _blackholedGgcFastFailsCount);
+                                tunStream.Abort();
+                                return;
+                            }
+
                             UserspaceDesyncStrategy curStrat = GetCachedOrDefaultTunStrategy(strategyKey, isYt);
                             byte[] probeBuf = new byte[4096];
                             bool gotReply = false;
@@ -2746,14 +2827,30 @@ namespace NetPulse.Bypass
                                 if (probeRead > 0)
                                 {
                                     RecordTunStrategySuccess(strategyKey, curStrat);
+                                    if (isPinnedGgc443)
+                                    {
+                                        ClearDead443GgcIp(origDstIpHostOrder);
+                                        DohResolver.RecordPopHealthFeedback(origDstIpHostOrder, 10, false);
+                                    }
                                     tunStream.Write(probeBuf, 0, probeRead);
                                     gotReply = true;
                                     break;
+                                }
+                                if (isYt && attempt == 0 && curStrat == UserspaceDesyncStrategy.OobSniSplit)
+                                {
+                                    // Attempt 0 tried pre-header OOB; attempt 1 retries OobSniSplit with post-header OOB fallback
+                                    continue;
                                 }
                                 curStrat = NextTunStrategy(curStrat, isYt);
                             }
                             if (!gotReply)
                             {
+                                if (isPinnedGgc443)
+                                {
+                                    RecordDead443GgcIp(origDstIpHostOrder);
+                                    DohResolver.RecordPopHealthFeedback(origDstIpHostOrder, -1, true);
+                                    Interlocked.Increment(ref _blackholedGgcFastFailsCount);
+                                }
                                 tunStream.Abort();
                                 return;
                             }
@@ -2829,13 +2926,27 @@ namespace NetPulse.Bypass
         private void WritePacketToTun(byte[] pkt, int len)
         {
             if (!_running || _session == IntPtr.Zero || pkt == null || len <= 0) return;
-            lock (_tunSendLock)
+            // Multi-MB video/download burst: briefly retry if Wintun's 4 MiB send ring is transiently full
+            // while NDIS drains instead of silently dropping TCP segments and freezing playback.
+            for (int retry = 0; retry < 32 && _running; retry++)
             {
-                if (!_running || _session == IntPtr.Zero) return;
-                IntPtr dst = WintunNative.WintunAllocateSendPacket(_session, (uint)len);
-                if (dst == IntPtr.Zero) return;
-                Marshal.Copy(pkt, 0, dst, len);
-                WintunNative.WintunSendPacket(_session, dst);
+                lock (_tunSendLock)
+                {
+                    if (!_running || _session == IntPtr.Zero) return;
+                    IntPtr dst = WintunNative.WintunAllocateSendPacket(_session, (uint)len);
+                    if (dst != IntPtr.Zero)
+                    {
+                        Marshal.Copy(pkt, 0, dst, len);
+                        WintunNative.WintunSendPacket(_session, dst);
+                        return;
+                    }
+                }
+                if (retry < 8)
+                    Thread.SpinWait(64);
+                else if (retry < 16)
+                    Thread.Yield();
+                else
+                    Thread.Sleep(1);
             }
         }
 

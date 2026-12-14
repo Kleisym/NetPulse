@@ -845,6 +845,18 @@ namespace NetPulse.Bypass
                 byte[][] rec2 = SplitTlsRecordAtSni(buf, len, 2);
                 if (rec2 != null && rec2.Length == 2)
                 {
+                    string effectiveHost = !string.IsNullOrEmpty(detectedSni) ? detectedSni : targetHostHint;
+                    bool usePreHeaderOob = retryAttempt == 0 && !string.IsNullOrEmpty(effectiveHost) &&
+                        PacketDesyncCodec.IsYoutubeOrGoogleVideoHost(effectiveHost);
+                    if (usePreHeaderOob)
+                    {
+                        byte preOobByte = PolymorphicStealthCodec.NextNonZeroOobByte();
+                        socket.Send(new byte[] { preOobByte }, 0, 1, SocketFlags.OutOfBand);
+                        WaitMicroFlush(250);
+                        SendAllSocket(socket, rec2[0], 0, rec2[0].Length);
+                        SendAllSocket(socket, rec2[1], 0, rec2[1].Length);
+                        return detectedSni;
+                    }
                     if (rec2[0].Length > 2)
                     {
                         SendAllSocket(socket, rec2[0], 0, 2);

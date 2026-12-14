@@ -479,7 +479,8 @@ namespace NetPulse.Bypass
                     !mf.Contains("ip.DstAddr != 1.1.1.1") ||
                     !mf.Contains("ipv6.DstAddr != 2606:4700:4700::1111") ||
                     !mf.Contains("tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01") ||
-                    !mf.Contains("tcp.Psh and tcp.PayloadLength >= 16 and tcp.PayloadLength <= 1459") ||
+                    !mf.Contains("tcp.Psh and tcp.PayloadLength >= 1 and tcp.PayloadLength <= 1459") ||
+                    !mf.Contains("!tcp.Psh and tcp.PayloadLength >= 1200 and tcp.PayloadLength <= 1460") ||
                     !mf.Contains("tcp.Payload[1] != 0x03") ||
                     mf.Contains("tcp.PayloadLength >= 16 and tcp.PayloadLength <= 1380") ||
                     !mf.Contains("tcp.DstPort == 8080 or tcp.DstPort == 8880") ||
@@ -1098,6 +1099,30 @@ namespace NetPulse.Bypass
             catch (Exception ex)
             {
                 log.WriteLine("[FAIL] 52. NetPulse 6.7 DBD/Epic TLS Failover & NCSI Passthrough: " + ex.Message);
+                failed++;
+            }
+
+            // 53. NetPulse 6.7 YouTube/Shorts 3-Segment PQ+PSK Capture/Desync & 443-Blackholed GGC Fast-Fail RST
+            try
+            {
+                RunV67YoutubePq3SegAndBlackholedGgcFastFailTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 53. NetPulse 6.7 YouTube PQ 3-Seg & Blackholed GGC Fast-Fail: " + ex.Message);
+                failed++;
+            }
+
+            // 54. NetPulse 6.7 Pre-OOB GGC Desync, Cached-GGC Route Seed & UserspaceTcpStack 5 MB Zero-Window Flow Control
+            try
+            {
+                RunV67PreOobGgcAndUserspaceMultiMbStreamTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 54. NetPulse 6.7 Pre-OOB GGC & UserspaceTcpStack 5 MB Stream: " + ex.Message);
                 failed++;
             }
 
@@ -11233,6 +11258,612 @@ namespace NetPulse.Bypass
             }
 
             log.WriteLine("[PASS] 52. NetPulse 6.7 DBD/EOS (api.epicgames.dev) Single-Record Split, Failover & NCSI Passthrough verified");
+        }
+
+        private static void RunV67YoutubePq3SegAndBlackholedGgcFastFailTest(TextWriter log)
+        {
+            byte[] cliIp = new byte[] { 192, 168, 0, 3 };
+            byte[] ggcIp = new byte[] { 95, 181, 16, 12 };
+            byte[] stockholmDeadIp = new byte[] { 74, 125, 110, 168 };
+            uint stockholmDeadU32 = (74u << 24) | (125u << 16) | (110u << 8) | 168u;
+            WinDivertAddress outAddr = new WinDivertAddress();
+            outAddr.Outbound = true;
+
+            // 1. Native WinDivert filter verification for 3-segment PQ+PSK middle segment (PSH=0, 1448B & 1460B)
+            //    and tiny 5B PSH tail, while keeping 1460B PSH=1 bulk and 1460B PSH=0 TLS 1.3 AppData strictly 0% captured!
+            byte[] gvHostBytes = Encoding.ASCII.GetBytes("rr1---sn-xapbiu-ov1e.googlevideo.com");
+            foreach (int seg2Len in new[] { 1448, 1460 })
+            {
+                byte[] seg2Mid = new byte[seg2Len];
+                seg2Mid[0] = 0x8A; seg2Mid[1] = 0x22;
+                int sOff = 120;
+                seg2Mid[sOff] = 0x00; seg2Mid[sOff + 1] = 0x00;
+                PacketDesyncCodec.WriteUInt16Be(seg2Mid, sOff + 2, (ushort)(5 + gvHostBytes.Length));
+                PacketDesyncCodec.WriteUInt16Be(seg2Mid, sOff + 4, (ushort)(3 + gvHostBytes.Length));
+                seg2Mid[sOff + 6] = 0x00;
+                PacketDesyncCodec.WriteUInt16Be(seg2Mid, sOff + 7, (ushort)gvHostBytes.Length);
+                Buffer.BlockCopy(gvHostBytes, 0, seg2Mid, sOff + 9, gvHostBytes.Length);
+
+                byte[] rawSeg2Mid = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, (ushort)(62500 + (seg2Len & 0xF)), 443,
+                    0x51000000u + 1460u, 0x61000000u, PacketDesyncCodec.TcpFlagAck, 64, seg2Mid);
+                if (!WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawSeg2Mid, (uint)rawSeg2Mid.Length, ref outAddr) ||
+                    !WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, rawSeg2Mid, (uint)rawSeg2Mid.Length, ref outAddr))
+                    throw new Exception("v6.7 filter missed 3-segment PQ+PSK middle segment (PSH=0, " + seg2Len + "B)!");
+            }
+
+            byte[] tinyTail5B = new byte[] { 0x9B, 0x41, 0x00, 0x01, 0x02 };
+            byte[] rawTiny5B = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, 62509, 443,
+                0x51000000u + 1460u, 0x61000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, tinyTail5B);
+            if (!WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawTiny5B, (uint)rawTiny5B.Length, ref outAddr) ||
+                !WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, rawTiny5B, (uint)rawTiny5B.Length, ref outAddr))
+                throw new Exception("v6.7 filter missed tiny 5B PSH Seg-2 tail!");
+
+            byte[] appData1460 = new byte[1460];
+            appData1460[0] = 0x17; appData1460[1] = 0x03; appData1460[2] = 0x03;
+            byte[] rawApp1460NoPsh = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, 62510, 443,
+                0x51000000u, 0x61000000u, PacketDesyncCodec.TcpFlagAck, 64, appData1460);
+            byte[] bulk1460Psh = new byte[1460];
+            bulk1460Psh[0] = 0x9B; bulk1460Psh[1] = 0x41;
+            byte[] rawBulk1460Psh = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, 62511, 443,
+                0x51000000u, 0x61000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, bulk1460Psh);
+            if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawApp1460NoPsh, (uint)rawApp1460NoPsh.Length, ref outAddr) ||
+                WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawBulk1460Psh, (uint)rawBulk1460Psh.Length, ref outAddr))
+                throw new Exception("v6.7 filter illegally captured 1460B PSH=0 AppData or 1460B PSH=1 bulk TCP!");
+
+            // 2. Verify 3-segment PQ+PSK (3120B) Seg-1 emits preemptive continuation decoys for BOTH Seg 2 (seq+1460) and Seg 3 (seq+2920),
+            //    and WinDivertEngine shatters Seg-2 (1460B PSH=0) googlevideo.com SNI with bit-exact reassembly!
+            byte[] seg1Payload = new byte[1460];
+            seg1Payload[0] = 0x16; seg1Payload[1] = 0x03; seg1Payload[2] = 0x01;
+            PacketDesyncCodec.WriteUInt16Be(seg1Payload, 3, (ushort)(3120 - 5));
+            seg1Payload[5] = 0x01; seg1Payload[9] = 0x03; seg1Payload[10] = 0x03;
+            uint baseSeq = 0x71000000u;
+            byte[] rawSeg1 = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, 62520, 443, baseSeq, 0x81000000u, PacketDesyncCodec.TcpFlagAck, 64, seg1Payload);
+            ParsedPacket p1;
+            if (!ParsedPacket.TryParse(rawSeg1, rawSeg1.Length, out p1))
+                throw new Exception("Failed to parse 3-seg Seg-1");
+
+            List<DesyncPacketAction> seg1Acts = PacketDesyncCodec.BuildDesyncTlsPacketsForStrategy(
+                rawSeg1, rawSeg1.Length, p1, 6, 10, KernelTlsStrategy.ExactSeqBadAckSplit, false);
+            bool sawCont2 = false, sawCont3 = false;
+            foreach (var a in seg1Acts)
+            {
+                if (!a.IsFake) continue;
+                ParsedPacket fp;
+                if (!ParsedPacket.TryParse(a.PacketBytes, a.PacketLength, out fp)) continue;
+                if (fp.TcpSeq == unchecked(baseSeq + 1460u)) sawCont2 = true;
+                if (fp.TcpSeq == unchecked(baseSeq + 2920u)) sawCont3 = true;
+            }
+            if (!sawCont2 || !sawCont3)
+                throw new Exception("3-segment PQ+PSK Seg-1 did not emit both Seg-2 and Seg-3 preemptive continuation decoys (seg2=" + sawCont2 + ", seg3=" + sawCont3 + ")");
+
+            IspStrategyCore.ResetForTest();
+            using (var wde = new WinDivertEngine())
+            {
+                wde.ResetSyncStateForTest();
+                wde.InspectOutboundTcpActionsForTest(rawSeg1, rawSeg1.Length, p1);
+
+                byte[] seg2Payload = new byte[1460];
+                seg2Payload[0] = 0x8A; seg2Payload[1] = 0x22;
+                int sOff = 120;
+                seg2Payload[sOff] = 0x00; seg2Payload[sOff + 1] = 0x00;
+                PacketDesyncCodec.WriteUInt16Be(seg2Payload, sOff + 2, (ushort)(5 + gvHostBytes.Length));
+                PacketDesyncCodec.WriteUInt16Be(seg2Payload, sOff + 4, (ushort)(3 + gvHostBytes.Length));
+                seg2Payload[sOff + 6] = 0x00;
+                PacketDesyncCodec.WriteUInt16Be(seg2Payload, sOff + 7, (ushort)gvHostBytes.Length);
+                Buffer.BlockCopy(gvHostBytes, 0, seg2Payload, sOff + 9, gvHostBytes.Length);
+
+                byte[] rawSeg2 = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, 62520, 443,
+                    unchecked(baseSeq + 1460u), 0x81000000u, PacketDesyncCodec.TcpFlagAck, 64, seg2Payload);
+                ParsedPacket p2;
+                ParsedPacket.TryParse(rawSeg2, rawSeg2.Length, out p2);
+                List<DesyncPacketAction> seg2Acts = wde.InspectOutboundTcpActionsForTest(rawSeg2, rawSeg2.Length, p2);
+
+                int realSegs = 0;
+                bool unbrokenGv = false;
+                var reasm = new SortedDictionary<uint, byte[]>();
+                foreach (var act in seg2Acts)
+                {
+                    if (act.IsFake) continue;
+                    ParsedPacket sp;
+                    if (!ParsedPacket.TryParse(act.PacketBytes, act.PacketLength, out sp)) continue;
+                    realSegs++;
+                    byte[] sl = new byte[sp.PayloadLength];
+                    Buffer.BlockCopy(act.PacketBytes, sp.PayloadOffset, sl, 0, sp.PayloadLength);
+                    if (Encoding.ASCII.GetString(sl).Contains("googlevideo.com")) unbrokenGv = true;
+                    reasm[sp.TcpSeq] = sl;
+                }
+                if (realSegs < 3 || unbrokenGv)
+                    throw new Exception("3-seg PQ+PSK Seg-2 (PSH=0, 1460B) failed to split googlevideo.com cleanly (realSegs=" + realSegs + ")");
+                using (var ms = new MemoryStream(seg2Payload.Length))
+                {
+                    foreach (var kv in reasm) ms.Write(kv.Value, 0, kv.Value.Length);
+                    byte[] combined = ms.ToArray();
+                    if (combined.Length != seg2Payload.Length)
+                        throw new Exception("3-seg PQ+PSK Seg-2 reassembly length mismatch: " + combined.Length);
+                    for (int i = 0; i < seg2Payload.Length; i++)
+                        if (combined[i] != seg2Payload[i])
+                            throw new Exception("3-seg PQ+PSK Seg-2 reassembly byte mismatch at " + i);
+                }
+
+                // 3. Verify .c.youtube.com + .googlevideo.com cluster detection, BuildInboundTcpRstForDataInto RFC 793 exactness,
+                //    443-blackholed GGC fast-fail RST after 3 retransmits >= 1.8s, ZERO parent SLD strategy poisoning, and 45s recovery probe!
+                if (!DohResolver.IsClusterPinnedGgcHost("rr3---sn-5go7yner.googlevideo.com") ||
+                    !DohResolver.IsClusterPinnedGgcHost("rr4---sn-5go7yner.c.youtube.com"))
+                    throw new Exception("DohResolver.IsClusterPinnedGgcHost missed .googlevideo.com or .c.youtube.com cluster host!");
+
+                // Lock proven d:googlevideo.com strategy (SuccessCount >= 3)
+                IspStrategyCore.ResetForTest();
+                for (int k = 0; k < 3; k++)
+                {
+                    IspStrategyCore.RecordStrategySuccess("rr1---sn-xapbiu-ov1e.googlevideo.com", "95.181.16.12", KernelTlsStrategy.ExactSeqBadAckSplit);
+                }
+                if (!IspStrategyCore.IsTargetLockedForTest("d:googlevideo.com"))
+                    throw new Exception("Expected d:googlevideo.com to be locked after 3 confirmed successes");
+
+                byte[] deadHello = BuildSampleTlsClientHello("rr3---sn-5go7yner.googlevideo.com");
+                byte[] rawDead = BuildSyntheticIpv4TcpPacket(cliIp, stockholmDeadIp, 62530, 443,
+                    0x72000000u, 0x82000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, deadHello);
+                ParsedPacket deadPkt;
+                ParsedPacket.TryParse(rawDead, rawDead.Length, out deadPkt);
+
+                byte[] rstBuf = new byte[128];
+                int rstLen = PacketDesyncCodec.BuildInboundTcpRstForDataInto(rawDead, deadPkt, rstBuf);
+                ParsedPacket rstParsed;
+                if (rstLen != 40 || !ParsedPacket.TryParse(rstBuf, rstLen, out rstParsed) ||
+                    rstParsed.TcpSeq != deadPkt.TcpAck ||
+                    rstParsed.TcpAck != unchecked(deadPkt.TcpSeq + (uint)deadPkt.PayloadLength) ||
+                    (rstParsed.TcpFlags & (PacketDesyncCodec.TcpFlagRst | PacketDesyncCodec.TcpFlagAck)) != (PacketDesyncCodec.TcpFlagRst | PacketDesyncCodec.TcpFlagAck) ||
+                    !PacketDesyncCodec.HasValidTcpChecksum(rstBuf, rstLen) ||
+                    ComputeOnesComplement16(rstBuf, 0, 20) != 0)
+                    throw new Exception("BuildInboundTcpRstForDataInto emitted malformed RFC 793 inbound RST+ACK");
+
+                long fakeNow = DateTime.UtcNow.Ticks;
+                wde.ResetSyncStateForTest();
+                wde.UtcNowTicksOverrideForTest = () => fakeNow;
+                try
+                {
+                    // Initial send (t=0) + 3 retransmits (t=700ms, 1400ms, 2100ms) -> 3rd retransmit triggers blackhole fast-fail RST!
+                    wde.InspectOutboundTcpActionsForTest(rawDead, rawDead.Length, deadPkt);
+                    fakeNow += TimeSpan.FromMilliseconds(700).Ticks;
+                    wde.InspectOutboundTcpActionsForTest(rawDead, rawDead.Length, deadPkt);
+                    fakeNow += TimeSpan.FromMilliseconds(700).Ticks;
+                    wde.InspectOutboundTcpActionsForTest(rawDead, rawDead.Length, deadPkt);
+                    fakeNow += TimeSpan.FromMilliseconds(700).Ticks;
+                    List<DesyncPacketAction> fastFailActs = wde.InspectOutboundTcpActionsForTest(rawDead, rawDead.Length, deadPkt);
+
+                    if (!wde.IsBlackholedGgcIpForTest(stockholmDeadU32) ||
+                        wde.BlackholedGgcFastFailsCount < 1 ||
+                        wde.LastFastFailRstLenForTest != 40 ||
+                        fastFailActs.Count != 0)
+                        throw new Exception("443-blackholed GGC IP failed to trigger fast-fail RST after 3 retransmits >= 1.8s");
+
+                    // Locked parent d:googlevideo.com MUST NOT have been poisoned/unlocked by the blackholed Stockholm cluster!
+                    if (!IspStrategyCore.IsTargetLockedForTest("d:googlevideo.com") ||
+                        IspStrategyCore.GetStrategyForTarget("rr1---sn-xapbiu-ov1e.googlevideo.com", "95.181.16.12", true, false) != KernelTlsStrategy.ExactSeqBadAckSplit)
+                        throw new Exception("Blackholed Stockholm GGC cluster illegally poisoned locked parent d:googlevideo.com strategy!");
+
+                    // Subsequent fresh connection within 45s MUST fast-fail immediately on packet 1!
+                    fakeNow += TimeSpan.FromSeconds(5).Ticks;
+                    byte[] rawDead2 = BuildSyntheticIpv4TcpPacket(cliIp, stockholmDeadIp, 62531, 443,
+                        0x73000000u, 0x83000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, deadHello);
+                    ParsedPacket deadPkt2;
+                    ParsedPacket.TryParse(rawDead2, rawDead2.Length, out deadPkt2);
+                    long beforeCount = wde.BlackholedGgcFastFailsCount;
+                    List<DesyncPacketAction> instantFf = wde.InspectOutboundTcpActionsForTest(rawDead2, rawDead2.Length, deadPkt2);
+                    if (wde.BlackholedGgcFastFailsCount != beforeCount + 1 || instantFf.Count != 0)
+                        throw new Exception("Cached 443-blackholed GGC IP did not fast-fail immediately on subsequent connection!");
+
+                    // After 45s recovery interval, allow 1 probe and clear blackhole immediately on inbound ServerHello!
+                    fakeNow += TimeSpan.FromSeconds(46).Ticks;
+                    byte[] rawProbe = BuildSyntheticIpv4TcpPacket(cliIp, stockholmDeadIp, 62532, 443,
+                        0x74000000u, 0x84000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, deadHello);
+                    ParsedPacket probePkt;
+                    ParsedPacket.TryParse(rawProbe, rawProbe.Length, out probePkt);
+                    List<DesyncPacketAction> probeActs = wde.InspectOutboundTcpActionsForTest(rawProbe, rawProbe.Length, probePkt);
+                    if (probeActs.Count == 0)
+                        throw new Exception("45s recovery probe slot did not allow outbound probe through!");
+
+                    byte[] shPayload = new byte[] { 0x16, 0x03, 0x03, 0x00, 0x05, 0x02, 0x00, 0x00, 0x01, 0x00 };
+                    byte[] rawSh = BuildSyntheticIpv4TcpPacket(stockholmDeadIp, cliIp, 443, 62532,
+                        0x84000000u, unchecked(0x74000000u + (uint)deadHello.Length), (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 55, shPayload);
+                    ParsedPacket shPkt;
+                    ParsedPacket.TryParse(rawSh, rawSh.Length, out shPkt);
+                    wde.ObserveInboundServerHelloForTest(shPkt, fakeNow);
+                    if (wde.IsBlackholedGgcIpForTest(stockholmDeadU32))
+                        throw new Exception("Inbound ServerHello did not clear blackholed GGC IP entry!");
+                }
+                finally
+                {
+                    wde.UtcNowTicksOverrideForTest = null;
+                }
+            }
+
+            log.WriteLine("[PASS] 53. NetPulse 6.7 YouTube PQ+PSK 3-Segment (PSH=0 1460B + Seg2/3 Decoys) & 443-Blackholed GGC Fast-Fail RST verified");
+        }
+
+        private static void RunV67PreOobGgcAndUserspaceMultiMbStreamTest(TextWriter log)
+        {
+            // 1. Pre-header MSG_OOB (oob0) + multi-record SLD split on YouTube/GGC (attempt=0) vs post-header OOB fallback (attempt=1)
+            if (!BypassProxyEngine.ShouldUsePreHeaderOob("rr1---sn-xapbiu-ov1e.googlevideo.com", 0) ||
+                !BypassProxyEngine.ShouldUsePreHeaderOob("rr4---sn-5go7yner.c.youtube.com", 0) ||
+                BypassProxyEngine.ShouldUsePreHeaderOob("rr1---sn-xapbiu-ov1e.googlevideo.com", 1) ||
+                BypassProxyEngine.ShouldUsePreHeaderOob("discord.com", 0))
+                throw new Exception("ShouldUsePreHeaderOob policy mismatch");
+
+            byte[] gvHello = BuildSampleTlsClientHelloWithMinLength("rr1---sn-xapbiu-ov1e.googlevideo.com", 560);
+            var srv = new TcpListener(IPAddress.Loopback, 0);
+            srv.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.OutOfBandInline, true);
+            srv.Start();
+            try
+            {
+                int port = ((IPEndPoint)srv.LocalEndpoint).Port;
+                Func<int, byte[]> runOobWire = attempt =>
+                {
+                    byte[] captured = null;
+                    var rxTask = Task.Run(() =>
+                    {
+                        using (Socket acc = srv.AcceptSocket())
+                        {
+                            acc.ReceiveTimeout = 2000;
+                            using (var ms = new MemoryStream())
+                            {
+                                byte[] tmp = new byte[4096];
+                                int n;
+                                while ((n = acc.Receive(tmp)) > 0) ms.Write(tmp, 0, n);
+                                captured = ms.ToArray();
+                            }
+                        }
+                    });
+                    using (var cli = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                    {
+                        cli.Connect(IPAddress.Loopback, port);
+                        BypassProxyEngine.SendUserspaceStrategyPacket(
+                            cli, gvHello, gvHello.Length, UserspaceDesyncStrategy.OobSniSplit,
+                            "rr1---sn-xapbiu-ov1e.googlevideo.com", attempt);
+                        cli.Shutdown(SocketShutdown.Send);
+                    }
+                    if (!rxTask.Wait(2000) || captured == null)
+                        throw new Exception("Pre-OOB loopback capture timed out (attempt=" + attempt + ")");
+                    return captured;
+                };
+
+                // Attempt 0: byte 0 MUST be non-zero pre-header OOB (!= 0x00 && != 0x16), followed by clean 0x16 0x03 TLS records
+                //            that reassemble byte-for-byte into gvHello with ZERO second OOB byte (protecting Linux tp->urg_seq)!
+                byte[] wire0 = runOobWire(0);
+                if (wire0.Length <= gvHello.Length || wire0[0] == 0x00 || wire0[0] == 0x16 || wire0[1] != 0x16 || wire0[2] != 0x03)
+                    throw new Exception("Attempt 0 did not emit pre-header OOB byte before 0x16 0x03 TLS record (b0=0x" + wire0[0].ToString("X2") + ", b1=0x" + wire0[1].ToString("X2") + ")");
+
+                using (var reasm = new MemoryStream())
+                {
+                    int off = 1;
+                    int recCount = 0;
+                    while (off + 5 <= wire0.Length)
+                    {
+                        if (wire0[off] != 0x16 || wire0[off + 1] != 0x03)
+                            throw new Exception("Attempt 0 contained corrupt/extra OOB byte inside TLS stream at offset " + off);
+                        int rLen = ((wire0[off + 3] & 0xFF) << 8) | (wire0[off + 4] & 0xFF);
+                        if (off + 5 + rLen > wire0.Length)
+                            throw new Exception("Attempt 0 truncated TLS record at offset " + off);
+                        reasm.Write(wire0, off + 5, rLen);
+                        off += 5 + rLen;
+                        recCount++;
+                    }
+                    byte[] payload0 = reasm.ToArray();
+                    if (off != wire0.Length || recCount < 3 || payload0.Length != gvHello.Length - 5)
+                        throw new Exception("Attempt 0 pre-OOB TLS record reassembly mismatch (recs=" + recCount + ", len=" + payload0.Length + ")");
+                    for (int i = 0; i < payload0.Length; i++)
+                        if (payload0[i] != gvHello[i + 5])
+                            throw new Exception("Attempt 0 pre-OOB reassembly byte mismatch at " + i);
+                }
+
+                // Attempt 1: fallback post-header OOB starts directly with 0x16 0x03 at byte 0
+                byte[] wire1 = runOobWire(1);
+                if (wire1.Length <= gvHello.Length || wire1[0] != 0x16 || wire1[1] != 0x03)
+                    throw new Exception("Attempt 1 post-header OOB fallback did not begin with 0x16 0x03");
+            }
+            finally
+            {
+                try { srv.Stop(); } catch { }
+            }
+
+            // 2. Proxy SLD lock protection + IspStrategyCore cached IPv4 route seed + Wintun dead-443 GGC cache lifecycle
+            using (var proxy = new BypassProxyEngine())
+            {
+                proxy.RecordUserspaceStrategySuccess("rr1---sn-xapbiu-ov1e.googlevideo.com", UserspaceDesyncStrategy.OobSniSplit);
+                proxy.RecordUserspaceStrategyFailure("rr3---sn-5go7yner.googlevideo.com", UserspaceDesyncStrategy.OobSniSplit);
+                UserspaceDesyncStrategy parentStrat;
+                if (!proxy.TryGetCachedUserspaceStrategy("rr2---sn-xapbiu-ov1e.googlevideo.com", out parentStrat) ||
+                    parentStrat != UserspaceDesyncStrategy.OobSniSplit)
+                    throw new Exception("Blackholed GGC cluster poisoned BypassProxyEngine parent googlevideo.com strategy: " + parentStrat);
+            }
+
+            IspStrategyCore.ResetForTest();
+            IspStrategyCore.RecordStrategySuccess("rr1---sn-xapbiu-ov1e.googlevideo.com", "95.181.16.12", KernelTlsStrategy.ExactSeqBadAckSplit);
+            IPAddress[] seededIps = IspStrategyCore.GetCachedTargetIpv4Addresses();
+            if (!Array.Exists(seededIps, ip => ip != null && ip.ToString() == "95.181.16.12"))
+                throw new Exception("IspStrategyCore.GetCachedTargetIpv4Addresses did not return learned local GGC IP 95.181.16.12");
+
+            using (var wt = new WintunHybridEngine())
+            {
+                long wtNow = DateTime.UtcNow.Ticks;
+                wt.UtcNowTicksOverrideForTest = () => wtNow;
+                uint deadIp = (74u << 24) | (125u << 16) | (110u << 8) | 168u;
+                wt.RecordDead443GgcIp(deadIp);
+                if (!wt.IsDead443GgcIpForTest(deadIp) || !wt.ShouldFastFailDead443Ggc(deadIp))
+                    throw new Exception("Wintun dead-443 GGC cache failed to fast-fail recorded IP");
+                wtNow += TimeSpan.FromSeconds(46).Ticks;
+                if (wt.ShouldFastFailDead443Ggc(deadIp))
+                    throw new Exception("Wintun dead-443 GGC cache blocked 45s recovery probe");
+                if (!wt.ShouldFastFailDead443Ggc(deadIp))
+                    throw new Exception("Wintun dead-443 GGC cache failed to fast-fail concurrent attempt during probe cooldown");
+                wt.ClearDead443GgcIp(deadIp);
+                if (wt.IsDead443GgcIpForTest(deadIp))
+                    throw new Exception("Wintun ClearDead443GgcIp failed");
+            }
+
+            // 3. UserspaceTcpStack Zero-Window MSE Pause/Resume (0 RSTs across 12 sweeps!), Window-Update DupACK immunity,
+            //    Partial-ACK segment trimming + FastRetransmit, and Sustained 5 MB Video Stream with 2 simulated packet drops!
+            long ringsBefore = UserspaceTcpStack.LeasedRxRingCount;
+            uint tunIp = WintunHybridEngine.TunnelIpv4HostOrder;
+            byte[] tunIpBytes = new byte[] { 10, 254, 254, 2 };
+            byte[] ggcIpBytes = new byte[] { 95, 181, 16, 14 };
+            var txQueue = new ConcurrentQueue<byte[]>();
+            var txEvt = new AutoResetEvent(false);
+            var acceptedTcs = new TaskCompletionSource<TunTcpStream>();
+            long stackFakeNow = DateTime.UtcNow.Ticks;
+
+            using (var stack = new UserspaceTcpStack(
+                tunIp,
+                (pkt, len) =>
+                {
+                    byte[] cp = new byte[len];
+                    Buffer.BlockCopy(pkt, 0, cp, 0, len);
+                    txQueue.Enqueue(cp);
+                    txEvt.Set();
+                },
+                (s, ip, port) => acceptedTcs.TrySetResult(s),
+                null,
+                1400))
+            {
+                stack.UtcNowTicksOverrideForTest = () => stackFakeNow;
+                Func<int, byte[]> waitPkt = ms =>
+                {
+                    var sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < ms)
+                    {
+                        byte[] p;
+                        if (txQueue.TryDequeue(out p)) return p;
+                        txEvt.WaitOne(10);
+                    }
+                    return null;
+                };
+                Action<ushort, uint, uint, ushort> sendClientAck = (cPort, cSeq, cAck, rawWnd) =>
+                {
+                    byte[] a = BuildSyntheticIpv4TcpPacket(tunIpBytes, ggcIpBytes, cPort, 443, cSeq, cAck, PacketDesyncCodec.TcpFlagAck, 64, new byte[0]);
+                    PacketDesyncCodec.WriteUInt16Be(a, 34, rawWnd);
+                    PacketDesyncCodec.UpdateChecksums(a, a.Length);
+                    ParsedPacket ap;
+                    ParsedPacket.TryParse(a, a.Length, out ap);
+                    stack.ProcessOutboundPacket(a, a.Length, ap);
+                };
+
+                ushort cliPort = 54801;
+                uint cliIsn = 0x30001000u;
+                byte[] syn = new byte[48];
+                syn[0] = 0x45; PacketDesyncCodec.WriteUInt16Be(syn, 2, 48); syn[6] = 0x40; syn[8] = 64; syn[9] = 6;
+                Buffer.BlockCopy(tunIpBytes, 0, syn, 12, 4); Buffer.BlockCopy(ggcIpBytes, 0, syn, 16, 4);
+                PacketDesyncCodec.WriteUInt16Be(syn, 20, cliPort); PacketDesyncCodec.WriteUInt16Be(syn, 22, 443);
+                PacketDesyncCodec.WriteUInt32Be(syn, 24, cliIsn);
+                syn[32] = 0x70; syn[33] = PacketDesyncCodec.TcpFlagSyn; PacketDesyncCodec.WriteUInt16Be(syn, 34, 65535);
+                syn[40] = 2; syn[41] = 4; PacketDesyncCodec.WriteUInt16Be(syn, 42, 1460);
+                syn[44] = 1; syn[45] = 3; syn[46] = 3; syn[47] = 8; // WS=8 -> rawWnd=1024 == 262144B
+                PacketDesyncCodec.UpdateChecksums(syn, 48);
+                ParsedPacket synPkt; ParsedPacket.TryParse(syn, syn.Length, out synPkt);
+                stack.ProcessOutboundPacket(syn, syn.Length, synPkt);
+
+                byte[] synAck = waitPkt(1000);
+                ParsedPacket saPkt;
+                if (synAck == null || !ParsedPacket.TryParse(synAck, synAck.Length, out saPkt))
+                    throw new Exception("UserspaceTcpStack 5MB test did not receive SYN-ACK");
+
+                uint cliSeq = unchecked(cliIsn + 1u);
+                uint srvSeq0 = unchecked(saPkt.TcpSeq + 1u);
+                sendClientAck(cliPort, cliSeq, srvSeq0, 1024);
+                if (!acceptedTcs.Task.Wait(1500))
+                    throw new Exception("UserspaceTcpStack 5MB test did not accept flow");
+
+                using (TunTcpStream stream = acceptedTcs.Task.Result)
+                {
+                    // Phase A: Zero-Window pause while unacked data is in flight -> 0 RSTs across 12 sweeps!
+                    byte[] phaseA = new byte[4096];
+                    for (int i = 0; i < phaseA.Length; i++) phaseA[i] = (byte)((i * 7 + 3) & 0xFF);
+                    stream.Write(phaseA, 0, phaseA.Length);
+
+                    int phaseASegs = 0;
+                    while (phaseASegs < 3)
+                    {
+                        byte[] dp = waitPkt(500);
+                        if (dp == null) break;
+                        phaseASegs++;
+                    }
+                    if (phaseASegs != 3)
+                        throw new Exception("Expected 3 initial segments for 4096B write at MSS=1360, got " + phaseASegs);
+
+                    uint ackAfterSeg0 = unchecked(srvSeq0 + 1360u);
+                    sendClientAck(cliPort, cliSeq, ackAfterSeg0, 0); // ClientWnd == 0 with 2 unacked segments still in flight!
+
+                    int persistProbes = 0;
+                    for (int s = 0; s < 12; s++)
+                    {
+                        stackFakeNow += TimeSpan.FromMilliseconds(600).Ticks;
+                        stack.SweepFlowsForTest();
+                        byte[] sp;
+                        while (txQueue.TryDequeue(out sp))
+                        {
+                            ParsedPacket pp;
+                            if (!ParsedPacket.TryParse(sp, sp.Length, out pp)) continue;
+                            if ((pp.TcpFlags & PacketDesyncCodec.TcpFlagRst) != 0)
+                                throw new Exception("UserspaceTcpStack sent fatal TCP RST during Zero-Window MSE pause (sweep " + s + ")!");
+                            if (pp.PayloadLength == 0 && pp.TcpSeq == unchecked(ackAfterSeg0 - 1u))
+                                persistProbes++;
+                        }
+                    }
+                    if (stack.ActiveFlowCount != 1 || persistProbes < 10)
+                        throw new Exception("Zero-window persist failed (flows=" + stack.ActiveFlowCount + ", probes=" + persistProbes + ")");
+
+                    // Reopen window + 3 pure Window-Update ACKs (changing window) MUST emit 0 spurious dup-ACK retransmits!
+                    sendClientAck(cliPort, cliSeq, ackAfterSeg0, 256);
+                    sendClientAck(cliPort, cliSeq, ackAfterSeg0, 512);
+                    sendClientAck(cliPort, cliSeq, ackAfterSeg0, 1024);
+                    byte[] spurious;
+                    if (txQueue.TryDequeue(out spurious))
+                        throw new Exception("Pure Window-Update ACKs falsely triggered a spurious dup-ACK retransmit!");
+
+                    // Partial ACK inside seg1 (halfway: +680B) + 3 true dup-ACKs -> FastRetransmit MUST send exact 680B trimmed suffix!
+                    uint partialAck = unchecked(ackAfterSeg0 + 680u);
+                    sendClientAck(cliPort, cliSeq, partialAck, 1024);
+                    sendClientAck(cliPort, cliSeq, partialAck, 1024);
+                    sendClientAck(cliPort, cliSeq, partialAck, 1024);
+                    sendClientAck(cliPort, cliSeq, partialAck, 1024);
+                    byte[] fastRetx = waitPkt(500);
+                    ParsedPacket frPkt = default(ParsedPacket);
+                    bool frParsed = fastRetx != null && ParsedPacket.TryParse(fastRetx, fastRetx.Length, out frPkt);
+                    if (!frParsed || frPkt.TcpSeq != partialAck || frPkt.PayloadLength != 680)
+                        throw new Exception("Partial-ACK trimming + FastRetransmit mismatch (seq=" + (frParsed ? frPkt.TcpSeq.ToString() : "null") + ", len=" + (frParsed ? frPkt.PayloadLength.ToString() : "0") + ")");
+                    for (int i = 0; i < 680; i++)
+                    {
+                        if (fastRetx[frPkt.PayloadOffset + i] != phaseA[1360 + 680 + i])
+                            throw new Exception("Partial-ACK trimmed retransmit payload corrupted at offset " + i);
+                    }
+                    // Clear all Phase A bytes
+                    uint streamBaseSeq = unchecked(srvSeq0 + (uint)phaseA.Length);
+                    sendClientAck(cliPort, cliSeq, streamBaseSeq, 1024);
+
+                    // Phase B: Sustained 5 MB (5,242,880 B) continuous multi-chunk download with 2 simulated mid-stream packet drops!
+                    const int totalVideoBytes = 5 * 1024 * 1024;
+                    Exception writerEx = null;
+                    var writerTask = Task.Run(() =>
+                    {
+                        try
+                        {
+                            byte[] chunk = new byte[65536];
+                            int sent = 0;
+                            while (sent < totalVideoBytes)
+                            {
+                                int n = Math.Min(chunk.Length, totalVideoBytes - sent);
+                                for (int i = 0; i < n; i++)
+                                    chunk[i] = (byte)(((sent + i) * 31 + 17) & 0xFF);
+                                stream.Write(chunk, 0, n);
+                                sent += n;
+                            }
+                        }
+                        catch (Exception ex) { writerEx = ex; }
+                    });
+
+                    uint cliRcvNxt = streamBaseSeq;
+                    int totalReceived = 0;
+                    bool droppedAt1Mb = false;
+                    bool droppedAt3Mb = false;
+                    int fastRecovers = 0;
+                    int pktsSinceAck = 0;
+                    var ooo = new SortedDictionary<uint, byte[]>();
+                    var dlSw = Stopwatch.StartNew();
+
+                    while (totalReceived < totalVideoBytes && dlSw.ElapsedMilliseconds < 15000)
+                    {
+                        byte[] pkt = waitPkt(40);
+                        if (pkt == null)
+                        {
+                            if (pktsSinceAck > 0)
+                            {
+                                pktsSinceAck = 0;
+                                sendClientAck(cliPort, cliSeq, cliRcvNxt, 1024);
+                                continue;
+                            }
+                            stackFakeNow += TimeSpan.FromMilliseconds(300).Ticks;
+                            stack.SweepFlowsForTest();
+                            continue;
+                        }
+                        if (pkt.Length > 1400)
+                            throw new Exception("5MB stream emitted packet > 1400B TUN MTU: " + pkt.Length);
+                        ParsedPacket pp;
+                        if (!ParsedPacket.TryParse(pkt, pkt.Length, out pp) || pp.PayloadLength <= 0)
+                            continue;
+
+                        // Simulate 2 single-packet drops at 1 MB and 3 MB to verify real 3-dup-ACK fast recovery!
+                        if (!droppedAt1Mb && totalReceived >= 1048576 && pp.TcpSeq == cliRcvNxt)
+                        {
+                            droppedAt1Mb = true;
+                            continue;
+                        }
+                        if (!droppedAt3Mb && totalReceived >= 3145728 && pp.TcpSeq == cliRcvNxt)
+                        {
+                            droppedAt3Mb = true;
+                            continue;
+                        }
+
+                        if (pp.TcpSeq == cliRcvNxt)
+                        {
+                            bool hadOoo = ooo.Count > 0;
+                            if (hadOoo) fastRecovers++;
+                            for (int i = 0; i < pp.PayloadLength; i++)
+                            {
+                                byte expected = (byte)(((totalReceived + i) * 31 + 17) & 0xFF);
+                                if (pkt[pp.PayloadOffset + i] != expected)
+                                    throw new Exception("5MB stream byte mismatch at offset " + (totalReceived + i));
+                            }
+                            cliRcvNxt = unchecked(cliRcvNxt + (uint)pp.PayloadLength);
+                            totalReceived += pp.PayloadLength;
+
+                            while (ooo.Count > 0)
+                            {
+                                byte[] nextSeg;
+                                if (!ooo.TryGetValue(cliRcvNxt, out nextSeg)) break;
+                                ooo.Remove(cliRcvNxt);
+                                for (int i = 0; i < nextSeg.Length; i++)
+                                {
+                                    byte expected = (byte)(((totalReceived + i) * 31 + 17) & 0xFF);
+                                    if (nextSeg[i] != expected)
+                                        throw new Exception("5MB stream OOO reassembly byte mismatch at offset " + (totalReceived + i));
+                                }
+                                cliRcvNxt = unchecked(cliRcvNxt + (uint)nextSeg.Length);
+                                totalReceived += nextSeg.Length;
+                            }
+                            if (hadOoo || ++pktsSinceAck >= 4 || totalReceived >= totalVideoBytes)
+                            {
+                                pktsSinceAck = 0;
+                                sendClientAck(cliPort, cliSeq, cliRcvNxt, 1024);
+                            }
+                        }
+                        else if ((int)unchecked(pp.TcpSeq - cliRcvNxt) > 0)
+                        {
+                            if (!ooo.ContainsKey(pp.TcpSeq))
+                            {
+                                byte[] copy = new byte[pp.PayloadLength];
+                                Buffer.BlockCopy(pkt, pp.PayloadOffset, copy, 0, pp.PayloadLength);
+                                ooo[pp.TcpSeq] = copy;
+                            }
+                            // Send immediate Dup-ACK to drive 3-dup-ACK FastRetransmit!
+                            sendClientAck(cliPort, cliSeq, cliRcvNxt, 1024);
+                        }
+                    }
+
+                    if (!writerTask.Wait(5000) || writerEx != null)
+                        throw new Exception("5MB video writer failed: " + (writerEx != null ? writerEx.Message : "timeout"));
+                    if (totalReceived != totalVideoBytes || fastRecovers < 2)
+                        throw new Exception("5MB video stream incomplete (rx=" + totalReceived + "/" + totalVideoBytes + ", fastRecovers=" + fastRecovers + ")");
+                }
+
+                // Tear down cleanly with client RST so flow & RxRing return to pool immediately
+                byte[] rstClose = BuildSyntheticIpv4TcpPacket(tunIpBytes, ggcIpBytes, cliPort, 443, cliSeq, 0, PacketDesyncCodec.TcpFlagRst, 64, new byte[0]);
+                ParsedPacket rstCloseP; ParsedPacket.TryParse(rstClose, rstClose.Length, out rstCloseP);
+                stack.ProcessOutboundPacket(rstClose, rstClose.Length, rstCloseP);
+            }
+
+            if (UserspaceTcpStack.LeasedRxRingCount > ringsBefore)
+                throw new Exception("UserspaceTcpStack RxRing leak after 5MB stream: before=" + ringsBefore + ", after=" + UserspaceTcpStack.LeasedRxRingCount);
+
+            log.WriteLine("[PASS] 54. NetPulse 6.7 Pre-OOB GGC Desync, Cached-GGC Route Seed & UserspaceTcpStack 5 MB Zero-Window Stream verified");
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)
