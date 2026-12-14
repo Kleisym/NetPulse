@@ -630,6 +630,24 @@ namespace NetPulse.Bypass
             return false;
         }
 
+        private bool HasProvenUserspaceStrategy(string host)
+        {
+            string exactKey, parentKey;
+            GetStrategyCacheKeys(host, out exactKey, out parentKey);
+            if (exactKey == null) return false;
+            long minFreshTicks = DateTime.UtcNow.AddMinutes(-30).Ticks;
+            UserspaceStrategyEntry entry;
+            if (_hostUserspaceStrategyCache.TryGetValue(exactKey, out entry) && entry.UpdatedAtTicks >= minFreshTicks)
+            {
+                return entry.FailureStreak == 0;
+            }
+            if (parentKey != null && _hostUserspaceStrategyCache.TryGetValue(parentKey, out entry) && entry.UpdatedAtTicks >= minFreshTicks)
+            {
+                return entry.FailureStreak == 0;
+            }
+            return false;
+        }
+
         private static bool IsGoogleVideoHost(string host)
         {
             if (string.IsNullOrEmpty(host)) return false;
@@ -3733,7 +3751,8 @@ namespace NetPulse.Bypass
                             pipeUsStrategy = UserspaceDesyncStrategy.SldRecord3Tcp1BFlush;
                             SendSingleRecordTcpSplit(remoteSocket, firstPacket, firstLen, 1);
                         }
-                        else if (!hasCachedUs && IsGoogleOrYouTubeProxyRaceHost(desyncHostHint) && !IsLoopbackTargetHost(targetHost))
+                        else if ((!hasCachedUs || !HasProvenUserspaceStrategy(desyncHostHint)) &&
+                                 IsGoogleOrYouTubeProxyRaceHost(desyncHostHint) && !IsLoopbackTargetHost(targetHost))
                         {
                             Socket primarySock = remoteSocket;
                             remoteSocket = null;
@@ -3876,9 +3895,9 @@ namespace NetPulse.Bypass
             return true;
         }
 
-        internal static bool ShouldUsePreHeaderOob(string hostHint, int retryAttempt)
+        private static bool IsEligibleForPreHeaderOobHost(string hostHint)
         {
-            if (retryAttempt != 0 || string.IsNullOrEmpty(hostHint)) return false;
+            if (string.IsNullOrEmpty(hostHint)) return false;
             if (PacketDesyncCodec.IsPureDomesticDomain(hostHint) ||
                 PacketDesyncCodec.IsAntiCheatDomain(hostHint) ||
                 PacketDesyncCodec.IsPassthroughGameDomain(hostHint))
@@ -3886,30 +3905,54 @@ namespace NetPulse.Bypass
             return true;
         }
 
+        internal static bool ShouldUsePreHeaderOob(string hostHint, int retryAttempt)
+        {
+            return ShouldUsePreHeaderOob(hostHint, retryAttempt, false);
+        }
+
+        internal static bool ShouldUsePreHeaderOob(string hostHint, int retryAttempt, bool preferPreHeaderOob)
+        {
+            if (!IsEligibleForPreHeaderOobHost(hostHint)) return false;
+            if (preferPreHeaderOob) return true;
+            // Never permanently lock out Pre-Header OOB on retry: even attempts (0, 2, 4, ...) and negative
+            // explicit sentinel use Pre-Header OOB, while odd attempts (1, 3, ...) try Post-Header OOB fallback.
+            return retryAttempt < 0 || (retryAttempt % 2) == 0;
+        }
+
         internal static string SendUserspaceStrategyPacket(
             Socket socket, byte[] buf, int len, UserspaceDesyncStrategy strategy, string targetHostHint, int retryAttempt = 0)
+        {
+            return SendUserspaceStrategyPacket(socket, buf, len, strategy, targetHostHint, retryAttempt, false);
+        }
+
+        internal static string SendUserspaceStrategyPacket(
+            Socket socket, byte[] buf, int len, UserspaceDesyncStrategy strategy, string targetHostHint, int retryAttempt, bool forcePreHeaderOob)
         {
             if (strategy == UserspaceDesyncStrategy.OobSniSplit &&
                 socket != null && buf != null && len > 0 &&
                 TlsDpiSplitter.LooksLikeClientHello(buf, len))
             {
                 string sni;
-                if (TrySendOobSniAndSldSplit(socket, buf, len, targetHostHint, retryAttempt, out sni))
+                if (TrySendOobSniAndSldSplit(socket, buf, len, targetHostHint, retryAttempt, forcePreHeaderOob, out sni))
                     return sni;
             }
-            return TlsDpiSplitter.SendFirstPacketUserspaceV4(socket, buf, len, strategy, targetHostHint, retryAttempt);
+            int effectiveAttempt = (strategy == UserspaceDesyncStrategy.OobSniSplit &&
+                ShouldUsePreHeaderOob(targetHostHint, retryAttempt, forcePreHeaderOob))
+                ? 0
+                : retryAttempt;
+            return TlsDpiSplitter.SendFirstPacketUserspaceV4(socket, buf, len, strategy, targetHostHint, effectiveAttempt);
         }
 
         /// <summary>
         /// Splits a TLS ClientHello into MSS-safe (&lt;=512B) RFC 5246 records cutting BOTH the first SNI subdomain
         /// label (sniStart + 1..3, breaking e.g. "you|tubei.googleapis.com") AND the SLD midpoint ("googl|evideo.com").
-        /// For YouTube/GGC on attempt 0 (retryAttempt == 0), injects a SINGLE polymorphic non-zero TCP OOB (URG) byte
-        /// BEFORE byte 0 (defeating local ISP GGC 2-stage TSPU blocks on 0x16 0x03 at offset 0 AND unsplit SNI while
-        /// keeping Linux kernel's single tp->urg_seq strictly pinned to byte 0); on retryAttempt &gt;= 1 or non-YouTube
-        /// hosts, falls back to injecting the single OOB byte at cut1 inside the SNI.
+        /// Supports explicit Pre-Header OOB (forcePreHeaderOob=true or even retryAttempt=0,2,...) injecting a SINGLE
+        /// polymorphic non-zero TCP OOB (URG) byte BEFORE byte 0 (defeating local ISP GGC 2-stage TSPU blocks on 0x16 0x03
+        /// at offset 0 AND unsplit SNI while keeping Linux kernel's single tp->urg_seq strictly pinned to byte 0),
+        /// and Post-Header OOB fallback (odd retryAttempt=1,3,...) injecting the single OOB byte at cut1 inside the SNI.
         /// </summary>
         private static bool TrySendOobSniAndSldSplit(
-            Socket socket, byte[] buf, int len, string targetHostHint, int retryAttempt, out string detectedSni)
+            Socket socket, byte[] buf, int len, string targetHostHint, int retryAttempt, bool forcePreHeaderOob, out string detectedSni)
         {
             detectedSni = null;
             int recEnd = TlsDpiSplitter.ExpectedClientHelloLength(buf, len);
@@ -3932,7 +3975,7 @@ namespace NetPulse.Bypass
             byte verMin = buf[2];
             int trailingLen = len - recEnd;
             string effectiveHost = !string.IsNullOrEmpty(detectedSni) ? detectedSni : targetHostHint;
-            bool usePreHeaderOob = ShouldUsePreHeaderOob(effectiveHost, retryAttempt);
+            bool usePreHeaderOob = ShouldUsePreHeaderOob(effectiveHost, retryAttempt, forcePreHeaderOob);
 
             try { socket.NoDelay = true; } catch { }
 
@@ -4036,11 +4079,12 @@ namespace NetPulse.Bypass
 
             UserspaceDesyncStrategy[] legStrategies;
             int[] legAttempts;
+            bool[] legForcePreOob;
             if (firstLen >= 900)
             {
-                // v6.7 YouTube Shorts & PQ GGC race:
-                // Leg 0: pre-header OOB (attempt=0, defeats local ISP GGC 2-stage TSPU block on byte-0 0x16 0x03 + SNI)
-                // Leg 1: post-header OOB (attempt=1, fallback if edge dislikes byte-0 URG)
+                // v7.0 YouTube Shorts & PQ GGC race:
+                // Leg 0: explicit Pre-Header OOB (defeats local ISP GGC 2-stage TSPU block on byte-0 0x16 0x03 + SNI)
+                // Leg 1: explicit Post-Header OOB (fallback if edge dislikes byte-0 URG)
                 // Leg 2: 0-OOB Hdr2Sni2Bulk
                 legStrategies = new UserspaceDesyncStrategy[]
                 {
@@ -4049,6 +4093,7 @@ namespace NetPulse.Bypass
                     UserspaceDesyncStrategy.Hdr2Sni2Bulk
                 };
                 legAttempts = new int[] { 0, 1, 0 };
+                legForcePreOob = new bool[] { true, false, false };
             }
             else if (IsGoogleVideoHost(desyncHostHint) || PacketDesyncCodec.IsYoutubeOrGoogleVideoHost(desyncHostHint))
             {
@@ -4056,9 +4101,10 @@ namespace NetPulse.Bypass
                 {
                     UserspaceDesyncStrategy.OobSniSplit,
                     UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.SldRecord3Tcp1BFlush
+                    UserspaceDesyncStrategy.Hdr2Sni2Bulk
                 };
                 legAttempts = new int[] { 0, 1, 0 };
+                legForcePreOob = new bool[] { true, false, false };
             }
             else
             {
@@ -4069,6 +4115,7 @@ namespace NetPulse.Bypass
                     UserspaceDesyncStrategy.OobSniSplit
                 };
                 legAttempts = new int[] { 0, 0, 0 };
+                legForcePreOob = new bool[] { false, false, true };
             }
 
             const int legCount = 3;
@@ -4121,7 +4168,7 @@ namespace NetPulse.Bypass
 
                         ConfigureHighSpeedSocket(sock);
                         SendUserspaceStrategyPacket(
-                            sock, helloCopy, helloCopy.Length, legStrategies[legIdx], desyncHostHint, legAttempts[legIdx]);
+                            sock, helloCopy, helloCopy.Length, legStrategies[legIdx], desyncHostHint, legAttempts[legIdx], legForcePreOob[legIdx]);
 
                         recvBuf = RentPumpBuffer();
                         int totalRead = 0;
@@ -5169,6 +5216,7 @@ namespace NetPulse.Bypass
                     SafeCloseOutboundSocket(oldRemote);
 
                     HostDesyncStrategy nextLegacy = _strategy;
+                    UserspaceDesyncStrategy prevUs = _usStrategy;
                     UserspaceDesyncStrategy nextUs = _usStrategy;
                     if (_useUserspaceV4)
                     {
@@ -5202,8 +5250,10 @@ namespace NetPulse.Bypass
                             }
                             else
                             {
+                                bool forcePreOob = (nextUs == UserspaceDesyncStrategy.OobSniSplit && prevUs != UserspaceDesyncStrategy.OobSniSplit);
+                                int sendAttempt = (nextUs == UserspaceDesyncStrategy.OobSniSplit && prevUs == UserspaceDesyncStrategy.OobSniSplit) ? 1 : attempt;
                                 SendUserspaceStrategyPacket(
-                                    newRemote, hello, hello.Length, nextUs, _strategyHost, attempt);
+                                    newRemote, hello, hello.Length, nextUs, _strategyHost, sendAttempt, forcePreOob);
                             }
                         }
                         else

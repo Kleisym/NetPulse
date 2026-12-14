@@ -27,9 +27,6 @@ namespace NetPulse.Bypass
 
         private const uint IpStatusSuccess = 0;
         private const uint IpStatusTtlExpiredTransit = 11013;
-        private static readonly object FpCacheLock = new object();
-        private static string _cachedNetworkFp = "";
-        private static long _cachedNetworkFpTicks;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct IpOptionInformation
@@ -67,119 +64,18 @@ namespace NetPulse.Bypass
         private static string _lastProbedFingerprint = "";
 
         /// <summary>
-        /// Builds a canonical fingerprint combining active NIC IPv4/gateway topology with active DNS servers.
-        /// Single-pass over NetworkInterface (cached briefly across bursts, invalidated immediately on network change).
+        /// Builds the single unified canonical network fingerprint shared with DohResolver.GetActiveNetworkFingerprint()
+        /// (using NetworkAccelerator.GetInternetRouteVpnFingerprintToken(), stripping volatile IPv6 %scopeId,
+        /// and excluding virtual/VPN/NetPulse TUN adapters) so IspStrategyCore never flaps or wipes learned strategies.
         /// </summary>
+        public static string BuildCanonicalNetworkFingerprint()
+        {
+            return NetworkAccelerator.BuildCanonicalNetworkFingerprint();
+        }
+
         public static string GetCurrentNetworkFingerprint()
         {
-            long nowTicks = Environment.TickCount & 0x7FFFFFFFL;
-            lock (FpCacheLock)
-            {
-                if (!string.IsNullOrEmpty(_cachedNetworkFp) &&
-                    _cachedNetworkFpTicks != 0 &&
-                    unchecked(nowTicks - _cachedNetworkFpTicks) < 5000)
-                {
-                    return _cachedNetworkFp;
-                }
-            }
-
-            try
-            {
-                var entries = new List<string>(4);
-                var dnsServers = new List<string>(8);
-                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
-                {
-                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
-                        ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
-                    if (NetworkAccelerator.IsIgnoredVirtualAdapter(ni.Name, ni.Description)) continue;
-
-                    IPInterfaceProperties props = ni.GetIPProperties();
-                    if (props.GatewayAddresses == null || props.GatewayAddresses.Count == 0) continue;
-
-                    var ips = new List<string>(4);
-                    foreach (UnicastIPAddressInformation ua in props.UnicastAddresses)
-                    {
-                        if (ua.Address != null && ua.Address.AddressFamily == AddressFamily.InterNetwork &&
-                            !IPAddress.IsLoopback(ua.Address))
-                        {
-                            ips.Add(ua.Address.ToString());
-                        }
-                    }
-
-                    var gws = new List<string>(4);
-                    foreach (GatewayIPAddressInformation gw in props.GatewayAddresses)
-                    {
-                        if (gw.Address != null && !IPAddress.IsLoopback(gw.Address) &&
-                            !gw.Address.Equals(IPAddress.Any) && !gw.Address.Equals(IPAddress.IPv6Any))
-                        {
-                            gws.Add(gw.Address.ToString());
-                        }
-                    }
-
-                    if (ips.Count == 0 && gws.Count == 0) continue;
-                    ips.Sort(StringComparer.Ordinal);
-                    gws.Sort(StringComparer.Ordinal);
-                    entries.Add(ni.Id + "|" + string.Join(",", ips) + "|" + string.Join(",", gws));
-
-                    if (props.DnsAddresses != null)
-                    {
-                        foreach (IPAddress dns in props.DnsAddresses)
-                        {
-                            if (dns == null || IPAddress.IsLoopback(dns)) continue;
-                            if (dns.AddressFamily == AddressFamily.InterNetwork ||
-                                dns.AddressFamily == AddressFamily.InterNetworkV6)
-                            {
-                                string s = dns.ToString();
-                                if (!dnsServers.Contains(s)) dnsServers.Add(s);
-                            }
-                        }
-                    }
-                }
-
-                string result;
-                if (entries.Count == 0)
-                {
-                    result = "none";
-                }
-                else
-                {
-                    entries.Sort(StringComparer.Ordinal);
-                    string baseFp = string.Join(";", entries);
-                    if (dnsServers.Count == 0)
-                    {
-                        result = baseFp;
-                    }
-                    else
-                    {
-                        dnsServers.Sort(StringComparer.Ordinal);
-                        byte[] hashInput = Encoding.UTF8.GetBytes(string.Join(",", dnsServers));
-                        byte[] hash;
-                        using (SHA256 sha = SHA256.Create())
-                        {
-                            hash = sha.ComputeHash(hashInput);
-                        }
-
-                        var hex = new StringBuilder(16);
-                        for (int i = 0; i < 8 && i < hash.Length; i++)
-                            hex.Append(hash[i].ToString("x2"));
-
-                        result = baseFp + "|dns=" + hex.ToString();
-                    }
-                }
-                result = result + "|vpn=" + NetworkAccelerator.GetVpnFingerprintToken();
-
-                lock (FpCacheLock)
-                {
-                    _cachedNetworkFp = result;
-                    _cachedNetworkFpTicks = Environment.TickCount & 0x7FFFFFFFL;
-                }
-                return result;
-            }
-            catch
-            {
-                return "none";
-            }
+            return BuildCanonicalNetworkFingerprint();
         }
 
         public static bool IsPrivateOrCgnatIpv4(IPAddress ip)
@@ -602,11 +498,7 @@ namespace NetPulse.Bypass
         public static void OnNetworkChanged(string newFingerprint = null, Action<string> log = null)
         {
             Interlocked.Increment(ref _probeEpoch);
-            lock (FpCacheLock)
-            {
-                _cachedNetworkFp = "";
-                _cachedNetworkFpTicks = 0;
-            }
+            NetworkAccelerator.InvalidateCanonicalFingerprintCache();
             _lastProbedFingerprint = "";
             Volatile.Write(ref _lastProbeTicks, 0);
 

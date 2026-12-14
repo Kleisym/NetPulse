@@ -738,11 +738,17 @@ namespace NetPulse.Bypass
                    combined.Contains("vpn");
         }
 
+        public static bool IsOwnNetPulseTunnelAdapter(string name, string description)
+        {
+            string combined = ((name ?? "") + " " + (description ?? "")).ToLowerInvariant();
+            return combined.Length > 0 && combined.Contains("netpulse");
+        }
+
         public static bool IsExcludedTunnelOrVpnAdapter(string name, string description)
         {
             string combined = ((name ?? "") + " " + (description ?? "")).ToLowerInvariant();
             if (combined.Length == 0) return false;
-            return combined.Contains("netpulse") || IsThirdPartyVpnAdapter(name, description);
+            return IsOwnNetPulseTunnelAdapter(name, description) || IsThirdPartyVpnAdapter(name, description);
         }
 
         public static bool IsOverlayOnlyMeshVpnAdapter(string name, string description)
@@ -845,11 +851,13 @@ namespace NetPulse.Bypass
 
         private static void OnNetworkAddressChangedForVpn(object sender, EventArgs e)
         {
+            InvalidateCanonicalFingerprintCache();
             ScheduleFastVpnRefresh();
         }
 
         private static void OnNetworkAvailabilityChangedForVpn(object sender, NetworkAvailabilityEventArgs e)
         {
+            InvalidateCanonicalFingerprintCache();
             ScheduleFastVpnRefresh();
         }
 
@@ -1006,6 +1014,9 @@ namespace NetPulse.Bypass
                 {
                     VpnAdapterProbeInfo a = adapters[i];
                     if (!a.IsUp) continue;
+                    // NetPulse 7.0 (RC4): Never treat NetPulse's own Wintun TUN adapter as an external VPN
+                    // or bake its ifIndex into VpnSymbiosisSnapshot.FingerprintToken / ActiveVpnName!
+                    if (IsOwnNetPulseTunnelAdapter(a.Name, a.Description)) continue;
                     bool isThirdParty = IsThirdPartyVpnAdapter(a.Name, a.Description);
                     bool isExcluded = isThirdParty || IsExcludedTunnelOrVpnAdapter(a.Name, a.Description);
                     if (!isExcluded) continue;
@@ -1102,6 +1113,7 @@ namespace NetPulse.Bypass
                     {
                         if (ni.OperationalStatus != OperationalStatus.Up) continue;
                         if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                        if (IsOwnNetPulseTunnelAdapter(ni.Name, ni.Description)) continue;
                         if (!IsExcludedTunnelOrVpnAdapter(ni.Name, ni.Description)) continue;
 
                         uint v4If = 0, v6If = 0;
@@ -1204,6 +1216,124 @@ namespace NetPulse.Bypass
             if (!snap.FullTunnelVpnActive) return "none";
             string name = string.IsNullOrWhiteSpace(snap.ActiveVpnName) ? "vpn" : snap.ActiveVpnName.Trim();
             return "full:" + name;
+        }
+
+        private static readonly object _canonicalFpCacheLock = new object();
+        private static string _cachedCanonicalNicBaseFp;
+        private static long _cachedCanonicalNicBaseTicks;
+
+        public static void InvalidateCanonicalFingerprintCache()
+        {
+            lock (_canonicalFpCacheLock)
+            {
+                _cachedCanonicalNicBaseFp = null;
+                _cachedCanonicalNicBaseTicks = 0;
+            }
+        }
+
+        /// <summary>
+        /// Single unified canonical network fingerprint shared by IspFingerprinter.GetCurrentNetworkFingerprint()
+        /// and DohResolver.GetActiveNetworkFingerprint().
+        /// Combines active physical NIC IPv4 addresses + stable gateways (stripping volatile IPv6 %scopeId,
+        /// preferring IPv4 gateways, ignoring virtual/VPN/NetPulse TUN adapters) with the internet-route-only
+        /// VPN token (GetInternetRouteVpnFingerprintToken) so IspStrategyCore never flaps or wipes learned strategies.
+        /// </summary>
+        public static string BuildCanonicalNetworkFingerprint()
+        {
+            string baseFp = null;
+            long nowTicks = Environment.TickCount & 0x7FFFFFFFL;
+            lock (_canonicalFpCacheLock)
+            {
+                if (!string.IsNullOrEmpty(_cachedCanonicalNicBaseFp) &&
+                    _cachedCanonicalNicBaseTicks != 0 &&
+                    unchecked(nowTicks - _cachedCanonicalNicBaseTicks) < 2000)
+                {
+                    baseFp = _cachedCanonicalNicBaseFp;
+                }
+            }
+
+            if (baseFp == null)
+            {
+                try
+                {
+                    var entries = new List<string>(4);
+                    foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                    {
+                        if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                        if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                            ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                        if (IsIgnoredVirtualAdapter(ni.Name, ni.Description)) continue;
+
+                        IPInterfaceProperties props = ni.GetIPProperties();
+                        if (props == null || props.GatewayAddresses == null || props.GatewayAddresses.Count == 0) continue;
+
+                        var ips = new List<string>(4);
+                        foreach (UnicastIPAddressInformation ua in props.UnicastAddresses)
+                        {
+                            if (ua.Address != null && ua.Address.AddressFamily == AddressFamily.InterNetwork &&
+                                !IPAddress.IsLoopback(ua.Address))
+                            {
+                                ips.Add(ua.Address.ToString());
+                            }
+                        }
+
+                        var gwsV4 = new List<string>(4);
+                        var gwsV6 = new List<string>(4);
+                        foreach (GatewayIPAddressInformation gw in props.GatewayAddresses)
+                        {
+                            if (gw.Address != null && !IPAddress.IsLoopback(gw.Address) &&
+                                !gw.Address.Equals(IPAddress.Any) && !gw.Address.Equals(IPAddress.IPv6Any))
+                            {
+                                if (gw.Address.AddressFamily == AddressFamily.InterNetwork)
+                                {
+                                    gwsV4.Add(gw.Address.ToString());
+                                }
+                                else if (gw.Address.AddressFamily == AddressFamily.InterNetworkV6)
+                                {
+                                    // Strip volatile Windows %scopeId (e.g. %17 vs %18 on virtual NIC churn)
+                                    string gwStr = gw.Address.ToString();
+                                    int pct = gwStr.IndexOf('%');
+                                    if (pct > 0) gwStr = gwStr.Substring(0, pct);
+                                    gwsV6.Add(gwStr);
+                                }
+                            }
+                        }
+
+                        // Prefer stable IPv4 gateway(s); only include IPv6 gateways if the adapter has no IPv4 gateway
+                        // so link-local IPv6 RA / scope churn never invalidates ISP caches or resets pools.
+                        var gws = gwsV4.Count > 0 ? gwsV4 : gwsV6;
+                        if (ips.Count == 0 && gws.Count == 0) continue;
+                        ips.Sort(StringComparer.Ordinal);
+                        gws.Sort(StringComparer.Ordinal);
+                        entries.Add(ni.Id + "|" + string.Join(",", ips) + "|" + string.Join(",", gws));
+                    }
+
+                    if (entries.Count == 0)
+                    {
+                        baseFp = "none";
+                    }
+                    else
+                    {
+                        entries.Sort(StringComparer.Ordinal);
+                        baseFp = string.Join(";", entries);
+                    }
+
+                    lock (_canonicalFpCacheLock)
+                    {
+                        _cachedCanonicalNicBaseFp = baseFp;
+                        _cachedCanonicalNicBaseTicks = Environment.TickCount & 0x7FFFFFFFL;
+                    }
+                }
+                catch
+                {
+                    return "none";
+                }
+            }
+
+            if (string.Equals(baseFp, "none", StringComparison.Ordinal))
+                return "none";
+
+            return baseFp + "|vpn=" + GetInternetRouteVpnFingerprintToken();
         }
 
         public static int DetectActiveInterfaceMtu(out List<string> activeAdapterIds)

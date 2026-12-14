@@ -111,6 +111,16 @@ namespace NetPulse.Bypass
             }
         }
 
+        public void AbortWithRst()
+        {
+            Abort();
+        }
+
+        public void SendResetAndClose()
+        {
+            Abort();
+        }
+
         internal int TryReadNonBlocking(byte[] buffer, int offset, int count, Action onReady, out bool eof, out bool aborted)
         {
             if (Volatile.Read(ref _closed) != 0)
@@ -291,6 +301,7 @@ namespace NetPulse.Bypass
             public uint RemoteFinSeq;
             public bool RemoteFinProcessed;
             public bool Aborted;
+            public bool PendingFin;
             public bool LocalFinSent;
             public bool EventsDisposed;
             public Action OnRxAvailable;
@@ -417,10 +428,12 @@ namespace NetPulse.Bypass
         private long _zeroWindowPersistRetransmits;
         private long _fastRetransmits;
         private long _halfClosedReapedCount;
+        private long _deferredFinFlushes;
 
         public long ZeroWindowPersistRetransmits => Interlocked.Read(ref _zeroWindowPersistRetransmits);
         public long FastRetransmits => Interlocked.Read(ref _fastRetransmits);
         public long HalfClosedReapedCount => Interlocked.Read(ref _halfClosedReapedCount);
+        public long DeferredFinFlushes { get { return Interlocked.Read(ref _deferredFinFlushes); } }
 
         private static void SafeSetEventLocked(TcpTcb tcb, ManualResetEventSlim evt)
         {
@@ -625,6 +638,7 @@ namespace NetPulse.Bypass
 
             bool dispatchAccepted = false;
             PooledPacket fastRetransmitPkt = default(PooledPacket);
+            PooledPacket deferredFinPkt = default(PooledPacket);
             bool sendAckNow = false;
             uint ackSeqToSend = 0, ackAckToSend = 0;
             ushort ackWndToSend = 0;
@@ -639,6 +653,7 @@ namespace NetPulse.Bypass
                 if (isRst)
                 {
                     existing.Aborted = true;
+                    existing.PendingFin = false;
                     existing.State = TcpTcbState.Closed;
                     SignalRxReadyLocked(existing, ref rxCb);
                     SignalTxReadyLocked(existing, ref txCb);
@@ -656,8 +671,18 @@ namespace NetPulse.Bypass
                         {
                             if (prevClientWnd == 0 && existing.UnackedTx.Count > 0)
                             {
-                                // Refresh SentTicks on zero-window reopen so an old unpaused MSE stream does not fire a spurious RTO
-                                existing.UnackedTx.First.Value.SentTicks = nowTicks;
+                                UnackedSegment headUnacked = existing.UnackedTx.First.Value;
+                                if (!headUnacked.IsFin)
+                                {
+                                    // Refresh SentTicks on zero-window reopen so an old unpaused MSE stream does not fire a spurious RTO
+                                    headUnacked.SentTicks = nowTicks;
+                                }
+                                else
+                                {
+                                    // Window reopened while only FIN remained unacked -> re-emit FIN immediately
+                                    headUnacked.SentTicks = nowTicks;
+                                    deferredFinPkt = BuildDataPacket(existing, headUnacked, false);
+                                }
                             }
                             existing.ZeroWndSinceTicks = 0;
                             existing.ZeroWindowStartTicks = 0;
@@ -701,14 +726,12 @@ namespace NetPulse.Bypass
                             {
                                 if (SeqLessThan(pkt.TcpAck, existing.RecoverSeq) && existing.UnackedTx.Count > 0)
                                 {
-                                    // RFC 6582 NewReno Partial ACK: retransmit next unacked segment immediately without waiting for 3 dup-ACKs!
+                                    // RFC 6582 NewReno Partial ACK: retransmit next unacked segment (including FIN) immediately!
                                     UnackedSegment nextLost = existing.UnackedTx.First.Value;
-                                    if (!nextLost.IsFin)
-                                    {
-                                        nextLost.SentTicks = nowTicks;
-                                        fastRetransmitPkt = BuildDataPacket(existing, nextLost);
-                                        Interlocked.Increment(ref _fastRetransmits);
-                                    }
+                                    nextLost.SentTicks = nowTicks;
+                                    bool setPsh = !nextLost.IsFin && existing.UnackedTx.Count == 1;
+                                    fastRetransmitPkt = BuildDataPacket(existing, nextLost, setPsh);
+                                    Interlocked.Increment(ref _fastRetransmits);
                                 }
                                 else
                                 {
@@ -721,7 +744,7 @@ namespace NetPulse.Bypass
                                 existing.State = TcpTcbState.FinWait2;
                                 existing.StateTimestampTicks = nowTicks;
                             }
-                            else if (existing.State == TcpTcbState.LastAck && existing.SndUna == existing.SndNxt)
+                            else if (existing.State == TcpTcbState.LastAck && existing.LocalFinSent && existing.SndUna == existing.SndNxt)
                             {
                                 existing.State = TcpTcbState.Closed;
                                 removeFlowNow = true;
@@ -747,7 +770,8 @@ namespace NetPulse.Bypass
                                             existing.RecoverSeq = existing.SndNxt;
                                         }
                                         headSeg.SentTicks = nowTicks;
-                                        fastRetransmitPkt = BuildDataPacket(existing, headSeg);
+                                        bool setPsh = !headSeg.IsFin && existing.UnackedTx.Count == 1;
+                                        fastRetransmitPkt = BuildDataPacket(existing, headSeg, setPsh);
                                         Interlocked.Increment(ref _fastRetransmits);
                                     }
                                 }
@@ -791,10 +815,34 @@ namespace NetPulse.Bypass
                             existing.State = TcpTcbState.CloseWait;
                             existing.StateTimestampTicks = nowTicks;
                         }
-                        else if (existing.State == TcpTcbState.FinWait1 || existing.State == TcpTcbState.FinWait2)
+                        else if (existing.State == TcpTcbState.FinWait1)
+                        {
+                            // Only enter TimeWait if our FIN was already sent & ACKed; if tail data or FIN is still
+                            // pending/unacked, stay in LastAck so deferred FIN & final ACK complete cleanly!
+                            existing.State = (existing.LocalFinSent && existing.SndUna == existing.SndNxt)
+                                ? TcpTcbState.TimeWait
+                                : TcpTcbState.LastAck;
+                            existing.StateTimestampTicks = nowTicks;
+                        }
+                        else if (existing.State == TcpTcbState.FinWait2)
                         {
                             existing.State = TcpTcbState.TimeWait;
                             existing.StateTimestampTicks = nowTicks;
+                        }
+                    }
+
+                    // RC1d fix: the instant all tail data in UnackedTx is ACKed and peer window is open,
+                    // flush any queued PendingFin immediately on the wire with zero RTO/idle wait!
+                    if (deferredFinPkt.Buffer == null &&
+                        existing.PendingFin && !existing.LocalFinSent &&
+                        !existing.Aborted && existing.State != TcpTcbState.Closed &&
+                        existing.UnackedTx.Count == 0 && existing.ClientWnd > 0)
+                    {
+                        deferredFinPkt = FlushDeferredFinLocked(existing, nowTicks, false);
+                        if (deferredFinPkt.Buffer != null)
+                        {
+                            // Deferred FIN packet carries ACK + latest RcvNxt + advertised window
+                            sendAckNow = false;
                         }
                     }
 
@@ -818,6 +866,10 @@ namespace NetPulse.Bypass
             if (fastRetransmitPkt.Buffer != null)
             {
                 SendAndReleasePacket(fastRetransmitPkt);
+            }
+            if (deferredFinPkt.Buffer != null)
+            {
+                SendAndReleasePacket(deferredFinPkt);
             }
             if (sendAckNow)
             {
@@ -1056,7 +1108,7 @@ namespace NetPulse.Bypass
 
             lock (tcb.Lock)
             {
-                if (tcb.Aborted || tcb.LocalFinSent || tcb.State == TcpTcbState.Closed || tcb.EventsDisposed || Volatile.Read(ref _disposed) != 0)
+                if (tcb.Aborted || tcb.LocalFinSent || tcb.PendingFin || tcb.State == TcpTcbState.Closed || tcb.EventsDisposed || Volatile.Read(ref _disposed) != 0)
                 {
                     closed = true;
                     return 0;
@@ -1201,7 +1253,7 @@ namespace NetPulse.Bypass
                 List<PooledPacket> packetsToSend = null;
                 lock (tcb.Lock)
                 {
-                    if (tcb.Aborted || tcb.LocalFinSent || tcb.State == TcpTcbState.Closed || tcb.EventsDisposed || Volatile.Read(ref _disposed) != 0)
+                    if (tcb.Aborted || tcb.LocalFinSent || tcb.PendingFin || tcb.State == TcpTcbState.Closed || tcb.EventsDisposed || Volatile.Read(ref _disposed) != 0)
                         throw new IOException("TCP connection closed");
 
                     int seqInFlight = Math.Max(0, unchecked((int)(tcb.SndNxt - tcb.SndUna)));
@@ -1282,6 +1334,62 @@ namespace NetPulse.Bypass
             }
         }
 
+        private PooledPacket FlushDeferredFinLocked(TcpTcb tcb, long nowTicks, bool allowZeroWindow)
+        {
+            if (tcb == null || !tcb.PendingFin || tcb.LocalFinSent || tcb.Aborted ||
+                tcb.State == TcpTcbState.Closed || tcb.UnackedTx.Count > 0)
+            {
+                return default(PooledPacket);
+            }
+            if (!allowZeroWindow && tcb.ClientWnd == 0)
+            {
+                return default(PooledPacket);
+            }
+
+            tcb.PendingFin = false;
+            tcb.LocalFinSent = true;
+            tcb.LastActivityTicks = nowTicks;
+            tcb.StateTimestampTicks = nowTicks;
+
+            var finSeg = new UnackedSegment
+            {
+                Seq = tcb.SndNxt,
+                Payload = null,
+                PayloadOffset = 0,
+                PayloadLength = 0,
+                PayloadPooled = false,
+                IsFin = true,
+                SentTicks = nowTicks,
+                RetransmitCount = 0
+            };
+            tcb.SndNxt = unchecked(tcb.SndNxt + 1u);
+            tcb.UnackedTx.AddLast(finSeg);
+            if (tcb.State == TcpTcbState.CloseWait)
+            {
+                tcb.State = TcpTcbState.LastAck;
+            }
+            else if (tcb.State == TcpTcbState.Established || tcb.State == TcpTcbState.SynReceived)
+            {
+                tcb.State = TcpTcbState.FinWait1;
+            }
+            Interlocked.Increment(ref _deferredFinFlushes);
+            return BuildDataPacket(tcb, finSeg, false);
+        }
+
+        internal void FlushDeferredFin(TcpTcb tcb)
+        {
+            if (tcb == null) return;
+            PooledPacket finPkt = default(PooledPacket);
+            lock (tcb.Lock)
+            {
+                finPkt = FlushDeferredFinLocked(tcb, NowUtcTicks(), false);
+            }
+            if (finPkt.Buffer != null)
+            {
+                SendAndReleasePacket(finPkt);
+            }
+        }
+
         internal void CloseTcbGracefully(TcpTcb tcb)
         {
             PooledPacket finPkt = default(PooledPacket);
@@ -1289,29 +1397,35 @@ namespace NetPulse.Bypass
             Action txCb = null;
             lock (tcb.Lock)
             {
-                if (tcb.Aborted || tcb.LocalFinSent || tcb.State == TcpTcbState.Closed)
+                if (tcb.Aborted || tcb.LocalFinSent || tcb.PendingFin || tcb.State == TcpTcbState.Closed)
                     return;
 
-                tcb.LocalFinSent = true;
                 long nowTicks = NowUtcTicks();
+                tcb.PendingFin = true;
                 tcb.LastActivityTicks = nowTicks;
                 tcb.StateTimestampTicks = nowTicks;
-
-                var finSeg = new UnackedSegment
+                if (tcb.State == TcpTcbState.CloseWait)
                 {
-                    Seq = tcb.SndNxt,
-                    Payload = null,
-                    PayloadOffset = 0,
-                    PayloadLength = 0,
-                    PayloadPooled = false,
-                    IsFin = true,
-                    SentTicks = nowTicks,
-                    RetransmitCount = 0
-                };
-                tcb.SndNxt = unchecked(tcb.SndNxt + 1u);
-                tcb.UnackedTx.AddLast(finSeg);
-                tcb.State = (tcb.State == TcpTcbState.CloseWait) ? TcpTcbState.LastAck : TcpTcbState.FinWait1;
-                finPkt = BuildDataPacket(tcb, finSeg, false);
+                    tcb.State = TcpTcbState.LastAck;
+                }
+                else if (tcb.State == TcpTcbState.Established || tcb.State == TcpTcbState.SynReceived)
+                {
+                    tcb.State = TcpTcbState.FinWait1;
+                }
+
+                // Emit FIN immediately if no unacked data is in flight and peer window is open;
+                // otherwise queue PendingFin so ProcessOutboundPacket/SweepFlows emits FIN immediately
+                // once the last tail byte is ACKed and ClientWnd > 0 (never drops FIN into full/zero window!).
+                if (tcb.UnackedTx.Count == 0 && tcb.ClientWnd > 0)
+                {
+                    finPkt = FlushDeferredFinLocked(tcb, nowTicks, false);
+                }
+                else if (tcb.ClientWnd == 0)
+                {
+                    if (tcb.ZeroWndSinceTicks == 0) tcb.ZeroWndSinceTicks = nowTicks;
+                    if (tcb.ZeroWindowStartTicks == 0) tcb.ZeroWindowStartTicks = nowTicks;
+                }
+
                 SignalRxReadyLocked(tcb, ref rxCb);
                 SignalTxReadyLocked(tcb, ref txCb);
             }
@@ -1334,8 +1448,9 @@ namespace NetPulse.Bypass
             TcpTcb removed;
             _flows.TryRemove(key, out removed);
 
-            uint seq = 0, ack = 0;
+            uint seq = 0, unaSeq = 0, ack = 0;
             bool shouldSend = false;
+            bool sendDualRst = false;
             Action rxCb = null;
             Action txCb = null;
             lock (tcb.Lock)
@@ -1343,16 +1458,26 @@ namespace NetPulse.Bypass
                 if (!tcb.Aborted)
                 {
                     tcb.Aborted = true;
+                    tcb.PendingFin = false;
                     tcb.State = TcpTcbState.Closed;
                     seq = tcb.SndNxt;
+                    unaSeq = tcb.SndUna;
                     ack = tcb.RcvNxt;
                     shouldSend = sendRst;
+                    // RFC 5961 §3.2: if unacked data is in flight, emit RST at SndUna (in-window exact match if
+                    // peer missed tail or advertised win=0) AND at SndNxt (exact match if peer received all data).
+                    sendDualRst = sendRst && (tcb.SndUna != tcb.SndNxt);
                     SignalRxReadyLocked(tcb, ref rxCb);
                     SignalTxReadyLocked(tcb, ref txCb);
                 }
             }
             if (shouldSend)
             {
+                if (sendDualRst)
+                {
+                    SendControlPacket(key.ServerIp, key.ServerPort, key.ClientIp, key.ClientPort,
+                        unaSeq, ack, (byte)(PacketDesyncCodec.TcpFlagRst | PacketDesyncCodec.TcpFlagAck), 0);
+                }
                 SendControlPacket(key.ServerIp, key.ServerPort, key.ClientIp, key.ClientPort,
                     seq, ack, (byte)(PacketDesyncCodec.TcpFlagRst | PacketDesyncCodec.TcpFlagAck), 0);
             }
@@ -1419,6 +1544,7 @@ namespace NetPulse.Bypass
                     uint ackSeq = 0, ackAck = 0, abortSeq = 0, abortAck = 0;
                     ushort ackWnd = 0;
                     PooledPacket zeroWndDataProbe = default(PooledPacket);
+                    PooledPacket deferredFinPkt = default(PooledPacket);
                     List<PooledPacket> retransmits = null;
                     Action rxCb = null;
                     Action txCb = null;
@@ -1492,6 +1618,11 @@ namespace NetPulse.Bypass
                             remove = true;
                             abortWithRst = true;
                         }
+                        else if (tcb.PendingFin && !tcb.LocalFinSent && tcb.UnackedTx.Count == 0 && tcb.ClientWnd > 0)
+                        {
+                            // Safety net: flush deferred FIN immediately once all tail bytes are ACKed and window is open
+                            deferredFinPkt = FlushDeferredFinLocked(tcb, nowTicks, false);
+                        }
                         else if (tcb.ClientWnd == 0)
                         {
                             // RFC 9293 §3.8.6.1 Zero-Window Persist (MUST run BEFORE UnackedTx RTO!):
@@ -1509,6 +1640,7 @@ namespace NetPulse.Bypass
                             else if ((nowTicks - tcb.ZeroWindowStartTicks) >= zeroWndZombieCutoff)
                             {
                                 tcb.Aborted = true;
+                                tcb.PendingFin = false;
                                 tcb.State = TcpTcbState.Closed;
                                 abortSeq = tcb.SndNxt;
                                 abortAck = tcb.RcvNxt;
@@ -1528,26 +1660,41 @@ namespace NetPulse.Bypass
                                         zeroWndDataProbe = BuildZeroWindowProbePacket(tcb, head.Seq, head.Payload[head.PayloadOffset]);
                                         Interlocked.Increment(ref _zeroWindowPersistRetransmits);
                                     }
+                                    else if (head.IsFin)
+                                    {
+                                        // Re-emit head FIN during win=0 persist so FIN is never stranded indefinitely
+                                        zeroWndDataProbe = BuildDataPacket(tcb, head, false);
+                                    }
                                     ackSeq = unchecked(tcb.SndUna - 1u);
+                                }
+                                else if (tcb.PendingFin && !tcb.LocalFinSent)
+                                {
+                                    // All data already ACKed while win=0 persisted >=500ms -> emit FIN so peer sees EOF
+                                    deferredFinPkt = FlushDeferredFinLocked(tcb, nowTicks, true);
                                 }
                                 else
                                 {
                                     ackSeq = unchecked(tcb.SndNxt - 1u);
                                 }
-                                sendZeroWndAck = true;
-                                ackAck = tcb.RcvNxt;
-                                ackWnd = ComputeAdvertisedWindowLocked(tcb);
+                                if (deferredFinPkt.Buffer == null)
+                                {
+                                    sendZeroWndAck = true;
+                                    ackAck = tcb.RcvNxt;
+                                    ackWnd = ComputeAdvertisedWindowLocked(tcb);
+                                }
                             }
                         }
                         else if (tcb.UnackedTx.Count > 0)
                         {
                             UnackedSegment head = tcb.UnackedTx.First.Value;
-                            long rtoTicks = TimeSpan.FromMilliseconds(250 * (1 << Math.Min(head.RetransmitCount, 4))).Ticks;
+                            int maxShift = head.IsFin ? 3 : 4;
+                            long rtoTicks = TimeSpan.FromMilliseconds(250 * (1 << Math.Min(head.RetransmitCount, maxShift))).Ticks;
                             if ((nowTicks - head.SentTicks) >= rtoTicks)
                             {
                                 if (head.RetransmitCount >= 12)
                                 {
                                     tcb.Aborted = true;
+                                    tcb.PendingFin = false;
                                     tcb.State = TcpTcbState.Closed;
                                     abortSeq = tcb.SndNxt;
                                     abortAck = tcb.RcvNxt;
@@ -1561,12 +1708,16 @@ namespace NetPulse.Bypass
                                     tcb.InFastRecovery = false;
                                     retransmits = new List<PooledPacket>(Math.Min(8, tcb.UnackedTx.Count));
                                     int maxResend = 8;
+                                    int resendIdx = 0;
+                                    int totalUnacked = tcb.UnackedTx.Count;
                                     foreach (var seg in tcb.UnackedTx)
                                     {
                                         if (maxResend-- <= 0) break;
+                                        resendIdx++;
                                         seg.SentTicks = nowTicks;
                                         seg.RetransmitCount++;
-                                        retransmits.Add(BuildDataPacket(tcb, seg, false));
+                                        bool setPsh = !seg.IsFin && (resendIdx == totalUnacked || maxResend == 0);
+                                        retransmits.Add(BuildDataPacket(tcb, seg, setPsh));
                                     }
                                 }
                             }
@@ -1591,6 +1742,10 @@ namespace NetPulse.Bypass
                     if (resendSynAck)
                     {
                         SendSynAck(tcb);
+                    }
+                    if (deferredFinPkt.Buffer != null)
+                    {
+                        SendAndReleasePacket(deferredFinPkt);
                     }
                     if (retransmits != null)
                     {

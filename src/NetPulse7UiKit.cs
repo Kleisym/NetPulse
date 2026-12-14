@@ -217,7 +217,7 @@ namespace NetPulse.Bypass
         {
             State = PowerHeroVisualState.Off;
             MainTitle = "ЗАЩИТА ВЫКЛЮЧЕНА";
-            EnginePillText = "Автопереключение";
+            EnginePillText = "Единый драйвер · Wintun";
             SubLine = "YouTube · Shorts · Discord · Telegram · Игры";
             MetaLine = "Нажмите для мгновенного запуска без задержек";
             PulsePhase = 0f;
@@ -1331,8 +1331,8 @@ namespace NetPulse.Bypass
             int textX = orb.Right + res.S(18);
             int textW = Math.Max(res.S(140), bounds.Right - textX - res.S(16));
 
-            // Sleek Engine Pill (e.g. "Ядро · WinDivert" / "Античит-режим · Wintun")
-            string pillText = string.IsNullOrEmpty(model.EnginePillText) ? "Автопереключение" : model.EnginePillText;
+            // Sleek Engine Pill (e.g. "Единый драйвер · Wintun" / "VPN-синхронизация")
+            string pillText = string.IsNullOrEmpty(model.EnginePillText) ? "Единый драйвер · Wintun" : model.EnginePillText;
             SizeF pillMeasure = g.MeasureString(pillText, res.HeroPillFont);
             int pillW = Math.Min(textW, (int)Math.Ceiling(pillMeasure.Width) + res.S(20));
             Rectangle enginePill = new Rectangle(textX, bounds.Y + res.S(16), pillW, res.S(20));

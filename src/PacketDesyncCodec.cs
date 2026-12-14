@@ -1021,6 +1021,20 @@ namespace NetPulse.Bypass
                      buf[offset + 6] == 0xA4 && buf[offset + 7] == 0x42);
         }
 
+        /// <summary>
+        /// Detects Discord Voice 8-byte UDP keepalive ping/pong payloads (plen == 8, distinct from >=12B SRTP/RTCP,
+        /// >=13B DTLS, >=20B STUN, and 74B IP Discovery). Rejects all-zero 8-byte frames to avoid false positives.
+        /// </summary>
+        public static bool IsDiscordKeepalivePing8B(byte[] buf, int offset, int len)
+        {
+            if (buf == null || offset < 0 || len != 8 || offset + 8 > buf.Length) return false;
+            for (int i = 0; i < 8; i++)
+            {
+                if (buf[offset + i] != 0) return true;
+            }
+            return false;
+        }
+
         public static bool IsStunPacket(byte[] buf, int offset, int len)
         {
             if (buf == null || offset < 0 || len < 20 || offset + len > buf.Length) return false;
@@ -3294,34 +3308,67 @@ namespace NetPulse.Bypass
             return true;
         }
 
-        /// <summary>
-        /// Builds an empty NOERROR DNS response (0 answers) echoing the original Question section.
-        /// Used to prevent slow IPv6 AAAA stalls on IPv4-only networks.
-        /// </summary>
-        public static byte[] BuildEmptyNoErrorDnsWire(byte[] queryBuf, int offset, int len)
+        // Minimal RFC 2308 Authority SOA record (TTL=60s, MINIMUM=60s) for negative caching of stripped AAAA/HTTPS(65):
+        // NAME=0xC00C (QNAME at offset 12), TYPE=SOA(6), CLASS=IN(1), TTL=60s, RDLENGTH=47 (12 + 15 + 20)
+        private static readonly byte[] EmptyNoErrorAuthoritySoaRr = new byte[]
         {
-            if (queryBuf == null || len < 17 || offset + len > queryBuf.Length) return null;
+            0xC0, 0x0C,             // NAME: compression pointer to QNAME at offset 12
+            0x00, 0x06,             // TYPE: SOA (6)
+            0x00, 0x01,             // CLASS: IN (1)
+            0x00, 0x00, 0x00, 0x3C, // TTL: 60s
+            0x00, 0x2F,             // RDLENGTH: 47 bytes
+            // MNAME: ns.invalid. (12 bytes)
+            0x02, (byte)'n', (byte)'s',
+            0x07, (byte)'i', (byte)'n', (byte)'v', (byte)'a', (byte)'l', (byte)'i', (byte)'d',
+            0x00,
+            // RNAME: admin.invalid. (15 bytes)
+            0x05, (byte)'a', (byte)'d', (byte)'m', (byte)'i', (byte)'n',
+            0x07, (byte)'i', (byte)'n', (byte)'v', (byte)'a', (byte)'l', (byte)'i', (byte)'d',
+            0x00,
+            // SERIAL = 1, REFRESH = 60, RETRY = 60, EXPIRE = 300, MINIMUM = 60
+            0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x3C,
+            0x00, 0x00, 0x00, 0x3C,
+            0x00, 0x00, 0x01, 0x2C,
+            0x00, 0x00, 0x00, 0x3C
+        };
+
+        private static int FindDnsQuestionEndOffset(byte[] queryBuf, int offset, int len)
+        {
+            if (queryBuf == null || offset < 0 || len < 17 || offset + len > queryBuf.Length) return -1;
             int pos = offset + 12;
             int end = offset + len;
             while (pos < end)
             {
                 int l = queryBuf[pos++] & 0xFF;
                 if (l == 0) break;
-                if (l > 63 || pos + l > end) return null;
+                if (l > 63 || pos + l > end) return -1;
                 pos += l;
             }
-            if (pos + 4 > end) return null;
-            int questionEnd = pos + 4;
-            int wireLen = questionEnd - offset;
+            if (pos + 4 > end) return -1;
+            return pos + 4;
+        }
 
-            byte[] resp = new byte[wireLen];
-            Buffer.BlockCopy(queryBuf, offset, resp, 0, wireLen);
+        /// <summary>
+        /// Builds an empty NOERROR DNS response (ANCOUNT=0, NSCOUNT=1 minimal RFC 2308 Authority SOA TTL=60s)
+        /// echoing the original Question section so Windows Dnscache negatively caches stripped AAAA/HTTPS(65)
+        /// responses in &lt;1ms instead of retrying or failing over to plaintext UDP:53.
+        /// </summary>
+        public static byte[] BuildEmptyNoErrorDnsWire(byte[] queryBuf, int offset, int len)
+        {
+            int questionEnd = FindDnsQuestionEndOffset(queryBuf, offset, len);
+            if (questionEnd < 0) return null;
+            int qWireLen = questionEnd - offset;
+
+            byte[] resp = new byte[qWireLen + EmptyNoErrorAuthoritySoaRr.Length];
+            Buffer.BlockCopy(queryBuf, offset, resp, 0, qWireLen);
             resp[2] = 0x81; // QR=1, RD=1
             resp[3] = 0x80; // RA=1, RCODE=0 (NOERROR)
             resp[4] = 0x00; resp[5] = 0x01; // QDCOUNT=1
             resp[6] = 0x00; resp[7] = 0x00; // ANCOUNT=0
-            resp[8] = 0x00; resp[9] = 0x00; // NSCOUNT=0
+            resp[8] = 0x00; resp[9] = 0x01; // NSCOUNT=1 (RFC 2308 Authority SOA)
             resp[10] = 0x00; resp[11] = 0x00; // ARCOUNT=0
+            Buffer.BlockCopy(EmptyNoErrorAuthoritySoaRr, 0, resp, qWireLen, EmptyNoErrorAuthoritySoaRr.Length);
             return resp;
         }
 
@@ -3330,11 +3377,18 @@ namespace NetPulse.Bypass
         /// </summary>
         public static byte[] BuildDnsServFailWire(byte[] queryBuf, int offset, int len)
         {
-            byte[] resp = BuildEmptyNoErrorDnsWire(queryBuf, offset, len);
-            if (resp != null && resp.Length >= 4)
-            {
-                resp[3] = 0x82; // RA=1, RCODE=2 (SERVFAIL)
-            }
+            int questionEnd = FindDnsQuestionEndOffset(queryBuf, offset, len);
+            if (questionEnd < 0) return null;
+            int qWireLen = questionEnd - offset;
+
+            byte[] resp = new byte[qWireLen];
+            Buffer.BlockCopy(queryBuf, offset, resp, 0, qWireLen);
+            resp[2] = 0x81; // QR=1, RD=1
+            resp[3] = 0x82; // RA=1, RCODE=2 (SERVFAIL)
+            resp[4] = 0x00; resp[5] = 0x01; // QDCOUNT=1
+            resp[6] = 0x00; resp[7] = 0x00; // ANCOUNT=0
+            resp[8] = 0x00; resp[9] = 0x00; // NSCOUNT=0
+            resp[10] = 0x00; resp[11] = 0x00; // ARCOUNT=0
             return resp;
         }
 

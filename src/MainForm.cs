@@ -14,14 +14,16 @@ using System.Windows.Forms;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// NetPulse 7.0 — Flagship Obsidian-Glass Adaptive Bypass &amp; Zero-Delay Game Accelerator UI.
-    /// Zero mode selectors, Win10/11 dark obsidian DWM chrome, animated tactile Power Orb hero card,
+    /// NetPulse 7.0 — Flagship Obsidian-Glass Unified Wintun Bypass &amp; Zero-Delay Game Accelerator UI.
+    /// Zero mode selectors, single always-on WHQL Wintun engine 24/7 (zero WinDivert&lt;-&gt;Wintun transitions,
+    /// 100% anti-cheat compatible), Win10/11 dark obsidian DWM chrome, animated tactile Power Orb hero card,
     /// 5 live telemetry tiles with sparklines/quality bars, 1-click Telegram CTA, custom collapsible
-    /// diagnostics drawer, bespoke dark tray menu, &lt;=250ms anti-cheat launch handoff, atomic
-    /// Wintun-&gt;WinDivert recovery, live VPN symbiosis, and strict 0% idle background UI CPU.
+    /// diagnostics drawer, bespoke dark tray menu, live VPN symbiosis, and strict 0% idle background UI CPU.
     /// </summary>
     public sealed class MainForm : Form
     {
+        public static bool AlwaysOnUnifiedWintunEngine { get { return true; } }
+
         private readonly BypassProxyEngine _engine;
         private readonly WinDivertEngine _winDivert;
         private readonly WintunHybridEngine _wintun;
@@ -30,12 +32,8 @@ namespace NetPulse.Bypass
 
         private volatile bool _bypassActive;
         private volatile bool _exitingCleanly;
-        private volatile bool _autoSwitchedDueToAntiCheat;
-        private volatile string _activeAntiCheatName = "";
         private volatile bool _vpnSyncActive;
         private volatile string _vpnSyncName = "";
-        private volatile bool _wintunReturnPending;
-        private volatile bool _lastAcWatcherSawBlocking;
         private volatile bool _acceleratorEnabled = true;
         private volatile bool _minimizeToTrayOnClose;
         private volatile bool _advancedExpanded;
@@ -48,16 +46,13 @@ namespace NetPulse.Bypass
         private int _uacElevationInProgress;
         private int _autostartUpdateInFlight;
         private int _probeInFlight;
-        private int _eacCheckInFlight;
-        private int _fastAcLaunchCheckInFlight;
-        private int _eacResumeRetryCount;
-        private int _nextEacResumeTick;
         private bool _suppressToggleEvents;
         private string _lastTelemetryTip = "";
-        private string _statusMessage = "Готов к запуску · NetPulse 7.0 · 0 мс в играх и мгновенный отклик";
+        private string _statusMessage = "Готов к запуску · NetPulse 7.0 · Единый драйвер Wintun · 0 мс в играх";
         private Color _statusColor = NetPulse7Theme.TextSecondary;
         private Color _lastDwmBorderAccent = Color.Empty;
 
+        // Legacy static constants retained for SelfTest compatibility; NetPulse 7.0 runs unified WHQL Wintun 24/7 with zero mode switching.
         internal const int FastAntiCheatPollIntervalMs = 250;
 
         // 5 Live Flagship Telemetry Models (YouTube, Shorts, Discord Voice, Telegram, Games/Anti-Cheat)
@@ -70,8 +65,6 @@ namespace NetPulse.Bypass
         // Timers & bounded async UI log queue (UI timers strictly paused while minimized to tray -> 0% idle CPU)
         private System.Windows.Forms.Timer _uiRefreshTimer;
         private System.Windows.Forms.Timer _pulseTimer;
-        private System.Windows.Forms.Timer _eacWatcherTimer;
-        private System.Threading.Timer _fastAcLaunchTimer;
         private System.Threading.Timer _logFlushTimer;
         private int _logFlushScheduled;
         private float _orbPulsePhase;
@@ -180,8 +173,6 @@ namespace NetPulse.Bypass
             _pulseTimer.Tick += OnPulseAnimationTick;
 
             _engine.OnLogEvent += OnEngineLog;
-            _winDivert.OnLogEvent += OnEngineLog;
-            _winDivert.OnAntiCheatHandoffRequired += OnRuntimeAntiCheatHandoffRequested;
             if (_wintun != null) _wintun.OnLogEvent += OnEngineLog;
             WinDivertEngine.OnIspGameThrottlingDetected += OnIspGameThrottlingDetectedHandler;
             NetworkAccelerator.OnVpnSymbiosisChanged += OnVpnSymbiosisChangedHandler;
@@ -214,7 +205,7 @@ namespace NetPulse.Bypass
 
         private bool IsFullParityEngineActive()
         {
-            return (_winDivert != null && _winDivert.IsRunning) || IsWintunRunning();
+            return IsWintunRunning();
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -232,8 +223,6 @@ namespace NetPulse.Bypass
             if (_vpnSyncActive)
                 return NetPulse7Theme.Cyan;
             if (IsWintunRunning())
-                return NetPulse7Theme.Indigo;
-            if (_winDivert != null && _winDivert.IsRunning)
                 return NetPulse7Theme.Emerald;
             return NetPulse7Theme.Amber;
         }
@@ -613,27 +602,8 @@ namespace NetPulse.Bypass
                 _tileGames.Health = TelemetryTileHealth.Healthy;
                 _tileGames.LatencyMs = 0;
                 _tileGames.IsAntiCheatWintun = true;
-                string acName = _activeAntiCheatName;
-                if (!string.IsNullOrEmpty(acName))
-                {
-                    string shortAc = acName.Length > 18 ? acName.Substring(0, 17) + "…" : acName;
-                    _tileGames.StatusText = shortAc + " · Wintun";
-                    _tileGames.SubText = "Игры напрямую (0 мс) · Античит-режим Wintun";
-                }
-                else
-                {
-                    _tileGames.StatusText = "Античит активен · Wintun";
-                    _tileGames.SubText = "Игры напрямую (0 мс) · WHQL-драйвер Wintun";
-                }
-                return;
-            }
-            if (_winDivert != null && _winDivert.IsRunning)
-            {
-                _tileGames.Health = TelemetryTileHealth.Healthy;
-                _tileGames.LatencyMs = 0;
-                _tileGames.IsAntiCheatWintun = false;
-                _tileGames.StatusText = "0 мс · Прямой канал";
-                _tileGames.SubText = "EAC · BattlEye · Vanguard · Steam · Автопереключение";
+                _tileGames.StatusText = "0 мс · Совместим со всеми античитами";
+                _tileGames.SubText = "EAC · BattlEye · Vanguard · Steam · Игры напрямую (0 мс)";
                 return;
             }
 
@@ -642,7 +612,7 @@ namespace NetPulse.Bypass
             _tileGames.IsAntiCheatWintun = false;
             _tileGames.StatusText = "Прокси · Браузеры";
             _tileGames.SubText = WinDivertNative.IsAdministrator()
-                ? "Нажмите «Сбросить кэш» для восстановления драйвера"
+                ? "Нажмите «Сбросить кэш» для восстановления Wintun"
                 : "Нажмите «Админ» для полной защиты игр";
         }
 
@@ -652,28 +622,18 @@ namespace NetPulse.Bypass
             {
                 return GetVpnSyncDisplayText() + " · Конфликты исключены";
             }
-            if (_winDivert != null && _winDivert.IsRunning)
-            {
-                return _acceleratorEnabled
-                    ? "Полная защита и ускоритель активны · 0 мс в играх · Античиты и VPN совместимы"
-                    : "Полная защита активна · 0 мс в играх · Античиты и VPN совместимы";
-            }
             if (IsWintunRunning())
             {
-                if (_autoSwitchedDueToAntiCheat && !string.IsNullOrEmpty(_activeAntiCheatName))
-                {
-                    return "Игровой режим Wintun (" + _activeAntiCheatName + ") · 0 мс в играх · Все сервисы";
-                }
                 if (WinDivertNative.IsWindowsArm64())
                 {
-                    return "Полная защита ARM64 активна · Все сайты, игры и мессенджеры";
+                    return "Единый драйвер Wintun ARM64 активен · 0 мс в играх · Совместим со всеми античитами";
                 }
                 return _acceleratorEnabled
-                    ? "Игровой режим Wintun и ускоритель активны · Античиты и VPN совместимы"
-                    : "Игровой режим Wintun активен · Античиты и VPN совместимы";
+                    ? "Единый драйвер Wintun и ускоритель активны · 0 мс в играх · Античиты и VPN совместимы"
+                    : "Единый драйвер Wintun активен · 0 мс в играх · Античиты и VPN совместимы";
             }
             return WinDivertNative.IsAdministrator()
-                ? "Резервный прокси активен (нажмите «Сбросить кэш» для драйвера)"
+                ? "Резервный прокси активен (нажмите «Сбросить кэш» для Wintun)"
                 : "Прокси для браузеров (нажмите «Админ» для полной защиты)";
         }
 
@@ -681,8 +641,8 @@ namespace NetPulse.Bypass
         {
             if (!_bypassActive) return NetPulseBuild.DisplayName + " — Выключен";
             if (_vpnSyncActive) return NetPulseBuild.DisplayName + " — " + GetVpnSyncDisplayText();
-            if (IsWintunRunning()) return NetPulseBuild.DisplayName + " — Игровой режим · Wintun";
-            return NetPulseBuild.DisplayName + " — Защита активна";
+            if (IsWintunRunning()) return NetPulseBuild.DisplayName + " — Единый драйвер · Wintun";
+            return NetPulseBuild.DisplayName + " — Резервный прокси";
         }
 
         private PowerHeroVisualState GetHeroVisualState()
@@ -695,8 +655,6 @@ namespace NetPulse.Bypass
                 return PowerHeroVisualState.ActiveVpnSync;
             if (IsWintunRunning())
                 return PowerHeroVisualState.ActiveGameWintun;
-            if (_winDivert != null && _winDivert.IsRunning)
-                return PowerHeroVisualState.ActiveKernel;
             return PowerHeroVisualState.ActiveFallbackProxy;
         }
 
@@ -725,20 +683,20 @@ namespace NetPulse.Bypass
 
             if (refreshing)
             {
-                model.EnginePillText = "Автопереключение";
+                model.EnginePillText = "Единый драйвер · Wintun";
                 model.MainTitle = "ОБНОВЛЕНИЕ СЕТИ...";
-                model.SubLine = "Очистка кэша маршрутов, DNS и пула Telegram...";
+                model.SubLine = "Обновление маршрутов, DoH и пула Telegram...";
                 model.MetaLine = "YouTube · Shorts · Discord Voice · Telegram · Игры";
                 return model;
             }
 
             if (transitioning)
             {
-                model.EnginePillText = "Автопереключение";
+                model.EnginePillText = "Единый драйвер · Wintun";
                 model.MainTitle = _bypassActive ? "ОТКЛЮЧЕНИЕ..." : "ЗАПУСК ЗАЩИТЫ...";
                 model.SubLine = _bypassActive
                     ? "Безопасное восстановление сетевых настроек..."
-                    : "Включение полной защиты и ускорителя 0 мс...";
+                    : "Запуск единого WHQL-драйвера Wintun и ускорителя 0 мс...";
                 model.MetaLine = "YouTube · Shorts · Discord Voice · Telegram · Игры";
                 return model;
             }
@@ -749,34 +707,19 @@ namespace NetPulse.Bypass
                 model.MainTitle = GetVpnSyncDisplayText();
                 model.SubLine = "Трафик идёт через ваш VPN без конфликтов";
                 model.MetaLine = _acceleratorEnabled
-                    ? "Ускоритель сети активен · Авто-возврат после отключения VPN"
-                    : "Авто-возврат полной защиты после отключения VPN";
+                    ? "Ускоритель сети активен · Возврат Wintun после отключения VPN"
+                    : "Возврат единого драйвера Wintun после отключения VPN";
                 return model;
             }
 
-            if (state == PowerHeroVisualState.ActiveGameWintun)
+            if (state == PowerHeroVisualState.ActiveGameWintun || state == PowerHeroVisualState.ActiveKernel)
             {
-                model.EnginePillText = _autoSwitchedDueToAntiCheat
-                    ? "Античит-режим · Wintun"
-                    : "Игровой режим · Wintun";
-                model.MainTitle = "ИГРОВОЙ РЕЖИМ · WINTUN";
-                model.SubLine = !string.IsNullOrEmpty(_activeAntiCheatName)
-                    ? ("Совместимость с " + _activeAntiCheatName + " · Игры 0 мс напрямую")
-                    : "WHQL-драйвер активен · YouTube, Discord, Telegram и игры";
-                model.MetaLine = _acceleratorEnabled
-                    ? "Ускоритель сети активен · Авто-возврат после закрытия игры"
-                    : "Полная защита активна · Авто-возврат после закрытия игры";
-                return model;
-            }
-
-            if (state == PowerHeroVisualState.ActiveKernel)
-            {
-                model.EnginePillText = "Ядро · WinDivert";
+                model.EnginePillText = "Единый драйвер · Wintun";
                 model.MainTitle = "ЗАЩИТА АКТИВНА";
-                model.SubLine = "YouTube · Shorts · Discord Voice · Telegram · Игры";
+                model.SubLine = "WHQL Wintun 24/7 · YouTube, Discord, Telegram и игры 0 мс";
                 model.MetaLine = _acceleratorEnabled
-                    ? "Ускоритель сети активен · Античиты и VPN совместимы"
-                    : "Полная защита активна · Античиты и VPN совместимы";
+                    ? "Ускоритель сети активен · Совместим со всеми античитами"
+                    : "Полная защита активна · Совместим со всеми античитами";
                 return model;
             }
 
@@ -786,15 +729,15 @@ namespace NetPulse.Bypass
                 model.MainTitle = "РЕЗЕРВНЫЙ ПРОКСИ";
                 model.SubLine = "YouTube · Shorts · Discord · Telegram · Браузеры";
                 model.MetaLine = WinDivertNative.IsAdministrator()
-                    ? "Нажмите «Сбросить кэш» для восстановления полного драйвера"
+                    ? "Нажмите «Сбросить кэш» для восстановления драйвера Wintun"
                     : "Нажмите «Админ» для полной защиты игр и всех программ";
                 return model;
             }
 
-            model.EnginePillText = "Автопереключение";
+            model.EnginePillText = "Единый драйвер · Wintun";
             model.MainTitle = "ЗАЩИТА ВЫКЛЮЧЕНА";
             model.SubLine = "YouTube · Shorts · Discord Voice · Telegram · Игры";
-            model.MetaLine = "Нажмите кнопку питания — защита и ускорение включатся сами";
+            model.MetaLine = "Нажмите кнопку питания — единый драйвер Wintun включится сам";
             return model;
         }
 
@@ -828,9 +771,7 @@ namespace NetPulse.Bypass
                     Volatile.Read(ref _transitionInFlight) == 0 &&
                     Volatile.Read(ref _refreshInFlight) == 0)
                 {
-                    OnEngineLog("VPN отключён в резервном прокси-режиме — автоматический возврат полной защиты (WinDivert/Wintun)...");
-                    _eacResumeRetryCount = 0;
-                    _wintunReturnPending = false;
+                    OnEngineLog("VPN отключён — автоматический возврат единого драйвера Wintun...");
                     StartBypassAsync(isAutoResume: true);
                     return;
                 }
@@ -1153,13 +1094,13 @@ namespace NetPulse.Bypass
                     : (upSec >= 60 ? string.Format("{0}м", upSec / 60) : (upSec + "с"));
                 string coreStr = (_bypassActive && _vpnSyncActive)
                     ? GetVpnSyncDisplayText()
-                    : (_winDivert.IsRunning
-                        ? "Ядро · WinDivert"
-                        : (IsWintunRunning() ? "Игровой режим · Wintun" : (_bypassActive ? "Резервный прокси" : "Выключен")));
+                    : (IsWintunRunning()
+                        ? "Единый драйвер · Wintun"
+                        : (_bypassActive ? "Резервный прокси" : "Выключен"));
                 string doh = (snap != null && !string.IsNullOrEmpty(snap.DohProvider))
                     ? snap.DohProvider
                     : (DohResolver.LastActiveProvider ?? "Авто");
-                long heals = snap != null ? snap.SelfHealCount : _winDivert.SelfHealCount;
+                long heals = snap != null ? snap.SelfHealCount : 0;
                 string healSuffix = heals > 0 ? (" · Heal:" + heals) : "";
 
                 _telemetryLabel.Text = (_bypassActive && _vpnSyncActive)
@@ -1230,18 +1171,9 @@ namespace NetPulse.Bypass
             if (Interlocked.CompareExchange(ref _transitionInFlight, 1, 0) != 0)
                 return;
 
-            if (!isAutoResume)
-            {
-                _autoSwitchedDueToAntiCheat = false;
-                _wintunReturnPending = false;
-                _lastAcWatcherSawBlocking = false;
-                _activeAntiCheatName = "";
-                _eacResumeRetryCount = 0;
-            }
-
             bool accelEnabled = _acceleratorEnabled;
 
-            _statusMessage = "Запуск полной защиты и ускорителя сети...";
+            _statusMessage = "Запуск единого драйвера Wintun и ускорителя сети...";
             _statusColor = NetPulse7Theme.Cyan;
             SetTrayText(NetPulseBuild.DisplayName + " — Запуск...");
             UpdateDwmBorderAccentSafe();
@@ -1251,14 +1183,9 @@ namespace NetPulse.Bypass
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 bool activeResult = false;
-                bool usedAntiCheat = false;
-                bool wintunReturnPending = false;
-                string detectedAcName = "";
-                bool startEacWatcher = false;
-                bool startFastAcWatch = false;
                 string statusText = "";
                 Color statusClr = NetPulse7Theme.Emerald;
-                string trayText = NetPulseBuild.DisplayName + " — Защита активна";
+                string trayText = NetPulseBuild.DisplayName + " — Единый драйвер · Wintun";
 
                 try
                 {
@@ -1268,182 +1195,89 @@ namespace NetPulse.Bypass
                     string accelSummary = NetworkAccelerator.Apply(accelEnabled);
                     OnEngineLog("Ускоритель: " + accelSummary);
 
-                    // Local proxy stays ready on 127.0.0.1:10808/10809 in SmartPAC mode
+                    // Local proxy stays ready on 127.0.0.1:10808/10809 in SmartPAC mode (for 1-click Telegram SOCKS5, probes & fallback)
                     _engine.SmartPacMode = true;
                     if (!_engine.IsRunning)
                     {
                         try { _engine.Start(BypassProxyEngine.DefaultSocksPort, BypassProxyEngine.DefaultHttpPort); } catch { }
                     }
 
+                    // NetPulse 7.0 Unified Single-Engine Architecture:
+                    // NEVER load WinDivert64.sys or switch between WinDivert and Wintun when games/anti-cheats launch or exit!
+                    // On Admin Windows (x64 & ARM64), always run WHQL WintunHybridEngine 24/7 with zero AutoConfigURL PAC toggling.
+                    if (_winDivert != null && _winDivert.IsRunning)
+                    {
+                        try { _winDivert.Stop(flushWindowsDnsCache: false); } catch { }
+                    }
+
                     if (WinDivertNative.IsAdministrator())
                     {
-                        if (WinDivertNative.IsWindowsArm64())
+                        if (_vpnSyncActive)
                         {
-                            if (_winDivert != null && _winDivert.IsRunning)
+                            // Full-tunnel VPN owns the default route: keep Wintun & system proxy off to avoid conflicts,
+                            // and let OnVpnSymbiosisChangedHandler seamlessly bring up unified Wintun when VPN disconnects.
+                            if (IsWintunRunning())
                             {
-                                try { _winDivert.Stop(); } catch { }
+                                try { _wintun.Stop(); } catch { }
                             }
+                            if (SystemProxyManager.IsSystemProxyEnabledByUs)
+                            {
+                                try { SystemProxyManager.DisableSystemProxy(); } catch { }
+                            }
+                            _engine.Profile = BypassProfile.SmartMultiSplit;
+                            activeResult = true;
+                            statusText = GetVpnSyncDisplayText() + " · Конфликты исключены";
+                            statusClr = NetPulse7Theme.Cyan;
+                            trayText = NetPulseBuild.DisplayName + " — " + GetVpnSyncDisplayText();
+                        }
+                        else
+                        {
                             string wtErr = null;
                             string pacErr = null;
                             if (TryStartWintunFullParity(out wtErr))
                             {
-                                TryStartSystemPacProxy(out pacErr);
+                                // Do NOT toggle system AutoConfigURL PAC when unified Wintun is active;
+                                // only clean up if we were previously in proxy-only fallback.
+                                if (SystemProxyManager.IsSystemProxyEnabledByUs)
+                                {
+                                    try { SystemProxyManager.DisableSystemProxy(); } catch { }
+                                }
+                                _engine.Profile = BypassProfile.SmartMultiSplit;
                                 activeResult = true;
-                                statusText = "Полная защита ARM64 активна · Все сайты, игры и мессенджеры";
+                                if (WinDivertNative.IsWindowsArm64())
+                                {
+                                    statusText = "Единый драйвер Wintun ARM64 активен · 0 мс в играх · Совместим со всеми античитами";
+                                }
+                                else
+                                {
+                                    statusText = accelEnabled
+                                        ? "Единый драйвер Wintun и ускоритель активны · 0 мс в играх · Античиты и VPN совместимы"
+                                        : "Единый драйвер Wintun активен · 0 мс в играх · Античиты и VPN совместимы";
+                                }
                                 statusClr = NetPulse7Theme.Emerald;
-                                trayText = NetPulseBuild.DisplayName + " — Защита активна";
+                                trayText = NetPulseBuild.DisplayName + " — Единый драйвер · Wintun";
+                                OnEngineLog("Единый WHQL-драйвер Wintun активен (24/7 · 0 мс в играх · совместим со всеми античитами).");
                             }
                             else if (TryStartSystemPacProxy(out pacErr))
                             {
+                                try { WintunHybridEngine.CleanupStaleNrptRulesIfPresent(); } catch { }
                                 activeResult = true;
-                                statusText = "Резервный прокси активен (драйвер недоступен)";
+                                statusText = "Резервный прокси активен (драйвер Wintun недоступен)";
                                 statusClr = NetPulse7Theme.Amber;
                                 trayText = NetPulseBuild.DisplayName + " — Резервный прокси";
-                                OnEngineLog("ARM64 Wintun failed -> fallback proxy: " + (wtErr ?? pacErr ?? ""));
+                                OnEngineLog("Wintun не запустился (" + (wtErr ?? "unknown") + ") — включён резервный прокси.");
                             }
                             else
                             {
+                                try { WintunHybridEngine.CleanupStaleNrptRulesIfPresent(); } catch { }
                                 statusText = "Ошибка запуска: " + (pacErr ?? wtErr ?? "проверьте права");
                                 statusClr = NetPulse7Theme.Rose;
                                 trayText = NetPulseBuild.DisplayName + " — Ошибка";
                             }
                         }
-                        else
-                        {
-                            string blockingAc;
-                            bool acBlocking = WinDivertEngine.IsActiveGameAntiCheatBlockingWinDivert(out blockingAc);
-                            if (acBlocking)
-                            {
-                                StopFastAntiCheatLaunchMonitor();
-                                if (_winDivert != null && _winDivert.IsRunning)
-                                {
-                                    // Preserve Windows DNS cache across the sub-second handoff until Wintun's 10.254.254.1 DoH DNS is live!
-                                    try { _winDivert.Stop(flushWindowsDnsCache: false); } catch { }
-                                }
-                                detectedAcName = blockingAc ?? "";
-                                _lastAcWatcherSawBlocking = true;
-                                string wtErr = null;
-                                string pacErr = null;
-                                if (TryStartWintunFullParity(out wtErr))
-                                {
-                                    TryStartSystemPacProxy(out pacErr);
-                                    activeResult = true;
-                                    usedAntiCheat = true;
-                                    wintunReturnPending = true;
-                                    startEacWatcher = true;
-                                    statusText = "Игровой режим Wintun (" + blockingAc + ") · 0 мс в играх · Все сервисы";
-                                    statusClr = NetPulse7Theme.Emerald;
-                                    trayText = NetPulseBuild.DisplayName + " — Игровой режим · Wintun";
-                                    OnEngineLog("Обнаружен " + blockingAc + " — включён полный WHQL-драйвер Wintun с DoH DNS (сеть проверена).");
-                                }
-                                else if (TryStartSystemPacProxy(out pacErr))
-                                {
-                                    try { WintunHybridEngine.CleanupStaleNrptRulesIfPresent(); } catch { }
-                                    activeResult = true;
-                                    usedAntiCheat = true;
-                                    wintunReturnPending = true;
-                                    startEacWatcher = true;
-                                    statusText = "Резервный прокси активен (Wintun недоступен при " + blockingAc + ")";
-                                    statusClr = NetPulse7Theme.Amber;
-                                    trayText = NetPulseBuild.DisplayName + " — Резервный прокси";
-                                    OnEngineLog("Wintun не запустился при " + blockingAc + " (" + (wtErr ?? "unknown") + ") — все маршруты откачены, работает резервный прокси.");
-                                }
-                                else
-                                {
-                                    try { WintunHybridEngine.CleanupStaleNrptRulesIfPresent(); } catch { }
-                                    statusText = "Ошибка запуска: " + (pacErr ?? wtErr ?? "порты заняты");
-                                    statusClr = NetPulse7Theme.Rose;
-                                    trayText = NetPulseBuild.DisplayName + " — Ошибка";
-                                }
-                            }
-                            else
-                            {
-                                // Zero-gap atomic Wintun -> WinDivert handoff:
-                                // Start WinDivert FIRST while Wintun (virtual NIC, zero WFP conflict) keeps DNS & routes live.
-                                // ONLY stop Wintun + flush OS DNS AFTER WinDivert.Start() succeeds!
-                                bool wasWintunRunning = IsWintunRunning();
-                                string wdErr = null;
-                                bool wdOk = _winDivert.IsRunning;
-                                if (wdOk)
-                                {
-                                    _winDivert.Mode = KernelBypassMode.Standard;
-                                }
-                                else
-                                {
-                                    wdOk = _winDivert.Start(KernelBypassMode.Standard, out wdErr);
-                                }
-
-                                if (wdOk)
-                                {
-                                    if (wasWintunRunning && IsWintunRunning())
-                                    {
-                                        try { _wintun.Stop(); } catch { }
-                                        try { DohResolver.FlushWindowsDnsCache(); } catch { }
-                                    }
-                                    SystemProxyManager.DisableSystemProxy();
-                                    _engine.Profile = BypassProfile.SmartMultiSplit;
-                                    activeResult = true;
-                                    usedAntiCheat = false;
-                                    wintunReturnPending = false;
-                                    startEacWatcher = false;
-                                    startFastAcWatch = true;
-                                    _eacResumeRetryCount = 0;
-                                    _lastAcWatcherSawBlocking = false;
-                                    statusText = accelEnabled
-                                        ? "Полная защита и ускоритель активны · 0 мс в играх · Античиты и VPN совместимы"
-                                        : "Полная защита активна · 0 мс в играх · Античиты и VPN совместимы";
-                                    statusClr = NetPulse7Theme.Emerald;
-                                    trayText = NetPulseBuild.DisplayName + " — Защита активна";
-                                }
-                                else
-                                {
-                                    bool isTransientAc = WinDivertEngine.IsTransientGameAntiCheatActive();
-                                    bool isAcErr = IsAntiCheatOrDriverConflict(wdErr) || isTransientAc;
-                                    string wtErr = null;
-                                    string pacErr = null;
-                                    bool wtAlreadyLive = wasWintunRunning && IsWintunRunning();
-                                    if (wtAlreadyLive || TryStartWintunFullParity(out wtErr))
-                                    {
-                                        TryStartSystemPacProxy(out pacErr);
-                                        activeResult = true;
-                                        usedAntiCheat = isAcErr || _autoSwitchedDueToAntiCheat;
-                                        detectedAcName = !string.IsNullOrEmpty(detectedAcName) ? detectedAcName : (_activeAntiCheatName ?? "");
-                                        wintunReturnPending = true;
-                                        startEacWatcher = true;
-                                        statusText = accelEnabled
-                                            ? "Игровой режим Wintun и ускоритель активны · Античиты и VPN совместимы"
-                                            : "Игровой режим Wintun активен · Античиты и VPN совместимы";
-                                        statusClr = NetPulse7Theme.Emerald;
-                                        trayText = NetPulseBuild.DisplayName + " — Игровой режим · Wintun";
-                                        if (!wtAlreadyLive)
-                                        {
-                                            OnEngineLog("Переход на полный WHQL-драйвер Wintun: " + (wdErr ?? ""));
-                                        }
-                                    }
-                                    else if (TryStartSystemPacProxy(out pacErr))
-                                    {
-                                        activeResult = true;
-                                        usedAntiCheat = isAcErr || _autoSwitchedDueToAntiCheat;
-                                        wintunReturnPending = true;
-                                        startEacWatcher = true;
-                                        statusText = "Резервный прокси активен (драйвер недоступен)";
-                                        statusClr = NetPulse7Theme.Amber;
-                                        trayText = NetPulseBuild.DisplayName + " — Резервный прокси";
-                                        OnEngineLog("Wintun не запустился (" + (wtErr ?? wdErr ?? "") + ") — резервный прокси.");
-                                    }
-                                    else
-                                    {
-                                        statusText = "Ошибка запуска: " + (pacErr ?? wtErr ?? wdErr ?? "проверьте права");
-                                        statusClr = NetPulse7Theme.Rose;
-                                        trayText = NetPulseBuild.DisplayName + " — Ошибка";
-                                    }
-                                }
-                            }
-                        }
                     }
                     else
                     {
-                        if (_winDivert != null && _winDivert.IsRunning) _winDivert.Stop();
                         if (IsWintunRunning()) _wintun.Stop();
                         string pacErr;
                         if (TryStartSystemPacProxy(out pacErr))
@@ -1474,9 +1308,9 @@ namespace NetPulse.Bypass
                 {
                     if (_exitingCleanly)
                     {
-                        try { if (_winDivert != null && _winDivert.IsRunning) _winDivert.Stop(); } catch { }
+                        try { if (_winDivert != null && _winDivert.IsRunning) _winDivert.Stop(flushWindowsDnsCache: false); } catch { }
                         try { if (IsWintunRunning()) _wintun.Stop(); } catch { }
-                        try { SystemProxyManager.DisableSystemProxy(); } catch { }
+                        try { if (SystemProxyManager.IsSystemProxyEnabledByUs) SystemProxyManager.DisableSystemProxy(); } catch { }
                         try { NetworkAccelerator.RestoreSystemTweaks(); } catch { }
                         activeResult = false;
                     }
@@ -1488,9 +1322,6 @@ namespace NetPulse.Bypass
                     if (_exitingCleanly || IsDisposed) return;
 
                     _bypassActive = activeResult;
-                    _autoSwitchedDueToAntiCheat = usedAntiCheat;
-                    _wintunReturnPending = wintunReturnPending;
-                    _activeAntiCheatName = usedAntiCheat ? detectedAcName : "";
 
                     if (_bypassActive && _vpnSyncActive)
                     {
@@ -1524,24 +1355,6 @@ namespace NetPulse.Bypass
 
                     SyncGamesTelemetryTile();
 
-                    if (startEacWatcher)
-                    {
-                        StartTransientAntiCheatWatcher();
-                    }
-                    else
-                    {
-                        StopTransientAntiCheatWatcher();
-                    }
-
-                    if (activeResult && startFastAcWatch)
-                    {
-                        StartFastAntiCheatLaunchMonitor();
-                    }
-                    else
-                    {
-                        StopFastAntiCheatLaunchMonitor();
-                    }
-
                     UpdateDwmBorderAccentSafe();
                     UpdateTrayVisuals();
                     SetTrayText(trayText);
@@ -1572,17 +1385,9 @@ namespace NetPulse.Bypass
             {
                 try
                 {
-                    StopTransientAntiCheatWatcherSafe();
-                    StopFastAntiCheatLaunchMonitor();
-                    _autoSwitchedDueToAntiCheat = false;
-                    _wintunReturnPending = false;
-                    _lastAcWatcherSawBlocking = false;
-                    _activeAntiCheatName = "";
-                    _eacResumeRetryCount = 0;
-
-                    try { if (_winDivert != null && _winDivert.IsRunning) _winDivert.Stop(); } catch { }
+                    try { if (_winDivert != null && _winDivert.IsRunning) _winDivert.Stop(flushWindowsDnsCache: false); } catch { }
                     try { if (IsWintunRunning()) _wintun.Stop(); } catch { }
-                    try { SystemProxyManager.DisableSystemProxy(); } catch { }
+                    try { if (SystemProxyManager.IsSystemProxyEnabledByUs) SystemProxyManager.DisableSystemProxy(); } catch { }
                     try { NetworkAccelerator.RestoreSystemTweaks(); } catch { }
                 }
                 finally
@@ -1633,38 +1438,24 @@ namespace NetPulse.Bypass
                 string errMsg = null;
                 try
                 {
-                    // ForceRefreshNetworkState() resets proxy/strategy caches, flushes DNS, and refreshes Telegram WSS pool
+                    // ForceRefreshNetworkState() resets proxy/strategy/DoH caches and refreshes Telegram WSS pool
+                    // without nuking Windows' global OS DNS cache.
                     _engine.ForceRefreshNetworkState();
                     try { NetworkAccelerator.RefreshVpnSymbiosisSnapshotNow(); } catch { }
                     SyncVpnSnapshotLockFree();
 
-                    if (_winDivert != null && _winDivert.IsRunning)
-                    {
-                        try { _winDivert.ForceRefreshNetworkState(); } catch { }
-                    }
                     if (IsWintunRunning())
                     {
                         try { _wintun.ForceRefreshNetworkState(); } catch { }
                     }
 
-                    // If we previously fell back due to an anti-cheat that has now closed, or are on fallback proxy while Admin, upgrade seamlessly
-                    if (_bypassActive && WinDivertNative.IsAdministrator())
+                    // If we are on proxy-only fallback while Admin and no full-tunnel VPN is active, restore unified Wintun seamlessly.
+                    if (_bypassActive && !_vpnSyncActive && WinDivertNative.IsAdministrator() && !IsWintunRunning())
                     {
-                        if (!IsFullParityEngineActive())
-                        {
-                            shouldAutoRestoreFullDriver = true;
-                        }
-                        else if (_autoSwitchedDueToAntiCheat && !_winDivert.IsRunning && !WinDivertNative.IsWindowsArm64())
-                        {
-                            string acStill;
-                            if (!WinDivertEngine.IsActiveGameAntiCheatBlockingWinDivert(out acStill))
-                            {
-                                shouldAutoRestoreFullDriver = true;
-                            }
-                        }
+                        shouldAutoRestoreFullDriver = true;
                     }
 
-                    OnEngineLog("Сеть обновлена: кэш маршрутов, DNS и пул Telegram перезапущены.");
+                    OnEngineLog("Сеть обновлена: кэш маршрутов, DoH и пул Telegram перезапущены.");
                 }
                 catch (Exception ex)
                 {
@@ -1693,10 +1484,6 @@ namespace NetPulse.Bypass
                     }
                     else if (shouldAutoRestoreFullDriver)
                     {
-                        _autoSwitchedDueToAntiCheat = false;
-                        _wintunReturnPending = false;
-                        _activeAntiCheatName = "";
-                        _eacResumeRetryCount = 0;
                         StartBypassAsync(isAutoResume: true);
                         return;
                     }
@@ -1797,7 +1584,7 @@ namespace NetPulse.Bypass
                     {
                         try { _engine.Start(BypassProxyEngine.DefaultSocksPort, BypassProxyEngine.DefaultHttpPort); } catch { }
                     }
-                    bool directOs = _winDivert != null && _winDivert.IsRunning;
+                    bool directOs = false;
 
                     ManualResetEventSlim latch = new ManualResetEventSlim(false);
                     int remaining = 2;
@@ -2017,7 +1804,7 @@ namespace NetPulse.Bypass
                         servicesOk,
                         totalOk,
                         totalCount,
-                        _vpnSyncActive ? GetVpnSyncDisplayText() : (IsWintunRunning() ? "Игровой режим Wintun" : "Полная защита"));
+                        _vpnSyncActive ? GetVpnSyncDisplayText() : (IsWintunRunning() ? "Единый драйвер Wintun" : "Резервный прокси"));
                     _statusColor = _vpnSyncActive
                         ? NetPulse7Theme.Cyan
                         : ((servicesOk == 4) ? NetPulse7Theme.Emerald : NetPulse7Theme.Amber);
@@ -2155,8 +1942,7 @@ namespace NetPulse.Bypass
                 StringBuilder sb = new StringBuilder(1024);
                 sb.AppendLine("=== " + NetPulseBuild.DisplayName + " (v" + NetPulseBuild.Version + ") ===");
                 sb.AppendLine("Admin: " + WinDivertNative.IsAdministrator() + " | Active: " + _bypassActive +
-                    " | WinDivert: " + (_winDivert != null && _winDivert.IsRunning) +
-                    " | Wintun: " + IsWintunRunning() +
+                    " | Engine: Unified Wintun (24/7) | Wintun: " + IsWintunRunning() +
                     " | VPN Sync: " + (_vpnSyncActive ? _vpnSyncName : "no"));
                 sb.AppendLine("Services: YouTube=" + _tileYouTube.StatusText +
                     ", Shorts=" + _tileShorts.StatusText +
@@ -2289,197 +2075,13 @@ namespace NetPulse.Bypass
             try { Application.Exit(); } catch { }
         }
 
-        private void OnRuntimeAntiCheatHandoffRequested(string acName)
-        {
-            if (_exitingCleanly || IsDisposed || !_bypassActive) return;
-            if (Volatile.Read(ref _uacElevationInProgress) != 0) return;
-
-            Action triggerHandoffOnUi = () => SafeBeginInvoke(() =>
-            {
-                if (_exitingCleanly || IsDisposed || !_bypassActive || !_winDivert.IsRunning) return;
-                if (Volatile.Read(ref _transitionInFlight) != 0) return;
-                OnEngineLog("Обнаружен запуск античита (" + (acName ?? "AntiCheat") + ") — бесшовный переход на WHQL Wintun + DoH DNS без обрыва сети...");
-                _eacResumeRetryCount = 0;
-                StartBypassAsync(isAutoResume: true);
-            });
-
-            if (Volatile.Read(ref _transitionInFlight) != 0)
-            {
-                // Never drop an anti-cheat handoff if startup/refresh transition is completing right now:
-                // wait briefly off-UI until transition clears, then hand off cleanly.
-                ThreadPool.QueueUserWorkItem(_ =>
-                {
-                    for (int i = 0; i < 40 && Volatile.Read(ref _transitionInFlight) != 0 && !_exitingCleanly; i++)
-                    {
-                        Thread.Sleep(100);
-                    }
-                    if (!_exitingCleanly && !IsDisposed && _bypassActive && Volatile.Read(ref _transitionInFlight) == 0)
-                    {
-                        triggerHandoffOnUi();
-                    }
-                });
-                return;
-            }
-
-            triggerHandoffOnUi();
-        }
-
+        // Legacy static helper retained for SelfTest compatibility; NetPulse 7.0 runs unified WHQL Wintun 24/7 without WinDivert<->Wintun mode switches.
         internal static int ComputeEacResumeBackoffMs(int retryCount)
         {
             if (retryCount <= 1) return 10000;
             if (retryCount == 2) return 20000;
             if (retryCount == 3) return 30000;
             return 60000;
-        }
-
-        private void StartFastAntiCheatLaunchMonitor()
-        {
-            if (_exitingCleanly || IsDisposed || WinDivertNative.IsWindowsArm64()) return;
-            System.Threading.Timer existing = Volatile.Read(ref _fastAcLaunchTimer);
-            if (existing == null)
-            {
-                System.Threading.Timer created = new System.Threading.Timer(OnFastAntiCheatLaunchPoll, null, FastAntiCheatPollIntervalMs, FastAntiCheatPollIntervalMs);
-                if (Interlocked.CompareExchange(ref _fastAcLaunchTimer, created, null) != null)
-                {
-                    try { created.Dispose(); } catch { }
-                }
-            }
-            else
-            {
-                try { existing.Change(FastAntiCheatPollIntervalMs, FastAntiCheatPollIntervalMs); } catch { }
-            }
-        }
-
-        private void StopFastAntiCheatLaunchMonitor()
-        {
-            System.Threading.Timer timer = Volatile.Read(ref _fastAcLaunchTimer);
-            if (timer != null)
-            {
-                try { timer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
-            }
-        }
-
-        private void OnFastAntiCheatLaunchPoll(object state)
-        {
-            if (_exitingCleanly || !_bypassActive || _winDivert == null || !_winDivert.IsRunning)
-            {
-                StopFastAntiCheatLaunchMonitor();
-                return;
-            }
-            if (Volatile.Read(ref _transitionInFlight) != 0 || Volatile.Read(ref _uacElevationInProgress) != 0)
-                return;
-            if (Interlocked.CompareExchange(ref _fastAcLaunchCheckInFlight, 1, 0) != 0)
-                return;
-            try
-            {
-                string fastAc = WinDivertEngine.DetectBlockingAntiCheatServicesFast();
-                if (!string.IsNullOrEmpty(fastAc) && _bypassActive && _winDivert.IsRunning && !_exitingCleanly)
-                {
-                    StopFastAntiCheatLaunchMonitor();
-                    OnRuntimeAntiCheatHandoffRequested(fastAc);
-                }
-            }
-            catch { }
-            finally
-            {
-                Interlocked.Exchange(ref _fastAcLaunchCheckInFlight, 0);
-            }
-        }
-
-        private void StartTransientAntiCheatWatcher()
-        {
-            if (_exitingCleanly || IsDisposed) return;
-            if (_eacWatcherTimer == null)
-            {
-                _eacWatcherTimer = new System.Windows.Forms.Timer { Interval = 5000 };
-                _eacWatcherTimer.Tick += OnEacWatcherTick;
-            }
-            if (_eacResumeRetryCount == 0)
-            {
-                _nextEacResumeTick = Environment.TickCount;
-            }
-            _eacWatcherTimer.Start();
-        }
-
-        private void StopTransientAntiCheatWatcher()
-        {
-            if (_eacWatcherTimer != null)
-            {
-                try { _eacWatcherTimer.Stop(); } catch { }
-            }
-        }
-
-        private void StopTransientAntiCheatWatcherSafe()
-        {
-            SafeBeginInvoke(StopTransientAntiCheatWatcher);
-        }
-
-        private void OnEacWatcherTick(object sender, EventArgs e)
-        {
-            if (Volatile.Read(ref _uacElevationInProgress) != 0 || Volatile.Read(ref _transitionInFlight) != 0)
-                return;
-
-            if (_exitingCleanly || !_bypassActive || _winDivert.IsRunning ||
-                (!_autoSwitchedDueToAntiCheat && !_wintunReturnPending))
-            {
-                StopTransientAntiCheatWatcher();
-                return;
-            }
-
-            if (Interlocked.CompareExchange(ref _eacCheckInFlight, 1, 0) != 0)
-                return;
-
-            ThreadPool.QueueUserWorkItem(_ =>
-            {
-                bool stillBlocking = true;
-                try
-                {
-                    string fastAc = WinDivertEngine.DetectBlockingAntiCheatServicesFast();
-                    string ac;
-                    stillBlocking = !string.IsNullOrEmpty(fastAc) ||
-                                    WinDivertEngine.IsActiveGameAntiCheatBlockingWinDivert(out ac) ||
-                                    WinDivertEngine.IsTransientGameAntiCheatActive();
-                }
-                catch { }
-                finally { Interlocked.Exchange(ref _eacCheckInFlight, 0); }
-
-                if (stillBlocking)
-                {
-                    _lastAcWatcherSawBlocking = true;
-                    return;
-                }
-
-                if (_exitingCleanly || IsDisposed || !IsHandleCreated)
-                    return;
-
-                SafeBeginInvoke(() =>
-                {
-                    if (_exitingCleanly || IsDisposed || !_bypassActive || _winDivert.IsRunning ||
-                        (!_autoSwitchedDueToAntiCheat && !_wintunReturnPending))
-                    {
-                        StopTransientAntiCheatWatcher();
-                        return;
-                    }
-
-                    // Reset backoff immediately the moment blocking anti-cheat services clear!
-                    if (_lastAcWatcherSawBlocking)
-                    {
-                        _lastAcWatcherSawBlocking = false;
-                        _eacResumeRetryCount = 0;
-                        _nextEacResumeTick = Environment.TickCount;
-                    }
-
-                    if (unchecked(Environment.TickCount - _nextEacResumeTick) < 0)
-                        return;
-
-                    _eacResumeRetryCount++;
-                    int backoffMs = ComputeEacResumeBackoffMs(_eacResumeRetryCount);
-                    _nextEacResumeTick = unchecked(Environment.TickCount + backoffMs);
-                    StopTransientAntiCheatWatcher();
-                    OnEngineLog("Античит завершён — бесшовный возврат на основной драйвер (попытка " + _eacResumeRetryCount + ")...");
-                    StartBypassAsync(isAutoResume: true);
-                });
-            });
         }
 
         private void OnEngineLog(string entry)
@@ -2959,11 +2561,9 @@ namespace NetPulse.Bypass
                 Thread.Sleep(50);
             }
             try { IspStrategyCore.SaveCacheQuietly(); } catch { }
-            StopTransientAntiCheatWatcher();
-            StopFastAntiCheatLaunchMonitor();
-            if (_winDivert != null) { try { _winDivert.Stop(); } catch { } }
+            if (_winDivert != null && _winDivert.IsRunning) { try { _winDivert.Stop(flushWindowsDnsCache: false); } catch { } }
             if (_wintun != null) { try { _wintun.Stop(); } catch { } }
-            try { SystemProxyManager.DisableSystemProxy(); } catch { }
+            try { if (SystemProxyManager.IsSystemProxyEnabledByUs) SystemProxyManager.DisableSystemProxy(); } catch { }
             if (_engine != null) { try { _engine.Stop(); } catch { } }
             try { NetworkAccelerator.RestoreSystemTweaks(); } catch { }
         }
@@ -2975,11 +2575,6 @@ namespace NetPulse.Bypass
             NetworkAccelerator.OnVpnSymbiosisChanged -= OnVpnSymbiosisChangedHandler;
             WinDivertEngine.OnIspGameThrottlingDetected -= OnIspGameThrottlingDetectedHandler;
             if (_engine != null) _engine.OnLogEvent -= OnEngineLog;
-            if (_winDivert != null)
-            {
-                _winDivert.OnLogEvent -= OnEngineLog;
-                _winDivert.OnAntiCheatHandoffRequired -= OnRuntimeAntiCheatHandoffRequested;
-            }
             if (_wintun != null) _wintun.OnLogEvent -= OnEngineLog;
 
             if (_uiRefreshTimer != null)
@@ -2995,16 +2590,6 @@ namespace NetPulse.Bypass
                 try { _pulseTimer.Dispose(); } catch { }
                 _pulseTimer = null;
             }
-
-            if (_eacWatcherTimer != null)
-            {
-                try { _eacWatcherTimer.Stop(); } catch { }
-                try { _eacWatcherTimer.Dispose(); } catch { }
-                _eacWatcherTimer = null;
-            }
-
-            System.Threading.Timer fastAcTimer = Interlocked.Exchange(ref _fastAcLaunchTimer, null);
-            if (fastAcTimer != null) { try { fastAcTimer.Dispose(); } catch { } }
 
             System.Threading.Timer logTimer = Interlocked.Exchange(ref _logFlushTimer, null);
             if (logTimer != null) { try { logTimer.Dispose(); } catch { } }

@@ -92,7 +92,11 @@ namespace NetPulse.Bypass
         private const int MaxPersistedTargetsPerNetwork = 128;
         private const int MaxSavedNetworks = 16;
         private const int MaxCachedServerHops = 64;
-        private static readonly long BlackholedTcp443TtlTicks = TimeSpan.FromSeconds(120).Ticks;
+        public const int BlackholedTcp443StrikeThreshold = 2;
+        public const int BlackholedTcp443TtlSeconds = 30;
+        public const int BlackholedTcp443StrikeWindowSeconds = 45;
+        private static readonly long BlackholedTcp443TtlTicks = TimeSpan.FromSeconds(BlackholedTcp443TtlSeconds).Ticks;
+        private static readonly long BlackholedTcp443StrikeWindowTicks = TimeSpan.FromSeconds(BlackholedTcp443StrikeWindowSeconds).Ticks;
         private static readonly long ThrottledMaskTtlTicks = TimeSpan.FromMinutes(15).Ticks;
         private static readonly long LockedEntryTtlTicks = TimeSpan.FromMinutes(45).Ticks;
         private static readonly long StallWindowTicks = TimeSpan.FromSeconds(30).Ticks;
@@ -231,8 +235,22 @@ namespace NetPulse.Bypass
             new Dictionary<string, TargetStrategyEntry>(StringComparer.Ordinal);
         private static readonly ConcurrentDictionary<string, StrategySnapshot> _hotSnapshots =
             new ConcurrentDictionary<string, StrategySnapshot>(StringComparer.Ordinal);
-        private static readonly ConcurrentDictionary<uint, long> _blackholedTcp443Ips =
-            new ConcurrentDictionary<uint, long>();
+        private sealed class BlackholedTcp443Entry
+        {
+            public readonly int ConsecutiveFailures;
+            public readonly long LastFailureUtcTicks;
+            public readonly long BlackholedUntilUtcTicks;
+
+            public BlackholedTcp443Entry(int consecutiveFailures, long lastFailureUtcTicks, long blackholedUntilUtcTicks)
+            {
+                ConsecutiveFailures = consecutiveFailures;
+                LastFailureUtcTicks = lastFailureUtcTicks;
+                BlackholedUntilUtcTicks = blackholedUntilUtcTicks;
+            }
+        }
+
+        private static readonly ConcurrentDictionary<uint, BlackholedTcp443Entry> _blackholedTcp443Ips =
+            new ConcurrentDictionary<uint, BlackholedTcp443Entry>();
         private static long _totalRotations;
         private static long _totalLocks;
         private static int _midStreamThrottlesDetected;
@@ -444,12 +462,22 @@ namespace NetPulse.Bypass
         public static bool IsBlackholedTcp443Ip(uint ipHostOrder)
         {
             if (ipHostOrder == 0 || _blackholedTcp443Ips.IsEmpty) return false;
-            long expiresAt;
-            if (_blackholedTcp443Ips.TryGetValue(ipHostOrder, out expiresAt))
+            BlackholedTcp443Entry entry;
+            if (_blackholedTcp443Ips.TryGetValue(ipHostOrder, out entry) && entry != null)
             {
-                if (NowUtcTicks() < expiresAt) return true;
-                long removed;
-                _blackholedTcp443Ips.TryRemove(ipHostOrder, out removed);
+                long now = NowUtcTicks();
+                if (entry.BlackholedUntilUtcTicks > 0)
+                {
+                    if (now < entry.BlackholedUntilUtcTicks) return true;
+                    BlackholedTcp443Entry removed;
+                    _blackholedTcp443Ips.TryRemove(ipHostOrder, out removed);
+                    return false;
+                }
+                if (entry.LastFailureUtcTicks <= 0 || (now - entry.LastFailureUtcTicks) > BlackholedTcp443StrikeWindowTicks)
+                {
+                    BlackholedTcp443Entry removed;
+                    _blackholedTcp443Ips.TryRemove(ipHostOrder, out removed);
+                }
             }
             return false;
         }
@@ -462,10 +490,14 @@ namespace NetPulse.Bypass
             {
                 foreach (var kv in _blackholedTcp443Ips)
                 {
-                    if (kv.Value <= now)
+                    BlackholedTcp443Entry e = kv.Value;
+                    bool expired = e == null ||
+                        (e.BlackholedUntilUtcTicks > 0 && now >= e.BlackholedUntilUtcTicks) ||
+                        (e.BlackholedUntilUtcTicks <= 0 && (now - e.LastFailureUtcTicks) > BlackholedTcp443StrikeWindowTicks);
+                    if (expired)
                     {
-                        long expired;
-                        _blackholedTcp443Ips.TryRemove(kv.Key, out expired);
+                        BlackholedTcp443Entry removed;
+                        _blackholedTcp443Ips.TryRemove(kv.Key, out removed);
                     }
                 }
                 if (_blackholedTcp443Ips.Count >= MaxBlackholedTcp443Entries)
@@ -474,12 +506,43 @@ namespace NetPulse.Bypass
                     foreach (var kv in _blackholedTcp443Ips)
                     {
                         if (target-- <= 0) break;
-                        long evicted;
+                        BlackholedTcp443Entry evicted;
                         _blackholedTcp443Ips.TryRemove(kv.Key, out evicted);
                     }
                 }
             }
-            _blackholedTcp443Ips[ipHostOrder] = now + BlackholedTcp443TtlTicks;
+
+            // RC1b hardening: require >=2 consecutive failures within 45s before marking an IP blackholed
+            // for 30s (never 120s on a single transient timeout!), and clear immediately on ServerHello!
+            _blackholedTcp443Ips.AddOrUpdate(
+                ipHostOrder,
+                delegate(uint key)
+                {
+                    return new BlackholedTcp443Entry(1, now, 0L);
+                },
+                delegate(uint key, BlackholedTcp443Entry prev)
+                {
+                    if (prev == null)
+                        return new BlackholedTcp443Entry(1, now, 0L);
+
+                    if (prev.BlackholedUntilUtcTicks > 0 && now < prev.BlackholedUntilUtcTicks)
+                    {
+                        return new BlackholedTcp443Entry(prev.ConsecutiveFailures + 1, now, now + BlackholedTcp443TtlTicks);
+                    }
+
+                    if ((prev.BlackholedUntilUtcTicks > 0 && now >= prev.BlackholedUntilUtcTicks) ||
+                        prev.LastFailureUtcTicks <= 0 ||
+                        (now - prev.LastFailureUtcTicks) > BlackholedTcp443StrikeWindowTicks)
+                    {
+                        return new BlackholedTcp443Entry(1, now, 0L);
+                    }
+
+                    int nextFailures = prev.ConsecutiveFailures + 1;
+                    long until = (nextFailures >= BlackholedTcp443StrikeThreshold)
+                        ? (now + BlackholedTcp443TtlTicks)
+                        : 0L;
+                    return new BlackholedTcp443Entry(nextFailures, now, until);
+                });
         }
 
         public static void ClearBlackholedTcp443Ips()
@@ -487,11 +550,24 @@ namespace NetPulse.Bypass
             _blackholedTcp443Ips.Clear();
         }
 
-        internal static void ClearBlackholedTcp443Ip(uint ipHostOrder)
+        public static void ClearBlackholedTcp443Ip(uint ipHostOrder)
         {
             if (ipHostOrder == 0 || _blackholedTcp443Ips.IsEmpty) return;
-            long removed;
+            BlackholedTcp443Entry removed;
             _blackholedTcp443Ips.TryRemove(ipHostOrder, out removed);
+        }
+
+        private static void ClearBlackholedTcp443IpString(string normIp)
+        {
+            if (string.IsNullOrEmpty(normIp) || _blackholedTcp443Ips.IsEmpty) return;
+            System.Net.IPAddress parsedIp;
+            if (System.Net.IPAddress.TryParse(normIp, out parsedIp) &&
+                parsedIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                byte[] b = parsedIp.GetAddressBytes();
+                uint ipHost = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+                ClearBlackholedTcp443Ip(ipHost);
+            }
         }
 
         private static string NormalizeHost(string hostKey)
@@ -935,6 +1011,7 @@ namespace NetPulse.Bypass
             string normIp = NormalizeIp(ipKey);
             string parentSld = ExtractFamilyParentDomain(normHost);
             long now = NowUtcTicks();
+            ClearBlackholedTcp443IpString(normIp);
 
             lock (SyncLock)
             {
@@ -981,6 +1058,7 @@ namespace NetPulse.Bypass
             string normIp = NormalizeIp(ipKey);
             string parentSld = ExtractFamilyParentDomain(normHost);
             long now = NowUtcTicks();
+            ClearBlackholedTcp443IpString(normIp);
             int sBit = 1 << (int)strategy;
 
             lock (SyncLock)

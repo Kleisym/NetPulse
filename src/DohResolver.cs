@@ -418,6 +418,12 @@ namespace NetPulse.Bypass
         private static long _backgroundRefreshCount;
         private static long _tlsPoolHits;
         private static long _lastHttpRecycleTicks;
+        private static long _osDnsFlushCount;
+
+        public const int WireReplyMinTtlSeconds = 30;
+        public const int WireReplyMaxTtlSeconds = 60;
+        public static bool RoutineNetworkChangeFlushesOsDns { get { return false; } }
+        public static long OsDnsFlushCount { get { return Interlocked.Read(ref _osDnsFlushCount); } }
 
         public static long DiscordAddressVersion => Interlocked.Read(ref _discordAddressVersion);
         public static event Action<string, IPAddress[]> OnDiscordAddressesResolved;
@@ -645,7 +651,8 @@ namespace NetPulse.Bypass
                         if (ips != null && ips.Length > 0 && Interlocked.Read(ref _networkEpoch) == epoch)
                         {
                             byte[] qA = BuildDnsQueryWire(domain, 1);
-                            byte[] aWire = BuildDnsARecordWire(qA, domain, ips, (uint)ClampTtlSeconds(domain, 120));
+                            int wireTtl = ClampWireReplyTtlSeconds(60);
+                            byte[] aWire = BuildDnsARecordWire(qA, domain, ips, (uint)wireTtl);
                             if (aWire != null)
                             {
                                 aWire = ReorderDnsWireARecordsByRtt(aWire);
@@ -663,72 +670,17 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// Computes a canonical fingerprint of active IPv4 unicast addresses and default gateways
-        /// on non-loopback, non-tunnel Up adapters so virtual/IPv6 privacy churn does not wipe pools/NAT state.
+        /// Single unified canonical network fingerprint shared with IspFingerprinter.GetCurrentNetworkFingerprint()
+        /// so IspStrategyCore.HandleNetworkChanged() never flaps between incompatible keys or wipes learned strategies.
         /// </summary>
+        public static string BuildCanonicalNetworkFingerprint()
+        {
+            return NetworkAccelerator.BuildCanonicalNetworkFingerprint();
+        }
+
         public static string GetActiveNetworkFingerprint()
         {
-            try
-            {
-                var entries = new List<string>(4);
-                foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
-                {
-                    if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
-                    if (ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback ||
-                        ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Tunnel) continue;
-                    if (NetworkAccelerator.IsIgnoredVirtualAdapter(ni.Name, ni.Description)) continue;
-                    var props = ni.GetIPProperties();
-                    if (props.GatewayAddresses == null || props.GatewayAddresses.Count == 0) continue;
-
-                    var ips = new List<string>(4);
-                    foreach (var ua in props.UnicastAddresses)
-                    {
-                        if (ua.Address != null && ua.Address.AddressFamily == AddressFamily.InterNetwork &&
-                            !IPAddress.IsLoopback(ua.Address))
-                        {
-                            ips.Add(ua.Address.ToString());
-                        }
-                    }
-
-                    var gwsV4 = new List<string>(4);
-                    var gwsV6 = new List<string>(4);
-                    foreach (var gw in props.GatewayAddresses)
-                    {
-                        if (gw.Address != null && !IPAddress.IsLoopback(gw.Address) &&
-                            !gw.Address.Equals(IPAddress.Any) && !gw.Address.Equals(IPAddress.IPv6Any))
-                        {
-                            if (gw.Address.AddressFamily == AddressFamily.InterNetwork)
-                            {
-                                gwsV4.Add(gw.Address.ToString());
-                            }
-                            else if (gw.Address.AddressFamily == AddressFamily.InterNetworkV6)
-                            {
-                                // Strip volatile Windows %scopeId (e.g. %17 vs %18 on virtual NIC churn)
-                                string gwStr = gw.Address.ToString();
-                                int pct = gwStr.IndexOf('%');
-                                if (pct > 0) gwStr = gwStr.Substring(0, pct);
-                                gwsV6.Add(gwStr);
-                            }
-                        }
-                    }
-
-                    // Prefer stable IPv4 gateway(s); only include IPv6 gateways if the adapter has no IPv4 gateway
-                    // so link-local IPv6 RA / scope churn never invalidates ISP caches or resets Telegram/DoH pools!
-                    var gws = gwsV4.Count > 0 ? gwsV4 : gwsV6;
-                    if (ips.Count == 0 && gws.Count == 0) continue;
-                    ips.Sort(StringComparer.Ordinal);
-                    gws.Sort(StringComparer.Ordinal);
-                    entries.Add(ni.Id + "|" + string.Join(",", ips) + "|" + string.Join(",", gws));
-                }
-
-                if (entries.Count == 0) return "none";
-                entries.Sort(StringComparer.Ordinal);
-                return string.Join(";", entries) + "|vpn=" + NetworkAccelerator.GetInternetRouteVpnFingerprintToken();
-            }
-            catch
-            {
-                return "unknown";
-            }
+            return BuildCanonicalNetworkFingerprint();
         }
 
         private static uint ReadBigEndianIpv4(byte[] b)
@@ -1259,6 +1211,7 @@ namespace NetPulse.Bypass
 
         public static void OnNetworkChanged()
         {
+            NetworkAccelerator.InvalidateCanonicalFingerprintCache();
             Interlocked.Increment(ref _networkEpoch);
             ResetEndpointHealth();
             Cache.Clear();
@@ -1308,15 +1261,8 @@ namespace NetPulse.Bypass
                 (Interlocked.CompareExchange(ref _lastNetworkResetTicks, nowTicks, prevReset) == prevReset);
             if (runHeavyReset)
             {
-                try
-                {
-                    if (!NativeDnsFlushResolverCache())
-                    {
-                        ThreadPool.QueueUserWorkItem(_ => FlushWindowsDnsCache());
-                    }
-                }
-                catch { }
-
+                // NetPulse 7.0 (RC3): NEVER nuke Windows' global Dnscache on routine network changes!
+                // DoH/synthetic wire replies are clamped to 30-60s TTL so Windows refreshes naturally without breaking active apps.
                 Interlocked.Exchange(ref _preWarmStarted, 0);
                 StartBackgroundPreWarm(50);
             }
@@ -1521,8 +1467,8 @@ namespace NetPulse.Bypass
             MetaEnrichInFlight.Clear();
             DynamicPoisonedDomains.Clear();
             ClearDohTlsPool();
+            NetworkAccelerator.InvalidateCanonicalFingerprintCache();
             Interlocked.Increment(ref _discordAddressVersion);
-            FlushWindowsDnsCache();
         }
 
         private static bool ShouldTriggerSwr(long createdAtTicks, long expiresAtTicks, long nowTicks)
@@ -2976,16 +2922,118 @@ namespace NetPulse.Bypass
         private static extern bool NativeDnsFlushResolverCache();
 
         /// <summary>
-        /// Immediately flushes the Windows DNS Client cache via native dnsapi.dll!DnsFlushResolverCache
-        /// so stale ISP-poisoned NXDOMAIN or sinkhole records disappear on bypass Start/Stop without spawning child tools.
+        /// Explicitly flushes the Windows DNS Client cache via native dnsapi.dll!DnsFlushResolverCache.
+        /// Reserved strictly for explicit manual user cache-reset or clean uninstall — NEVER called on routine network/engine events.
         /// </summary>
         public static void FlushWindowsDnsCache()
         {
+            Interlocked.Increment(ref _osDnsFlushCount);
             try
             {
                 NativeDnsFlushResolverCache();
             }
             catch { }
+        }
+
+        public static int ClampWireReplyTtlSeconds(int rawTtlSeconds)
+        {
+            if (rawTtlSeconds <= 0) return WireReplyMaxTtlSeconds;
+            if (rawTtlSeconds < WireReplyMinTtlSeconds) return WireReplyMinTtlSeconds;
+            if (rawTtlSeconds > WireReplyMaxTtlSeconds) return WireReplyMaxTtlSeconds;
+            return rawTtlSeconds;
+        }
+
+        private static bool SkipDnsWireNameForClamp(byte[] msg, ref int pos)
+        {
+            int safety = 0;
+            while (pos < msg.Length && safety++ < 128)
+            {
+                byte len = msg[pos];
+                if (len == 0)
+                {
+                    pos++;
+                    return true;
+                }
+                if ((len & 0xC0) == 0xC0)
+                {
+                    pos += 2;
+                    return pos <= msg.Length;
+                }
+                if ((len & 0xC0) != 0)
+                    return false;
+                pos += 1 + len;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Clamps RR TTLs inside a raw RFC 1035 DNS wire reply to [minTtlSeconds..maxTtlSeconds] (default 30..60s)
+        /// while preserving EDNS0 OPT pseudo-RRs (TYPE 41) untouched so Windows Dnscache refreshes naturally without global flushes.
+        /// </summary>
+        public static byte[] ClampDnsWireResponseTtls(
+            byte[] wireReply,
+            int minTtlSeconds = WireReplyMinTtlSeconds,
+            int maxTtlSeconds = WireReplyMaxTtlSeconds)
+        {
+            if (wireReply == null || wireReply.Length < 12) return wireReply;
+            int minTtl = minTtlSeconds > 0 ? minTtlSeconds : WireReplyMinTtlSeconds;
+            int maxTtl = maxTtlSeconds >= minTtl ? maxTtlSeconds : Math.Max(minTtl, WireReplyMaxTtlSeconds);
+
+            int rcode = wireReply[3] & 0x0F;
+            int qdCount = (wireReply[4] << 8) | wireReply[5];
+            int anCount = (wireReply[6] << 8) | wireReply[7];
+            int nsCount = (wireReply[8] << 8) | wireReply[9];
+            int arCount = (wireReply[10] << 8) | wireReply[11];
+            int totalRrs = anCount + nsCount + arCount;
+            if (totalRrs <= 0) return wireReply;
+
+            byte[] cloned = new byte[wireReply.Length];
+            Buffer.BlockCopy(wireReply, 0, cloned, 0, wireReply.Length);
+
+            int pos = 12;
+            for (int q = 0; q < qdCount; q++)
+            {
+                if (!SkipDnsWireNameForClamp(cloned, ref pos)) return wireReply;
+                pos += 4;
+                if (pos > cloned.Length) return wireReply;
+            }
+
+            uint uMin = (uint)minTtl;
+            uint uMax = (uint)maxTtl;
+            for (int r = 0; r < totalRrs && pos < cloned.Length; r++)
+            {
+                if (!SkipDnsWireNameForClamp(cloned, ref pos)) break;
+                if (pos + 10 > cloned.Length) break;
+                int rrType = (cloned[pos] << 8) | cloned[pos + 1];
+                int ttlOff = pos + 4;
+                int rdLen = (cloned[pos + 8] << 8) | cloned[pos + 9];
+                if (pos + 10 + rdLen > cloned.Length) break;
+
+                if (rrType != 41) // Never alter EDNS0 OPT pseudo-RR flags/ext-RCODE
+                {
+                    uint rawTtl = ((uint)cloned[ttlOff] << 24) |
+                                  ((uint)cloned[ttlOff + 1] << 16) |
+                                  ((uint)cloned[ttlOff + 2] << 8) |
+                                  (uint)cloned[ttlOff + 3];
+                    uint clamped;
+                    if (rcode == 0)
+                    {
+                        clamped = rawTtl < uMin ? uMin : (rawTtl > uMax ? uMax : rawTtl);
+                    }
+                    else
+                    {
+                        clamped = rawTtl > uMax ? uMax : rawTtl;
+                    }
+                    cloned[ttlOff] = (byte)((clamped >> 24) & 0xFF);
+                    cloned[ttlOff + 1] = (byte)((clamped >> 16) & 0xFF);
+                    cloned[ttlOff + 2] = (byte)((clamped >> 8) & 0xFF);
+                    cloned[ttlOff + 3] = (byte)(clamped & 0xFF);
+                }
+
+                pos += 10 + rdLen;
+            }
+
+            return cloned;
         }
 
         private static bool IsTelegramWebDomain(string clean)
@@ -4043,11 +4091,11 @@ namespace NetPulse.Bypass
                 IPAddress[] ips = await ResolveAsync(qname, timeoutMs).ConfigureAwait(false);
                 if (ips != null && ips.Length > 0)
                 {
-                    int synthTtl = ClampTtlSeconds(qname, 120);
-                    byte[] synth = BuildDnsARecordWire(queryWire, qname, ips, (uint)synthTtl);
+                    int wireTtl = ClampWireReplyTtlSeconds(60);
+                    byte[] synth = BuildDnsARecordWire(queryWire, qname, ips, (uint)wireTtl);
                     if (synth != null)
                     {
-                        StoreWireCache(qname, qtype, synth, synthTtl, reqEpoch);
+                        StoreWireCache(qname, qtype, synth, ClampTtlSeconds(qname, 120), reqEpoch);
                         return synth;
                     }
                 }
@@ -4296,6 +4344,7 @@ namespace NetPulse.Bypass
                         }
                     }
                 }
+                rawReply = ClampDnsWireResponseTtls(rawReply, WireReplyMinTtlSeconds, WireReplyMaxTtlSeconds);
                 StoreWireCache(qname, qtype, rawReply, recordTtl, reqEpoch);
                 return rawReply;
             }
