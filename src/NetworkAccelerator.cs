@@ -120,7 +120,7 @@ namespace NetPulse.Bypass
         private static bool _kernelTweaksApplied;
         private static bool _ecoQosDisabled;
         private static bool _memoryPriorityLocked;
-        private static bool _lowLatencyGcActive;
+        private static bool _interactiveGcActive;
         private static GCLatencyMode _savedGcLatencyMode = GCLatencyMode.Interactive;
         private static int _antiThrottleEpoch;
         private static long _processAntiThrottleApplyCount;
@@ -130,6 +130,15 @@ namespace NetPulse.Bypass
         private static Timer _trayReassertShortTimer;
         private static Timer _trayReassertLongTimer;
         private static int _trayEnsureHighPriorityFlag;
+        private static long _lastTrafficActivityUtcTicks;
+        private static long _lastGuardProcCpuTicks = -1;
+        private static int _consecutiveIdleGuardTicks;
+        private static long _lastIdleLohCompactUtcTicks;
+        private static long _idleLohCompactionCount;
+        private static int _idleLohCompactInFlight;
+        private const long IdleLohCompactMinManagedBytes = 64L * 1024L * 1024L;
+        private const long IdleLohCompactCooldownMinutes = 10L;
+        private const long IdleLohCompactCpuQuietThresholdMs = 30L;
         private static int _lastDetectedMtu = 1500;
         private static long _lastMtuDetectedUtcTicks;
         private static string _lastSummary = "Готов к ускорению";
@@ -140,17 +149,26 @@ namespace NetPulse.Bypass
         public static bool AreKernelTweaksApplied => _kernelTweaksApplied;
         public static bool IsEcoQoSDisabled => _ecoQosDisabled;
         public static bool IsMemoryPriorityLocked => _memoryPriorityLocked;
-        public static bool IsLowLatencyGcActive => _lowLatencyGcActive;
+        public static bool UsesSustainedLowLatencyGc { get { return false; } }
+        public static bool IsLowLatencyGcActive { get { return false; } }
+        public static bool IsInteractiveGcActive { get { return _interactiveGcActive; } }
         public static int AntiThrottleEpoch => Volatile.Read(ref _antiThrottleEpoch);
         internal static long ProcessAntiThrottleApplyCountForTest => Interlocked.Read(ref _processAntiThrottleApplyCount);
         internal static long ThreadAntiThrottleApplyCountForTest => Interlocked.Read(ref _threadAntiThrottleApplyCount);
         internal static long TrayReassertCountForTest => Interlocked.Read(ref _trayReassertCount);
+        internal static long IdleLohCompactionCountForTest { get { return Interlocked.Read(ref _idleLohCompactionCount); } }
         internal static bool HasActiveAntiThrottleGuardTimerForTest => Volatile.Read(ref _antiThrottleGuardTimer) != null;
+
+        public static void NotifyTrafficActivity()
+        {
+            Interlocked.Exchange(ref _lastTrafficActivityUtcTicks, DateTime.UtcNow.Ticks);
+        }
 
         /// <summary>
         /// Opts this process out of Windows 11 Efficiency Mode (EcoQoS), background timer-resolution ignoring,
-        /// and background memory-priority trimming when minimized to tray, AND locks GCSettings.SustainedLowLatency
-        /// + a lightweight 15s re-assertion guard so Windows 11 DWM can never silently re-throttle NetPulse.
+        /// and background memory-priority trimming when minimized to tray, AND pins GCSettings.Interactive
+        /// (preventing SustainedLowLatency LOH bloat and emergency Gen2 STW freezes) + a lightweight 15s
+        /// re-assertion guard so Windows 11 DWM can never silently re-throttle NetPulse.
         /// Pure Win32 API (zero CLI spawns), 100% reversible via RestoreProcessAntiThrottle().
         /// </summary>
         public static bool ApplyProcessAntiThrottle()
@@ -160,17 +178,17 @@ namespace NetPulse.Bypass
             {
                 bool ecoOk = DisableProcessEcoQoSLocked();
                 ApplyProcessMemoryPriorityLocked();
-                EnableSustainedLowLatencyGcLocked();
+                ApplyInteractiveGcPolicyLocked();
                 EnsureAntiThrottleGuardTimerLocked();
                 Interlocked.Increment(ref _antiThrottleEpoch);
                 Interlocked.Increment(ref _processAntiThrottleApplyCount);
-                return ecoOk || _lowLatencyGcActive;
+                return ecoOk || _interactiveGcActive;
             }
         }
 
         /// <summary>
         /// Explicitly re-asserts Win11 ProcessPowerThrottling opt-out, MEMORY_PRIORITY_NORMAL,
-        /// SustainedLowLatency GC, and (when active) ProcessPriorityClass.High, and bumps AntiThrottleEpoch
+        /// Interactive GC mode, and (when active) ProcessPriorityClass.High, and bumps AntiThrottleEpoch
         /// so every hot packet thread re-asserts ThreadPowerThrottling on its very next loop iteration.
         /// </summary>
         public static bool ReassertProcessAntiThrottle(bool ensureHighPriority = false)
@@ -181,11 +199,11 @@ namespace NetPulse.Bypass
             {
                 bool ecoOk = DisableProcessEcoQoSLocked();
                 ApplyProcessMemoryPriorityLocked();
-                EnableSustainedLowLatencyGcLocked();
+                ApplyInteractiveGcPolicyLocked();
                 EnsureAntiThrottleGuardTimerLocked();
                 Interlocked.Increment(ref _antiThrottleEpoch);
                 Interlocked.Increment(ref _processAntiThrottleApplyCount);
-                ok = ecoOk || _lowLatencyGcActive;
+                ok = ecoOk || _interactiveGcActive;
             }
 
             if (ensureHighPriority || WinDivertEngine.IsAnyInstanceRunning || WintunHybridEngine.IsAnyInstanceRunning)
@@ -377,7 +395,7 @@ namespace NetPulse.Bypass
                     if (!_ecoQosDisabled) return;
                     DisableProcessEcoQoSLocked();
                     ApplyProcessMemoryPriorityLocked();
-                    EnableSustainedLowLatencyGcLocked();
+                    ApplyInteractiveGcPolicyLocked();
                     Interlocked.Increment(ref _antiThrottleEpoch);
                     Interlocked.Increment(ref _processAntiThrottleApplyCount);
                 }
@@ -385,6 +403,80 @@ namespace NetPulse.Bypass
                 {
                     EnsureHighProcessPrioritySafe();
                 }
+                TryScheduleGentleIdleLohCompaction();
+            }
+            catch { }
+        }
+
+        private static void TryScheduleGentleIdleLohCompaction()
+        {
+            try
+            {
+                long nowTicks = DateTime.UtcNow.Ticks;
+                long lastTraffic = Interlocked.Read(ref _lastTrafficActivityUtcTicks);
+                long lastTg = TelegramWssFront.LastTelegramProxyActivityTicks;
+                long idleThresholdTicks = TimeSpan.FromSeconds(30).Ticks;
+
+                bool busyTraffic =
+                    TelegramWssFront.ActiveBridgeCount > 0 ||
+                    (lastTraffic > 0 && (nowTicks - lastTraffic) < idleThresholdTicks) ||
+                    (lastTg > 0 && (nowTicks - lastTg) < idleThresholdTicks);
+
+                long curCpuTicks = -1;
+                try
+                {
+                    using (var proc = Process.GetCurrentProcess())
+                    {
+                        curCpuTicks = proc.TotalProcessorTime.Ticks;
+                    }
+                }
+                catch { }
+
+                long prevCpuTicks = Interlocked.Exchange(ref _lastGuardProcCpuTicks, curCpuTicks);
+                bool cpuQuiet = prevCpuTicks >= 0 && curCpuTicks >= prevCpuTicks &&
+                    (curCpuTicks - prevCpuTicks) <= TimeSpan.FromMilliseconds(IdleLohCompactCpuQuietThresholdMs).Ticks;
+
+                if (busyTraffic || !cpuQuiet)
+                {
+                    Volatile.Write(ref _consecutiveIdleGuardTicks, 0);
+                    return;
+                }
+
+                int idleTicks = Interlocked.Increment(ref _consecutiveIdleGuardTicks);
+                // Require at least 2 consecutive quiet 15s ticks (>= 30s true idle) before considering LOH compaction
+                if (idleTicks < 2) return;
+
+                long lastCompact = Interlocked.Read(ref _lastIdleLohCompactUtcTicks);
+                if (lastCompact != 0 &&
+                    (nowTicks - lastCompact) < TimeSpan.FromMinutes(IdleLohCompactCooldownMinutes).Ticks)
+                {
+                    return;
+                }
+
+                if (GC.GetTotalMemory(false) < IdleLohCompactMinManagedBytes)
+                {
+                    return;
+                }
+
+                if (Interlocked.CompareExchange(ref _idleLohCompactInFlight, 1, 0) != 0)
+                    return;
+
+                Interlocked.Exchange(ref _lastIdleLohCompactUtcTicks, nowTicks);
+                Volatile.Write(ref _consecutiveIdleGuardTicks, 0);
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                        GC.Collect(2, GCCollectionMode.Optimized, true, true);
+                        Interlocked.Increment(ref _idleLohCompactionCount);
+                    }
+                    catch { }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _idleLohCompactInFlight, 0);
+                    }
+                });
             }
             catch { }
         }
@@ -482,32 +574,35 @@ namespace NetPulse.Bypass
             _ecoQosDisabled = false;
         }
 
-        private static void EnableSustainedLowLatencyGcLocked()
+        private static void ApplyInteractiveGcPolicyLocked()
         {
             try
             {
-                if (!_lowLatencyGcActive)
+                if (!_interactiveGcActive)
                 {
                     _savedGcLatencyMode = GCSettings.LatencyMode;
                 }
-                if (GCSettings.LatencyMode != GCLatencyMode.SustainedLowLatency)
+                if (GCSettings.LatencyMode != GCLatencyMode.Interactive)
                 {
-                    GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
+                    GCSettings.LatencyMode = GCLatencyMode.Interactive;
                 }
-                _lowLatencyGcActive = true;
+                _interactiveGcActive = true;
             }
             catch { }
         }
 
         private static void RestoreGcLatencyModeLocked()
         {
-            if (!_lowLatencyGcActive) return;
+            if (!_interactiveGcActive) return;
             try
             {
-                GCSettings.LatencyMode = _savedGcLatencyMode;
+                if (GCSettings.LatencyMode != _savedGcLatencyMode)
+                {
+                    GCSettings.LatencyMode = _savedGcLatencyMode;
+                }
             }
             catch { }
-            _lowLatencyGcActive = false;
+            _interactiveGcActive = false;
         }
 
         private static void EnsureProcessExitCleanupHooked()
@@ -1432,11 +1527,11 @@ namespace NetPulse.Bypass
                     {
                         ReleaseAllTimerResolution();
                     }
-                    // Keep process EcoQoS / MemoryPriority / SustainedLowLatency GC locked while bypass runs
-                    // so disabling registry tweaks never exposes WinDivert to Win11 tray throttling.
+                    // Keep process EcoQoS / MemoryPriority / Interactive GC locked while bypass runs
+                    // so disabling registry tweaks never exposes NetPulse to Win11 tray throttling or LOH bloat.
                     DisableProcessEcoQoSLocked();
                     ApplyProcessMemoryPriorityLocked();
-                    EnableSustainedLowLatencyGcLocked();
+                    ApplyInteractiveGcPolicyLocked();
                     EnsureAntiThrottleGuardTimerLocked();
                     _lastSummary = "MTU " + mtu;
                     return _lastSummary;
@@ -1450,7 +1545,7 @@ namespace NetPulse.Bypass
 
                 DisableProcessEcoQoSLocked();
                 ApplyProcessMemoryPriorityLocked();
-                EnableSustainedLowLatencyGcLocked();
+                ApplyInteractiveGcPolicyLocked();
                 EnsureAntiThrottleGuardTimerLocked();
 
                 bool isAdmin = WinDivertNative.IsAdministrator();

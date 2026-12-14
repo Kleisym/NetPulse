@@ -437,6 +437,7 @@ namespace NetPulse.Bypass
 
         private readonly uint _tunIpHostOrder;
         private readonly Action<byte[], int> _writePacket;
+        private readonly Action<byte[][], int[], int> _writePacketBatch;
         private readonly Action<TunTcpStream, uint, ushort> _onAccepted;
         private readonly Action<string> _log;
         private int _maxMtu = 1500;
@@ -444,8 +445,10 @@ namespace NetPulse.Bypass
         private readonly Timer _sweepTimer;
         private int _sweepTimerArmed;
         private int _sweepInFlight;
-        private readonly byte[] _ctlScratch = new byte[80];
-        private readonly object _ctlLock = new object();
+        [ThreadStatic]
+        private static byte[][] _tlsBatchBufs;
+        [ThreadStatic]
+        private static int[] _tlsBatchLens;
         private int _isnSeed = Environment.TickCount ^ 0x4E505431;
         private int _disposed;
         private long _zeroWindowPersistRetransmits;
@@ -453,12 +456,14 @@ namespace NetPulse.Bypass
         private long _halfClosedReapedCount;
         private long _deferredFinFlushes;
         private long _adaptiveRxRingUpsizes;
+        private long _batchedTxCalls;
 
-        public long ZeroWindowPersistRetransmits => Interlocked.Read(ref _zeroWindowPersistRetransmits);
-        public long FastRetransmits => Interlocked.Read(ref _fastRetransmits);
-        public long HalfClosedReapedCount => Interlocked.Read(ref _halfClosedReapedCount);
+        public long ZeroWindowPersistRetransmits { get { return Interlocked.Read(ref _zeroWindowPersistRetransmits); } }
+        public long FastRetransmits { get { return Interlocked.Read(ref _fastRetransmits); } }
+        public long HalfClosedReapedCount { get { return Interlocked.Read(ref _halfClosedReapedCount); } }
         public long DeferredFinFlushes { get { return Interlocked.Read(ref _deferredFinFlushes); } }
         public long AdaptiveRxRingUpsizes { get { return Interlocked.Read(ref _adaptiveRxRingUpsizes); } }
+        public long BatchedTxCalls { get { return Interlocked.Read(ref _batchedTxCalls); } }
 
         private static void SafeSetEventLocked(TcpTcb tcb, ManualResetEventSlim evt)
         {
@@ -570,16 +575,20 @@ namespace NetPulse.Bypass
             Action<byte[], int> writePacketToTun,
             Action<TunTcpStream, uint, ushort> onConnectionAccepted,
             Action<string> logger = null,
-            int interfaceMtu = 1500)
+            int interfaceMtu = 1500,
+            Action<byte[][], int[], int> writePacketsBatchToTun = null)
         {
             _tunIpHostOrder = tunIpHostOrder;
-            _writePacket = writePacketToTun ?? throw new ArgumentNullException(nameof(writePacketToTun));
-            _onAccepted = onConnectionAccepted ?? throw new ArgumentNullException(nameof(onConnectionAccepted));
+            if (writePacketToTun == null) throw new ArgumentNullException("writePacketToTun");
+            if (onConnectionAccepted == null) throw new ArgumentNullException("onConnectionAccepted");
+            _writePacket = writePacketToTun;
+            _writePacketBatch = writePacketsBatchToTun;
+            _onAccepted = onConnectionAccepted;
             _log = logger;
             SetInterfaceMtu(interfaceMtu);
             EnsureThreadPoolHeadroom();
             // v6.4 idle-zero: stay parked (Timeout.Infinite) until the first active flow arrives!
-            _sweepTimer = new Timer(_ => { try { SweepFlows(); } catch { } }, null, Timeout.Infinite, Timeout.Infinite);
+            _sweepTimer = new Timer(delegate(object state) { try { SweepFlows(); } catch { } }, null, Timeout.Infinite, Timeout.Infinite);
         }
 
         private void EnsureSweepTimerArmed()
@@ -587,16 +596,31 @@ namespace NetPulse.Bypass
             if (Volatile.Read(ref _disposed) != 0) return;
             if (Interlocked.CompareExchange(ref _sweepTimerArmed, 1, 0) == 0)
             {
-                try { _sweepTimer?.Change(150, 150); }
+                try
+                {
+                    Timer t = _sweepTimer;
+                    if (t != null) t.Change(150, 150);
+                }
                 catch { Interlocked.Exchange(ref _sweepTimerArmed, 0); }
             }
+        }
+
+        internal static int ComputeTargetMinThreads(int processorCount)
+        {
+            int cores = processorCount > 0 ? processorCount : 4;
+            return Math.Max(32, Math.Min(48, cores * 6));
+        }
+
+        public static int TargetMinThreads
+        {
+            get { return ComputeTargetMinThreads(Environment.ProcessorCount); }
         }
 
         private static void EnsureThreadPoolHeadroom()
         {
             try
             {
-                int targetMin = Math.Max(64, Math.Min(128, Environment.ProcessorCount * 16));
+                int targetMin = TargetMinThreads;
                 int curW, curIo;
                 ThreadPool.GetMinThreads(out curW, out curIo);
                 if (curW < targetMin || curIo < targetMin)
@@ -919,12 +943,9 @@ namespace NetPulse.Bypass
                         }
                     }
 
-                    // RC1d fix: the instant all tail data in UnackedTx is ACKed and peer window is open,
-                    // flush any queued PendingFin immediately on the wire with zero RTO/idle wait!
-                    if (deferredFinPkt.Buffer == null &&
-                        existing.PendingFin && !existing.LocalFinSent &&
-                        !existing.Aborted && existing.State != TcpTcbState.Closed &&
-                        existing.UnackedTx.Count == 0 && existing.ClientWnd > 0)
+                    // Flush any queued PendingFin immediately once peer window has room (ClientWnd > 0 && inFlight < ClientWnd)
+                    // with zero RTO or 40ms Delayed-ACK wait!
+                    if (deferredFinPkt.Buffer == null && CanEmitFinLocked(existing, false))
                     {
                         deferredFinPkt = FlushDeferredFinLocked(existing, nowTicks, false);
                         if (deferredFinPkt.Buffer != null)
@@ -1315,10 +1336,7 @@ namespace NetPulse.Bypass
 
             if (packetsToSend != null)
             {
-                for (int i = 0; i < packetsToSend.Count; i++)
-                {
-                    SendAndReleasePacket(packetsToSend[i]);
-                }
+                SendAndReleasePacketBatch(packetsToSend);
             }
             return written;
         }
@@ -1465,10 +1483,7 @@ namespace NetPulse.Bypass
 
                 if (packetsToSend != null)
                 {
-                    for (int i = 0; i < packetsToSend.Count; i++)
-                    {
-                        SendAndReleasePacket(packetsToSend[i]);
-                    }
+                    SendAndReleasePacketBatch(packetsToSend);
                     continue;
                 }
 
@@ -1487,14 +1502,29 @@ namespace NetPulse.Bypass
             }
         }
 
-        private PooledPacket FlushDeferredFinLocked(TcpTcb tcb, long nowTicks, bool allowZeroWindow)
+        private static bool CanEmitFinLocked(TcpTcb tcb, bool allowZeroWindow)
         {
             if (tcb == null || !tcb.PendingFin || tcb.LocalFinSent || tcb.Aborted ||
-                tcb.State == TcpTcbState.Closed || tcb.UnackedTx.Count > 0)
+                tcb.State == TcpTcbState.Closed)
             {
-                return default(PooledPacket);
+                return false;
             }
-            if (!allowZeroWindow && tcb.ClientWnd == 0)
+            if (allowZeroWindow)
+            {
+                return tcb.UnackedTx.Count == 0;
+            }
+            if (tcb.ClientWnd == 0)
+            {
+                return false;
+            }
+            int seqInFlight = Math.Max(0, unchecked((int)(tcb.SndNxt - tcb.SndUna)));
+            int inFlight = Math.Max(tcb.UnackedBytes, seqInFlight);
+            return (long)inFlight < (long)tcb.ClientWnd;
+        }
+
+        private PooledPacket FlushDeferredFinLocked(TcpTcb tcb, long nowTicks, bool allowZeroWindow)
+        {
+            if (!CanEmitFinLocked(tcb, allowZeroWindow))
             {
                 return default(PooledPacket);
             }
@@ -1566,10 +1596,11 @@ namespace NetPulse.Bypass
                     tcb.State = TcpTcbState.FinWait1;
                 }
 
-                // Emit FIN immediately if no unacked data is in flight and peer window is open;
-                // otherwise queue PendingFin so ProcessOutboundPacket/SweepFlows emits FIN immediately
-                // once the last tail byte is ACKed and ClientWnd > 0 (never drops FIN into full/zero window!).
-                if (tcb.UnackedTx.Count == 0 && tcb.ClientWnd > 0)
+                // Emit FIN|ACK immediately alongside pending data whenever peer window has room
+                // (ClientWnd > 0 && UnackedBytes < ClientWnd) to eliminate Windows TCP's 40ms Delayed-ACK deadlock!
+                // If peer window is full/zero, keep PendingFin queued so ProcessOutboundPacket/SweepFlows flushes it
+                // as soon as window opens (never drops FIN into full/zero window!).
+                if (CanEmitFinLocked(tcb, false))
                 {
                     finPkt = FlushDeferredFinLocked(tcb, nowTicks, false);
                 }
@@ -1772,9 +1803,9 @@ namespace NetPulse.Bypass
                             remove = true;
                             abortWithRst = true;
                         }
-                        else if (tcb.PendingFin && !tcb.LocalFinSent && tcb.UnackedTx.Count == 0 && tcb.ClientWnd > 0)
+                        else if (CanEmitFinLocked(tcb, false))
                         {
-                            // Safety net: flush deferred FIN immediately once all tail bytes are ACKed and window is open
+                            // Safety net: flush deferred FIN immediately once window has room
                             deferredFinPkt = FlushDeferredFinLocked(tcb, nowTicks, false);
                         }
                         else if (tcb.ClientWnd == 0)
@@ -1925,10 +1956,7 @@ namespace NetPulse.Bypass
                     }
                     if (retransmits != null)
                     {
-                        for (int i = 0; i < retransmits.Count; i++)
-                        {
-                            SendAndReleasePacket(retransmits[i]);
-                        }
+                        SendAndReleasePacketBatch(retransmits);
                     }
                     if (zeroWndDataProbe.Buffer != null)
                     {
@@ -2061,29 +2089,27 @@ namespace NetPulse.Bypass
             uint seq, uint ack, byte flags, ushort window)
         {
             const int totalLen = 40;
-            lock (_ctlLock)
-            {
-                Array.Clear(_ctlScratch, 0, totalLen);
-                _ctlScratch[0] = 0x45;
-                PacketDesyncCodec.WriteUInt16Be(_ctlScratch, 2, totalLen);
-                PacketDesyncCodec.WriteUInt16Be(_ctlScratch, 4, (ushort)(dstPort ^ 0x4321));
-                _ctlScratch[6] = 0x40;
-                _ctlScratch[8] = 64;
-                _ctlScratch[9] = 6;
-                PacketDesyncCodec.WriteUInt32Be(_ctlScratch, 12, srcIp);
-                PacketDesyncCodec.WriteUInt32Be(_ctlScratch, 16, dstIp);
+            // Lock-free per-call 64B ACK/RST buffer: eliminates _ctlLock -> _tunSendLock nesting so RxLoop never stalls behind video bursts!
+            byte[] pkt = new byte[64];
+            pkt[0] = 0x45;
+            PacketDesyncCodec.WriteUInt16Be(pkt, 2, totalLen);
+            PacketDesyncCodec.WriteUInt16Be(pkt, 4, (ushort)(dstPort ^ 0x4321));
+            pkt[6] = 0x40;
+            pkt[8] = 64;
+            pkt[9] = 6;
+            PacketDesyncCodec.WriteUInt32Be(pkt, 12, srcIp);
+            PacketDesyncCodec.WriteUInt32Be(pkt, 16, dstIp);
 
-                PacketDesyncCodec.WriteUInt16Be(_ctlScratch, 20, srcPort);
-                PacketDesyncCodec.WriteUInt16Be(_ctlScratch, 22, dstPort);
-                PacketDesyncCodec.WriteUInt32Be(_ctlScratch, 24, seq);
-                PacketDesyncCodec.WriteUInt32Be(_ctlScratch, 28, ack);
-                _ctlScratch[32] = 0x50;
-                _ctlScratch[33] = flags;
-                PacketDesyncCodec.WriteUInt16Be(_ctlScratch, 34, window);
+            PacketDesyncCodec.WriteUInt16Be(pkt, 20, srcPort);
+            PacketDesyncCodec.WriteUInt16Be(pkt, 22, dstPort);
+            PacketDesyncCodec.WriteUInt32Be(pkt, 24, seq);
+            PacketDesyncCodec.WriteUInt32Be(pkt, 28, ack);
+            pkt[32] = 0x50;
+            pkt[33] = flags;
+            PacketDesyncCodec.WriteUInt16Be(pkt, 34, window);
 
-                PacketDesyncCodec.UpdateChecksums(_ctlScratch, totalLen);
-                WriteSafe(_ctlScratch, totalLen);
-            }
+            PacketDesyncCodec.UpdateChecksums(pkt, totalLen);
+            WriteSafe(pkt, totalLen);
         }
 
         private PooledPacket BuildDataPacket(TcpTcb tcb, UnackedSegment seg, bool psh = false)
@@ -2159,6 +2185,68 @@ namespace NetPulse.Bypass
                 if (pkt.Pooled)
                 {
                     ReturnSegmentSlab(pkt.Buffer);
+                }
+            }
+        }
+
+        private void SendAndReleasePacketBatch(List<PooledPacket> packets)
+        {
+            if (packets == null || packets.Count == 0) return;
+            int count = packets.Count;
+            Action<byte[][], int[], int> batchWriter = _writePacketBatch;
+            try
+            {
+                if (batchWriter != null && count > 1)
+                {
+                    byte[][] bufs = _tlsBatchBufs;
+                    int[] lens = _tlsBatchLens;
+                    if (bufs == null || bufs.Length < count)
+                    {
+                        int cap = Math.Max(128, count);
+                        bufs = new byte[cap][];
+                        lens = new int[cap];
+                        _tlsBatchBufs = bufs;
+                        _tlsBatchLens = lens;
+                    }
+                    int valid = 0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        PooledPacket p = packets[i];
+                        if (p.Buffer != null && p.Length > 0)
+                        {
+                            bufs[valid] = p.Buffer;
+                            lens[valid] = p.Length;
+                            valid++;
+                        }
+                    }
+                    if (valid > 0)
+                    {
+                        Interlocked.Increment(ref _batchedTxCalls);
+                        try { batchWriter(bufs, lens, valid); } catch { }
+                        Array.Clear(bufs, 0, valid);
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        PooledPacket p = packets[i];
+                        if (p.Buffer != null && p.Length > 0)
+                        {
+                            WriteSafe(p.Buffer, p.Length);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    PooledPacket p = packets[i];
+                    if (p.Pooled && p.Buffer != null)
+                    {
+                        ReturnSegmentSlab(p.Buffer);
+                    }
                 }
             }
         }

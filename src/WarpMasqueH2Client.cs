@@ -31,13 +31,19 @@ namespace NetPulse.Bypass
         private const string CfApiHost = "api.cloudflareclient.com";
         private const string PersistedKspKeyName = "NetPulseWarpMasqueP256_v1";
 
+        // Primary consumer-masque H2 (cf-connect-ip) edges first (all 4 verified SPKI-pinned + HTTP/2 200 OK),
+        // followed by legacy fallback edges.
         private static readonly string[] MasqueH2EdgeIps = new string[]
         {
             "162.159.198.2",
+            "162.159.198.3",
+            "162.159.198.4",
+            "162.159.198.5",
             "162.159.198.1",
             "162.159.193.10",
             "162.159.197.4"
         };
+        private const int PrimaryMasqueEdgeCount = 4;
 
         private static readonly string[] CfApiFallbackIps = new string[]
         {
@@ -57,8 +63,18 @@ namespace NetPulse.Bypass
         // RFC 9000 Section 16 max 62-bit varint
         private const ulong QuicVarIntMax = 4611686018427387903UL; // (1UL << 62) - 1
 
-        // Flow / carrier tuning for 30-100+ Mbps single-flow 4K60 streaming
-        private const int FlowRxRingCapacity = 1048576; // 1 MB circular RX ring
+        // Striped multi-carrier pool & LOH ring pool parameters (150-250+ Mbps aggregate, zero LOH churn)
+        public const int MaxParallelCarriers = 4;
+        private const int CarrierScaleFlowThreshold = 2;
+        private const int CarrierScaleTxQueueBytesThreshold = 32768;
+        private const long CarrierScaleRxRateBytesThreshold = 524288L; // 512 KB/s (~4 Mbps) -> auto-scale next carrier
+        private const int MaxPooledRxRings = 16;
+        private const int FlowIdleTimeoutMs = 90000;       // 90s idle flow reaper
+        private const int FlowHalfClosedTimeoutMs = 20000; // 20s half-closed flow reaper
+        private const int CarrierWriteStallTimeoutMs = 8000; // 8s TX write-stall watchdog
+
+        // Flow / carrier tuning for 30-100+ Mbps single-flow & 150-250+ Mbps multi-carrier 4K60 streaming
+        private const int FlowRxRingCapacity = 1048576; // 1 MB circular RX ring (pooled)
         private const int FlowWindowScaleShift = 7;     // 128x -> advertises up to 1 MB window
         private const int FlowAdvertiseMss = 1240;      // Exact WARP 1280B IPv4 MTU: 1280 - 40B IP/TCP = 1240 (1228 w/ TS)
         private const int FlowMaxTxSegPayload = 1228;   // 20B IP + 32B TCP(TS) + 1228B = 1280B safe outbound MTU
@@ -66,7 +82,7 @@ namespace NetPulse.Bypass
         private const int FlowMaxOooSegments = 512;
         private const int FlowMaxOooBytes = 1048576;
         private const int H2InitialStreamWindow = 16777216; // 16 MB H2 RX window
-        private const int H2WindowReplenishBatch = 131072;  // 128 KB batched WINDOW_UPDATE
+        private const int H2WindowReplenishBatch = 262144;  // 256 KB batched WINDOW_UPDATE
         private const int CarrierIdleCloseSeconds = 180;
         private const int CarrierFailCooldownMs = 6000;
         private const int KernelSocketBufSize = 4194304;    // 4 MB kernel send/recv buffer
@@ -79,17 +95,26 @@ namespace NetPulse.Bypass
         private readonly object _identityLock = new object();
         private readonly ConcurrentDictionary<ulong, MasqueTcpTunnelStream> _flows =
             new ConcurrentDictionary<ulong, MasqueTcpTunnelStream>();
+        private readonly H2Carrier[] _carriers = new H2Carrier[MaxParallelCarriers];
+        private readonly bool[] _slotOpening = new bool[MaxParallelCarriers];
+        private readonly int[] _slotPendingFlows = new int[MaxParallelCarriers];
+        private readonly ConcurrentStack<byte[]> _rxRingPool = new ConcurrentStack<byte[]>();
 
         private MasqueIdentity _identity;
-        private H2Carrier _carrier;
         private Timer _maintenanceTimer;
         private int _nextEphemeralPort;
         private int _nextIpId;
+        private int _nextEdgeCursor;
+        private int _isnSeed;
+        private int _pooledRxRingsCount;
+        private int _maintenanceRunning;
         private long _activeFlows;
         private long _bytesTransferred;
+        private long _reapedIdleFlows;
         private long _lastCarrierFailTicks;
-        private long _lastFlowActivityTicks;
         private int _disposed;
+
+        internal Func<long> MonotonicMsOverrideForTest { get; set; }
 
         public WarpMasqueH2Client()
             : this(null, null)
@@ -108,7 +133,7 @@ namespace NetPulse.Bypass
                 ? credentialsPathOverride
                 : GetDefaultCredentialsPath();
 
-            byte[] rnd = new byte[4];
+            byte[] rnd = new byte[8];
             using (var rng = new RNGCryptoServiceProvider())
             {
                 rng.GetBytes(rnd);
@@ -116,15 +141,29 @@ namespace NetPulse.Bypass
             int seed = BitConverter.ToInt32(rnd, 0) & 0x7FFFFFFF;
             _nextEphemeralPort = 49152 + (seed % 15000);
             _nextIpId = 1 + ((seed >> 8) % 30000);
-            _lastFlowActivityTicks = DateTime.UtcNow.Ticks;
+            _isnSeed = BitConverter.ToInt32(rnd, 4) & 0x7FFFFFFF;
         }
 
         public bool IsConnected
         {
             get
             {
-                H2Carrier c = Volatile.Read(ref _carrier);
-                return Volatile.Read(ref _disposed) == 0 && c != null && c.IsOpen;
+                return Volatile.Read(ref _disposed) == 0 && ActiveCarrierCount > 0;
+            }
+        }
+
+        public int ActiveCarrierCount
+        {
+            get
+            {
+                if (Volatile.Read(ref _disposed) != 0) return 0;
+                int count = 0;
+                for (int i = 0; i < MaxParallelCarriers; i++)
+                {
+                    H2Carrier c = Volatile.Read(ref _carriers[i]);
+                    if (c != null && c.IsOpen) count++;
+                }
+                return count;
             }
         }
 
@@ -136,6 +175,58 @@ namespace NetPulse.Bypass
         public long BytesTransferred
         {
             get { return Math.Max(0L, Interlocked.Read(ref _bytesTransferred)); }
+        }
+
+        public long ReapedIdleFlows
+        {
+            get { return Math.Max(0L, Interlocked.Read(ref _reapedIdleFlows)); }
+        }
+
+        public long PooledRxRingsCount
+        {
+            get { return Math.Max(0L, (long)Volatile.Read(ref _pooledRxRingsCount)); }
+        }
+
+        internal byte[] RentRxRing()
+        {
+            byte[] buf;
+            if (_rxRingPool.TryPop(out buf))
+            {
+                Interlocked.Decrement(ref _pooledRxRingsCount);
+                return buf;
+            }
+            return new byte[FlowRxRingCapacity];
+        }
+
+        internal void ReturnRxRing(byte[] ring)
+        {
+            if (ring == null || ring.Length != FlowRxRingCapacity) return;
+            if (Volatile.Read(ref _disposed) != 0) return;
+
+            while (true)
+            {
+                int cur = Volatile.Read(ref _pooledRxRingsCount);
+                if (cur >= MaxPooledRxRings) return;
+                if (Interlocked.CompareExchange(ref _pooledRxRingsCount, cur + 1, cur) == cur)
+                {
+                    _rxRingPool.Push(ring);
+                    return;
+                }
+            }
+        }
+
+        internal uint NextInitialSeqNum()
+        {
+            int seqMix = Interlocked.Add(ref _isnSeed, 65537);
+            long t = Stopwatch.GetTimestamp();
+            uint mixed = (uint)(seqMix ^ (int)(t & 0xFFFFFFFFL) ^ (int)((t >> 16) & 0xFFFFFFFFL));
+            return mixed & 0x7FFFFFFFu;
+        }
+
+        internal long GetNowMs()
+        {
+            Func<long> fn = MonotonicMsOverrideForTest;
+            return fn != null ? fn() : MonotonicMs();
         }
 
         public static string GetDefaultCredentialsPath()
@@ -274,24 +365,39 @@ namespace NetPulse.Bypass
         /// - Returns FALSE whenever directRaceFailedOrDead443 == false (direct bypass always goes first!).
         /// - Returns FALSE for ALL local ISP GGCs (95.181.16.x or non-Google-owned googlevideo IPs),
         ///   ALL domestic/Russian hosts &amp; IPs, ALL games &amp; anti-cheat domains/subnets,
-        ///   ALL Telegram DCs, ALL private/DoH/MASQUE edge IPs.
+        ///   ALL Telegram DCs (unless allowDeadTelegramDc135 == true for DC1/DC3/DC5 ONLY),
+        ///   ALL private/DoH/MASQUE edge IPs.
         /// - Returns TRUE ONLY when directRaceFailedOrDead443 == true AND the destination is a
-        ///   foreign non-domestic, non-game, non-AC, non-Telegram TCP:443 target (especially Stockholm/Nordic GGC).
+        ///   foreign non-domestic, non-game, non-AC target (especially Stockholm/Nordic GGC or
+        ///   explicitly opted-in TSPU-dead Telegram DC1/DC3/DC5).
         /// </summary>
         public static bool ShouldRouteViaSurgicalMasque(
             string hostHint, uint dstIpHostOrder, bool directRaceFailedOrDead443)
         {
+            return ShouldRouteViaSurgicalMasque(hostHint, dstIpHostOrder, directRaceFailedOrDead443, false);
+        }
+
+        public static bool ShouldRouteViaSurgicalMasque(
+            string hostHint, uint dstIpHostOrder, bool directRaceFailedOrDead443, bool allowDeadTelegramDc135)
+        {
             if (!directRaceFailedOrDead443) return false;
             if (dstIpHostOrder == 0u) return false;
 
-            // Reject private/bogon/DoH/domestic/Telegram/Discord-Voice/WARP-edge IPs unconditionally
+            // Reject private/bogon/DoH/domestic/Discord-Voice/WARP-edge/local-GGC IPs unconditionally
             if (PacketDesyncCodec.IsSinkholeOrBogonIpv4(dstIpHostOrder)) return false;
             if (WinDivertEngine.IsExcludedDoHIpv4(dstIpHostOrder)) return false;
-            if (PacketDesyncCodec.IsTelegramDcIPv4(dstIpHostOrder)) return false;
             if (PacketDesyncCodec.IsDiscordVoiceCidrIPv4(dstIpHostOrder)) return false;
             if (WintunHybridEngine.IsDomesticRussianKnownIpv4(dstIpHostOrder)) return false;
             if (IsCloudflareMasqueEdgeIpv4(dstIpHostOrder)) return false;
             if (IsLocalIspGgcIpv4(dstIpHostOrder)) return false;
+
+            // Telegram DC gate: ALWAYS false for DC2/DC4 (149.154.167.* / 149.154.164.* / etc.).
+            // ONLY allow DC1 (149.154.175.0/24), DC3 (149.154.174.0/24, 149.154.175.100), DC5 (91.108.56.0/22)
+            // when allowDeadTelegramDc135 == true AND directRaceFailedOrDead443 == true!
+            bool isTelegramIp = PacketDesyncCodec.IsTelegramDcIPv4(dstIpHostOrder);
+            bool isAllowedDeadTgDc135 = allowDeadTelegramDc135 && IsTelegramDeadDc135Ipv4(dstIpHostOrder);
+            if (isTelegramIp && !isAllowedDeadTgDc135)
+                return false;
 
             uint b0 = (dstIpHostOrder >> 24) & 0xFFu;
             uint b1 = (dstIpHostOrder >> 16) & 0xFFu;
@@ -314,11 +420,20 @@ namespace NetPulse.Bypass
                         return false;
                     }
 
-                    if (h == "telegram.org" || h.EndsWith(".telegram.org", StringComparison.Ordinal) ||
-                        h == "t.me" || h.EndsWith(".t.me", StringComparison.Ordinal) ||
+                    if (h == "cloudflareclient.com" || h.EndsWith(".cloudflareclient.com", StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+
+                    if (h == "t.me" || h.EndsWith(".t.me", StringComparison.Ordinal) ||
                         h == "telesco.pe" || h.EndsWith(".telesco.pe", StringComparison.Ordinal) ||
-                        h == "tdesktop.com" || h.EndsWith(".tdesktop.com", StringComparison.Ordinal) ||
-                        h == "cloudflareclient.com" || h.EndsWith(".cloudflareclient.com", StringComparison.Ordinal))
+                        h == "tdesktop.com" || h.EndsWith(".tdesktop.com", StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+
+                    if ((h == "telegram.org" || h.EndsWith(".telegram.org", StringComparison.Ordinal)) &&
+                        !isAllowedDeadTgDc135)
                     {
                         return false;
                     }
@@ -340,6 +455,19 @@ namespace NetPulse.Bypass
                 return false;
 
             return true;
+        }
+
+        internal static bool IsTelegramDeadDc135Ipv4(uint ipHostOrder)
+        {
+            uint b0 = (ipHostOrder >> 24) & 0xFFu;
+            uint b1 = (ipHostOrder >> 16) & 0xFFu;
+            uint b2 = (ipHostOrder >> 8) & 0xFFu;
+            // DC1: 149.154.175.0/24 (also contains DC3 149.154.175.100)
+            // DC3: 149.154.174.0/24
+            if (b0 == 149u && b1 == 154u && (b2 == 175u || b2 == 174u)) return true;
+            // DC5: 91.108.56.0/22 (91.108.56.0 .. 91.108.59.255)
+            if (b0 == 91u && b1 == 108u && b2 >= 56u && b2 <= 59u) return true;
+            return false;
         }
 
         internal static bool IsLocalIspGgcIpv4(uint ipHostOrder)
@@ -392,7 +520,7 @@ namespace NetPulse.Bypass
         }
 
         // =========================================================================
-        // Public OpenTcpFlow API (Lazy-Start + Auto-Reconnect)
+        // Public OpenTcpFlow API (Striped Multi-Carrier Pool + Lazy Auto-Scaling)
         // =========================================================================
 
         public Stream OpenTcpFlow(uint dstIpHostOrder, ushort dstPort, int timeoutMs, CancellationToken ct)
@@ -411,12 +539,19 @@ namespace NetPulse.Bypass
                 int remMs = RemainingMs(deadlineTicks);
                 if (remMs <= 200) return null;
 
-                H2Carrier carrier = EnsureCarrier(Math.Min(remMs, 8000), ct);
+                H2Carrier carrier = AcquireCarrierForFlow(Math.Min(remMs, 8000), ct);
                 if (carrier == null || !carrier.IsOpen)
+                {
+                    if (carrier != null) carrier.DecrementFlowCount(GetNowMs());
                     return null;
+                }
 
                 remMs = RemainingMs(deadlineTicks);
-                if (remMs <= 150 || ct.IsCancellationRequested) return null;
+                if (remMs <= 150 || ct.IsCancellationRequested)
+                {
+                    carrier.DecrementFlowCount(GetNowMs());
+                    return null;
+                }
 
                 ushort srcPort = AllocEphemeralPort();
                 byte[] dstIpBytes = HostOrderToIpv4Bytes(dstIpHostOrder);
@@ -429,7 +564,6 @@ namespace NetPulse.Bypass
                     continue;
                 }
                 Interlocked.Increment(ref _activeFlows);
-                Interlocked.Exchange(ref _lastFlowActivityTicks, DateTime.UtcNow.Ticks);
                 EnsureMaintenanceTimerStarted();
 
                 bool handshaked = false;
@@ -452,7 +586,10 @@ namespace NetPulse.Bypass
 
                 // Retry once if the carrier died mid-handshake
                 if (!carrier.IsOpen && attempt == 0)
+                {
+                    OnCarrierClosed(carrier);
                     continue;
+                }
                 return null;
             }
             return null;
@@ -460,15 +597,23 @@ namespace NetPulse.Bypass
 
         public void ResetCarrier()
         {
-            H2Carrier old;
+            H2Carrier[] old = new H2Carrier[MaxParallelCarriers];
             lock (_carrierLock)
             {
-                old = _carrier;
-                _carrier = null;
+                for (int i = 0; i < MaxParallelCarriers; i++)
+                {
+                    old[i] = _carriers[i];
+                    _carriers[i] = null;
+                }
+                Monitor.PulseAll(_carrierLock);
             }
-            if (old != null)
+            for (int i = 0; i < MaxParallelCarriers; i++)
             {
-                old.Close();
+                if (old[i] != null)
+                {
+                    old[i].Close();
+                    CloseFlowsForCarrier(old[i]);
+                }
             }
             Interlocked.Exchange(ref _lastCarrierFailTicks, 0L);
         }
@@ -483,15 +628,24 @@ namespace NetPulse.Bypass
                 try { t.Dispose(); } catch { }
             }
 
-            H2Carrier old;
+            H2Carrier[] old = new H2Carrier[MaxParallelCarriers];
             lock (_carrierLock)
             {
-                old = _carrier;
-                _carrier = null;
+                for (int i = 0; i < MaxParallelCarriers; i++)
+                {
+                    old[i] = _carriers[i];
+                    _carriers[i] = null;
+                    _slotOpening[i] = false;
+                    _slotPendingFlows[i] = 0;
+                }
+                Monitor.PulseAll(_carrierLock);
             }
-            if (old != null)
+            for (int i = 0; i < MaxParallelCarriers; i++)
             {
-                old.Close();
+                if (old[i] != null)
+                {
+                    try { old[i].Close(); } catch { }
+                }
             }
 
             foreach (KeyValuePair<ulong, MasqueTcpTunnelStream> kv in _flows)
@@ -500,6 +654,13 @@ namespace NetPulse.Bypass
             }
             _flows.Clear();
             Interlocked.Exchange(ref _activeFlows, 0L);
+
+            byte[] droppedRing;
+            while (_rxRingPool.TryPop(out droppedRing))
+            {
+                Interlocked.Decrement(ref _pooledRxRingsCount);
+            }
+            Volatile.Write(ref _pooledRxRingsCount, 0);
 
             lock (_identityLock)
             {
@@ -512,92 +673,362 @@ namespace NetPulse.Bypass
         }
 
         // =========================================================================
-        // Carrier Lifecycle, Flow Dispatch & Maintenance
+        // Striped Multi-Carrier Pool Lifecycle, Flow Dispatch & Maintenance
         // =========================================================================
 
-        private H2Carrier EnsureCarrier(int timeoutMs, CancellationToken ct)
+        private void ReleasePendingSlotIfHeld(ref int reservedPendingSlot)
         {
-            H2Carrier existing = Volatile.Read(ref _carrier);
-            if (existing != null && existing.IsOpen)
-                return existing;
-
-            long nowTicks = DateTime.UtcNow.Ticks;
-            long lastFail = Interlocked.Read(ref _lastCarrierFailTicks);
-            if (lastFail > 0 && (nowTicks - lastFail) < CarrierFailCooldownMs * TimeSpan.TicksPerMillisecond)
-                return null;
-
+            if (reservedPendingSlot < 0) return;
             lock (_carrierLock)
             {
-                if (Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested) return null;
-                existing = _carrier;
-                if (existing != null && existing.IsOpen)
-                    return existing;
-
-                nowTicks = DateTime.UtcNow.Ticks;
-                lastFail = Interlocked.Read(ref _lastCarrierFailTicks);
-                if (lastFail > 0 && (nowTicks - lastFail) < CarrierFailCooldownMs * TimeSpan.TicksPerMillisecond)
-                    return null;
-
-                try
+                if (reservedPendingSlot >= 0)
                 {
-                    MasqueIdentity id = LoadOrEnrollIdentity(Math.Min(timeoutMs, 6500), ct);
-                    if (id == null)
+                    _slotPendingFlows[reservedPendingSlot] = Math.Max(0, _slotPendingFlows[reservedPendingSlot] - 1);
+                    reservedPendingSlot = -1;
+                }
+            }
+        }
+
+        private H2Carrier FindLeastLoadedOpenCarrierLocked()
+        {
+            H2Carrier best = null;
+            int bestLoad = int.MaxValue;
+            int bestTxQ = int.MaxValue;
+            for (int i = 0; i < MaxParallelCarriers; i++)
+            {
+                H2Carrier c = _carriers[i];
+                if (c != null && !c.IsOpen)
+                {
+                    _carriers[i] = null;
+                    c = null;
+                }
+                if (c != null)
+                {
+                    int load = c.FlowCount;
+                    int txQ = c.QueuedTxBytes;
+                    if (load < bestLoad || (load == bestLoad && txQ < bestTxQ))
                     {
-                        Interlocked.Exchange(ref _lastCarrierFailTicks, DateTime.UtcNow.Ticks);
+                        best = c;
+                        bestLoad = load;
+                        bestTxQ = txQ;
+                    }
+                }
+            }
+            return best;
+        }
+
+        private H2Carrier AcquireCarrierForFlow(int timeoutMs, CancellationToken ct)
+        {
+            long deadlineTicks = Stopwatch.GetTimestamp() + (long)((Math.Max(500, timeoutMs) / 1000.0) * Stopwatch.Frequency);
+            int reservedPendingSlot = -1;
+
+            while (true)
+            {
+                if (Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested)
+                {
+                    ReleasePendingSlotIfHeld(ref reservedPendingSlot);
+                    return null;
+                }
+
+                int slotToOpen = -1;
+                int startEdgeIndex = 0;
+                long nowMs = GetNowMs();
+
+                lock (_carrierLock)
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested)
+                    {
+                        if (reservedPendingSlot >= 0)
+                        {
+                            _slotPendingFlows[reservedPendingSlot] = Math.Max(0, _slotPendingFlows[reservedPendingSlot] - 1);
+                            reservedPendingSlot = -1;
+                        }
                         return null;
                     }
 
-                    int perEdgeTimeout = Math.Max(2200, Math.Min(timeoutMs, 4500));
-                    Exception lastErr = null;
-                    for (int i = 0; i < MasqueH2EdgeIps.Length; i++)
+                    if (reservedPendingSlot >= 0)
                     {
-                        if (Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested) return null;
-                        string edgeIp = MasqueH2EdgeIps[i];
-                        try
+                        H2Carrier waited = _carriers[reservedPendingSlot];
+                        int prevSlot = reservedPendingSlot;
+                        _slotPendingFlows[prevSlot] = Math.Max(0, _slotPendingFlows[prevSlot] - 1);
+                        reservedPendingSlot = -1;
+                        if (waited != null && waited.IsOpen && waited.FlowCount < CarrierScaleFlowThreshold)
                         {
-                            H2Carrier next = H2Carrier.Open(this, id, edgeIp, 443, perEdgeTimeout);
-                            Volatile.Write(ref _carrier, next);
-                            Interlocked.Exchange(ref _lastCarrierFailTicks, 0L);
-                            Interlocked.Exchange(ref _lastFlowActivityTicks, DateTime.UtcNow.Ticks);
-                            EnsureMaintenanceTimerStarted();
-                            Log("WARP MASQUE H2: туннель поднят (" + edgeIp + ":443 · " + FormatIpv4Bytes(id.TunnelIpv4) + ")");
-                            return next;
-                        }
-                        catch (Exception ex)
-                        {
-                            lastErr = ex;
+                            waited.IncrementFlowCount(nowMs);
+                            return waited;
                         }
                     }
 
-                    Interlocked.Exchange(ref _lastCarrierFailTicks, DateTime.UtcNow.Ticks);
-                    Log("WARP MASQUE H2: не удалось подключиться к шлюзу (" + (lastErr != null ? lastErr.Message : "timeout") + ")");
-                    return null;
+                    H2Carrier best = null;
+                    int bestLoad = int.MaxValue;
+                    int bestTxQ = int.MaxValue;
+                    int openCount = 0;
+                    int openingCount = 0;
+                    int freeSlot = -1;
+                    int joinableOpeningSlot = -1;
+                    int joinableOpeningLoad = int.MaxValue;
+                    bool anyUnloadedOpen = false;
+
+                    for (int i = 0; i < MaxParallelCarriers; i++)
+                    {
+                        H2Carrier c = _carriers[i];
+                        if (c != null && !c.IsOpen)
+                        {
+                            _carriers[i] = null;
+                            c = null;
+                        }
+
+                        if (c != null)
+                        {
+                            openCount++;
+                            int load = c.FlowCount;
+                            int txQ = c.QueuedTxBytes;
+                            bool highLoad = c.IsHighLoadForScaleUp(nowMs);
+                            if (load < CarrierScaleFlowThreshold && !highLoad)
+                            {
+                                anyUnloadedOpen = true;
+                            }
+                            if (load < bestLoad || (load == bestLoad && txQ < bestTxQ))
+                            {
+                                best = c;
+                                bestLoad = load;
+                                bestTxQ = txQ;
+                            }
+                        }
+                        else if (_slotOpening[i])
+                        {
+                            openingCount++;
+                            int pend = _slotPendingFlows[i];
+                            if (pend < CarrierScaleFlowThreshold && pend < joinableOpeningLoad)
+                            {
+                                joinableOpeningSlot = i;
+                                joinableOpeningLoad = pend;
+                            }
+                        }
+                        else if (freeSlot < 0)
+                        {
+                            freeSlot = i;
+                        }
+                    }
+
+                    // 1. Existing open carrier has spare headroom (< 2 flows and not saturated)
+                    if (best != null && anyUnloadedOpen)
+                    {
+                        best.IncrementFlowCount(nowMs);
+                        return best;
+                    }
+
+                    // 2. All MaxParallelCarriers slots open -> pin flow to least-loaded carrier
+                    if (openCount >= MaxParallelCarriers && best != null)
+                    {
+                        best.IncrementFlowCount(nowMs);
+                        return best;
+                    }
+
+                    // 3. Cold start: wait for carrier #1 to establish before fanning out additional carriers
+                    if (openCount == 0 && openingCount > 0)
+                    {
+                        int remWait = RemainingMs(deadlineTicks);
+                        if (remWait <= 100) return null;
+                        if (joinableOpeningSlot >= 0)
+                        {
+                            _slotPendingFlows[joinableOpeningSlot]++;
+                            reservedPendingSlot = joinableOpeningSlot;
+                        }
+                        Monitor.Wait(_carrierLock, Math.Min(remWait, 100));
+                        continue;
+                    }
+
+                    // 4. An additional carrier is already opening with pending capacity (< 2 flows) -> share it
+                    if (openCount > 0 && joinableOpeningSlot >= 0)
+                    {
+                        int remWait = RemainingMs(deadlineTicks);
+                        if (remWait > 350)
+                        {
+                            _slotPendingFlows[joinableOpeningSlot]++;
+                            reservedPendingSlot = joinableOpeningSlot;
+                            Monitor.Wait(_carrierLock, Math.Min(remWait, 100));
+                            continue;
+                        }
+                        if (best != null)
+                        {
+                            best.IncrementFlowCount(nowMs);
+                            return best;
+                        }
+                    }
+
+                    // 5. Auto-scale a new parallel carrier on next round-robin Cloudflare edge IP
+                    if (freeSlot >= 0)
+                    {
+                        long nowTicks = DateTime.UtcNow.Ticks;
+                        long lastFail = Interlocked.Read(ref _lastCarrierFailTicks);
+                        bool inCooldown = lastFail > 0 && (nowTicks - lastFail) < CarrierFailCooldownMs * TimeSpan.TicksPerMillisecond;
+                        if (inCooldown)
+                        {
+                            if (best != null)
+                            {
+                                best.IncrementFlowCount(nowMs);
+                                return best;
+                            }
+                            return null;
+                        }
+
+                        _slotOpening[freeSlot] = true;
+                        _slotPendingFlows[freeSlot] = 1;
+                        slotToOpen = freeSlot;
+                        startEdgeIndex = (Interlocked.Increment(ref _nextEdgeCursor) - 1) & 0x7FFFFFFF;
+                        startEdgeIndex = startEdgeIndex % PrimaryMasqueEdgeCount;
+                    }
+                    else if (best != null)
+                    {
+                        best.IncrementFlowCount(nowMs);
+                        return best;
+                    }
+                    else
+                    {
+                        int remWait = RemainingMs(deadlineTicks);
+                        if (remWait <= 100) return null;
+                        Monitor.Wait(_carrierLock, Math.Min(remWait, 100));
+                        continue;
+                    }
                 }
-                catch (Exception ex)
+
+                // Perform TLS/H2 handshake OUTSIDE _carrierLock so active carriers & parallel scale-ups never stall
+                int openBudgetMs = RemainingMs(deadlineTicks);
+                H2Carrier opened = null;
+                if (openBudgetMs > 200 && Volatile.Read(ref _disposed) == 0 && !ct.IsCancellationRequested)
+                {
+                    opened = OpenCarrierForSlot(slotToOpen, startEdgeIndex, Math.Min(openBudgetMs, 6500), ct);
+                }
+
+                H2Carrier discard = null;
+                H2Carrier chosen = null;
+                lock (_carrierLock)
+                {
+                    _slotOpening[slotToOpen] = false;
+                    _slotPendingFlows[slotToOpen] = Math.Max(0, _slotPendingFlows[slotToOpen] - 1);
+
+                    if (opened != null && opened.IsOpen && Volatile.Read(ref _disposed) == 0 && !ct.IsCancellationRequested)
+                    {
+                        if (_carriers[slotToOpen] == null)
+                        {
+                            _carriers[slotToOpen] = opened;
+                            opened.IncrementFlowCount(GetNowMs());
+                            chosen = opened;
+                        }
+                        else
+                        {
+                            discard = opened;
+                        }
+                    }
+                    else if (opened != null)
+                    {
+                        discard = opened;
+                    }
+
+                    if (chosen == null && Volatile.Read(ref _disposed) == 0 && !ct.IsCancellationRequested)
+                    {
+                        H2Carrier fallback = FindLeastLoadedOpenCarrierLocked();
+                        if (fallback != null)
+                        {
+                            fallback.IncrementFlowCount(GetNowMs());
+                            chosen = fallback;
+                        }
+                    }
+
+                    Monitor.PulseAll(_carrierLock);
+                }
+
+                if (discard != null)
+                {
+                    try { discard.Close(); } catch { }
+                }
+                return chosen;
+            }
+        }
+
+        private H2Carrier OpenCarrierForSlot(int slotIndex, int startEdgeIndex, int timeoutMs, CancellationToken ct)
+        {
+            try
+            {
+                MasqueIdentity id = LoadOrEnrollIdentity(Math.Min(timeoutMs, 6500), ct);
+                if (id == null)
                 {
                     Interlocked.Exchange(ref _lastCarrierFailTicks, DateTime.UtcNow.Ticks);
-                    Log("WARP MASQUE H2: ошибка инициализации (" + ex.Message + ")");
                     return null;
+                }
+
+                int perEdgeTimeout = Math.Max(2200, Math.Min(timeoutMs, 4500));
+                Exception lastErr = null;
+                int primaryCount = Math.Min(PrimaryMasqueEdgeCount, MasqueH2EdgeIps.Length);
+                for (int i = 0; i < MasqueH2EdgeIps.Length; i++)
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested) return null;
+                    int edgeIdx = (i < primaryCount)
+                        ? ((startEdgeIndex + i) % primaryCount)
+                        : i;
+                    string edgeIp = MasqueH2EdgeIps[edgeIdx];
+                    try
+                    {
+                        H2Carrier next = H2Carrier.Open(this, slotIndex, id, edgeIp, 443, perEdgeTimeout);
+                        Interlocked.Exchange(ref _lastCarrierFailTicks, 0L);
+                        EnsureMaintenanceTimerStarted();
+                        Log("WARP MASQUE H2: туннель #" + (slotIndex + 1) + " поднят (" + edgeIp + ":443 · " + FormatIpv4Bytes(id.TunnelIpv4) + ")");
+                        return next;
+                    }
+                    catch (Exception ex)
+                    {
+                        lastErr = ex;
+                        string msg = ex.Message ?? "";
+                        // If TLS already completed and failed SPKI/ALPN/CONNECT status, retrying HelloRecordSplit on the same IP is futile
+                        if (msg.IndexOf("SPKI", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            msg.IndexOf("ALPN", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            msg.IndexOf("CONNECT status=", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                Interlocked.Exchange(ref _lastCarrierFailTicks, DateTime.UtcNow.Ticks);
+                Log("WARP MASQUE H2: не удалось подключиться к шлюзу #" + (slotIndex + 1) + " (" + (lastErr != null ? lastErr.Message : "timeout") + ")");
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Exchange(ref _lastCarrierFailTicks, DateTime.UtcNow.Ticks);
+                Log("WARP MASQUE H2: ошибка инициализации #" + (slotIndex + 1) + " (" + ex.Message + ")");
+                return null;
+            }
+        }
+
+        private void CloseFlowsForCarrier(H2Carrier dead)
+        {
+            if (dead == null) return;
+            foreach (KeyValuePair<ulong, MasqueTcpTunnelStream> kv in _flows)
+            {
+                if (ReferenceEquals(kv.Value.Carrier, dead))
+                {
+                    try { kv.Value.ForceClose(); } catch { }
                 }
             }
         }
 
         private void OnCarrierClosed(H2Carrier dead)
         {
+            if (dead == null) return;
             lock (_carrierLock)
             {
-                if (ReferenceEquals(_carrier, dead))
+                for (int i = 0; i < MaxParallelCarriers; i++)
                 {
-                    Volatile.Write(ref _carrier, null);
+                    if (ReferenceEquals(_carriers[i], dead))
+                    {
+                        _carriers[i] = null;
+                    }
                 }
+                Monitor.PulseAll(_carrierLock);
             }
-            foreach (KeyValuePair<ulong, MasqueTcpTunnelStream> kv in _flows)
-            {
-                if (ReferenceEquals(kv.Value.Carrier, dead))
-                {
-                    kv.Value.ForceClose();
-                }
-            }
+            CloseFlowsForCarrier(dead);
         }
 
         private void RemoveFlow(MasqueTcpTunnelStream flow)
@@ -607,8 +1038,8 @@ namespace NetPulse.Bypass
             if (_flows.TryRemove(flow.FlowKey, out removed))
             {
                 Interlocked.Decrement(ref _activeFlows);
-                Interlocked.Exchange(ref _lastFlowActivityTicks, DateTime.UtcNow.Ticks);
             }
+            flow.ReleaseCarrierSlotOnce();
         }
 
         private void AddTransferredBytes(int count)
@@ -616,7 +1047,6 @@ namespace NetPulse.Bypass
             if (count > 0)
             {
                 Interlocked.Add(ref _bytesTransferred, count);
-                Interlocked.Exchange(ref _lastFlowActivityTicks, DateTime.UtcNow.Ticks);
             }
         }
 
@@ -634,36 +1064,114 @@ namespace NetPulse.Bypass
         private void OnMaintenanceTick(object state)
         {
             if (Volatile.Read(ref _disposed) != 0) return;
+            if (Interlocked.CompareExchange(ref _maintenanceRunning, 1, 0) != 0) return;
+            try
+            {
+                RunMaintenanceCycle();
+            }
+            finally
+            {
+                Volatile.Write(ref _maintenanceRunning, 0);
+            }
+        }
 
-            long nowMs = MonotonicMs();
+        internal void RunMaintenanceNowForTest()
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            RunMaintenanceCycle();
+        }
+
+        private void RunMaintenanceCycle()
+        {
+            long nowMs = GetNowMs();
+
+            // 1. Flow retransmits + idle (>90s) and half-closed (>20s) flow reaper
             if (!_flows.IsEmpty)
             {
                 foreach (KeyValuePair<ulong, MasqueTcpTunnelStream> kv in _flows)
                 {
-                    try { kv.Value.CheckRetransmit(nowMs); } catch { }
+                    MasqueTcpTunnelStream flow = kv.Value;
+                    try
+                    {
+                        if (flow.ShouldReapIdle(nowMs))
+                        {
+                            if (flow.TryMarkReaped())
+                            {
+                                Interlocked.Increment(ref _reapedIdleFlows);
+                                flow.ForceClose();
+                            }
+                            continue;
+                        }
+                        flow.CheckRetransmit(nowMs);
+                    }
+                    catch { }
                 }
-                return;
             }
 
-            H2Carrier c = Volatile.Read(ref _carrier);
-            if (c != null && c.IsOpen)
+            // 2. Per-carrier 8s write-stall watchdog & 180s idle close
+            for (int i = 0; i < MaxParallelCarriers; i++)
             {
-                long idleTicks = DateTime.UtcNow.Ticks - Interlocked.Read(ref _lastFlowActivityTicks);
-                if (idleTicks >= CarrierIdleCloseSeconds * TimeSpan.TicksPerSecond)
+                H2Carrier c = Volatile.Read(ref _carriers[i]);
+                if (c == null) continue;
+
+                if (!c.IsOpen)
                 {
                     lock (_carrierLock)
                     {
-                        if (_flows.IsEmpty && ReferenceEquals(_carrier, c))
+                        if (ReferenceEquals(_carriers[i], c))
                         {
-                            Volatile.Write(ref _carrier, null);
+                            _carriers[i] = null;
+                        }
+                    }
+                    continue;
+                }
+
+                if (c.IsWriteStalled(nowMs))
+                {
+                    Log("WARP MASQUE H2: write-stall >8s на туннеле #" + (c.SlotIndex + 1) + " (" + c.EdgeIp + ") — переподключение");
+                    bool detached = false;
+                    lock (_carrierLock)
+                    {
+                        if (ReferenceEquals(_carriers[i], c))
+                        {
+                            _carriers[i] = null;
+                            detached = true;
+                        }
+                    }
+                    c.Close();
+                    if (detached)
+                    {
+                        CloseFlowsForCarrier(c);
+                    }
+                    continue;
+                }
+
+                if (c.FlowCount <= 0)
+                {
+                    long idleMs = nowMs - c.LastActivityMs;
+                    if (idleMs >= CarrierIdleCloseSeconds * 1000L)
+                    {
+                        bool closeIt = false;
+                        lock (_carrierLock)
+                        {
+                            if (ReferenceEquals(_carriers[i], c) && c.FlowCount <= 0 &&
+                                (nowMs - c.LastActivityMs) >= CarrierIdleCloseSeconds * 1000L)
+                            {
+                                _carriers[i] = null;
+                                closeIt = true;
+                            }
+                        }
+                        if (closeIt)
+                        {
                             c.Close();
+                            Log("WARP MASQUE H2: туннель #" + (c.SlotIndex + 1) + " закрыт после простоя " + CarrierIdleCloseSeconds + "с (" + c.EdgeIp + ")");
                         }
                     }
                 }
             }
         }
 
-        private void DispatchInboundIpv4(byte[] buf, int off, int len, List<MasqueTcpTunnelStream> touchedFlows)
+        private void DispatchInboundIpv4(H2Carrier sourceCarrier, byte[] buf, int off, int len, List<MasqueTcpTunnelStream> touchedFlows)
         {
             if (len < 20 || ((buf[off] >> 4) & 0x0F) != 4) return;
             int ihl = (buf[off] & 0x0F) * 4;
@@ -678,7 +1186,7 @@ namespace NetPulse.Bypass
             ulong key = MakeFlowKey(remoteIp, remotePort, localPort);
 
             MasqueTcpTunnelStream flow;
-            if (_flows.TryGetValue(key, out flow))
+            if (_flows.TryGetValue(key, out flow) && ReferenceEquals(flow.Carrier, sourceCarrier))
             {
                 bool needsDelayedAck = flow.OnInboundSegment(buf, off, ihl, len);
                 if (needsDelayedAck && touchedFlows != null)
@@ -1113,6 +1621,14 @@ namespace NetPulse.Bypass
                     catch (Exception ex)
                     {
                         lastErr = ex;
+                        string msg = ex.Message ?? "";
+                        // If TLS already completed and failed SPKI/ALPN/CONNECT status, retrying HelloRecordSplit on the same IP is futile
+                        if (msg.IndexOf("SPKI", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            msg.IndexOf("ALPN", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            msg.IndexOf("CONNECT status=", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            break;
+                        }
                     }
                     finally
                     {
@@ -1354,13 +1870,26 @@ namespace NetPulse.Bypass
         // Schannel ALPN "h2" mTLS + HTTP/2 cf-connect-ip Carrier
         // =========================================================================
 
-        internal sealed class H2Carrier
+        internal sealed class H2Carrier : IDisposable
         {
+            private const int TxDataQueueCapacity = 1024; // Power of 2 ring buffer
+            private const int TxCtrlQueueCapacity = 128;
+
+            private struct TxIpItem
+            {
+                public byte[] Data;
+                public int Offset;
+                public int Length;
+            }
+
             private readonly WarpMasqueH2Client _owner;
             private readonly Socket _sock;
             private readonly byte[] _tunnelIpv4;
             private readonly object _writeLock = new object();
-            private readonly object _h2WndLock = new object();
+            private readonly object _txQueueLock = new object();
+
+            public readonly int SlotIndex;
+            public readonly string EdgeIp;
 
             private NativeSchannel.SecHandle _hCred;
             private NativeSchannel.SecHandle _hCtx;
@@ -1368,31 +1897,132 @@ namespace NetPulse.Bypass
             private bool _hasCtx;
             private NativeSchannel.SecPkgContext_StreamSizes _streamSizes;
 
+            // Pre-pinned RX/TX Schannel buffers & reusable SecBuffer[4] arrays (zero per-packet GCHandle/PtrToStructure!)
             private byte[] _tlsRxBuf = new byte[65536];
             private int _tlsRxLen;
+            private GCHandle _tlsRxBufPin;
+            private IntPtr _tlsRxBufPtr;
+
+            private readonly NativeSchannel.SecBuffer[] _rxSecBufs = new NativeSchannel.SecBuffer[4];
+            private GCHandle _rxSecBufsPin;
+            private IntPtr _rxSecBufsPtr;
+
+            private byte[] _txEncScratch;
+            private GCHandle _txEncScratchPin;
+            private IntPtr _txEncScratchPtr;
+
+            private readonly NativeSchannel.SecBuffer[] _txSecBufs = new NativeSchannel.SecBuffer[4];
+            private GCHandle _txSecBufsPin;
+            private IntPtr _txSecBufsPtr;
+
             private byte[] _plainBuf = new byte[65536];
             private int _plainOff;
             private int _plainLen;
             private byte[] _capsuleBuf = new byte[65536];
             private int _capsuleOff;
             private int _capsuleLen;
+            private bool _seenFramedCapsule;
             private byte[] _h2HdrScratch = new byte[9];
             private byte[] _h2PayloadScratch = new byte[16384];
-            private byte[] _txEncScratch;
+
+            // Decoupled bounded TX queue + coalescing H2 DATA frame buffer
+            private readonly TxIpItem[] _txDataRing = new TxIpItem[TxDataQueueCapacity];
+            private int _txDataHead;
+            private int _txDataTail;
+            private int _txDataCount;
+            private int _txQueuedBytes;
+            private readonly Queue<byte[]> _txCtrlQueue = new Queue<byte[]>(16);
+            private int _pendingTxWindowUpdateDelta;
+            private readonly byte[] _txWuScratch = new byte[26];
+            private readonly byte[] _txCoalesceBuf = new byte[9 + 16384];
 
             private long _h2ConnSendWnd = 65535L;
             private long _h2StreamSendWnd = 65535L;
+            private long _peerInitialStreamWindow = 65535L;
             private int _h2MaxFrameSize = 16384;
             private int _h2PendingRxCredit;
 
+            private int _flowCount;
+            private long _lastActivityMs;
+            private long _rxRateWindowStartMs;
+            private long _rxRateWindowBytes;
+            private long _lastCompletedRxBytesPerSec;
+            private long _writeInFlightSinceMs;
+
             private int _open = 1;
-            private int _closedCleaned;
+            private int _ownerReleased;
+            private int _resourceRefCount = 1;
 
             public bool IsOpen { get { return Volatile.Read(ref _open) != 0; } }
             public byte[] TunnelIpv4 { get { return _tunnelIpv4; } }
+            public int FlowCount { get { return Math.Max(0, Volatile.Read(ref _flowCount)); } }
+            public int QueuedTxBytes { get { return Math.Max(0, Volatile.Read(ref _txQueuedBytes)); } }
+            public long LastActivityMs { get { return Interlocked.Read(ref _lastActivityMs); } }
+
+            internal void IncrementFlowCount(long nowMs)
+            {
+                Interlocked.Increment(ref _flowCount);
+                Interlocked.Exchange(ref _lastActivityMs, nowMs);
+            }
+
+            internal void DecrementFlowCount(long nowMs)
+            {
+                int val = Interlocked.Decrement(ref _flowCount);
+                if (val < 0) Interlocked.CompareExchange(ref _flowCount, 0, val);
+                Interlocked.Exchange(ref _lastActivityMs, nowMs);
+            }
+
+            internal void RecordRxBytes(int count, long nowMs)
+            {
+                if (count <= 0) return;
+                Interlocked.Exchange(ref _lastActivityMs, nowMs);
+                long winStart = Interlocked.Read(ref _rxRateWindowStartMs);
+                if (winStart == 0L)
+                {
+                    Interlocked.CompareExchange(ref _rxRateWindowStartMs, nowMs, 0L);
+                    winStart = nowMs;
+                }
+                long elapsed = nowMs - winStart;
+                if (elapsed >= 1000L)
+                {
+                    if (Interlocked.CompareExchange(ref _rxRateWindowStartMs, nowMs, winStart) == winStart)
+                    {
+                        long bytes = Interlocked.Exchange(ref _rxRateWindowBytes, (long)count);
+                        long bps = (bytes * 1000L) / Math.Max(1L, elapsed);
+                        Interlocked.Exchange(ref _lastCompletedRxBytesPerSec, bps);
+                        return;
+                    }
+                }
+                Interlocked.Add(ref _rxRateWindowBytes, (long)count);
+            }
+
+            internal bool IsHighLoadForScaleUp(long nowMs)
+            {
+                if (FlowCount <= 0) return false;
+                if (Volatile.Read(ref _txQueuedBytes) >= CarrierScaleTxQueueBytesThreshold)
+                    return true;
+                long winStart = Interlocked.Read(ref _rxRateWindowStartMs);
+                if (winStart > 0L && (nowMs - winStart) < 3000L)
+                {
+                    if (Interlocked.Read(ref _rxRateWindowBytes) >= CarrierScaleRxRateBytesThreshold ||
+                        Interlocked.Read(ref _lastCompletedRxBytesPerSec) >= CarrierScaleRxRateBytesThreshold)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            internal bool IsWriteStalled(long nowMs)
+            {
+                long since = Interlocked.Read(ref _writeInFlightSinceMs);
+                return since > 0L && (nowMs - since) >= CarrierWriteStallTimeoutMs;
+            }
 
             private H2Carrier(
                 WarpMasqueH2Client owner,
+                int slotIndex,
+                string edgeIp,
                 Socket sock,
                 byte[] tunnelIpv4,
                 NativeSchannel.SecHandle hCred,
@@ -1402,6 +2032,8 @@ namespace NetPulse.Bypass
                 int leftoverTlsLen)
             {
                 _owner = owner;
+                SlotIndex = slotIndex;
+                EdgeIp = edgeIp ?? "";
                 _sock = sock;
                 _tunnelIpv4 = tunnelIpv4;
                 _hCred = hCred;
@@ -1409,16 +2041,52 @@ namespace NetPulse.Bypass
                 _hasCred = true;
                 _hasCtx = true;
                 _streamSizes = sizes;
+                _lastActivityMs = owner.GetNowMs();
+
                 if (leftoverTlsLen > 0)
                 {
                     Buffer.BlockCopy(leftoverTlsBuf, 0, _tlsRxBuf, 0, leftoverTlsLen);
                     _tlsRxLen = leftoverTlsLen;
                 }
+
                 int maxPlain = Math.Min(16384, (int)Math.Max(4096u, sizes.cbMaximumMessage));
                 _txEncScratch = new byte[(int)sizes.cbHeader + maxPlain + (int)sizes.cbTrailer];
+
+                try
+                {
+                    _txEncScratchPin = GCHandle.Alloc(_txEncScratch, GCHandleType.Pinned);
+                    _txEncScratchPtr = _txEncScratchPin.AddrOfPinnedObject();
+
+                    _txSecBufsPin = GCHandle.Alloc(_txSecBufs, GCHandleType.Pinned);
+                    _txSecBufsPtr = _txSecBufsPin.AddrOfPinnedObject();
+
+                    _tlsRxBufPin = GCHandle.Alloc(_tlsRxBuf, GCHandleType.Pinned);
+                    _tlsRxBufPtr = _tlsRxBufPin.AddrOfPinnedObject();
+
+                    _rxSecBufsPin = GCHandle.Alloc(_rxSecBufs, GCHandleType.Pinned);
+                    _rxSecBufsPtr = _rxSecBufsPin.AddrOfPinnedObject();
+                }
+                catch
+                {
+                    FreePinnedHandlesOnly();
+                    throw;
+                }
             }
 
-            public static H2Carrier Open(WarpMasqueH2Client owner, MasqueIdentity id, string edgeIp, int port, int timeoutMs)
+            private void FreePinnedHandlesOnly()
+            {
+                if (_txEncScratchPin.IsAllocated) { try { _txEncScratchPin.Free(); } catch { } }
+                if (_txSecBufsPin.IsAllocated) { try { _txSecBufsPin.Free(); } catch { } }
+                if (_tlsRxBufPin.IsAllocated) { try { _tlsRxBufPin.Free(); } catch { } }
+                if (_rxSecBufsPin.IsAllocated) { try { _rxSecBufsPin.Free(); } catch { } }
+                _txEncScratchPtr = IntPtr.Zero;
+                _txSecBufsPtr = IntPtr.Zero;
+                _tlsRxBufPtr = IntPtr.Zero;
+                _rxSecBufsPtr = IntPtr.Zero;
+            }
+
+            public static H2Carrier Open(
+                WarpMasqueH2Client owner, int slotIndex, MasqueIdentity id, string edgeIp, int port, int timeoutMs)
             {
                 Exception lastErr = null;
                 for (int mode = 0; mode < 2; mode++)
@@ -1426,18 +2094,26 @@ namespace NetPulse.Bypass
                     bool useOob = (mode == 0);
                     try
                     {
-                        return OpenWithMode(owner, id, edgeIp, port, timeoutMs, useOob);
+                        return OpenWithMode(owner, slotIndex, id, edgeIp, port, timeoutMs, useOob);
                     }
                     catch (Exception ex)
                     {
                         lastErr = ex;
+                        string msg = ex.Message ?? "";
+                        // If TLS already completed and failed SPKI/ALPN/CONNECT status, retrying HelloRecordSplit on the same IP is futile
+                        if (msg.IndexOf("SPKI", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            msg.IndexOf("ALPN", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            msg.IndexOf("CONNECT status=", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            break;
+                        }
                     }
                 }
                 throw lastErr != null ? lastErr : new IOException("MASQUE H2 carrier failed for " + edgeIp);
             }
 
             private static H2Carrier OpenWithMode(
-                WarpMasqueH2Client owner, MasqueIdentity id, string edgeIp, int port, int timeoutMs, bool useOob)
+                WarpMasqueH2Client owner, int slotIndex, MasqueIdentity id, string edgeIp, int port, int timeoutMs, bool useOob)
             {
                 IntPtr pCert = id.EnsureClientCertContext();
                 NativeSchannel.SecHandle hCred = default(NativeSchannel.SecHandle);
@@ -1445,6 +2121,7 @@ namespace NetPulse.Bypass
                 bool hasCred = false;
                 bool hasCtx = false;
                 Socket sock = null;
+                H2Carrier carrier = null;
                 bool ok = false;
 
                 try
@@ -1499,18 +2176,21 @@ namespace NetPulse.Bypass
 
                     NativeSchannel.SecPkgContext_StreamSizes sizes = QueryStreamSizes(ref hCtx);
 
-                    H2Carrier carrier = new H2Carrier(owner, sock, id.TunnelIpv4, hCred, hCtx, sizes, rxBuf, rxLen);
+                    carrier = new H2Carrier(owner, slotIndex, edgeIp, sock, id.TunnelIpv4, hCred, hCtx, sizes, rxBuf, rxLen);
                     hasCred = false; // ownership transferred
                     hasCtx = false;
                     sock = null;
 
                     carrier.PerformH2ConnectIp(timeoutMs);
 
-                    try { carrier._sock.ReceiveTimeout = 18000; carrier._sock.SendTimeout = 10000; } catch { }
-                    Thread rxThread = new Thread(carrier.ReadLoop);
-                    rxThread.IsBackground = true;
-                    rxThread.Name = "NetPulse-WarpMasqueH2-Rx";
-                    rxThread.Start();
+                    try
+                    {
+                        carrier._sock.ReceiveTimeout = 18000;
+                        carrier._sock.SendTimeout = CarrierWriteStallTimeoutMs;
+                    }
+                    catch { }
+
+                    carrier.StartIoThreads();
 
                     ok = true;
                     return carrier;
@@ -1519,10 +2199,48 @@ namespace NetPulse.Bypass
                 {
                     if (!ok)
                     {
-                        if (hasCtx) { try { NativeSchannel.DeleteSecurityContext(ref hCtx); } catch { } }
-                        if (hasCred) { try { NativeSchannel.FreeCredentialsHandle(ref hCred); } catch { } }
-                        if (sock != null) { try { sock.Close(); } catch { } }
+                        if (carrier != null)
+                        {
+                            try { carrier.Dispose(); } catch { }
+                        }
+                        else
+                        {
+                            if (hasCtx) { try { NativeSchannel.DeleteSecurityContext(ref hCtx); } catch { } }
+                            if (hasCred) { try { NativeSchannel.FreeCredentialsHandle(ref hCred); } catch { } }
+                            if (sock != null) { try { sock.Close(); } catch { } }
+                        }
                     }
+                }
+            }
+
+            private void StartIoThreads()
+            {
+                Interlocked.Increment(ref _resourceRefCount);
+                try
+                {
+                    Thread txThread = new Thread(TxLoop);
+                    txThread.IsBackground = true;
+                    txThread.Name = "NetPulse-WarpMasqueH2-Tx-" + SlotIndex;
+                    txThread.Start();
+                }
+                catch
+                {
+                    ReleaseResourceRef();
+                    throw;
+                }
+
+                Interlocked.Increment(ref _resourceRefCount);
+                try
+                {
+                    Thread rxThread = new Thread(ReadLoop);
+                    rxThread.IsBackground = true;
+                    rxThread.Name = "NetPulse-WarpMasqueH2-Rx-" + SlotIndex;
+                    rxThread.Start();
+                }
+                catch
+                {
+                    ReleaseResourceRef();
+                    throw;
                 }
             }
 
@@ -1860,7 +2578,7 @@ namespace NetPulse.Bypass
                         if ((fFlags & 0x1) == 0)
                         {
                             ApplyPeerH2Settings(fPayload, fLen);
-                            SendH2Frame(0x4, 0x1, 0, null, 0, 0);
+                            SendH2FrameDirect(0x4, 0x1, 0, null, 0, 0);
                         }
                     }
                     else if (fType == 0x8) // WINDOW_UPDATE
@@ -1873,7 +2591,7 @@ namespace NetPulse.Bypass
                     }
                     else if (fType == 0x6 && (fFlags & 0x1) == 0 && fLen == 8) // PING
                     {
-                        SendH2Frame(0x6, 0x1, 0, fPayload, 0, 8);
+                        SendH2FrameDirect(0x6, 0x1, 0, fPayload, 0, 8);
                     }
                     else if (fType == 0x1 && fSid == 1) // HEADERS on stream 1
                     {
@@ -1902,15 +2620,17 @@ namespace NetPulse.Bypass
                     uint val = ReadUInt32Be(payload, i + 2);
                     if (id == 0x4) // INITIAL_WINDOW_SIZE
                     {
-                        lock (_h2WndLock)
+                        lock (_txQueueLock)
                         {
-                            _h2StreamSendWnd = Math.Max(_h2StreamSendWnd, (long)val);
-                            Monitor.PulseAll(_h2WndLock);
+                            long delta = (long)val - _peerInitialStreamWindow;
+                            _peerInitialStreamWindow = (long)val;
+                            _h2StreamSendWnd += delta;
+                            Monitor.PulseAll(_txQueueLock);
                         }
                     }
                     else if (id == 0x5 && val >= 16384u && val <= 16777215u) // MAX_FRAME_SIZE
                     {
-                        _h2MaxFrameSize = (int)Math.Min(val, 65536u);
+                        Volatile.Write(ref _h2MaxFrameSize, (int)Math.Min(val, 65536u));
                     }
                 }
             }
@@ -1918,61 +2638,162 @@ namespace NetPulse.Bypass
             private void ApplyPeerH2WindowUpdate(int sid, int inc)
             {
                 if (inc <= 0) return;
-                lock (_h2WndLock)
+                lock (_txQueueLock)
                 {
                     if (sid == 0) _h2ConnSendWnd += inc;
                     else if (sid == 1) _h2StreamSendWnd += inc;
-                    Monitor.PulseAll(_h2WndLock);
+                    Monitor.PulseAll(_txQueueLock);
                 }
+            }
+
+            private static int QuicVarIntSize(ulong value)
+            {
+                if (value < 64UL) return 1;
+                if (value < 16384UL) return 2;
+                if (value < 1073741824UL) return 4;
+                return 8;
             }
 
             public void SendIpPacket(byte[] ipv4, int offset, int length)
             {
                 if (Volatile.Read(ref _open) == 0)
                     throw new IOException("MASQUE H2 carrier closed");
+                if (ipv4 == null || length <= 0) return;
 
-                byte[] varHdr = new byte[10];
-                int vhLen = 0;
-                vhLen += EncodeQuicVarInt(0UL, varHdr, vhLen);
-                vhLen += EncodeQuicVarInt((ulong)length, varHdr, vhLen);
-                int dataPayloadLen = vhLen + length;
-
-                // Wait for HTTP/2 flow control window if transiently exhausted
-                lock (_h2WndLock)
+                lock (_txQueueLock)
                 {
-                    long waitStart = MonotonicMs();
-                    while (Volatile.Read(ref _open) != 0 &&
-                           (_h2ConnSendWnd < dataPayloadLen || _h2StreamSendWnd < dataPayloadLen))
+                    long waitStart = 0L;
+                    while (Volatile.Read(ref _open) != 0 && _txDataCount >= TxDataQueueCapacity)
                     {
-                        if (MonotonicMs() - waitStart > 4000)
-                            throw new IOException("MASQUE H2 outbound flow-control timeout");
-                        Monitor.Wait(_h2WndLock, 50);
+                        long now = _owner.GetNowMs();
+                        if (waitStart == 0L) waitStart = now;
+                        else if (now - waitStart > 4000L)
+                            throw new IOException("MASQUE H2 outbound TX queue timeout");
+                        Monitor.Wait(_txQueueLock, 25);
                     }
                     if (Volatile.Read(ref _open) == 0)
                         throw new IOException("MASQUE H2 carrier closed");
-                    _h2ConnSendWnd -= dataPayloadLen;
-                    _h2StreamSendWnd -= dataPayloadLen;
+
+                    _txDataRing[_txDataTail].Data = ipv4;
+                    _txDataRing[_txDataTail].Offset = offset;
+                    _txDataRing[_txDataTail].Length = length;
+                    _txDataTail = (_txDataTail + 1) & (TxDataQueueCapacity - 1);
+                    _txDataCount++;
+                    _txQueuedBytes += length;
+                    Monitor.Pulse(_txQueueLock);
                 }
+                Interlocked.Exchange(ref _lastActivityMs, _owner.GetNowMs());
+            }
 
-                byte[] frame = new byte[9 + dataPayloadLen];
-                frame[0] = (byte)((dataPayloadLen >> 16) & 0xFF);
-                frame[1] = (byte)((dataPayloadLen >> 8) & 0xFF);
-                frame[2] = (byte)(dataPayloadLen & 0xFF);
-                frame[3] = 0x00; // DATA
-                frame[4] = 0x00; // flags
-                frame[5] = 0x00; frame[6] = 0x00; frame[7] = 0x00; frame[8] = 0x01; // stream 1
-                Buffer.BlockCopy(varHdr, 0, frame, 9, vhLen);
-                Buffer.BlockCopy(ipv4, offset, frame, 9 + vhLen, length);
+            public void SendIpPackets(byte[][] packets, int count)
+            {
+                if (packets == null || count <= 0) return;
+                if (Volatile.Read(ref _open) == 0)
+                    throw new IOException("MASQUE H2 carrier closed");
 
-                lock (_writeLock)
+                int idx = 0;
+                while (idx < count)
                 {
-                    if (Volatile.Read(ref _open) == 0)
-                        throw new IOException("MASQUE H2 carrier closed");
-                    SendPlainEncryptedLocked(frame, 0, frame.Length);
+                    lock (_txQueueLock)
+                    {
+                        long waitStart = 0L;
+                        while (Volatile.Read(ref _open) != 0 && _txDataCount >= TxDataQueueCapacity)
+                        {
+                            long now = _owner.GetNowMs();
+                            if (waitStart == 0L) waitStart = now;
+                            else if (now - waitStart > 4000L)
+                                throw new IOException("MASQUE H2 outbound TX queue timeout");
+                            Monitor.Wait(_txQueueLock, 25);
+                        }
+                        if (Volatile.Read(ref _open) == 0)
+                            throw new IOException("MASQUE H2 carrier closed");
+
+                        while (idx < count && _txDataCount < TxDataQueueCapacity)
+                        {
+                            byte[] pkt = packets[idx++];
+                            if (pkt == null || pkt.Length == 0) continue;
+                            _txDataRing[_txDataTail].Data = pkt;
+                            _txDataRing[_txDataTail].Offset = 0;
+                            _txDataRing[_txDataTail].Length = pkt.Length;
+                            _txDataTail = (_txDataTail + 1) & (TxDataQueueCapacity - 1);
+                            _txDataCount++;
+                            _txQueuedBytes += pkt.Length;
+                        }
+                        Monitor.Pulse(_txQueueLock);
+                    }
+                }
+                Interlocked.Exchange(ref _lastActivityMs, _owner.GetNowMs());
+            }
+
+            public bool TryEnqueueIpPacketNonBlocking(byte[] ipv4, int offset, int length, bool deferSignal)
+            {
+                if (Volatile.Read(ref _open) == 0 || ipv4 == null || length <= 0)
+                    return false;
+
+                lock (_txQueueLock)
+                {
+                    if (Volatile.Read(ref _open) == 0 || _txDataCount >= TxDataQueueCapacity)
+                        return false;
+                    _txDataRing[_txDataTail].Data = ipv4;
+                    _txDataRing[_txDataTail].Offset = offset;
+                    _txDataRing[_txDataTail].Length = length;
+                    _txDataTail = (_txDataTail + 1) & (TxDataQueueCapacity - 1);
+                    _txDataCount++;
+                    _txQueuedBytes += length;
+                    if (!deferSignal)
+                    {
+                        Monitor.Pulse(_txQueueLock);
+                    }
+                    return true;
                 }
             }
 
-            private void SendH2Frame(byte type, byte flags, int sid, byte[] payload, int off, int len)
+            public void SignalTx()
+            {
+                if (Volatile.Read(ref _open) == 0) return;
+                lock (_txQueueLock)
+                {
+                    Monitor.Pulse(_txQueueLock);
+                }
+            }
+
+            private void EnqueueWindowUpdate(int delta)
+            {
+                if (delta <= 0 || Volatile.Read(ref _open) == 0) return;
+                Interlocked.Add(ref _pendingTxWindowUpdateDelta, delta);
+                SignalTx();
+            }
+
+            private void EnqueueControlFrame(byte type, byte flags, int sid, byte[] payload, int off, int len)
+            {
+                if (Volatile.Read(ref _open) == 0) return;
+                byte[] frame = new byte[9 + len];
+                frame[0] = (byte)((len >> 16) & 0xFF);
+                frame[1] = (byte)((len >> 8) & 0xFF);
+                frame[2] = (byte)(len & 0xFF);
+                frame[3] = type;
+                frame[4] = flags;
+                frame[5] = (byte)((sid >> 24) & 0x7F);
+                frame[6] = (byte)((sid >> 16) & 0xFF);
+                frame[7] = (byte)((sid >> 8) & 0xFF);
+                frame[8] = (byte)(sid & 0xFF);
+                if (len > 0 && payload != null)
+                {
+                    Buffer.BlockCopy(payload, off, frame, 9, len);
+                }
+
+                lock (_txQueueLock)
+                {
+                    if (Volatile.Read(ref _open) == 0) return;
+                    if (_txCtrlQueue.Count < TxCtrlQueueCapacity)
+                    {
+                        _txCtrlQueue.Enqueue(frame);
+                        Monitor.Pulse(_txQueueLock);
+                    }
+                }
+            }
+
+            private void SendH2FrameDirect(byte type, byte flags, int sid, byte[] payload, int off, int len)
             {
                 byte[] frame = new byte[9 + len];
                 frame[0] = (byte)((len >> 16) & 0xFF);
@@ -1995,21 +2816,160 @@ namespace NetPulse.Bypass
                 }
             }
 
-            private void SendBatchedWindowUpdate(int delta)
+            private void TxLoop()
             {
-                if (delta <= 0) return;
-                byte[] both = new byte[26];
-                // Frame 1: WINDOW_UPDATE on Stream 0
-                both[2] = 4; both[3] = 0x08;
-                WriteUInt32Be(both, 9, (uint)delta);
-                // Frame 2: WINDOW_UPDATE on Stream 1
-                both[15] = 4; both[16] = 0x08; both[21] = 1;
-                WriteUInt32Be(both, 22, (uint)delta);
+                long fcBlockedSinceMs = 0L;
+                int maxTlsRecordPlain = (int)Math.Max(1400u, Math.Min(16384u, _streamSizes.cbMaximumMessage));
 
-                lock (_writeLock)
+                try
                 {
-                    if (Volatile.Read(ref _open) == 0) return;
-                    SendPlainEncryptedLocked(both, 0, 26);
+                    while (Volatile.Read(ref _open) != 0)
+                    {
+                        // 1. Highest priority: coalesced inbound H2 WINDOW_UPDATE credit (Stream 0 + Stream 1)
+                        int wuDelta = Interlocked.Exchange(ref _pendingTxWindowUpdateDelta, 0);
+                        if (wuDelta > 0)
+                        {
+                            Array.Clear(_txWuScratch, 0, 26);
+                            _txWuScratch[2] = 4;
+                            _txWuScratch[3] = 0x08;
+                            WriteUInt32Be(_txWuScratch, 9, (uint)wuDelta);
+                            _txWuScratch[15] = 4;
+                            _txWuScratch[16] = 0x08;
+                            _txWuScratch[21] = 1;
+                            WriteUInt32Be(_txWuScratch, 22, (uint)wuDelta);
+                            SendPlainEncryptedTx(_txWuScratch, 0, 26);
+                            continue;
+                        }
+
+                        // 2. High priority: queued H2 control frames (SETTINGS ACK, PING, PING ACK)
+                        byte[] ctrlFrame = null;
+                        int packedPayload = 0;
+
+                        lock (_txQueueLock)
+                        {
+                            if (Volatile.Read(ref _open) == 0) return;
+
+                            if (_txCtrlQueue.Count > 0)
+                            {
+                                ctrlFrame = _txCtrlQueue.Dequeue();
+                            }
+                            else if (_txDataCount == 0)
+                            {
+                                if (Volatile.Read(ref _pendingTxWindowUpdateDelta) > 0)
+                                    continue;
+                                fcBlockedSinceMs = 0L;
+                                Monitor.Wait(_txQueueLock, 250);
+                                continue;
+                            }
+                            else
+                            {
+                                TxIpItem first = _txDataRing[_txDataHead];
+                                int firstCapLen = 1 + QuicVarIntSize((ulong)first.Length) + first.Length;
+                                long availWnd = Math.Min(_h2ConnSendWnd, _h2StreamSendWnd);
+
+                                if (availWnd < firstCapLen)
+                                {
+                                    if (Volatile.Read(ref _pendingTxWindowUpdateDelta) > 0 || _txCtrlQueue.Count > 0)
+                                        continue;
+                                    long nowMs = _owner.GetNowMs();
+                                    if (fcBlockedSinceMs == 0L) fcBlockedSinceMs = nowMs;
+                                    else if ((nowMs - fcBlockedSinceMs) >= CarrierWriteStallTimeoutMs)
+                                        return; // H2 outbound flow-control wedged > 8s -> recycle carrier
+                                    Monitor.Wait(_txQueueLock, 25);
+                                    continue;
+                                }
+
+                                fcBlockedSinceMs = 0L;
+                                int peerFrameCap = Math.Min(16384, Volatile.Read(ref _h2MaxFrameSize));
+                                // Fit 9-byte H2 frame header + coalesced capsules cleanly inside 1 Schannel TLS record!
+                                int singleRecordCap = Math.Max(1400, Math.Min(peerFrameCap, maxTlsRecordPlain - 9));
+                                int budget = (int)Math.Min((long)singleRecordCap, availWnd);
+                                int hardMax = (int)Math.Min((long)peerFrameCap, availWnd);
+
+                                int outPos = 9;
+                                while (_txDataCount > 0)
+                                {
+                                    TxIpItem item = _txDataRing[_txDataHead];
+                                    int capLen = 1 + QuicVarIntSize((ulong)item.Length) + item.Length;
+                                    if (packedPayload > 0 && packedPayload + capLen > budget)
+                                        break;
+                                    if (packedPayload == 0 && capLen > hardMax)
+                                    {
+                                        // Drop invalid oversized IPv4 packet (> 16 KB) cleanly without stalling queue
+                                        _txDataRing[_txDataHead] = default(TxIpItem);
+                                        _txDataHead = (_txDataHead + 1) & (TxDataQueueCapacity - 1);
+                                        _txDataCount--;
+                                        _txQueuedBytes = Math.Max(0, _txQueuedBytes - item.Length);
+                                        continue;
+                                    }
+
+                                    _txDataRing[_txDataHead] = default(TxIpItem);
+                                    _txDataHead = (_txDataHead + 1) & (TxDataQueueCapacity - 1);
+                                    _txDataCount--;
+                                    _txQueuedBytes = Math.Max(0, _txQueuedBytes - item.Length);
+
+                                    outPos += EncodeQuicVarInt(0UL, _txCoalesceBuf, outPos);
+                                    outPos += EncodeQuicVarInt((ulong)item.Length, _txCoalesceBuf, outPos);
+                                    Buffer.BlockCopy(item.Data, item.Offset, _txCoalesceBuf, outPos, item.Length);
+                                    outPos += item.Length;
+                                    packedPayload += capLen;
+                                }
+
+                                if (packedPayload > 0)
+                                {
+                                    _h2ConnSendWnd -= packedPayload;
+                                    _h2StreamSendWnd -= packedPayload;
+                                    Monitor.PulseAll(_txQueueLock);
+                                }
+                            }
+                        }
+
+                        if (ctrlFrame != null)
+                        {
+                            SendPlainEncryptedTx(ctrlFrame, 0, ctrlFrame.Length);
+                            continue;
+                        }
+
+                        if (packedPayload > 0)
+                        {
+                            _txCoalesceBuf[0] = (byte)((packedPayload >> 16) & 0xFF);
+                            _txCoalesceBuf[1] = (byte)((packedPayload >> 8) & 0xFF);
+                            _txCoalesceBuf[2] = (byte)(packedPayload & 0xFF);
+                            _txCoalesceBuf[3] = 0x00; // DATA
+                            _txCoalesceBuf[4] = 0x00; // flags
+                            _txCoalesceBuf[5] = 0x00;
+                            _txCoalesceBuf[6] = 0x00;
+                            _txCoalesceBuf[7] = 0x00;
+                            _txCoalesceBuf[8] = 0x01; // stream 1
+                            SendPlainEncryptedTx(_txCoalesceBuf, 0, 9 + packedPayload);
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _writeInFlightSinceMs, 0L);
+                    Close();
+                    _owner.OnCarrierClosed(this);
+                    ReleaseResourceRef();
+                }
+            }
+
+            private void SendPlainEncryptedTx(byte[] plain, int off, int len)
+            {
+                Interlocked.Exchange(ref _writeInFlightSinceMs, Math.Max(1L, _owner.GetNowMs()));
+                try
+                {
+                    lock (_writeLock)
+                    {
+                        if (Volatile.Read(ref _open) == 0)
+                            throw new IOException("MASQUE H2 carrier closed");
+                        SendPlainEncryptedLocked(plain, off, len);
+                    }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _writeInFlightSinceMs, 0L);
                 }
             }
 
@@ -2018,7 +2978,6 @@ namespace NetPulse.Bypass
                 int maxChunk = Math.Min(16384, (int)_streamSizes.cbMaximumMessage);
                 int hdrSize = (int)_streamSizes.cbHeader;
                 int trlSize = (int)_streamSizes.cbTrailer;
-                int szBuf = Marshal.SizeOf(typeof(NativeSchannel.SecBuffer));
 
                 int pos = off;
                 int end = off + len;
@@ -2028,166 +2987,162 @@ namespace NetPulse.Bypass
                     int needed = hdrSize + take + trlSize;
                     if (_txEncScratch.Length < needed)
                     {
+                        if (_txEncScratchPin.IsAllocated) _txEncScratchPin.Free();
                         _txEncScratch = new byte[needed];
+                        _txEncScratchPin = GCHandle.Alloc(_txEncScratch, GCHandleType.Pinned);
+                        _txEncScratchPtr = _txEncScratchPin.AddrOfPinnedObject();
                     }
                     Buffer.BlockCopy(plain, pos, _txEncScratch, hdrSize, take);
 
-                    GCHandle bufPin = GCHandle.Alloc(_txEncScratch, GCHandleType.Pinned);
-                    try
-                    {
-                        IntPtr pBase = bufPin.AddrOfPinnedObject();
-                        NativeSchannel.SecBuffer[] bufs = new NativeSchannel.SecBuffer[]
-                        {
-                            new NativeSchannel.SecBuffer { cbBuffer = hdrSize, BufferType = NativeSchannel.SECBUFFER_STREAM_HEADER, pvBuffer = pBase },
-                            new NativeSchannel.SecBuffer { cbBuffer = take, BufferType = NativeSchannel.SECBUFFER_DATA, pvBuffer = new IntPtr(pBase.ToInt64() + hdrSize) },
-                            new NativeSchannel.SecBuffer { cbBuffer = trlSize, BufferType = NativeSchannel.SECBUFFER_STREAM_TRAILER, pvBuffer = new IntPtr(pBase.ToInt64() + hdrSize + take) },
-                            new NativeSchannel.SecBuffer { cbBuffer = 0, BufferType = NativeSchannel.SECBUFFER_EMPTY, pvBuffer = IntPtr.Zero }
-                        };
-                        GCHandle arrPin = GCHandle.Alloc(bufs, GCHandleType.Pinned);
-                        try
-                        {
-                            NativeSchannel.SecBufferDesc desc = new NativeSchannel.SecBufferDesc
-                            {
-                                ulVersion = NativeSchannel.SECBUFFER_VERSION,
-                                cBuffers = 4,
-                                pBuffers = arrPin.AddrOfPinnedObject()
-                            };
-                            int rc = NativeSchannel.EncryptMessage(ref _hCtx, 0, ref desc, 0);
-                            if (rc != 0)
-                                throw new IOException("EncryptMessage failed: 0x" + rc.ToString("X8"));
+                    long baseAddr = _txEncScratchPtr.ToInt64();
+                    _txSecBufs[0].cbBuffer = hdrSize;
+                    _txSecBufs[0].BufferType = NativeSchannel.SECBUFFER_STREAM_HEADER;
+                    _txSecBufs[0].pvBuffer = _txEncScratchPtr;
 
-                            NativeSchannel.SecBuffer b0 = (NativeSchannel.SecBuffer)Marshal.PtrToStructure(arrPin.AddrOfPinnedObject(), typeof(NativeSchannel.SecBuffer));
-                            NativeSchannel.SecBuffer b1 = (NativeSchannel.SecBuffer)Marshal.PtrToStructure(new IntPtr(arrPin.AddrOfPinnedObject().ToInt64() + szBuf), typeof(NativeSchannel.SecBuffer));
-                            NativeSchannel.SecBuffer b2 = (NativeSchannel.SecBuffer)Marshal.PtrToStructure(new IntPtr(arrPin.AddrOfPinnedObject().ToInt64() + 2 * szBuf), typeof(NativeSchannel.SecBuffer));
-                            int encLen = b0.cbBuffer + b1.cbBuffer + b2.cbBuffer;
-                            SendAllRaw(_sock, _txEncScratch, 0, encLen);
-                        }
-                        finally
-                        {
-                            arrPin.Free();
-                        }
-                    }
-                    finally
-                    {
-                        bufPin.Free();
-                    }
+                    _txSecBufs[1].cbBuffer = take;
+                    _txSecBufs[1].BufferType = NativeSchannel.SECBUFFER_DATA;
+                    _txSecBufs[1].pvBuffer = new IntPtr(baseAddr + hdrSize);
 
+                    _txSecBufs[2].cbBuffer = trlSize;
+                    _txSecBufs[2].BufferType = NativeSchannel.SECBUFFER_STREAM_TRAILER;
+                    _txSecBufs[2].pvBuffer = new IntPtr(baseAddr + hdrSize + take);
+
+                    _txSecBufs[3].cbBuffer = 0;
+                    _txSecBufs[3].BufferType = NativeSchannel.SECBUFFER_EMPTY;
+                    _txSecBufs[3].pvBuffer = IntPtr.Zero;
+
+                    NativeSchannel.SecBufferDesc desc = new NativeSchannel.SecBufferDesc
+                    {
+                        ulVersion = NativeSchannel.SECBUFFER_VERSION,
+                        cBuffers = 4,
+                        pBuffers = _txSecBufsPtr
+                    };
+
+                    int rc = NativeSchannel.EncryptMessage(ref _hCtx, 0, ref desc, 0);
+                    if (rc != 0)
+                        throw new IOException("EncryptMessage failed: 0x" + rc.ToString("X8"));
+
+                    int encLen = _txSecBufs[0].cbBuffer + _txSecBufs[1].cbBuffer + _txSecBufs[2].cbBuffer;
+                    SendAllRaw(_sock, _txEncScratch, 0, encLen);
                     pos += take;
                 }
             }
 
             private void FillPlainBuffer()
             {
-                int szBuf = Marshal.SizeOf(typeof(NativeSchannel.SecBuffer));
                 while (_plainLen == 0)
                 {
                     if (_tlsRxLen > 0)
                     {
-                        GCHandle pin = GCHandle.Alloc(_tlsRxBuf, GCHandleType.Pinned);
-                        try
+                        _rxSecBufs[0].cbBuffer = _tlsRxLen;
+                        _rxSecBufs[0].BufferType = NativeSchannel.SECBUFFER_DATA;
+                        _rxSecBufs[0].pvBuffer = _tlsRxBufPtr;
+
+                        _rxSecBufs[1].cbBuffer = 0;
+                        _rxSecBufs[1].BufferType = NativeSchannel.SECBUFFER_EMPTY;
+                        _rxSecBufs[1].pvBuffer = IntPtr.Zero;
+
+                        _rxSecBufs[2].cbBuffer = 0;
+                        _rxSecBufs[2].BufferType = NativeSchannel.SECBUFFER_EMPTY;
+                        _rxSecBufs[2].pvBuffer = IntPtr.Zero;
+
+                        _rxSecBufs[3].cbBuffer = 0;
+                        _rxSecBufs[3].BufferType = NativeSchannel.SECBUFFER_EMPTY;
+                        _rxSecBufs[3].pvBuffer = IntPtr.Zero;
+
+                        NativeSchannel.SecBufferDesc desc = new NativeSchannel.SecBufferDesc
                         {
-                            NativeSchannel.SecBuffer[] bufs = new NativeSchannel.SecBuffer[]
+                            ulVersion = NativeSchannel.SECBUFFER_VERSION,
+                            cBuffers = 4,
+                            pBuffers = _rxSecBufsPtr
+                        };
+                        uint qop;
+                        int rc = NativeSchannel.DecryptMessage(ref _hCtx, ref desc, 0, out qop);
+
+                        if (rc == NativeSchannel.SEC_E_OK || rc == NativeSchannel.SEC_I_RENEGOTIATE)
+                        {
+                            IntPtr dataPtr = IntPtr.Zero;
+                            int dataLen = 0;
+                            IntPtr extraPtr = IntPtr.Zero;
+                            int extraLen = 0;
+
+                            for (int i = 0; i < 4; i++)
                             {
-                                new NativeSchannel.SecBuffer { cbBuffer = _tlsRxLen, BufferType = NativeSchannel.SECBUFFER_DATA, pvBuffer = pin.AddrOfPinnedObject() },
-                                new NativeSchannel.SecBuffer { cbBuffer = 0, BufferType = NativeSchannel.SECBUFFER_EMPTY, pvBuffer = IntPtr.Zero },
-                                new NativeSchannel.SecBuffer { cbBuffer = 0, BufferType = NativeSchannel.SECBUFFER_EMPTY, pvBuffer = IntPtr.Zero },
-                                new NativeSchannel.SecBuffer { cbBuffer = 0, BufferType = NativeSchannel.SECBUFFER_EMPTY, pvBuffer = IntPtr.Zero }
-                            };
-                            GCHandle arrPin = GCHandle.Alloc(bufs, GCHandleType.Pinned);
-                            try
-                            {
-                                NativeSchannel.SecBufferDesc desc = new NativeSchannel.SecBufferDesc
+                                int bt = _rxSecBufs[i].BufferType;
+                                int cb = _rxSecBufs[i].cbBuffer;
+                                if (bt == NativeSchannel.SECBUFFER_DATA && cb > 0)
                                 {
-                                    ulVersion = NativeSchannel.SECBUFFER_VERSION,
-                                    cBuffers = 4,
-                                    pBuffers = arrPin.AddrOfPinnedObject()
-                                };
-                                uint qop;
-                                int rc = NativeSchannel.DecryptMessage(ref _hCtx, ref desc, 0, out qop);
-
-                                if (rc == NativeSchannel.SEC_E_OK || rc == NativeSchannel.SEC_I_RENEGOTIATE)
-                                {
-                                    IntPtr dataPtr = IntPtr.Zero;
-                                    int dataLen = 0;
-                                    IntPtr extraPtr = IntPtr.Zero;
-                                    int extraLen = 0;
-
-                                    for (int i = 0; i < 4; i++)
-                                    {
-                                        NativeSchannel.SecBuffer sb = (NativeSchannel.SecBuffer)Marshal.PtrToStructure(
-                                            new IntPtr(arrPin.AddrOfPinnedObject().ToInt64() + i * szBuf),
-                                            typeof(NativeSchannel.SecBuffer));
-                                        if (sb.BufferType == NativeSchannel.SECBUFFER_DATA && sb.cbBuffer > 0)
-                                        {
-                                            dataPtr = sb.pvBuffer;
-                                            dataLen = sb.cbBuffer;
-                                        }
-                                        else if (sb.BufferType == NativeSchannel.SECBUFFER_EXTRA && sb.cbBuffer > 0)
-                                        {
-                                            extraPtr = sb.pvBuffer;
-                                            extraLen = sb.cbBuffer;
-                                        }
-                                    }
-
-                                    if (dataLen > 0 && dataPtr != IntPtr.Zero)
-                                    {
-                                        if (_plainBuf.Length < dataLen)
-                                            _plainBuf = new byte[dataLen];
-                                        Marshal.Copy(dataPtr, _plainBuf, 0, dataLen);
-                                        _plainOff = 0;
-                                        _plainLen = dataLen;
-                                    }
-
-                                    if (extraLen > 0 && extraPtr != IntPtr.Zero)
-                                    {
-                                        long offsetInRx = extraPtr.ToInt64() - pin.AddrOfPinnedObject().ToInt64();
-                                        if (offsetInRx >= 0 && offsetInRx + extraLen <= _tlsRxBuf.Length)
-                                        {
-                                            Buffer.BlockCopy(_tlsRxBuf, (int)offsetInRx, _tlsRxBuf, 0, extraLen);
-                                        }
-                                        else
-                                        {
-                                            byte[] tmp = new byte[extraLen];
-                                            Marshal.Copy(extraPtr, tmp, 0, extraLen);
-                                            Buffer.BlockCopy(tmp, 0, _tlsRxBuf, 0, extraLen);
-                                        }
-                                        _tlsRxLen = extraLen;
-                                    }
-                                    else
-                                    {
-                                        _tlsRxLen = 0;
-                                    }
-
-                                    if (rc == NativeSchannel.SEC_I_RENEGOTIATE)
-                                    {
-                                        HandleRenegotiate();
-                                    }
-                                    if (_plainLen > 0) return;
-                                    continue;
+                                    dataPtr = _rxSecBufs[i].pvBuffer;
+                                    dataLen = cb;
                                 }
-
-                                if (rc == NativeSchannel.SEC_I_CONTEXT_EXPIRED)
-                                    throw new EndOfStreamException("TLS close_notify");
-
-                                if (rc != NativeSchannel.SEC_E_INCOMPLETE_MESSAGE)
-                                    throw new IOException("DecryptMessage failed: 0x" + rc.ToString("X8"));
+                                else if (bt == NativeSchannel.SECBUFFER_EXTRA && cb > 0)
+                                {
+                                    extraPtr = _rxSecBufs[i].pvBuffer;
+                                    extraLen = cb;
+                                }
                             }
-                            finally
+
+                            long rxBase = _tlsRxBufPtr.ToInt64();
+                            if (dataLen > 0 && dataPtr != IntPtr.Zero)
                             {
-                                arrPin.Free();
+                                if (_plainBuf.Length < dataLen)
+                                    _plainBuf = new byte[dataLen];
+                                long dataOff = dataPtr.ToInt64() - rxBase;
+                                if (dataOff >= 0 && dataOff + dataLen <= _tlsRxBuf.Length)
+                                {
+                                    Buffer.BlockCopy(_tlsRxBuf, (int)dataOff, _plainBuf, 0, dataLen);
+                                }
+                                else
+                                {
+                                    Marshal.Copy(dataPtr, _plainBuf, 0, dataLen);
+                                }
+                                _plainOff = 0;
+                                _plainLen = dataLen;
                             }
+
+                            if (extraLen > 0 && extraPtr != IntPtr.Zero)
+                            {
+                                long offsetInRx = extraPtr.ToInt64() - rxBase;
+                                if (offsetInRx >= 0 && offsetInRx + extraLen <= _tlsRxBuf.Length)
+                                {
+                                    Buffer.BlockCopy(_tlsRxBuf, (int)offsetInRx, _tlsRxBuf, 0, extraLen);
+                                }
+                                else
+                                {
+                                    byte[] tmp = new byte[extraLen];
+                                    Marshal.Copy(extraPtr, tmp, 0, extraLen);
+                                    Buffer.BlockCopy(tmp, 0, _tlsRxBuf, 0, extraLen);
+                                }
+                                _tlsRxLen = extraLen;
+                            }
+                            else
+                            {
+                                _tlsRxLen = 0;
+                            }
+
+                            if (rc == NativeSchannel.SEC_I_RENEGOTIATE)
+                            {
+                                HandleRenegotiate();
+                            }
+                            if (_plainLen > 0) return;
+                            continue;
                         }
-                        finally
-                        {
-                            pin.Free();
-                        }
+
+                        if (rc == NativeSchannel.SEC_I_CONTEXT_EXPIRED)
+                            throw new EndOfStreamException("TLS close_notify");
+
+                        if (rc != NativeSchannel.SEC_E_INCOMPLETE_MESSAGE)
+                            throw new IOException("DecryptMessage failed: 0x" + rc.ToString("X8"));
                     }
 
                     if (_tlsRxLen >= _tlsRxBuf.Length)
                     {
                         byte[] bigger = new byte[_tlsRxBuf.Length * 2];
                         Buffer.BlockCopy(_tlsRxBuf, 0, bigger, 0, _tlsRxLen);
+                        if (_tlsRxBufPin.IsAllocated) _tlsRxBufPin.Free();
                         _tlsRxBuf = bigger;
+                        _tlsRxBufPin = GCHandle.Alloc(_tlsRxBuf, GCHandleType.Pinned);
+                        _tlsRxBufPtr = _tlsRxBufPin.AddrOfPinnedObject();
                     }
 
                     int n = _sock.Receive(_tlsRxBuf, _tlsRxLen, _tlsRxBuf.Length - _tlsRxLen, SocketFlags.None);
@@ -2265,7 +3220,7 @@ namespace NetPulse.Bypass
                                 {
                                     awaitingPing = true;
                                     try { _sock.ReceiveTimeout = 8000; } catch { }
-                                    SendH2Frame(0x6, 0x0, 0, pingPayload, 0, 8);
+                                    EnqueueControlFrame(0x6, 0x0, 0, pingPayload, 0, 8);
                                     continue;
                                 }
                             }
@@ -2284,19 +3239,24 @@ namespace NetPulse.Bypass
                                 if (fSid != 1) break;
                                 if (fLen > 0)
                                 {
+                                    RecordRxBytes(fLen, _owner.GetNowMs());
                                     _h2PendingRxCredit += fLen;
                                     if (_h2PendingRxCredit >= H2WindowReplenishBatch)
                                     {
                                         int credit = _h2PendingRxCredit;
                                         _h2PendingRxCredit = 0;
-                                        SendBatchedWindowUpdate(credit);
+                                        EnqueueWindowUpdate(credit);
                                     }
                                     AppendCapsuleChunk(fPayload, fLen);
                                     touchedFlows.Clear();
                                     DrainCapsules(touchedFlows);
-                                    for (int i = 0; i < touchedFlows.Count; i++)
+                                    if (touchedFlows.Count > 0)
                                     {
-                                        touchedFlows[i].FlushPendingAck();
+                                        for (int i = 0; i < touchedFlows.Count; i++)
+                                        {
+                                            touchedFlows[i].FlushPendingAck(true);
+                                        }
+                                        SignalTx();
                                     }
                                 }
                                 if ((fFlags & 0x1) != 0)
@@ -2308,13 +3268,13 @@ namespace NetPulse.Bypass
                                 if ((fFlags & 0x1) == 0)
                                 {
                                     ApplyPeerH2Settings(fPayload, fLen);
-                                    SendH2Frame(0x4, 0x1, 0, null, 0, 0);
+                                    EnqueueControlFrame(0x4, 0x1, 0, null, 0, 0);
                                 }
                                 break;
                             case 0x6: // PING
                                 if ((fFlags & 0x1) == 0 && fLen == 8)
                                 {
-                                    SendH2Frame(0x6, 0x1, 0, fPayload, 0, 8);
+                                    EnqueueControlFrame(0x6, 0x1, 0, fPayload, 0, 8);
                                 }
                                 break;
                             case 0x8: // WINDOW_UPDATE
@@ -2339,6 +3299,7 @@ namespace NetPulse.Bypass
                 {
                     Close();
                     _owner.OnCarrierClosed(this);
+                    ReleaseResourceRef();
                 }
             }
 
@@ -2371,69 +3332,168 @@ namespace NetPulse.Bypass
                 _capsuleLen += len;
             }
 
+            internal static bool TryConsumeNextCapsule(
+                byte[] buf,
+                int off,
+                int len,
+                byte[] expectedTunnelIpv4,
+                ref bool seenFramedCapsule,
+                out int consumedBytes,
+                out int ipv4Offset,
+                out int ipv4Length,
+                out bool fatalDesync)
+            {
+                consumedBytes = 0;
+                ipv4Offset = 0;
+                ipv4Length = 0;
+                fatalDesync = false;
+                if (buf == null || len < 2) return false;
+
+                byte first = buf[off];
+
+                // 1. Parse standard RFC 9297/9484 DATAGRAM capsule (type 0x00) strictly FIRST!
+                if (first == 0x00)
+                {
+                    ulong capLenL;
+                    int lenBytes;
+                    if (!TryDecodeQuicVarInt(buf, off + 1, len - 1, out capLenL, out lenBytes))
+                        return false;
+
+                    int hdrLen = 1 + lenBytes;
+                    if (capLenL > 65535UL)
+                    {
+                        fatalDesync = true;
+                        return false;
+                    }
+
+                    int totalCap = hdrLen + (int)capLenL;
+                    if (len < totalCap) return false;
+
+                    seenFramedCapsule = true;
+                    consumedBytes = totalCap;
+                    if (capLenL >= 20UL)
+                    {
+                        ipv4Offset = off + hdrLen;
+                        ipv4Length = (int)capLenL;
+                    }
+                    return true;
+                }
+
+                // 2. Legacy bare-IPv4 fallback ONLY if no RFC 9297 framed capsule has been observed yet
+                //    AND header strictly matches IPv4 version/IHL/length/protocol/checksum/tunnel-IP.
+                //    Guarantees 2-byte QUIC varints (0x40..0x4F) are NEVER misclassified as IPv4!
+                if (!seenFramedCapsule && ((first >> 4) & 0x0F) == 4)
+                {
+                    int ihl = (first & 0x0F) * 4;
+                    if (ihl >= 20 && ihl <= 60 && len >= ihl)
+                    {
+                        int total = ((buf[off + 2] & 0xFF) << 8) | (buf[off + 3] & 0xFF);
+                        byte proto = buf[off + 9];
+                        bool dstMatches = expectedTunnelIpv4 != null && expectedTunnelIpv4.Length == 4 &&
+                            buf[off + 16] == expectedTunnelIpv4[0] &&
+                            buf[off + 17] == expectedTunnelIpv4[1] &&
+                            buf[off + 18] == expectedTunnelIpv4[2] &&
+                            buf[off + 19] == expectedTunnelIpv4[3];
+                        if (total >= ihl && total <= 1500 &&
+                            (proto == 6 || proto == 17 || proto == 1) &&
+                            dstMatches &&
+                            IpChecksum(buf, off, ihl) == 0)
+                        {
+                            if (len < total) return false;
+                            consumedBytes = total;
+                            ipv4Offset = off;
+                            ipv4Length = total;
+                            return true;
+                        }
+                    }
+                }
+
+                // 3. Parse general RFC 9297 QUIC varint capsule (including 2-byte varints 0x40..0x7F)
+                ulong capType;
+                int typeLen;
+                if (!TryDecodeQuicVarInt(buf, off, len, out capType, out typeLen))
+                    return false;
+
+                ulong genLenL;
+                int genLenBytes;
+                if (!TryDecodeQuicVarInt(buf, off + typeLen, len - typeLen, out genLenL, out genLenBytes))
+                    return false;
+
+                int genHdrLen = typeLen + genLenBytes;
+                if (genLenL > 65535UL)
+                {
+                    fatalDesync = true;
+                    return false;
+                }
+
+                int genTotalCap = genHdrLen + (int)genLenL;
+                if (len < genTotalCap) return false;
+
+                seenFramedCapsule = true;
+                consumedBytes = genTotalCap;
+                if (capType == 0UL && genLenL >= 20UL)
+                {
+                    ipv4Offset = off + genHdrLen;
+                    ipv4Length = (int)genLenL;
+                }
+                return true;
+            }
+
             private void DrainCapsules(List<MasqueTcpTunnelStream> touchedFlows)
             {
                 while (_capsuleLen >= 2)
                 {
-                    byte first = _capsuleBuf[_capsuleOff];
-                    if (((first >> 4) & 0x0F) == 4)
+                    int consumed, ipOff, ipLen;
+                    bool fatalDesync;
+                    if (!TryConsumeNextCapsule(
+                        _capsuleBuf, _capsuleOff, _capsuleLen, _tunnelIpv4,
+                        ref _seenFramedCapsule, out consumed, out ipOff, out ipLen, out fatalDesync))
                     {
-                        // Bare IPv4 packet fallback
-                        if (_capsuleLen < 20) return;
-                        int ihl = (first & 0x0F) * 4;
-                        if (ihl < 20 || ihl > 60 || _capsuleLen < ihl) return;
-                        int total = ((_capsuleBuf[_capsuleOff + 2] & 0xFF) << 8) | (_capsuleBuf[_capsuleOff + 3] & 0xFF);
-                        if (total < ihl || _capsuleLen < total) return;
-                        _owner.DispatchInboundIpv4(_capsuleBuf, _capsuleOff, total, touchedFlows);
-                        _capsuleOff += total;
-                        _capsuleLen -= total;
-                        continue;
-                    }
-
-                    ulong capType;
-                    int typeLen;
-                    if (!TryDecodeQuicVarInt(_capsuleBuf, _capsuleOff, _capsuleLen, out capType, out typeLen))
-                        return;
-
-                    ulong capLenL;
-                    int lenBytes;
-                    if (!TryDecodeQuicVarInt(_capsuleBuf, _capsuleOff + typeLen, _capsuleLen - typeLen, out capLenL, out lenBytes))
-                        return;
-
-                    int hdrLen = typeLen + lenBytes;
-                    if (capLenL > 65535UL)
-                    {
-                        _capsuleOff = 0;
-                        _capsuleLen = 0;
+                        if (fatalDesync)
+                        {
+                            _capsuleOff = 0;
+                            _capsuleLen = 0;
+                        }
                         return;
                     }
 
-                    int totalCap = hdrLen + (int)capLenL;
-                    if (_capsuleLen < totalCap) return;
-
-                    if (capType == 0UL && capLenL >= 20UL)
+                    if (ipLen >= 20)
                     {
-                        _owner.DispatchInboundIpv4(_capsuleBuf, _capsuleOff + hdrLen, (int)capLenL, touchedFlows);
+                        _owner.DispatchInboundIpv4(this, _capsuleBuf, ipOff, ipLen, touchedFlows);
                     }
-                    _capsuleOff += totalCap;
-                    _capsuleLen -= totalCap;
+                    _capsuleOff += consumed;
+                    _capsuleLen -= consumed;
                 }
                 if (_capsuleLen == 0) _capsuleOff = 0;
+            }
+
+            public void Dispose()
+            {
+                Close();
             }
 
             public void Close()
             {
                 Interlocked.Exchange(ref _open, 0);
-                lock (_h2WndLock)
+                lock (_txQueueLock)
                 {
-                    Monitor.PulseAll(_h2WndLock);
+                    Monitor.PulseAll(_txQueueLock);
                 }
                 try { _sock.Close(); } catch { }
 
-                if (Interlocked.Exchange(ref _closedCleaned, 1) == 0)
+                if (Interlocked.Exchange(ref _ownerReleased, 1) == 0)
+                {
+                    ReleaseResourceRef();
+                }
+            }
+
+            private void ReleaseResourceRef()
+            {
+                if (Interlocked.Decrement(ref _resourceRefCount) == 0)
                 {
                     lock (_writeLock)
                     {
+                        FreePinnedHandlesOnly();
                         if (_hasCtx)
                         {
                             _hasCtx = false;
@@ -2499,7 +3559,7 @@ namespace NetPulse.Bypass
             internal readonly ulong FlowKey;
 
             private readonly object _lock = new object();
-            private readonly byte[] _rxRing = new byte[FlowRxRingCapacity];
+            private byte[] _rxRing;
             private int _rxHead;
             private int _rxTail;
             private int _rxCount;
@@ -2530,6 +3590,10 @@ namespace NetPulse.Bypass
             private int _readTimeoutMs = Timeout.Infinite;
             private int _writeTimeoutMs = Timeout.Infinite;
 
+            private long _lastActivityMs;
+            private int _carrierCountReleased;
+            private int _reapedFlag;
+
             public MasqueTcpTunnelStream(
                 WarpMasqueH2Client owner,
                 H2Carrier carrier,
@@ -2547,15 +3611,12 @@ namespace NetPulse.Bypass
                 _dstPort = dstPort;
                 FlowKey = MakeFlowKey(dstIpHostOrder, dstPort, srcPort);
 
-                byte[] rnd = new byte[4];
-                using (var rng = new RNGCryptoServiceProvider())
-                {
-                    rng.GetBytes(rnd);
-                }
-                uint isn = ReadUInt32Be(rnd, 0) & 0x7FFFFFFFu;
+                _rxRing = owner.RentRxRing();
+                uint isn = owner.NextInitialSeqNum();
                 _synSeq = isn;
                 _sndUna = isn;
                 _sndNxt = isn;
+                _lastActivityMs = owner.GetNowMs();
             }
 
             public override bool CanRead { get { return true; } }
@@ -2570,34 +3631,95 @@ namespace NetPulse.Bypass
             public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
             public override void SetLength(long value) { throw new NotSupportedException(); }
 
-            public bool PerformHandshake(int timeoutMs, CancellationToken ct)
+            internal void ReleaseCarrierSlotOnce()
             {
+                if (Interlocked.Exchange(ref _carrierCountReleased, 1) == 0)
+                {
+                    if (Carrier != null)
+                    {
+                        Carrier.DecrementFlowCount(_owner.GetNowMs());
+                    }
+                }
+            }
+
+            internal bool TryMarkReaped()
+            {
+                return Interlocked.Exchange(ref _reapedFlag, 1) == 0;
+            }
+
+            internal bool ShouldReapIdle(long nowMs)
+            {
+                long last = Interlocked.Read(ref _lastActivityMs);
+                long idleMs = nowMs - last;
+                if (idleMs < FlowHalfClosedTimeoutMs) return false;
+
                 lock (_lock)
                 {
-                    EmitSegmentLocked(_synSeq, null, 0, 0, 0x02, true);
+                    long lockedIdle = nowMs - Interlocked.Read(ref _lastActivityMs);
+                    if (lockedIdle < FlowHalfClosedTimeoutMs) return false;
+                    if (_closed) return true;
+                    if ((_rxEof || _finSent || !_synAcked) && lockedIdle >= FlowHalfClosedTimeoutMs) return true;
+                    return lockedIdle >= FlowIdleTimeoutMs;
+                }
+            }
+
+            private byte[] DetachRxRingLocked()
+            {
+                byte[] ring = _rxRing;
+                _rxRing = null;
+                _rxHead = 0;
+                _rxTail = 0;
+                _rxCount = 0;
+                return ring;
+            }
+
+            public bool PerformHandshake(int timeoutMs, CancellationToken ct)
+            {
+                byte[] synPkt;
+                lock (_lock)
+                {
+                    if (_closed) return false;
+                    synPkt = BuildSegmentLocked(_synSeq, null, 0, 0, 0x02, true);
                     _sndNxt = unchecked(_synSeq + 1u);
+                    Interlocked.Exchange(ref _lastActivityMs, _owner.GetNowMs());
+                }
+
+                if (Carrier != null)
+                {
+                    Carrier.SendIpPacket(synPkt, 0, synPkt.Length);
                 }
 
                 long deadline = Stopwatch.GetTimestamp() + (long)((timeoutMs / 1000.0) * Stopwatch.Frequency);
                 int retries = 0;
-                lock (_lock)
+                while (true)
                 {
-                    while (!_synAcked && !_rxEof && !_closed)
+                    byte[] retrySyn = null;
+                    lock (_lock)
                     {
-                        if (ct.IsCancellationRequested || !Carrier.IsOpen)
+                        if (_synAcked && !_closed) return true;
+                        if (_rxEof || _closed || ct.IsCancellationRequested || Carrier == null || !Carrier.IsOpen)
                             return false;
+
                         int rem = RemainingMs(deadline);
                         if (rem <= 0) return false;
 
                         Monitor.Wait(_lock, Math.Min(rem, 300));
-                        if (!_synAcked && !_rxEof && !_closed && !ct.IsCancellationRequested && retries < 3)
+                        if (_synAcked && !_closed) return true;
+                        if (_rxEof || _closed || ct.IsCancellationRequested || !Carrier.IsOpen)
+                            return false;
+
+                        if (retries < 3)
                         {
                             retries++;
-                            try { EmitSegmentLocked(_synSeq, null, 0, 0, 0x02, true); }
-                            catch { return false; }
+                            retrySyn = BuildSegmentLocked(_synSeq, null, 0, 0, 0x02, true);
                         }
                     }
-                    return _synAcked && !_closed;
+
+                    if (retrySyn != null)
+                    {
+                        try { Carrier.SendIpPacket(retrySyn, 0, retrySyn.Length); }
+                        catch { return false; }
+                    }
                 }
             }
 
@@ -2612,7 +3734,8 @@ namespace NetPulse.Bypass
                     : 0L;
 
                 int copied = 0;
-                bool sendWindowUpdate = false;
+                byte[] windowAckPkt = null;
+                byte[] ringToReturn = null;
 
                 lock (_lock)
                 {
@@ -2631,35 +3754,58 @@ namespace NetPulse.Bypass
                         }
                     }
 
-                    if (_rxCount == 0) return 0;
-
-                    copied = Math.Min(count, _rxCount);
-                    int firstPart = Math.Min(copied, FlowRxRingCapacity - _rxHead);
-                    Buffer.BlockCopy(_rxRing, _rxHead, buffer, offset, firstPart);
-                    if (copied > firstPart)
+                    if (_rxCount == 0 || _rxRing == null)
                     {
-                        Buffer.BlockCopy(_rxRing, 0, buffer, offset + firstPart, copied - firstPart);
+                        if (_rxEof || _closed)
+                        {
+                            ringToReturn = DetachRxRingLocked();
+                        }
                     }
-                    _rxHead = (_rxHead + copied) % FlowRxRingCapacity;
-                    _rxCount -= copied;
-
-                    int freeNow = FlowRxRingCapacity - _rxCount;
-                    if (_synAcked && !_closed &&
-                        ((_lastAdvertisedFree < 131072 && freeNow >= 262144) ||
-                         (freeNow - _lastAdvertisedFree >= 262144)))
+                    else
                     {
-                        sendWindowUpdate = true;
-                        _unackedRxSegs = 0;
-                    }
+                        copied = Math.Min(count, _rxCount);
+                        int firstPart = Math.Min(copied, FlowRxRingCapacity - _rxHead);
+                        Buffer.BlockCopy(_rxRing, _rxHead, buffer, offset, firstPart);
+                        if (copied > firstPart)
+                        {
+                            Buffer.BlockCopy(_rxRing, 0, buffer, offset + firstPart, copied - firstPart);
+                        }
+                        _rxHead = (_rxHead + copied) % FlowRxRingCapacity;
+                        _rxCount -= copied;
+                        Interlocked.Exchange(ref _lastActivityMs, _owner.GetNowMs());
 
-                    if (sendWindowUpdate)
-                    {
-                        try { EmitSegmentLocked(_sndNxt, null, 0, 0, 0x10, false); }
-                        catch { }
+                        if (_rxCount == 0 && (_rxEof || _closed))
+                        {
+                            ringToReturn = DetachRxRingLocked();
+                        }
+                        else
+                        {
+                            int freeNow = FlowRxRingCapacity - _rxCount;
+                            if (_synAcked && !_closed &&
+                                ((_lastAdvertisedFree < 131072 && freeNow >= 262144) ||
+                                 (freeNow - _lastAdvertisedFree >= 262144)))
+                            {
+                                _unackedRxSegs = 0;
+                                windowAckPkt = BuildSegmentLocked(_sndNxt, null, 0, 0, 0x10, false);
+                            }
+                        }
                     }
                 }
 
-                _owner.AddTransferredBytes(copied);
+                if (ringToReturn != null)
+                {
+                    _owner.ReturnRxRing(ringToReturn);
+                }
+
+                if (windowAckPkt != null && Carrier != null)
+                {
+                    Carrier.TryEnqueueIpPacketNonBlocking(windowAckPkt, 0, windowAckPkt.Length, false);
+                }
+
+                if (copied > 0)
+                {
+                    _owner.AddTransferredBytes(copied);
+                }
                 return copied;
             }
 
@@ -2675,10 +3821,13 @@ namespace NetPulse.Bypass
 
                 int pos = offset;
                 int end = offset + count;
+                byte[][] batch = null;
 
                 while (pos < end)
                 {
-                    int chunk;
+                    int batchCount = 0;
+                    byte[] singlePkt = null;
+
                     lock (_lock)
                     {
                         while (!_closed && !_finSent)
@@ -2694,17 +3843,49 @@ namespace NetPulse.Bypass
                         if (_closed || _finSent)
                             throw new IOException("MASQUE TCP flow closed");
 
-                        chunk = Math.Min(_effectiveMaxSeg, end - pos);
-                        byte[] segCopy = new byte[chunk];
-                        Buffer.BlockCopy(buffer, pos, segCopy, 0, chunk);
-                        uint segSeq = _sndNxt;
-                        _sndNxt = unchecked(_sndNxt + (uint)chunk);
-                        byte flags = (pos + chunk >= end) ? (byte)0x18 : (byte)0x10;
-                        _txUnacked.AddLast(new TxSeg(segSeq, segCopy, flags, MonotonicMs()));
-                        _unackedRxSegs = 0;
-                        EmitSegmentLocked(segSeq, segCopy, 0, chunk, flags, false);
+                        long nowMs = _owner.GetNowMs();
+                        Interlocked.Exchange(ref _lastActivityMs, nowMs);
+                        long maxLimit = Math.Max((long)_effectiveMaxSeg * 4L, Math.Min(_peerAdvWnd, (long)FlowMaxTxInFlight));
+
+                        // Build up to 12 segments (~15 KB) per lock pass so H2Carrier coalesces them into 1 H2 DATA frame!
+                        while (pos < end && batchCount < 12)
+                        {
+                            uint inFlight = unchecked(_sndNxt - _sndUna);
+                            if (batchCount > 0 && inFlight >= maxLimit) break;
+
+                            int chunk = Math.Min(_effectiveMaxSeg, end - pos);
+                            byte[] segCopy = new byte[chunk];
+                            Buffer.BlockCopy(buffer, pos, segCopy, 0, chunk);
+                            uint segSeq = _sndNxt;
+                            _sndNxt = unchecked(_sndNxt + (uint)chunk);
+                            byte flags = (pos + chunk >= end) ? (byte)0x18 : (byte)0x10;
+                            _txUnacked.AddLast(new TxSeg(segSeq, segCopy, flags, nowMs));
+                            _unackedRxSegs = 0;
+                            byte[] pkt = BuildSegmentLocked(segSeq, segCopy, 0, chunk, flags, false);
+                            pos += chunk;
+
+                            if (batchCount == 0 && pos >= end)
+                            {
+                                singlePkt = pkt;
+                                batchCount = 1;
+                                break;
+                            }
+                            if (batch == null) batch = new byte[12][];
+                            batch[batchCount++] = pkt;
+                        }
                     }
-                    pos += chunk;
+
+                    if (Carrier == null)
+                        throw new IOException("MASQUE H2 carrier closed");
+
+                    if (singlePkt != null)
+                    {
+                        Carrier.SendIpPacket(singlePkt, 0, singlePkt.Length);
+                    }
+                    else if (batchCount > 0)
+                    {
+                        Carrier.SendIpPackets(batch, batchCount);
+                    }
                 }
 
                 _owner.AddTransferredBytes(count);
@@ -2712,14 +3893,21 @@ namespace NetPulse.Bypass
 
             public void CloseWriteHalf()
             {
+                byte[] finPkt = null;
                 lock (_lock)
                 {
                     if (_closed || _finSent || !_synAcked) return;
                     _finSent = true;
+                    long nowMs = _owner.GetNowMs();
+                    Interlocked.Exchange(ref _lastActivityMs, nowMs);
                     uint seq = _sndNxt;
                     _sndNxt = unchecked(_sndNxt + 1u);
-                    _txUnacked.AddLast(new TxSeg(seq, null, 0x11, MonotonicMs()));
-                    try { EmitSegmentLocked(seq, null, 0, 0, 0x11, false); } catch { }
+                    _txUnacked.AddLast(new TxSeg(seq, null, 0x11, nowMs));
+                    finPkt = BuildSegmentLocked(seq, null, 0, 0, 0x11, false);
+                }
+                if (finPkt != null && Carrier != null)
+                {
+                    Carrier.TryEnqueueIpPacketNonBlocking(finPkt, 0, finPkt.Length, false);
                 }
             }
 
@@ -2735,31 +3923,39 @@ namespace NetPulse.Bypass
 
             public void Abort()
             {
-                bool sendRst = false;
-                uint rstSeq = 0u;
+                byte[] rstPkt = null;
+                byte[] ringToReturn = null;
                 lock (_lock)
                 {
                     if (!_closed)
                     {
-                        sendRst = _synAcked;
-                        rstSeq = _sndNxt;
+                        if (_synAcked)
+                        {
+                            rstPkt = BuildSegmentLocked(_sndNxt, null, 0, 0, 0x14, false);
+                        }
                         _closed = true;
                         _rxEof = true;
                         _txUnacked.Clear();
                         _rxOoo.Clear();
                         _rxOooBytes = 0;
+                        ringToReturn = DetachRxRingLocked();
                         Monitor.PulseAll(_lock);
                     }
-                    if (sendRst)
-                    {
-                        try { EmitSegmentLocked(rstSeq, null, 0, 0, 0x14, false); } catch { }
-                    }
+                }
+                if (rstPkt != null && Carrier != null)
+                {
+                    Carrier.TryEnqueueIpPacketNonBlocking(rstPkt, 0, rstPkt.Length, false);
+                }
+                if (ringToReturn != null)
+                {
+                    _owner.ReturnRxRing(ringToReturn);
                 }
                 _owner.RemoveFlow(this);
             }
 
             public void ForceClose()
             {
+                byte[] ringToReturn;
                 lock (_lock)
                 {
                     _closed = true;
@@ -2767,7 +3963,12 @@ namespace NetPulse.Bypass
                     _txUnacked.Clear();
                     _rxOoo.Clear();
                     _rxOooBytes = 0;
+                    ringToReturn = DetachRxRingLocked();
                     Monitor.PulseAll(_lock);
+                }
+                if (ringToReturn != null)
+                {
+                    _owner.ReturnRxRing(ringToReturn);
                 }
                 _owner.RemoveFlow(this);
             }
@@ -2776,6 +3977,8 @@ namespace NetPulse.Bypass
             {
                 if (disposing)
                 {
+                    byte[] finPkt = null;
+                    byte[] ringToReturn = null;
                     lock (_lock)
                     {
                         if (!_closed)
@@ -2785,15 +3988,28 @@ namespace NetPulse.Bypass
                                 _finSent = true;
                                 uint seq = _sndNxt;
                                 _sndNxt = unchecked(_sndNxt + 1u);
-                                try { EmitSegmentLocked(seq, null, 0, 0, 0x11, false); } catch { }
+                                finPkt = BuildSegmentLocked(seq, null, 0, 0, 0x11, false);
                             }
                             _closed = true;
                             _rxEof = true;
                             _txUnacked.Clear();
                             _rxOoo.Clear();
                             _rxOooBytes = 0;
+                            ringToReturn = DetachRxRingLocked();
                             Monitor.PulseAll(_lock);
                         }
+                        else if (_rxRing != null)
+                        {
+                            ringToReturn = DetachRxRingLocked();
+                        }
+                    }
+                    if (finPkt != null && Carrier != null)
+                    {
+                        Carrier.TryEnqueueIpPacketNonBlocking(finPkt, 0, finPkt.Length, false);
+                    }
+                    if (ringToReturn != null)
+                    {
+                        _owner.ReturnRxRing(ringToReturn);
                     }
                     _owner.RemoveFlow(this);
                 }
@@ -2802,16 +4018,30 @@ namespace NetPulse.Bypass
 
             public void FlushPendingAck()
             {
+                FlushPendingAck(false);
+            }
+
+            public void FlushPendingAck(bool deferSignal)
+            {
+                byte[] ackPkt = null;
                 lock (_lock)
                 {
                     if (_closed || !_synAcked || _unackedRxSegs <= 0) return;
                     _unackedRxSegs = 0;
-                    try { EmitSegmentLocked(_sndNxt, null, 0, 0, 0x10, false); } catch { }
+                    ackPkt = BuildSegmentLocked(_sndNxt, null, 0, 0, 0x10, false);
+                }
+                if (ackPkt != null && Carrier != null)
+                {
+                    Carrier.TryEnqueueIpPacketNonBlocking(ackPkt, 0, ackPkt.Length, deferSignal);
                 }
             }
 
             public void CheckRetransmit(long nowMs)
             {
+                byte[] rtxPkt = null;
+                byte[] ringToReturn = null;
+                bool removeFlow = false;
+
                 lock (_lock)
                 {
                     if (_closed || !_synAcked || _txUnacked.Count == 0) return;
@@ -2824,26 +4054,38 @@ namespace NetPulse.Bypass
                         _closed = true;
                         _rxEof = true;
                         _txUnacked.Clear();
+                        _rxOoo.Clear();
+                        _rxOooBytes = 0;
+                        ringToReturn = DetachRxRingLocked();
                         Monitor.PulseAll(_lock);
-                        _owner.RemoveFlow(this);
+                        removeFlow = true;
+                    }
+                    else
+                    {
+                        head.Retries++;
+                        head.LastSentMs = nowMs;
+                        int pLen = head.Payload != null ? head.Payload.Length : 0;
+                        rtxPkt = BuildSegmentLocked(head.Seq, head.Payload, 0, pLen, head.Flags, false);
+                    }
+                }
+
+                if (ringToReturn != null)
+                {
+                    _owner.ReturnRxRing(ringToReturn);
+                }
+                if (removeFlow)
+                {
+                    _owner.RemoveFlow(this);
+                    return;
+                }
+                if (rtxPkt != null && Carrier != null)
+                {
+                    if (!Carrier.IsOpen)
+                    {
+                        ForceClose();
                         return;
                     }
-
-                    head.Retries++;
-                    head.LastSentMs = nowMs;
-                    try
-                    {
-                        int pLen = head.Payload != null ? head.Payload.Length : 0;
-                        EmitSegmentLocked(head.Seq, head.Payload, 0, pLen, head.Flags, false);
-                    }
-                    catch
-                    {
-                        _closed = true;
-                        _rxEof = true;
-                        _txUnacked.Clear();
-                        Monitor.PulseAll(_lock);
-                        _owner.RemoveFlow(this);
-                    }
+                    Carrier.TryEnqueueIpPacketNonBlocking(rtxPkt, 0, rtxPkt.Length, false);
                 }
             }
 
@@ -2866,11 +4108,16 @@ namespace NetPulse.Bypass
                 int payloadLen = Math.Max(0, effectiveIpLen - (ihl + doff));
 
                 bool needsDelayedAck = false;
+                byte[] pktOut1 = null;
+                byte[] pktOut2 = null;
+                byte[] ringToReturn = null;
+                bool removeFlowOnRst = false;
 
                 lock (_lock)
                 {
                     if (_closed) return false;
 
+                    long nowMs = _owner.GetNowMs();
                     ParseInboundTcpOptionsLocked(buf, tcpOff + 20, tcpOff + doff, (flags & 0x02) != 0);
 
                     if ((flags & 0x04) != 0) // RST
@@ -2878,91 +4125,113 @@ namespace NetPulse.Bypass
                         _rxEof = true;
                         _closed = true;
                         _txUnacked.Clear();
+                        if (_rxCount == 0)
+                        {
+                            ringToReturn = DetachRxRingLocked();
+                        }
+                        removeFlowOnRst = true;
                         Monitor.PulseAll(_lock);
-                        return false;
                     }
-
-                    if ((flags & 0x02) != 0 && (flags & 0x10) != 0) // SYN+ACK
+                    else if ((flags & 0x02) != 0 && (flags & 0x10) != 0) // SYN+ACK
                     {
+                        Interlocked.Exchange(ref _lastActivityMs, nowMs);
                         if (!_synAcked)
                         {
                             _rcvNxt = unchecked(seq + 1u);
                             _sndUna = ack;
                             _synAcked = true;
+                            // RFC 7323 Section 2.2: SYN/SYN+ACK window field is NEVER scaled
+                            _peerAdvWnd = (long)rawWnd;
+                            pktOut1 = BuildSegmentLocked(_sndNxt, null, 0, 0, 0x10, false);
+                            Monitor.PulseAll(_lock);
+                        }
+                        else
+                        {
+                            pktOut1 = BuildSegmentLocked(_sndNxt, null, 0, 0, 0x10, false);
+                        }
+                    }
+                    else if (_synAcked)
+                    {
+                        if ((flags & 0x10) != 0) // ACK
+                        {
                             _peerAdvWnd = (long)rawWnd * _peerWndScale;
-                            try { EmitSegmentLocked(_sndNxt, null, 0, 0, 0x10, false); } catch { }
-                            Monitor.PulseAll(_lock);
-                        }
-                        else
-                        {
-                            try { EmitSegmentLocked(_sndNxt, null, 0, 0, 0x10, false); } catch { }
-                        }
-                        return false;
-                    }
-
-                    if (!_synAcked) return false;
-
-                    if ((flags & 0x10) != 0) // ACK
-                    {
-                        _peerAdvWnd = (long)rawWnd * _peerWndScale;
-                        int adv = unchecked((int)(ack - _sndUna));
-                        if (adv > 0)
-                        {
-                            _sndUna = ack;
-                            _dupAckCount = 0;
-                            while (_txUnacked.Count > 0)
+                            int adv = unchecked((int)(ack - _sndUna));
+                            if (adv > 0)
                             {
-                                TxSeg first = _txUnacked.First.Value;
-                                if (unchecked((int)(ack - first.EndSeq)) >= 0)
+                                Interlocked.Exchange(ref _lastActivityMs, nowMs);
+                                _sndUna = ack;
+                                _dupAckCount = 0;
+                                while (_txUnacked.Count > 0)
                                 {
-                                    _txUnacked.RemoveFirst();
+                                    TxSeg first = _txUnacked.First.Value;
+                                    if (unchecked((int)(ack - first.EndSeq)) >= 0)
+                                    {
+                                        _txUnacked.RemoveFirst();
+                                    }
+                                    else
+                                    {
+                                        break;
+                                    }
                                 }
-                                else
-                                {
-                                    break;
-                                }
+                                Monitor.PulseAll(_lock);
                             }
-                            Monitor.PulseAll(_lock);
-                        }
-                        else if (adv == 0 && payloadLen == 0 && _txUnacked.Count > 0)
-                        {
-                            if (++_dupAckCount == 3)
+                            else if (adv == 0 && payloadLen == 0 && _txUnacked.Count > 0)
                             {
-                                TxSeg first = _txUnacked.First.Value;
-                                first.LastSentMs = MonotonicMs();
-                                try
+                                if (++_dupAckCount == 3)
                                 {
+                                    TxSeg first = _txUnacked.First.Value;
+                                    first.LastSentMs = nowMs;
                                     int pLen = first.Payload != null ? first.Payload.Length : 0;
-                                    EmitSegmentLocked(first.Seq, first.Payload, 0, pLen, first.Flags, false);
+                                    pktOut1 = BuildSegmentLocked(first.Seq, first.Payload, 0, pLen, first.Flags, false);
                                 }
-                                catch { }
+                            }
+                        }
+
+                        bool fin = (flags & 0x01) != 0;
+                        if (payloadLen > 0 || fin)
+                        {
+                            Interlocked.Exchange(ref _lastActivityMs, nowMs);
+                            bool outOfOrder;
+                            bool delivered = PushRxDataLocked(seq, buf, payloadOff, payloadLen, fin, out outOfOrder);
+                            _unackedRxSegs++;
+
+                            // Emit ACK immediately on FIN, OOO (triggers fast retransmit), or every 8 segments;
+                            // otherwise defer until end of decrypted H2 DATA batch via FlushPendingAck().
+                            if (fin || outOfOrder || _unackedRxSegs >= 8 || (FlowRxRingCapacity - _rxCount) < 16384)
+                            {
+                                _unackedRxSegs = 0;
+                                pktOut2 = BuildSegmentLocked(_sndNxt, null, 0, 0, 0x10, false);
+                            }
+                            else
+                            {
+                                needsDelayedAck = true;
+                            }
+
+                            if (delivered || _rxEof)
+                            {
+                                Monitor.PulseAll(_lock);
                             }
                         }
                     }
+                }
 
-                    bool fin = (flags & 0x01) != 0;
-                    if (payloadLen > 0 || fin)
+                if (ringToReturn != null)
+                {
+                    _owner.ReturnRxRing(ringToReturn);
+                }
+                if (removeFlowOnRst)
+                {
+                    _owner.RemoveFlow(this);
+                }
+                if (Carrier != null)
+                {
+                    if (pktOut1 != null)
                     {
-                        bool outOfOrder;
-                        bool delivered = PushRxDataLocked(seq, buf, payloadOff, payloadLen, fin, out outOfOrder);
-                        _unackedRxSegs++;
-
-                        // Emit ACK immediately on FIN, OOO (triggers fast retransmit), or every 8 segments;
-                        // otherwise defer until end of decrypted H2 DATA batch via FlushPendingAck().
-                        if (fin || outOfOrder || _unackedRxSegs >= 8 || (FlowRxRingCapacity - _rxCount) < 16384)
-                        {
-                            _unackedRxSegs = 0;
-                            try { EmitSegmentLocked(_sndNxt, null, 0, 0, 0x10, false); } catch { }
-                        }
-                        else
-                        {
-                            needsDelayedAck = true;
-                        }
-
-                        if (delivered || _rxEof)
-                        {
-                            Monitor.PulseAll(_lock);
-                        }
+                        Carrier.TryEnqueueIpPacketNonBlocking(pktOut1, 0, pktOut1.Length, pktOut2 != null);
+                    }
+                    if (pktOut2 != null)
+                    {
+                        Carrier.TryEnqueueIpPacketNonBlocking(pktOut2, 0, pktOut2.Length, false);
                     }
                 }
 
@@ -2972,7 +4241,7 @@ namespace NetPulse.Bypass
             private bool PushRxDataLocked(uint seq, byte[] buf, int off, int len, bool fin, out bool outOfOrder)
             {
                 outOfOrder = false;
-                if (_rxEof) return false;
+                if (_rxEof || _rxRing == null) return false;
 
                 if (fin)
                 {
@@ -3085,6 +4354,7 @@ namespace NetPulse.Bypass
 
             private void AppendToRxRingLocked(byte[] src, int off, int count)
             {
+                if (_rxRing == null || count <= 0) return;
                 int first = Math.Min(count, FlowRxRingCapacity - _rxTail);
                 Buffer.BlockCopy(src, off, _rxRing, _rxTail, first);
                 if (count > first)
@@ -3129,9 +4399,9 @@ namespace NetPulse.Bypass
                 }
             }
 
-            private void EmitSegmentLocked(uint seq, byte[] payload, int payOff, int payLen, byte flags, bool synPkt)
+            private byte[] BuildSegmentLocked(uint seq, byte[] payload, int payOff, int payLen, byte flags, bool synPkt)
             {
-                uint tsNow = (uint)Math.Max(1L, MonotonicMs());
+                uint tsNow = (uint)Math.Max(1L, _owner.GetNowMs());
                 int optLen;
                 if (synPkt) optLen = 20;
                 else if (_hasPeerTs) optLen = 12;
@@ -3215,7 +4485,7 @@ namespace NetPulse.Bypass
                 pkt[t + 16] = (byte)((tcpSum >> 8) & 0xFF);
                 pkt[t + 17] = (byte)(tcpSum & 0xFF);
 
-                Carrier.SendIpPacket(pkt, 0, pkt.Length);
+                return pkt;
             }
         }
 

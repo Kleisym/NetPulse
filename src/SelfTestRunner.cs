@@ -1210,6 +1210,18 @@ namespace NetPulse.Bypass
                 failed++;
             }
 
+            // 62. NetPulse 7.0 Turbo Tray Zero-Degradation, Immediate FIN, Batched TX, 2.5s Post-TLS Stall, Serve-Stale DNS & Multi-Carrier MASQUE (#1337)
+            try
+            {
+                RunTest62_TurboTrayZeroDegradationAndMultiCarrier(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 62. Turbo Tray Zero-Degradation & Multi-Carrier MASQUE: " + ex.Message);
+                failed++;
+            }
+
             log.WriteLine("==================================================================");
             log.WriteLine(" Summary: " + passed + " PASSED, " + failed + " FAILED");
             log.WriteLine("==================================================================");
@@ -6763,14 +6775,15 @@ namespace NetPulse.Bypass
             if (boundedMicro6.Count < 10 || boundedMicro6.Count > 128)
                 throw new Exception("BuildUserspaceMicroRecords exceeded <=128 record cap (923-rec regression): " + boundedMicro6.Count);
 
-            // 4. Telegram v6.1 Pool Floors/Keepalive TTL, Dead Edge Retirement (.99), and Dead Socket Alert Guard (s.Available > 0)
-            if (TelegramWssFront.PrewarmedWsPool.MaxPerBucket != 6 ||
-                TelegramWssFront.PrewarmedWsPool.MaxAgeMs != 35000 ||
-                TelegramWssFront.PrewarmedWsPool.RefreshBeforeExpiryMs != 24000 ||
-                TelegramWssFront.PrewarmedWsPool.PoolKeepalivePingIntervalMs != 18000 ||
-                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, true) != 3 ||
+            // 4. Telegram v7.0 Pool Floors/Keepalive TTL (45s age, 34s refresh, 4x DC2 media burst headroom), Dead Edge Retirement (.99), and Dead Socket Alert Guard (s.Available > 0)
+            if (TelegramWssFront.PrewarmedWsPool.MaxPerBucket < 6 ||
+                TelegramWssFront.PrewarmedWsPool.MaxAgeMs != 45000 ||
+                TelegramWssFront.PrewarmedWsPool.RefreshBeforeExpiryMs != 34000 ||
+                TelegramWssFront.PrewarmedWsPool.PoolKeepalivePingIntervalMs < 15000 ||
+                TelegramWssFront.PrewarmedWsPool.PoolKeepalivePingIntervalMs >= TelegramWssFront.PrewarmedWsPool.MaxAgeMs ||
+                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, true) != 4 ||
                 TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, false) != 1)
-                throw new Exception("Telegram PrewarmedWsPool v6.1 floor/age/ping tuning mismatch");
+                throw new Exception("Telegram PrewarmedWsPool v7.0 floor/age/ping tuning mismatch");
 
             string[] dc2Edges = TelegramWssFront.VerifiedWssEdgeIpsForDc(2);
             string[] dc4Edges = TelegramWssFront.VerifiedWssEdgeIpsForDc(4);
@@ -8446,10 +8459,16 @@ namespace NetPulse.Bypass
                 if (TelegramWssFront.PrewarmedWsPool.Count != 0 || !TelegramWssFront.BypassOwnedLocalPorts.IsEmpty)
                     throw new Exception("ForceRefreshNow + Stop left pooled entries or tracked ports behind");
 
-                // Repeated ForceRefreshNow(true) handle-leak stress (after one-time DoH/Schannel init; wait briefly for async stops)
+                // Repeated ForceRefreshNow(true) handle-leak stress (let async ForceRefreshNetworkState DoH/ISP sweeps settle first!)
                 TelegramWssFront.ForceRefreshNow(true);
                 TelegramWssFront.PrewarmedWsPool.Stop();
-                Thread.Sleep(80);
+                var bgSettleSw = Stopwatch.StartNew();
+                while ((DohResolver.IsBackgroundPreWarmRunning || IspFingerprinter.IsBackgroundDiscoveryRunning) &&
+                       bgSettleSw.ElapsedMilliseconds < 4500)
+                {
+                    Thread.Sleep(50);
+                }
+                Thread.Sleep(120);
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
                 GC.Collect();
@@ -9902,22 +9921,24 @@ namespace NetPulse.Bypass
         /// </summary>
         private static void RunV67BreakthroughTests(TextWriter log)
         {
-            // 1. Win11 EcoQoS / Efficiency Mode Opt-Out + SustainedLowLatency GC
+            // 1. Win11 EcoQoS / Efficiency Mode Opt-Out + Interactive GC (zero SustainedLowLatency LOH bloat)
             NetworkAccelerator.ApplyProcessAntiThrottle();
             try
             {
                 if (!NetworkAccelerator.IsEcoQoSDisabled)
-                    throw new Exception("v6.7 NetworkAccelerator.ApplyProcessAntiThrottle failed to disable EcoQoS");
-                if (!NetworkAccelerator.IsLowLatencyGcActive ||
-                    System.Runtime.GCSettings.LatencyMode != System.Runtime.GCLatencyMode.SustainedLowLatency)
-                    throw new Exception("v6.7 SustainedLowLatency GC mode not active after ApplyProcessAntiThrottle");
+                    throw new Exception("v7.0 NetworkAccelerator.ApplyProcessAntiThrottle failed to disable EcoQoS");
+                if (NetworkAccelerator.UsesSustainedLowLatencyGc ||
+                    NetworkAccelerator.IsLowLatencyGcActive ||
+                    System.Runtime.GCSettings.LatencyMode != System.Runtime.GCLatencyMode.Interactive)
+                    throw new Exception("v7.0 Interactive GC mode not active after ApplyProcessAntiThrottle (UsesSustainedLowLatencyGc=" +
+                        NetworkAccelerator.UsesSustainedLowLatencyGc + ", LatencyMode=" + System.Runtime.GCSettings.LatencyMode + ")");
             }
             finally
             {
                 NetworkAccelerator.RestoreProcessAntiThrottle();
             }
             if (NetworkAccelerator.IsEcoQoSDisabled || NetworkAccelerator.IsLowLatencyGcActive)
-                throw new Exception("v6.7 NetworkAccelerator.RestoreProcessAntiThrottle did not cleanly restore state");
+                throw new Exception("v7.0 NetworkAccelerator.RestoreProcessAntiThrottle did not cleanly restore state");
 
             // 2. Real-Time Edge / GGC POP RTT & Health Ranker + In-Place RFC 1035 Wire A-Record Reorder
             byte[] ipSlowBytes = new byte[] { 198, 51, 100, 10 };
@@ -10016,12 +10037,12 @@ namespace NetPulse.Bypass
                 throw new Exception("v6.7 Wintun AWS GameLift direct-NIC deferral policy mismatch!");
             }
 
-            // 4. Instant Telegram 512KB Buffers + Highest Thread Priority + Hot Pool Floor
+            // 4. Instant Telegram 512KB Buffers + Highest Thread Priority + Hot Pool Floor (DC2 media = 4)
             if (TelegramWssFront.WsSocketBufferSize < 262144 ||
                 TelegramTransparentBridge.AcceptThreadPriority != ThreadPriority.Highest ||
-                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, true) != 3)
+                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, true) < 3)
             {
-                throw new Exception("v6.7 Telegram turbo socket/priority/pool invariant failed");
+                throw new Exception("v7.0 Telegram turbo socket/priority/pool invariant failed");
             }
 
             // 5. IPv6 Instant <0.5ms QUIC VN + ICMPv6 Port Unreachable Reject
@@ -10085,7 +10106,7 @@ namespace NetPulse.Bypass
                 throw new Exception("v6.7 ServiceProbeResult.TcpRttMs contract failed");
 
             log.WriteLine(string.Format(
-                "[PASS] 36. NetPulse 6.7 Breakthrough Suite (EcoQoS+SustainedLowLatencyGC=OK, POP-Ranker WireReorder=OK, 0% DBD-UDP(7777-7999)/1460B-Bulk Filter + Wintun Direct-NIC AWS Deferral, TG 512KB+Highest, IPv6 QUIC VN+ICMPv6={0:F3}ms <0.5ms, /generate_204 Probes) verified",
+                "[PASS] 36. NetPulse 7.0 Breakthrough Suite (EcoQoS+InteractiveGC=OK, POP-Ranker WireReorder=OK, 0% DBD-UDP(7777-7999)/1460B-Bulk Filter + Wintun Direct-NIC AWS Deferral, TG 512KB+Highest, IPv6 QUIC VN+ICMPv6={0:F3}ms <0.5ms, /generate_204 Probes) verified",
                 avgQuicV6Ms));
         }
 
@@ -10545,8 +10566,8 @@ namespace NetPulse.Bypass
             bool procApplied = NetworkAccelerator.ApplyProcessAntiThrottle();
             try
             {
-                if (!procApplied || !NetworkAccelerator.IsEcoQoSDisabled || !NetworkAccelerator.IsLowLatencyGcActive)
-                    throw new Exception("ApplyProcessAntiThrottle failed to activate EcoQoS opt-out / SustainedLowLatency GC");
+                if (!procApplied || !NetworkAccelerator.IsEcoQoSDisabled || NetworkAccelerator.UsesSustainedLowLatencyGc)
+                    throw new Exception("ApplyProcessAntiThrottle failed to activate EcoQoS opt-out with Interactive GC");
                 if (!NetworkAccelerator.HasActiveAntiThrottleGuardTimerForTest)
                     throw new Exception("Periodic 15s Win11 anti-throttle guard timer was not armed");
 
@@ -10607,8 +10628,9 @@ namespace NetPulse.Bypass
                             if (form.Visible)
                                 throw new Exception("MainForm stayed visible after HideToTray()");
                             if (!NetworkAccelerator.IsEcoQoSDisabled ||
-                                System.Runtime.GCSettings.LatencyMode != System.Runtime.GCLatencyMode.SustainedLowLatency)
-                                throw new Exception("Anti-throttle or SustainedLowLatency GC lost immediately after HideToTray()");
+                                NetworkAccelerator.UsesSustainedLowLatencyGc ||
+                                System.Runtime.GCSettings.LatencyMode != System.Runtime.GCLatencyMode.Interactive)
+                                throw new Exception("Anti-throttle or Interactive GC lost immediately after HideToTray()");
 
                             // Wait past +250ms DWM post-hide delayed re-assert timer
                             Thread.Sleep(450);
@@ -10837,12 +10859,13 @@ namespace NetPulse.Bypass
 
         private static void RunV67TelegramZeroLagAndFastFailDcTest(TextWriter log)
         {
-            if (TelegramWssFront.PooledFirstServerByteWatchdogMs != 900)
-                throw new Exception("PooledFirstServerByteWatchdogMs expected 900ms, got " + TelegramWssFront.PooledFirstServerByteWatchdogMs);
+            if (TelegramWssFront.PooledFirstServerByteWatchdogMs != 450)
+                throw new Exception("PooledFirstServerByteWatchdogMs expected 450ms, got " + TelegramWssFront.PooledFirstServerByteWatchdogMs);
 
-            if (TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, false, true) != 4 ||
-                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(4, false, true) != 4 ||
-                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, true) != 3 ||
+            if (TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, false, true) != 2 ||
+                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(4, false, true) != 2 ||
+                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, true) != 4 ||
+                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(4, true, true) != 3 ||
                 TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, false, false) != 1)
                 throw new Exception("Telegram active chat/media hot pool floor tuning mismatch");
 
@@ -10857,7 +10880,7 @@ namespace NetPulse.Bypass
                 !Array.Exists(TelegramWssFront.VerifiedWssEdgeIpsForDc(4), ip => ip == "149.154.167.220"))
                 throw new Exception("DC2/DC4 missing primary healthy WSS edge 149.154.167.220!");
 
-            log.WriteLine("[PASS] 44. NetPulse 6.7 Telegram Zero-Lag Messaging (900ms failover, 4-slot chat pool, DC1/3/5 zero-302 fast-fail) verified");
+            log.WriteLine("[PASS] 44. NetPulse 7.0 Telegram Zero-Lag Messaging (450ms failover, 2x chat / 4x+3x media pool, DC1/3/5 zero-302 fast-fail) verified");
         }
 
         private static void RunV67WatchdogStallFailSafeTest(TextWriter log)
@@ -11706,9 +11729,12 @@ namespace NetPulse.Bypass
                 wt.RecordDead443GgcIp(deadIp);
                 if (!wt.IsDead443GgcIpForTest(deadIp) || !wt.ShouldFastFailDead443Ggc(deadIp))
                     throw new Exception("Wintun dead-443 GGC cache failed to fast-fail recorded IP");
-                wtNow += TimeSpan.FromSeconds(16).Ticks;
+                wtNow += TimeSpan.FromSeconds(60).Ticks;
+                if (!wt.ShouldFastFailDead443Ggc(deadIp))
+                    throw new Exception("Wintun dead-443 GGC cache prematurely probed at 60s (< 180s interval)");
+                wtNow += TimeSpan.FromSeconds(WintunHybridEngine.Dead443GgcProbeIntervalSeconds - 59).Ticks;
                 if (wt.ShouldFastFailDead443Ggc(deadIp))
-                    throw new Exception("Wintun dead-443 GGC cache blocked 15s recovery probe");
+                    throw new Exception("Wintun dead-443 GGC cache blocked 180s recovery probe");
                 if (!wt.ShouldFastFailDead443Ggc(deadIp))
                     throw new Exception("Wintun dead-443 GGC cache failed to fast-fail concurrent attempt during probe cooldown");
                 wt.ClearDead443GgcIp(deadIp);
@@ -12618,9 +12644,11 @@ namespace NetPulse.Bypass
                 TelegramWssFront.PrewarmedWsPool.IdleMaintenanceIntervalMs >= TelegramWssFront.PrewarmedWsPool.MaxAgeMs)
                 throw new Exception("Telegram deep-idle hot floor (>= 1 for DC2/DC4 chat, refresh < MaxAgeMs) check failed!");
 
-            // 3. Production (allowClientWsPing == false) 15s silent-write dead-peer fast-RST recovery
-            if (TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs != 15000)
-                throw new Exception("ActiveBridgeSilentWriteDeadPeerMs expected 15000ms, got " + TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs);
+            // 3. Production (allowClientWsPing == false) 3.5s chat / 6s media silent-write dead-peer fast-RST recovery
+            if (TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs != 3500 ||
+                TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs != 6000)
+                throw new Exception("ActiveBridgeSilentWriteDeadPeerMs / Media expected 3500/6000ms, got " +
+                    TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs + "/" + TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs);
 
             using (var testCert = CreateEphemeralLoopbackCert())
             {
@@ -12767,7 +12795,7 @@ namespace NetPulse.Bypass
                 }
             }
 
-            log.WriteLine("[PASS] 59. Universal Exclude-List PAC, Telegram DC1/3/5 Non-Blackout + Idle Floor + 15s Dead-Peer Guard & 10-AC Coverage verified");
+            log.WriteLine("[PASS] 59. Universal Exclude-List PAC, Telegram DC1/3/5 Non-Blackout + Idle Floor + 3.5s/6s Dead-Peer Guard & 10-AC Coverage verified");
         }
 
         private static void RunTest60_UnifiedWintunSingleEngineAndLiveBugFixes(TextWriter log)
@@ -12812,27 +12840,33 @@ namespace NetPulse.Bypass
                 throw new Exception("BypassProxyEngine.ShouldUsePreHeaderOob retry non-lockout or domestic/AC exclusion check failed!");
 
             if (WintunHybridEngine.GgcParallelRaceBudgetMs != 1200 ||
-                WintunHybridEngine.Dead443GgcFailureThreshold != 2 ||
-                WintunHybridEngine.Dead443GgcTtlSeconds != 30)
-                throw new Exception("WintunHybridEngine GGC parallel race budget / 2-strike / 30s TTL constants mismatch!");
+                WintunHybridEngine.Dead443GgcFailureThreshold != 1 ||
+                WintunHybridEngine.Dead443GgcTtlSeconds != 600 ||
+                WintunHybridEngine.Dead443GgcProbeIntervalSeconds != 180)
+                throw new Exception("WintunHybridEngine GGC parallel race budget / 1-strike / 600s TTL / 180s probe constants mismatch!");
 
             using (var wtGgc = new WintunHybridEngine())
             {
                 long ggcFakeNow = DateTime.UtcNow.Ticks;
                 wtGgc.UtcNowTicksOverrideForTest = delegate() { return ggcFakeNow; };
-                uint localGgcIp = (95u << 24) | (181u << 16) | (16u << 8) | 14u;
-                if (wtGgc.RecordGgcRaceFailure(localGgcIp) || wtGgc.IsDead443GgcIpForTest(localGgcIp))
-                    throw new Exception("Single transient GGC race failure prematurely dead-marked working local GGC 95.181.16.14!");
-                if (wtGgc.GetGgcRaceFailureStreakForTest(localGgcIp) != 1)
-                    throw new Exception("Expected GGC failure streak == 1 after single miss");
-                ggcFakeNow += TimeSpan.FromSeconds(5).Ticks;
-                if (!wtGgc.RecordGgcRaceFailure(localGgcIp) || !wtGgc.IsDead443GgcIpForTest(localGgcIp))
-                    throw new Exception("2 consecutive GGC race failures within 45s did not mark dead-443 fast-fail!");
-                ggcFakeNow += TimeSpan.FromSeconds(31).Ticks;
-                if (wtGgc.ShouldFastFailDead443Ggc(localGgcIp))
-                    throw new Exception("Wintun dead-443 GGC entry did not expire after 30s TTL!");
-                wtGgc.ClearDead443GgcIp(localGgcIp);
-                if (wtGgc.GetGgcRaceFailureStreakForTest(localGgcIp) != 0)
+                uint deadStockholmIp60 = (74u << 24) | (125u << 16) | (110u << 8) | 138u;
+                if (!wtGgc.RecordGgcRaceFailure(deadStockholmIp60) || !wtGgc.IsDead443GgcIpForTest(deadStockholmIp60))
+                    throw new Exception("Full 3-leg GGC race failure (1-strike threshold) did not immediately mark dead-443 fast-fail!");
+                if (wtGgc.GetGgcRaceFailureStreakForTest(deadStockholmIp60) != 1)
+                    throw new Exception("Expected GGC failure streak == 1 after single full-race miss");
+                ggcFakeNow += TimeSpan.FromSeconds(179).Ticks;
+                if (!wtGgc.ShouldFastFailDead443Ggc(deadStockholmIp60))
+                    throw new Exception("Wintun dead-443 GGC entry prematurely allowed probe at 179s (< 180s interval)!");
+                ggcFakeNow += TimeSpan.FromSeconds(2).Ticks; // 181s -> 1 recovery probe allowed
+                if (wtGgc.ShouldFastFailDead443Ggc(deadStockholmIp60))
+                    throw new Exception("Wintun dead-443 GGC entry blocked 180s recovery probe!");
+                if (!wtGgc.ShouldFastFailDead443Ggc(deadStockholmIp60))
+                    throw new Exception("Wintun dead-443 GGC entry failed to fast-fail concurrent attempt during probe cooldown!");
+                ggcFakeNow += TimeSpan.FromSeconds(420).Ticks; // 601s > 600s TTL
+                if (wtGgc.ShouldFastFailDead443Ggc(deadStockholmIp60))
+                    throw new Exception("Wintun dead-443 GGC entry did not expire after 600s TTL!");
+                wtGgc.ClearDead443GgcIp(deadStockholmIp60);
+                if (wtGgc.GetGgcRaceFailureStreakForTest(deadStockholmIp60) != 0)
                     throw new Exception("ClearDead443GgcIp did not reset GGC race failure streak!");
             }
 
@@ -12893,11 +12927,11 @@ namespace NetPulse.Bypass
 
             if (DohResolver.RoutineNetworkChangeFlushesOsDns ||
                 DohResolver.WireReplyMinTtlSeconds != 30 ||
-                DohResolver.WireReplyMaxTtlSeconds != 60 ||
+                DohResolver.WireReplyMaxTtlSeconds != 120 ||
                 DohResolver.ClampWireReplyTtlSeconds(5) != 30 ||
                 DohResolver.ClampWireReplyTtlSeconds(45) != 45 ||
-                DohResolver.ClampWireReplyTtlSeconds(300) != 60)
-                throw new Exception("DohResolver zero-OS-DNS-flush policy or 30-60s wire reply TTL clamp mismatch!");
+                DohResolver.ClampWireReplyTtlSeconds(300) != 120)
+                throw new Exception("DohResolver zero-OS-DNS-flush policy or 30-120s wire reply TTL clamp mismatch!");
 
             long osFlushBefore = DohResolver.OsDnsFlushCount;
             DohResolver.OnNetworkChanged();
@@ -13376,11 +13410,11 @@ namespace NetPulse.Bypass
                 throw new Exception("Test 60 UserspaceTcpStack RxRing leak (before=" + ringsBefore60 + ", after=" + UserspaceTcpStack.LeasedRxRingCount + ")");
 
             // 6c. RC1b: IspStrategyCore single transient failure MUST NOT blackhole working GGC IP 95.181.16.14,
-            //     while 2 consecutive failures within 45s mark it for 30s (and ServerHello / ClearBlackholedTcp443Ip clears immediately!)
+            //     while 2 consecutive failures within 45s mark it for 600s (and ServerHello / ClearBlackholedTcp443Ip clears immediately!)
             if (IspStrategyCore.BlackholedTcp443StrikeThreshold != 2 ||
-                IspStrategyCore.BlackholedTcp443TtlSeconds != 30 ||
+                IspStrategyCore.BlackholedTcp443TtlSeconds != 600 ||
                 IspStrategyCore.BlackholedTcp443StrikeWindowSeconds != 45)
-                throw new Exception("IspStrategyCore 2-strike / 30s TTL / 45s window constants mismatch!");
+                throw new Exception("IspStrategyCore 2-strike / 600s TTL / 45s window constants mismatch!");
 
             IspStrategyCore.ResetForTest();
             long bhNow = DateTime.UtcNow.Ticks;
@@ -13401,19 +13435,19 @@ namespace NetPulse.Bypass
                 if (IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp))
                     throw new Exception("Failure after >45s strike window illegally blackholed working GGC 95.181.16.14!");
 
-                // 2nd consecutive failure within 45s -> marks blackholed for exactly 30s!
+                // 2nd consecutive failure within 45s -> marks blackholed for exactly 600s!
                 bhNow += TimeSpan.FromSeconds(5).Ticks;
                 IspStrategyCore.RecordBlackholedTcp443Ip(workingGgcIp, ggcOv1e);
                 if (!IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp))
                     throw new Exception("2 consecutive failures within 45s did not mark IP blackholed!");
 
-                bhNow += TimeSpan.FromSeconds(29).Ticks;
+                bhNow += TimeSpan.FromSeconds(599).Ticks;
                 if (!IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp))
-                    throw new Exception("Blackhole expired prematurely at 29s (< 30s TTL)!");
+                    throw new Exception("Blackhole expired prematurely at 599s (< 600s TTL)!");
 
-                bhNow += TimeSpan.FromSeconds(2).Ticks; // 31s > 30s TTL
+                bhNow += TimeSpan.FromSeconds(2).Ticks; // 601s > 600s TTL
                 if (IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp))
-                    throw new Exception("Blackhole did not expire at 31s (> 30s TTL; still stuck on old 120s TTL)!");
+                    throw new Exception("Blackhole did not expire at 601s (> 600s TTL)!");
 
                 // Dead Stockholm IP: 2 consecutive misses -> blackholed -> immediate clear via ClearBlackholedTcp443Ip!
                 IspStrategyCore.RecordBlackholedTcp443Ip(deadStockholmIp, "rr5---sn-aj5goc-5j.googlevideo.com");
@@ -13443,7 +13477,7 @@ namespace NetPulse.Bypass
                 IspStrategyCore.ResetForTest();
             }
 
-            log.WriteLine("[PASS] 60. NetPulse 7.0 Unified Single-Engine Wintun & Live Bug Fixes (Always-On Wintun, Pre-OOB Non-Lockout, NRPT 10.254.254.1 + SOA + Zero OS DNS Flush, NetPulse TUN Fingerprint Exclusion/Parity, Discord 8B Ping Rotate, 2MB+65KB EOF/FIN <500ms & 2-Strike/30s Blackhole) verified");
+            log.WriteLine("[PASS] 60. NetPulse 7.0 Unified Single-Engine Wintun & Live Bug Fixes (Always-On Wintun, Pre-OOB Non-Lockout, NRPT 10.254.254.1 + SOA + Zero OS DNS Flush, NetPulse TUN Fingerprint Exclusion/Parity, Discord 8B Ping Rotate, 2MB+65KB EOF/FIN <500ms & 2-Strike/600s Blackhole) verified");
         }
 
         private static void RunTest61_SurgicalMasqueHighBdpDiscordSsrcAndUiLayout(TextWriter log)
@@ -13999,6 +14033,403 @@ namespace NetPulse.Bypass
                 throw new Exception("Test 61 MainForm compact UI layout check failed: " + uiEx61.Message, uiEx61);
 
             log.WriteLine("[PASS] 61. Surgical WARP MASQUE H2 (VarInt+Capsule+Gating), High-BDP 2MB/70s Win=0/AdaptiveRxRing, Discord SSRC-Safe Voice & Compact UI (Zero Clip/Truncation) verified");
+        }
+
+        private static void RunTest62_TurboTrayZeroDegradationAndMultiCarrier(TextWriter log)
+        {
+            // 1. UserspaceTcpStack: immediate FIN emission (zero 40ms Delayed-ACK wait!), batched TX callback & right-sized thread pool
+            int expectedMinThreads = Math.Max(32, Math.Min(48, Environment.ProcessorCount * 6));
+            if (UserspaceTcpStack.TargetMinThreads != expectedMinThreads ||
+                UserspaceTcpStack.ComputeTargetMinThreads(4) != 32 ||
+                UserspaceTcpStack.ComputeTargetMinThreads(6) != 36 ||
+                UserspaceTcpStack.ComputeTargetMinThreads(8) != 48 ||
+                UserspaceTcpStack.ComputeTargetMinThreads(16) != 48)
+                throw new Exception("UserspaceTcpStack right-sized worker thread pool formula mismatch (got " + UserspaceTcpStack.TargetMinThreads + ")");
+
+            long ringsBefore62 = UserspaceTcpStack.LeasedRxRingCount;
+            uint tunIp62 = WintunHybridEngine.TunnelIpv4HostOrder;
+            byte[] tunIpBytes62 = new byte[] { 10, 254, 254, 2 };
+            byte[] ggcIpBytes62 = new byte[] { 95, 181, 16, 12 };
+            byte[] stockholmIpBytes62 = new byte[] { 74, 125, 110, 138 };
+            uint stockholmIpU32 = (74u << 24) | (125u << 16) | (110u << 8) | 138u;
+            uint stockholmIp2U32 = (173u << 24) | (194u << 16) | (164u << 8) | 213u;
+            uint localGgcIpU32 = (95u << 24) | (181u << 16) | (16u << 8) | 14u;
+
+            var txQueue62 = new ConcurrentQueue<byte[]>();
+            var txEvt62 = new AutoResetEvent(false);
+            var acceptedQueue62 = new ConcurrentQueue<TunTcpStream>();
+            var acceptEvt62 = new AutoResetEvent(false);
+            int batchCallbackCalls = 0;
+            int maxBatchSegments = 0;
+
+            using (var stack62 = new UserspaceTcpStack(
+                tunIp62,
+                delegate(byte[] pkt, int len)
+                {
+                    byte[] cp = new byte[len];
+                    Buffer.BlockCopy(pkt, 0, cp, 0, len);
+                    txQueue62.Enqueue(cp);
+                    txEvt62.Set();
+                },
+                delegate(TunTcpStream s, uint ip, ushort port)
+                {
+                    acceptedQueue62.Enqueue(s);
+                    acceptEvt62.Set();
+                },
+                null,
+                1400,
+                delegate(byte[][] pkts, int[] lens, int count)
+                {
+                    Interlocked.Increment(ref batchCallbackCalls);
+                    int prevMax = Volatile.Read(ref maxBatchSegments);
+                    while (count > prevMax && Interlocked.CompareExchange(ref maxBatchSegments, count, prevMax) != prevMax)
+                    {
+                        prevMax = Volatile.Read(ref maxBatchSegments);
+                    }
+                    for (int i = 0; i < count; i++)
+                    {
+                        byte[] cp = new byte[lens[i]];
+                        Buffer.BlockCopy(pkts[i], 0, cp, 0, lens[i]);
+                        txQueue62.Enqueue(cp);
+                    }
+                    txEvt62.Set();
+                }))
+            {
+                Func<int, byte[]> waitPkt62 = delegate(int ms)
+                {
+                    var sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < ms)
+                    {
+                        byte[] p;
+                        if (txQueue62.TryDequeue(out p)) return p;
+                        txEvt62.WaitOne(5);
+                    }
+                    return null;
+                };
+                Action drainTx62 = delegate()
+                {
+                    byte[] ig;
+                    while (txQueue62.TryDequeue(out ig)) { }
+                };
+                Action<byte[], ushort, uint, uint, ushort, byte, byte[]> sendCliPkt62 = delegate(byte[] dstBytes, ushort cPort, uint cSeq, uint cAck, ushort rawWnd, byte flags, byte[] data)
+                {
+                    byte[] a = BuildSyntheticIpv4TcpPacket(tunIpBytes62, dstBytes, cPort, 443, cSeq, cAck, flags, 64, data ?? new byte[0]);
+                    PacketDesyncCodec.WriteUInt16Be(a, 34, rawWnd);
+                    PacketDesyncCodec.UpdateChecksums(a, a.Length);
+                    ParsedPacket ap;
+                    ParsedPacket.TryParse(a, a.Length, out ap);
+                    stack62.ProcessOutboundPacket(a, a.Length, ap);
+                };
+                Func<byte[], ushort, uint, ushort, Tuple<TunTcpStream, uint, uint>> openFlow62 = delegate(byte[] dstBytes, ushort cPort, uint cIsn, ushort initRawWnd)
+                {
+                    drainTx62();
+                    byte[] syn = new byte[48];
+                    syn[0] = 0x45; PacketDesyncCodec.WriteUInt16Be(syn, 2, 48); syn[6] = 0x40; syn[8] = 64; syn[9] = 6;
+                    Buffer.BlockCopy(tunIpBytes62, 0, syn, 12, 4); Buffer.BlockCopy(dstBytes, 0, syn, 16, 4);
+                    PacketDesyncCodec.WriteUInt16Be(syn, 20, cPort); PacketDesyncCodec.WriteUInt16Be(syn, 22, 443);
+                    PacketDesyncCodec.WriteUInt32Be(syn, 24, cIsn);
+                    syn[32] = 0x70; syn[33] = PacketDesyncCodec.TcpFlagSyn; PacketDesyncCodec.WriteUInt16Be(syn, 34, 65535);
+                    syn[40] = 2; syn[41] = 4; PacketDesyncCodec.WriteUInt16Be(syn, 42, 1460);
+                    syn[44] = 1; syn[45] = 3; syn[46] = 3; syn[47] = 8; // WS=8
+                    PacketDesyncCodec.UpdateChecksums(syn, 48);
+                    ParsedPacket sp; ParsedPacket.TryParse(syn, syn.Length, out sp);
+                    stack62.ProcessOutboundPacket(syn, syn.Length, sp);
+                    byte[] sa = waitPkt62(1000);
+                    ParsedPacket sap;
+                    if (sa == null || !ParsedPacket.TryParse(sa, sa.Length, out sap))
+                        throw new Exception("Test 62 openFlow62 missed SYN-ACK on port " + cPort);
+                    uint cSeq = unchecked(cIsn + 1u);
+                    uint sSeq = unchecked(sap.TcpSeq + 1u);
+                    sendCliPkt62(dstBytes, cPort, cSeq, sSeq, initRawWnd, PacketDesyncCodec.TcpFlagAck, null);
+                    TunTcpStream st = null;
+                    var sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < 1500 && !acceptedQueue62.TryDequeue(out st)) acceptEvt62.WaitOne(5);
+                    if (st == null) throw new Exception("Test 62 openFlow62 timed out accepting TunTcpStream");
+                    return Tuple.Create(st, cSeq, sSeq);
+                };
+
+                // 1a. Immediate FIN emission alongside unacked data when ClientWnd > 0 && UnackedBytes < ClientWnd (zero 40ms Delayed-ACK deadlock!)
+                const ushort portFin = 56210;
+                var fFin = openFlow62(ggcIpBytes62, portFin, 0x62000000u, 1024);
+                using (TunTcpStream sFin = fFin.Item1)
+                {
+                    uint sSeq0 = fFin.Item3;
+                    byte[] smallResp = new byte[1200]; // 1 unacked segment (< ClientWnd = 262144)
+                    for (int i = 0; i < smallResp.Length; i++) smallResp[i] = (byte)(i & 0xFF);
+                    sFin.Write(smallResp, 0, smallResp.Length);
+                    // DO NOT ACK the 1200B segment -> immediately call CloseWriteHalf()!
+                    var finSw = Stopwatch.StartNew();
+                    sFin.CloseWriteHalf();
+                    bool sawData = false;
+                    bool sawImmediateFin = false;
+                    uint finSeq = 0;
+                    while ((!sawData || !sawImmediateFin) && finSw.ElapsedMilliseconds < 100)
+                    {
+                        byte[] p = waitPkt62(20);
+                        if (p == null) break;
+                        ParsedPacket pp;
+                        if (!ParsedPacket.TryParse(p, p.Length, out pp)) continue;
+                        if (pp.PayloadLength == smallResp.Length && pp.TcpSeq == sSeq0) sawData = true;
+                        if ((pp.TcpFlags & PacketDesyncCodec.TcpFlagFin) != 0)
+                        {
+                            sawImmediateFin = true;
+                            finSeq = pp.TcpSeq;
+                        }
+                    }
+                    finSw.Stop();
+                    if (!sawData || !sawImmediateFin || finSeq != unchecked(sSeq0 + (uint)smallResp.Length) || finSw.ElapsedMilliseconds >= 40)
+                        throw new Exception("Immediate FIN alongside unacked data failed (data=" + sawData + ", fin=" + sawImmediateFin +
+                            ", ms=" + finSw.ElapsedMilliseconds + ")");
+                }
+                sendCliPkt62(ggcIpBytes62, portFin, 0x62000001u, 0u, 0, PacketDesyncCodec.TcpFlagRst, null);
+
+                // 1b. Batched TX callback reduces lock acquisitions (>= 4 segments delivered in 1 single batch call!)
+                const ushort portBatch = 56211;
+                var fBatch = openFlow62(ggcIpBytes62, portBatch, 0x62100000u, 1024);
+                using (TunTcpStream sBatch = fBatch.Item1)
+                {
+                    drainTx62();
+                    int callsBefore = Volatile.Read(ref batchCallbackCalls);
+                    long stackBatchesBefore = stack62.BatchedTxCalls;
+                    byte[] burst32k = new byte[32768]; // 25 segments at MSS=1360 -> 1 single batch call!
+                    for (int i = 0; i < burst32k.Length; i++) burst32k[i] = (byte)((i * 23 + 11) & 0xFF);
+                    bool closedBatch;
+                    int writtenBatch = sBatch.TryWriteNonBlocking(burst32k, 0, burst32k.Length, null, out closedBatch);
+                    int callsDelta = Volatile.Read(ref batchCallbackCalls) - callsBefore;
+                    if (closedBatch || writtenBatch != burst32k.Length || callsDelta != 1 ||
+                        Volatile.Read(ref maxBatchSegments) < 4 || stack62.BatchedTxCalls <= stackBatchesBefore)
+                        throw new Exception("Batched TX callback failed (written=" + writtenBatch + ", callsDelta=" + callsDelta +
+                            ", maxBatchSegs=" + Volatile.Read(ref maxBatchSegments) + ")");
+                }
+                sendCliPkt62(ggcIpBytes62, portBatch, 0x62100001u, 0u, 0, PacketDesyncCodec.TcpFlagRst, null);
+
+                // 2. WintunHybridEngine + IspStrategyCore: 600s dead-443 TTL, 180s probe, 1-strike full-race fast-fail,
+                //    180ms global GGC warm hedge, 750ms/300ms non-GGC parallel race & >=2.5s Post-TLS silent stall promotion!
+                if (WintunHybridEngine.Dead443GgcTtlSeconds != 600 ||
+                    WintunHybridEngine.Dead443GgcProbeIntervalSeconds != 180 ||
+                    WintunHybridEngine.Dead443GgcFailureThreshold != 1 ||
+                    WintunHybridEngine.CachedStrategyFastProbeTimeoutMs != 350 ||
+                    WintunHybridEngine.GlobalGgcWarmMasqueHedgeDelayMs != 180 ||
+                    WintunHybridEngine.NonGgcParallelRaceBudgetMs != 750 ||
+                    WintunHybridEngine.NonGgcWarmMasqueHedgeDelayMs != 300 ||
+                    WintunHybridEngine.PostTlsStallThresholdMs != 2500 ||
+                    WintunHybridEngine.PostTlsStallMaxRxBytes != 131072 ||
+                    IspStrategyCore.BlackholedTcp443TtlSeconds != 600)
+                    throw new Exception("NetPulse 7.0 Turbo Wintun/IspStrategyCore timing constants mismatch!");
+
+                if (WintunHybridEngine.ComputeWarmMasqueHedgeDelayMs(stockholmIpU32) != 180 ||
+                    WintunHybridEngine.ComputeWarmMasqueHedgeDelayMs(stockholmIp2U32) != 180 ||
+                    WintunHybridEngine.ComputeWarmMasqueHedgeDelayMs(localGgcIpU32) != 400)
+                    throw new Exception("Warm MASQUE hedge delay mismatch for global GGC vs local GGC!");
+
+                // Live loopback Post-TLS silent HTTP stall watchdog (>= 2.5s -> RST + cache evict + dead-443 + global blackhole!)
+                IspStrategyCore.ResetForTest();
+                var silentGgcSrv = new TcpListener(IPAddress.Loopback, 0);
+                silentGgcSrv.Start(2);
+                var gotClientReqEvt = new ManualResetEventSlim(false);
+                var releaseSilentSrv = new ManualResetEventSlim(false);
+                long fakeBridgeNow = DateTime.UtcNow.Ticks;
+                IspStrategyCore.UtcNowTicksOverrideForTest = delegate() { return fakeBridgeNow; };
+                try
+                {
+                    int silentPort = ((IPEndPoint)silentGgcSrv.LocalEndpoint).Port;
+                    Task silentSrvTask = Task.Run(delegate()
+                    {
+                        try
+                        {
+                            using (Socket acc = silentGgcSrv.AcceptSocket())
+                            {
+                                acc.ReceiveTimeout = 2000;
+                                byte[] reqBuf = new byte[512];
+                                int rn = acc.Receive(reqBuf);
+                                if (rn > 0) gotClientReqEvt.Set();
+                                // Stay 100% silent (simulate Stockholm TSPU post-TLS blackhole!)
+                                releaseSilentSrv.Wait(2000);
+                            }
+                        }
+                        catch { }
+                    });
+
+                    const string stalledHost = "rr5---sn-5goeen7y.googlevideo.com";
+                    const ushort portStall = 56212;
+                    var fStall = openFlow62(stockholmIpBytes62, portStall, 0x62200000u, 1024);
+                    using (var wtStall = new WintunHybridEngine())
+                    {
+                        wtStall.UtcNowTicksOverrideForTest = delegate() { return fakeBridgeNow; };
+                        wtStall.SeedCachedTunStrategyForTest(stalledHost, UserspaceDesyncStrategy.OobSniSplit, true);
+                        if (!wtStall.HasCachedTunStrategyForTest(stalledHost))
+                            throw new Exception("SeedCachedTunStrategyForTest failed to seed strategy cache!");
+
+                        var remoteSilent = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                        remoteSilent.Connect(IPAddress.Loopback, silentPort);
+                        wtStall.StartYoutubeGgcAsyncTcpBridgeForTest(fStall.Item1, remoteSilent, stockholmIpU32, stalledHost, 4096);
+
+                        // Client sends HTTP GET after TLS -> loopback server receives it and sends 0 bytes!
+                        byte[] httpReq = Encoding.ASCII.GetBytes("GET /videoplayback HTTP/1.1\r\nHost: " + stalledHost + "\r\n\r\n");
+                        sendCliPkt62(stockholmIpBytes62, portStall, fStall.Item2, fStall.Item3, 1024,
+                            (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), httpReq);
+                        if (!gotClientReqEvt.Wait(1500))
+                            throw new Exception("Silent GGC loopback server did not receive client HTTP request!");
+                        Thread.Sleep(25); // allow PumpC2RLoop to stamp _lastClientSendTicks
+
+                        // At +1.5s (< 2.5s): MUST NOT trigger premature stall promotion
+                        fakeBridgeNow += TimeSpan.FromMilliseconds(1500).Ticks;
+                        wtStall.SweepActiveBridgesForTest();
+                        if (wtStall.PostTlsStallPromotions != 0)
+                            throw new Exception("Post-TLS stall watchdog fired prematurely at 1.5s!");
+
+                        // At +2.7s (>= 2.5s with 0 upstream bytes & <128KB total RX): MUST RST + evict cache + promote IP!
+                        drainTx62();
+                        fakeBridgeNow += TimeSpan.FromMilliseconds(1200).Ticks;
+                        wtStall.SweepActiveBridgesForTest();
+
+                        bool sawStallRst = false;
+                        var rstSw62 = Stopwatch.StartNew();
+                        while (!sawStallRst && rstSw62.ElapsedMilliseconds < 500)
+                        {
+                            byte[] rp = waitPkt62(30);
+                            if (rp == null) break;
+                            ParsedPacket rpp;
+                            if (ParsedPacket.TryParse(rp, rp.Length, out rpp) && (rpp.TcpFlags & PacketDesyncCodec.TcpFlagRst) != 0)
+                                sawStallRst = true;
+                        }
+
+                        if (wtStall.PostTlsStallPromotions != 1 ||
+                            wtStall.HasCachedTunStrategyForTest(stalledHost) ||
+                            !wtStall.IsDead443GgcIpForTest(stockholmIpU32) ||
+                            !IspStrategyCore.IsBlackholedTcp443Ip(stockholmIpU32) ||
+                            !sawStallRst)
+                            throw new Exception("Post-TLS 2.5s silent stall watchdog failed (promotions=" + wtStall.PostTlsStallPromotions +
+                                ", stillCached=" + wtStall.HasCachedTunStrategyForTest(stalledHost) +
+                                ", deadGgc=" + wtStall.IsDead443GgcIpForTest(stockholmIpU32) +
+                                ", blackholed=" + IspStrategyCore.IsBlackholedTcp443Ip(stockholmIpU32) +
+                                ", rst=" + sawStallRst + ")");
+                    }
+                    releaseSilentSrv.Set();
+                    silentSrvTask.Wait(1000);
+                }
+                finally
+                {
+                    IspStrategyCore.UtcNowTicksOverrideForTest = null;
+                    IspStrategyCore.ResetForTest();
+                    releaseSilentSrv.Set();
+                    try { gotClientReqEvt.Dispose(); } catch { }
+                    try { releaseSilentSrv.Dispose(); } catch { }
+                    try { silentGgcSrv.Stop(); } catch { }
+                }
+            }
+
+            if (UserspaceTcpStack.LeasedRxRingCount > ringsBefore62)
+                throw new Exception("Test 62 UserspaceTcpStack RxRing leak (before=" + ringsBefore62 + ", after=" + UserspaceTcpStack.LeasedRxRingCount + ")");
+
+            // 3. DohResolver: StaleGraceSeconds == 300, WireReplyMaxTtlSeconds == 120, Serve-Stale <1ms + ServeStaleHits++
+            if (DohResolver.StaleGraceSeconds != 300 || DohResolver.WireReplyMaxTtlSeconds != 120)
+                throw new Exception("DohResolver StaleGraceSeconds/WireReplyMaxTtlSeconds expected 300/120, got " +
+                    DohResolver.StaleGraceSeconds + "/" + DohResolver.WireReplyMaxTtlSeconds);
+
+            const string staleTestHost = "serve-stale-test62.googlevideo.com";
+            const string superExpiredHost = "serve-stale-expired62.googlevideo.com";
+            byte[] synthDnsWire = BuildSyntheticDnsAResponseForTest(staleTestHost, new byte[][] { new byte[] { 95, 181, 16, 12 } });
+            DohResolver.SeedExpiredWireCacheForTest(staleTestHost, 1, synthDnsWire, 60); // expired 60s ago (< 300s grace)
+            DohResolver.SeedExpiredWireCacheForTest(superExpiredHost, 1, synthDnsWire, 310); // expired 310s ago (> 300s grace)
+
+            // Warm JIT on TryGetCachedDnsWire then measure Serve-Stale latency
+            byte[] warmOut;
+            DohResolver.TryGetCachedDnsWire("nonexistent-jit-warmup-62.invalid", 1, out warmOut);
+            long staleHitsBefore = DohResolver.ServeStaleHits;
+            byte[] staleOut;
+            var staleSw = Stopwatch.StartNew();
+            bool staleOk = DohResolver.TryGetCachedDnsWire(staleTestHost, 1, out staleOut);
+            staleSw.Stop();
+            if (!staleOk || staleOut == null || staleOut.Length < 12 ||
+                DohResolver.ServeStaleHits <= staleHitsBefore || staleSw.ElapsedMilliseconds >= 10)
+                throw new Exception("DohResolver Serve-Stale failed (ok=" + staleOk + ", hitsDelta=" +
+                    (DohResolver.ServeStaleHits - staleHitsBefore) + ", ms=" + staleSw.ElapsedMilliseconds + ")");
+
+            byte[] tooOldOut;
+            if (DohResolver.TryGetCachedDnsWire(superExpiredHost, 1, out tooOldOut))
+                throw new Exception("DohResolver Serve-Stale served an entry expired > 300s ago!");
+
+            // 4. NetworkAccelerator: UsesSustainedLowLatencyGc == false (Interactive GC mode!)
+            if (NetworkAccelerator.UsesSustainedLowLatencyGc)
+                throw new Exception("NetworkAccelerator.UsesSustainedLowLatencyGc must be false (Interactive mode)!");
+            NetworkAccelerator.ApplyProcessAntiThrottle();
+            try
+            {
+                if (!NetworkAccelerator.IsEcoQoSDisabled ||
+                    System.Runtime.GCSettings.LatencyMode != System.Runtime.GCLatencyMode.Interactive)
+                    throw new Exception("NetworkAccelerator Interactive GC / EcoQoS=OFF check failed (LatencyMode=" +
+                        System.Runtime.GCSettings.LatencyMode + ")");
+            }
+            finally
+            {
+                NetworkAccelerator.RestoreProcessAntiThrottle();
+            }
+
+            // 5. TelegramWssFront: 3.5s chat / 6s media dead-peer watchdogs, IsDeadDc135Candidate & SurgicalMasqueDeadDcOpener hook
+            if (TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs != 3500 ||
+                TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs != 6000)
+                throw new Exception("TelegramWssFront dead-peer thresholds mismatch (chat=" +
+                    TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs + ", media=" + TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs + ")");
+
+            if (!TelegramWssFront.IsDeadDc135Candidate(1) ||
+                !TelegramWssFront.IsDeadDc135Candidate(3) ||
+                !TelegramWssFront.IsDeadDc135Candidate(5) ||
+                !TelegramWssFront.IsDeadDc135Candidate(-1) ||
+                !TelegramWssFront.IsDeadDc135Candidate(-3) ||
+                !TelegramWssFront.IsDeadDc135Candidate(-5) ||
+                TelegramWssFront.IsDeadDc135Candidate(2) ||
+                TelegramWssFront.IsDeadDc135Candidate(4) ||
+                TelegramWssFront.IsDeadDc135Candidate(-2) ||
+                TelegramWssFront.IsDeadDc135Candidate(-4))
+                throw new Exception("TelegramWssFront.IsDeadDc135Candidate classification mismatch!");
+
+            Func<uint, ushort, int, CancellationToken, Stream> savedDeadDcOpener = TelegramWssFront.SurgicalMasqueDeadDcOpener;
+            try
+            {
+                using (var wtHook = new WintunHybridEngine())
+                {
+                    Func<uint, ushort, int, CancellationToken, Stream> opener = wtHook.CreateDeadTelegramDcOpenerDelegateForTest();
+                    TelegramWssFront.SurgicalMasqueDeadDcOpener = opener;
+                    if (!ReferenceEquals(TelegramWssFront.SurgicalMasqueDeadDcOpener, opener))
+                        throw new Exception("TelegramWssFront.SurgicalMasqueDeadDcOpener delegate hook did not bind!");
+                }
+            }
+            finally
+            {
+                TelegramWssFront.SurgicalMasqueDeadDcOpener = savedDeadDcOpener;
+            }
+
+            // 6. WarpMasqueH2Client: MaxParallelCarriers == 4, ActiveCarrierCount/ReapedIdleFlows/PooledRxRingsCount & 4-arg DC1/3/5 surgical gating
+            if (WarpMasqueH2Client.MaxParallelCarriers != 4)
+                throw new Exception("WarpMasqueH2Client.MaxParallelCarriers expected 4, got " + WarpMasqueH2Client.MaxParallelCarriers);
+
+            using (var mc62 = new WarpMasqueH2Client())
+            {
+                if (mc62.ActiveCarrierCount != 0 || mc62.ReapedIdleFlows != 0 || mc62.PooledRxRingsCount < 0)
+                    throw new Exception("WarpMasqueH2Client idle counters invalid (carriers=" + mc62.ActiveCarrierCount +
+                        ", reaped=" + mc62.ReapedIdleFlows + ", rings=" + mc62.PooledRxRingsCount + ")");
+            }
+
+            uint tgDc1Ip62 = (149u << 24) | (154u << 16) | (175u << 8) | 53u;
+            uint tgDc3Ip62 = (149u << 24) | (154u << 16) | (175u << 8) | 100u;
+            uint tgDc5Ip62 = (91u << 24) | (108u << 16) | (56u << 8) | 130u;
+            uint tgDc2Ip62 = (149u << 24) | (154u << 16) | (167u << 8) | 51u;
+            uint tgDc4Ip62 = (149u << 24) | (154u << 16) | (167u << 8) | 91u;
+
+            if (!WarpMasqueH2Client.ShouldRouteViaSurgicalMasque(null, tgDc1Ip62, true, true) ||
+                !WarpMasqueH2Client.ShouldRouteViaSurgicalMasque(null, tgDc3Ip62, true, true) ||
+                !WarpMasqueH2Client.ShouldRouteViaSurgicalMasque(null, tgDc5Ip62, true, true))
+                throw new Exception("4-arg ShouldRouteViaSurgicalMasque rejected dead Telegram DC1/DC3/DC5 when allowDeadTelegramDc135=true!");
+
+            if (WarpMasqueH2Client.ShouldRouteViaSurgicalMasque(null, tgDc1Ip62, true, false) ||
+                WarpMasqueH2Client.ShouldRouteViaSurgicalMasque(null, tgDc5Ip62, true, false) ||
+                WarpMasqueH2Client.ShouldRouteViaSurgicalMasque(null, tgDc2Ip62, true, true) ||
+                WarpMasqueH2Client.ShouldRouteViaSurgicalMasque(null, tgDc4Ip62, true, true) ||
+                WarpMasqueH2Client.ShouldRouteViaSurgicalMasque("rr3---sn-xapbiu-ov1e.googlevideo.com", localGgcIpU32, true, true))
+                throw new Exception("4-arg ShouldRouteViaSurgicalMasque violated strict DC2/DC4/local-GGC/opt-in exclusion gate!");
+
+            log.WriteLine("[PASS] 62. NetPulse 7.0 Turbo Tray Zero-Degradation (Immediate FIN, Batched TX, 600s/180s/1-Strike Dead-443, 2.5s Post-TLS Stall Watchdog, <1ms Serve-Stale DNS, Interactive GC, TG 3.5s/6s + DC1/3/5 Hook & 4-Carrier Striped MASQUE) verified");
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)

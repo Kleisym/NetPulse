@@ -93,7 +93,7 @@ namespace NetPulse.Bypass
         private const int MaxSavedNetworks = 16;
         private const int MaxCachedServerHops = 64;
         public const int BlackholedTcp443StrikeThreshold = 2;
-        public const int BlackholedTcp443TtlSeconds = 30;
+        public const int BlackholedTcp443TtlSeconds = 600;
         public const int BlackholedTcp443StrikeWindowSeconds = 45;
         private static readonly long BlackholedTcp443TtlTicks = TimeSpan.FromSeconds(BlackholedTcp443TtlSeconds).Ticks;
         private static readonly long BlackholedTcp443StrikeWindowTicks = TimeSpan.FromSeconds(BlackholedTcp443StrikeWindowSeconds).Ticks;
@@ -484,6 +484,11 @@ namespace NetPulse.Bypass
 
         public static void RecordBlackholedTcp443Ip(uint ipHostOrder, string hostHint = null)
         {
+            RecordBlackholedTcp443Ip(ipHostOrder, hostHint, false);
+        }
+
+        public static void RecordBlackholedTcp443Ip(uint ipHostOrder, string hostHint, bool immediatePromotion)
+        {
             if (ipHostOrder == 0) return;
             long now = NowUtcTicks();
             if (_blackholedTcp443Ips.Count >= MaxBlackholedTcp443Entries)
@@ -512,16 +517,27 @@ namespace NetPulse.Bypass
                 }
             }
 
-            // RC1b hardening: require >=2 consecutive failures within 45s before marking an IP blackholed
-            // for 30s (never 120s on a single transient timeout!), and clear immediately on ServerHello!
+            // Keep 2-strike guard for non-race transient single hits; full-race failures & confirmed
+            // post-TLS stalls promote immediately to 600s (10 min) TTL (cleared immediately on ServerHello!).
             _blackholedTcp443Ips.AddOrUpdate(
                 ipHostOrder,
                 delegate(uint key)
                 {
+                    if (immediatePromotion)
+                    {
+                        return new BlackholedTcp443Entry(BlackholedTcp443StrikeThreshold, now, now + BlackholedTcp443TtlTicks);
+                    }
                     return new BlackholedTcp443Entry(1, now, 0L);
                 },
                 delegate(uint key, BlackholedTcp443Entry prev)
                 {
+                    if (immediatePromotion)
+                    {
+                        int failures = (prev != null && prev.ConsecutiveFailures >= BlackholedTcp443StrikeThreshold)
+                            ? prev.ConsecutiveFailures + 1
+                            : BlackholedTcp443StrikeThreshold;
+                        return new BlackholedTcp443Entry(failures, now, now + BlackholedTcp443TtlTicks);
+                    }
                     if (prev == null)
                         return new BlackholedTcp443Entry(1, now, 0L);
 

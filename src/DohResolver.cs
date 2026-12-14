@@ -261,9 +261,11 @@ namespace NetPulse.Bypass
         private sealed class WireCacheEntry
         {
             public byte[] WireResponse;
+            public byte[] StaleWireResponse;
             public long CreatedAtTicks;
             public long ExpiresAtTicks;
             public int RefreshStarted;
+            public long LastStaleRefreshAttemptTicks;
         }
 
         private sealed class PooledDohTlsConn : IDisposable
@@ -361,6 +363,9 @@ namespace NetPulse.Bypass
         private static readonly ConcurrentDictionary<string, Lazy<Task<byte[]>>> InFlightWireQueries =
             new ConcurrentDictionary<string, Lazy<Task<byte[]>>>(StringComparer.Ordinal);
 
+        private static readonly ConcurrentDictionary<string, byte> InFlightBackgroundWireRefreshes =
+            new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+
         private static readonly ConcurrentDictionary<string, ConcurrentStack<PooledDohTlsConn>> DohTlsPool =
             new ConcurrentDictionary<string, ConcurrentStack<PooledDohTlsConn>>(StringComparer.Ordinal);
 
@@ -412,18 +417,58 @@ namespace NetPulse.Bypass
 
         private static volatile HttpClient _sharedDohHttpClient = CreateSharedDohHttpClient();
         private static int _preWarmStarted;
+        private static int _backgroundPreWarmRunning;
+        internal static bool IsBackgroundPreWarmRunning { get { return Volatile.Read(ref _backgroundPreWarmRunning) > 0; } }
         private static long _discordAddressVersion;
         private static long _networkEpoch;
         private static long _lastNetworkResetTicks;
         private static long _backgroundRefreshCount;
+        private static long _serveStaleHits;
+        private static long _keepWarmSweepCount;
         private static long _tlsPoolHits;
         private static long _lastHttpRecycleTicks;
         private static long _osDnsFlushCount;
+        private static readonly object KeepWarmTimerLock = new object();
+        private static Timer _keepWarmTimer;
+        private static int _keepWarmInFlight;
+        private static int _keepWarmExplicitlyStarted;
+        private static int _keepWarmProcessExitHooked;
 
         public const int WireReplyMinTtlSeconds = 30;
-        public const int WireReplyMaxTtlSeconds = 60;
+        public const int WireReplyMaxTtlSeconds = 120;
+        public const int StaleGraceSeconds = 300;
+        public const int StaleReplyWireTtlSeconds = 15;
+        public const int KeepWarmIntervalSeconds = 45;
+
+        public static readonly string[] CoreKeepWarmDomains = new string[]
+        {
+            "www.youtube.com",
+            "m.youtube.com",
+            "youtu.be",
+            "i.ytimg.com",
+            "yt3.ggpht.com",
+            "youtubei.googleapis.com",
+            "jnn-pa.googleapis.com",
+            "googlevideo.com",
+            "redirector.googlevideo.com",
+            "manifest.googlevideo.com",
+            "discord.com",
+            "cdn.discordapp.com",
+            "media.discordapp.net",
+            "gateway.discord.gg",
+            "telegram.org",
+            "api.telegram.org",
+            "web.telegram.org",
+            "t.me",
+            "kws2.web.telegram.org",
+            "kws4.web.telegram.org"
+        };
+
         public static bool RoutineNetworkChangeFlushesOsDns { get { return false; } }
         public static long OsDnsFlushCount { get { return Interlocked.Read(ref _osDnsFlushCount); } }
+        public static long ServeStaleHits { get { return Interlocked.Read(ref _serveStaleHits); } }
+        internal static long KeepWarmSweepCountForTest { get { return Interlocked.Read(ref _keepWarmSweepCount); } }
+        internal static bool IsKeepWarmTimerRunningForTest { get { lock (KeepWarmTimerLock) { return _keepWarmTimer != null; } } }
 
         public static long DiscordAddressVersion => Interlocked.Read(ref _discordAddressVersion);
         public static event Action<string, IPAddress[]> OnDiscordAddressesResolved;
@@ -603,69 +648,260 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// Pre-warms both the IP cache and UDP:53 DNS wire cache strictly asynchronously in the background.
+        /// Pre-warms both the IP cache and UDP:53 DNS wire cache strictly asynchronously in the background,
+        /// and starts the lightweight 45s keep-warm timer for core YouTube/Shorts/Discord/Telegram domains.
         /// </summary>
         public static void StartBackgroundPreWarm()
         {
             StartBackgroundPreWarm(0);
         }
 
+        public static void StartKeepWarmTimer()
+        {
+            EnsureKeepWarmTimerStarted(true);
+        }
+
+        public static void StopKeepWarmTimer()
+        {
+            Volatile.Write(ref _keepWarmExplicitlyStarted, 0);
+            Timer oldTimer;
+            lock (KeepWarmTimerLock)
+            {
+                oldTimer = _keepWarmTimer;
+                _keepWarmTimer = null;
+            }
+            if (oldTimer != null)
+            {
+                try { oldTimer.Dispose(); } catch { }
+            }
+        }
+
+        public static void StopBackgroundPreWarm()
+        {
+            StopKeepWarmTimer();
+        }
+
+        private static void EnsureKeepWarmTimerStarted(bool explicitStart)
+        {
+            if (explicitStart)
+            {
+                Volatile.Write(ref _keepWarmExplicitlyStarted, 1);
+            }
+            if (Interlocked.CompareExchange(ref _keepWarmProcessExitHooked, 1, 0) == 0)
+            {
+                try
+                {
+                    AppDomain.CurrentDomain.ProcessExit += delegate { try { StopKeepWarmTimer(); } catch { } };
+                }
+                catch { }
+            }
+            lock (KeepWarmTimerLock)
+            {
+                if (_keepWarmTimer != null) return;
+                int periodMs = KeepWarmIntervalSeconds * 1000;
+                _keepWarmTimer = new Timer(delegate { RunKeepWarmSweepTick(); }, null, periodMs, periodMs);
+            }
+        }
+
+        private static void RunKeepWarmSweepTick()
+        {
+            bool explicitMode = Volatile.Read(ref _keepWarmExplicitlyStarted) != 0;
+            bool enginesActive = WintunHybridEngine.IsAnyInstanceRunning ||
+                                 WinDivertEngine.IsAnyInstanceRunning ||
+                                 TelegramWssFront.PrewarmedWsPool.IsActive;
+            if (!explicitMode && !enginesActive)
+                return;
+
+            if (Interlocked.CompareExchange(ref _keepWarmInFlight, 1, 0) != 0)
+                return;
+
+            long epoch = Interlocked.Read(ref _networkEpoch);
+            long nowTicks = NowUtcTicks();
+            long refreshLeadTicks = TimeSpan.FromSeconds(60).Ticks;
+            long staleGraceTicks = TimeSpan.FromSeconds(StaleGraceSeconds).Ticks;
+
+            var dueDomains = new List<string>(CoreKeepWarmDomains.Length + 6);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < CoreKeepWarmDomains.Length; i++)
+            {
+                string d = CoreKeepWarmDomains[i];
+                string key = d + "|1";
+                WireCacheEntry e;
+                if (!WireCache.TryGetValue(key, out e) || e == null ||
+                    (e.ExpiresAtTicks - nowTicks) <= refreshLeadTicks)
+                {
+                    if (seen.Add(d)) dueDomains.Add(d);
+                }
+            }
+
+            // Also keep up to 6 active YouTube/Shorts GGC shards warm in tray for <1ms playback resume
+            int ggcAdded = 0;
+            foreach (var kv in WireCache)
+            {
+                if (ggcAdded >= 6) break;
+                string k = kv.Key;
+                WireCacheEntry e = kv.Value;
+                if (e == null || !k.EndsWith("|1", StringComparison.Ordinal)) continue;
+                string host = k.Substring(0, k.Length - 2);
+                if (!host.EndsWith(".googlevideo.com", StringComparison.OrdinalIgnoreCase)) continue;
+                if ((e.ExpiresAtTicks - nowTicks) <= refreshLeadTicks &&
+                    (nowTicks - e.ExpiresAtTicks) < staleGraceTicks)
+                {
+                    if (seen.Add(host))
+                    {
+                        dueDomains.Add(host);
+                        ggcAdded++;
+                    }
+                }
+            }
+
+            if (dueDomains.Count == 0)
+            {
+                Interlocked.Exchange(ref _keepWarmInFlight, 0);
+                return;
+            }
+
+            Interlocked.Increment(ref _keepWarmSweepCount);
+            Task.Run(async () =>
+            {
+                var gate = new SemaphoreSlim(4, 4);
+                try
+                {
+                    var tasks = new List<Task>(dueDomains.Count);
+                    for (int i = 0; i < dueDomains.Count; i++)
+                    {
+                        if (Interlocked.Read(ref _networkEpoch) != epoch) break;
+                        string domain = dueDomains[i];
+                        string dedupKey = FastNormalizeHost(domain) + "|1";
+                        if (!InFlightBackgroundWireRefreshes.TryAdd(dedupKey, 1)) continue;
+
+                        tasks.Add(Task.Run(async () =>
+                        {
+                            bool entered = false;
+                            try
+                            {
+                                await gate.WaitAsync().ConfigureAwait(false);
+                                entered = true;
+                                if (Interlocked.Read(ref _networkEpoch) != epoch) return;
+                                await RefreshWireEntryInBackgroundAsync(domain, 1, BuildDnsQueryWire(domain, 1), epoch).ConfigureAwait(false);
+                            }
+                            catch { }
+                            finally
+                            {
+                                if (entered)
+                                {
+                                    try { gate.Release(); } catch { }
+                                }
+                                byte ignored;
+                                InFlightBackgroundWireRefreshes.TryRemove(dedupKey, out ignored);
+                            }
+                        }));
+                    }
+                    if (tasks.Count > 0)
+                    {
+                        await Task.WhenAll(tasks).ConfigureAwait(false);
+                    }
+                }
+                catch { }
+                finally
+                {
+                    try { gate.Dispose(); } catch { }
+                    Interlocked.Exchange(ref _keepWarmInFlight, 0);
+                }
+            });
+        }
+
+        private static async Task RefreshWireEntryInBackgroundAsync(string cleanQname, ushort qtype, byte[] templateQueryWire, long expectedEpoch)
+        {
+            if (Interlocked.Read(ref _networkEpoch) != expectedEpoch) return;
+            if (qtype == 1 && (IsMetaDomain(cleanQname) || IsTelegramWebDomain(cleanQname)))
+            {
+                DohResolveOutcome outcome = await ResolveHostUncachedAsync(cleanQname, 1400, false).ConfigureAwait(false);
+                if (Interlocked.Read(ref _networkEpoch) != expectedEpoch) return;
+                if (outcome != null && outcome.Rcode == 0 && outcome.Addresses != null && outcome.Addresses.Length > 0)
+                {
+                    IPAddress[] ips = EnrichSpecialAnycastEdges(cleanQname, outcome.Addresses);
+                    StoreInCache(cleanQname, ips, outcome.Provider ?? _lastActiveProvider, 0, outcome.TtlSeconds, expectedEpoch);
+                    int wireTtl = ClampWireReplyTtlSeconds(WireReplyMaxTtlSeconds);
+                    byte[] synth = BuildDnsARecordWire(templateQueryWire, cleanQname, ips, (uint)wireTtl);
+                    if (synth != null)
+                    {
+                        synth = ReorderDnsWireARecordsByRtt(synth);
+                        StoreWireCache(cleanQname, 1, synth, ClampTtlSeconds(cleanQname, outcome.TtlSeconds > 0 ? outcome.TtlSeconds : WireReplyMaxTtlSeconds), expectedEpoch);
+                    }
+                    return;
+                }
+            }
+
+            await ResolveWireUncachedCoalescedAsync(templateQueryWire, cleanQname, qtype, 1400, expectedEpoch).ConfigureAwait(false);
+        }
+
         private static void StartBackgroundPreWarm(int initialDelayMs)
         {
+            EnsureKeepWarmTimerStarted(false);
             if (Interlocked.Exchange(ref _preWarmStarted, 1) == 1)
                 return;
 
             long epoch = Interlocked.Read(ref _networkEpoch);
+            Interlocked.Increment(ref _backgroundPreWarmRunning);
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                if (initialDelayMs > 0)
-                {
-                    Thread.Sleep(initialDelayMs);
-                }
-                if (Interlocked.Read(ref _networkEpoch) != epoch)
-                    return;
-
-                // Prime keep-alive TLS sockets to primary fast resolvers (1.1.1.1, 8.8.8.8, 8.8.4.4) before full domain sweep
                 try
                 {
-                    byte[] probeQ = BuildDnsQueryWire("www.youtube.com", 1);
-                    using (var primeCts = new CancellationTokenSource(1200))
+                    if (initialDelayMs > 0)
                     {
-                        Task.WaitAll(new Task[]
-                        {
-                            QuerySingleDohRawWireAsync("https://1.1.1.1/dns-query", probeQ, primeCts.Token),
-                            QuerySingleDohRawWireAsync("https://8.8.8.8/dns-query", probeQ, primeCts.Token),
-                            QuerySingleDohRawWireAsync("https://8.8.4.4/dns-query", probeQ, primeCts.Token)
-                        }, 1000);
+                        Thread.Sleep(initialDelayMs);
                     }
-                }
-                catch { }
-
-                Parallel.ForEach(TopPreWarmDomains, new ParallelOptions { MaxDegreeOfParallelism = 12 }, domain =>
-                {
                     if (Interlocked.Read(ref _networkEpoch) != epoch)
                         return;
+
+                    // Prime keep-alive TLS sockets to primary fast resolvers (1.1.1.1, 8.8.8.8, 8.8.4.4) before full domain sweep
                     try
                     {
-                        IPAddress[] ips = Resolve(domain, 2000);
-                        if (ips != null && ips.Length > 0 && Interlocked.Read(ref _networkEpoch) == epoch)
+                        byte[] probeQ = BuildDnsQueryWire("www.youtube.com", 1);
+                        using (var primeCts = new CancellationTokenSource(1200))
                         {
-                            byte[] qA = BuildDnsQueryWire(domain, 1);
-                            int wireTtl = ClampWireReplyTtlSeconds(60);
-                            byte[] aWire = BuildDnsARecordWire(qA, domain, ips, (uint)wireTtl);
-                            if (aWire != null)
+                            Task.WaitAll(new Task[]
                             {
-                                aWire = ReorderDnsWireARecordsByRtt(aWire);
-                                StoreWireCache(domain, 1, aWire, ClampTtlSeconds(domain, 120), epoch);
-                            }
-                            if (ips.Length > 1)
-                            {
-                                TriggerAsyncPopRttProbeForWire(FastNormalizeHost(domain), ips);
-                            }
+                                QuerySingleDohRawWireAsync("https://1.1.1.1/dns-query", probeQ, primeCts.Token),
+                                QuerySingleDohRawWireAsync("https://8.8.8.8/dns-query", probeQ, primeCts.Token),
+                                QuerySingleDohRawWireAsync("https://8.8.4.4/dns-query", probeQ, primeCts.Token)
+                            }, 1000);
                         }
                     }
                     catch { }
-                });
+
+                    Parallel.ForEach(TopPreWarmDomains, new ParallelOptions { MaxDegreeOfParallelism = 12 }, domain =>
+                    {
+                        if (Interlocked.Read(ref _networkEpoch) != epoch)
+                            return;
+                        try
+                        {
+                            IPAddress[] ips = Resolve(domain, 2000);
+                            if (ips != null && ips.Length > 0 && Interlocked.Read(ref _networkEpoch) == epoch)
+                            {
+                                byte[] qA = BuildDnsQueryWire(domain, 1);
+                                int wireTtl = ClampWireReplyTtlSeconds(WireReplyMaxTtlSeconds);
+                                byte[] aWire = BuildDnsARecordWire(qA, domain, ips, (uint)wireTtl);
+                                if (aWire != null)
+                                {
+                                    aWire = ReorderDnsWireARecordsByRtt(aWire);
+                                    StoreWireCache(domain, 1, aWire, ClampTtlSeconds(domain, 120), epoch);
+                                }
+                                if (ips.Length > 1)
+                                {
+                                    TriggerAsyncPopRttProbeForWire(FastNormalizeHost(domain), ips);
+                                }
+                            }
+                        }
+                        catch { }
+                    });
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _backgroundPreWarmRunning);
+                }
             });
         }
 
@@ -1234,6 +1470,7 @@ namespace NetPulse.Bypass
             TcpProbeInFlight.Clear();
             PreWarmedGgcClusters.Clear();
             InFlightWireQueries.Clear();
+            InFlightBackgroundWireRefreshes.Clear();
             WireCache.Clear();
             MetaEnrichedCache.Clear();
             MetaEnrichInFlight.Clear();
@@ -1463,6 +1700,7 @@ namespace NetPulse.Bypass
             TcpProbeInFlight.Clear();
             PreWarmedGgcClusters.Clear();
             InFlightWireQueries.Clear();
+            InFlightBackgroundWireRefreshes.Clear();
             MetaEnrichedCache.Clear();
             MetaEnrichInFlight.Clear();
             DynamicPoisonedDomains.Clear();
@@ -1505,7 +1743,7 @@ namespace NetPulse.Bypass
             });
         }
 
-        private static void TriggerBackgroundWireRefresh(string cleanQname, ushort qtype, byte[] templateQueryWire, long expectedEpoch)
+        private static void TriggerBackgroundWireRefresh(string cleanQname, ushort qtype, byte[] templateQueryWire, long expectedEpoch, string dedupKey = null)
         {
             Interlocked.Increment(ref _backgroundRefreshCount);
             Task.Run(async () =>
@@ -1513,17 +1751,17 @@ namespace NetPulse.Bypass
                 try
                 {
                     if (Interlocked.Read(ref _networkEpoch) != expectedEpoch) return;
-                    byte[] fresh = await ResolveWireUncachedAsync(templateQueryWire, cleanQname, qtype, 1800, expectedEpoch).ConfigureAwait(false);
-                    if (fresh != null && fresh.Length >= 12 && Interlocked.Read(ref _networkEpoch) == expectedEpoch)
-                    {
-                        IPAddress[] dummy;
-                        int rcode;
-                        int ttl;
-                        TryParseDnsResponseWire(fresh, out dummy, out rcode, out ttl);
-                        StoreWireCache(cleanQname, qtype, fresh, ttl, expectedEpoch);
-                    }
+                    await RefreshWireEntryInBackgroundAsync(cleanQname, qtype, templateQueryWire, expectedEpoch).ConfigureAwait(false);
                 }
                 catch { }
+                finally
+                {
+                    if (!string.IsNullOrEmpty(dedupKey))
+                    {
+                        byte ignored;
+                        InFlightBackgroundWireRefreshes.TryRemove(dedupKey, out ignored);
+                    }
+                }
             });
         }
 
@@ -1558,17 +1796,36 @@ namespace NetPulse.Bypass
         {
             string clean = qname.Trim().TrimEnd('.').ToLowerInvariant();
             string key = clean + "|" + qtype;
-            long nowTicks = DateTime.UtcNow.Ticks;
+            long nowTicks = NowUtcTicks();
             int clampedTtl = ClampTtlSeconds(clean, ttlSeconds);
             long ttlTicks = TimeSpan.FromSeconds(clampedTtl).Ticks;
-            long ageTicks = (ttlTicks * Math.Max(0, Math.Min(99, elapsedPercent))) / 100L;
+            long ageTicks = (ttlTicks * Math.Max(0, elapsedPercent)) / 100L;
             long createdAt = nowTicks - ageTicks;
             WireCache[key] = new WireCacheEntry
             {
                 WireResponse = wireResp,
+                StaleWireResponse = null,
                 CreatedAtTicks = createdAt,
                 ExpiresAtTicks = createdAt + ttlTicks,
-                RefreshStarted = 0
+                RefreshStarted = 0,
+                LastStaleRefreshAttemptTicks = 0
+            };
+        }
+
+        internal static void SeedExpiredWireCacheForTest(string qname, ushort qtype, byte[] wireResp, int expiredAgoSeconds)
+        {
+            string clean = qname.Trim().TrimEnd('.').ToLowerInvariant();
+            string key = clean + "|" + qtype;
+            long nowTicks = NowUtcTicks();
+            long expiresAt = nowTicks - TimeSpan.FromSeconds(Math.Max(1, expiredAgoSeconds)).Ticks;
+            WireCache[key] = new WireCacheEntry
+            {
+                WireResponse = wireResp,
+                StaleWireResponse = null,
+                CreatedAtTicks = expiresAt - TimeSpan.FromSeconds(WireReplyMaxTtlSeconds).Ticks,
+                ExpiresAtTicks = expiresAt,
+                RefreshStarted = 0,
+                LastStaleRefreshAttemptTicks = 0
             };
         }
 
@@ -2654,7 +2911,7 @@ namespace NetPulse.Bypass
             try { PruneAddressCaches(NowUtcTicks(), forceDiscordTtlPrune: true); } catch { }
             if (!WireCache.IsEmpty)
             {
-                try { PruneWireCache(DateTime.UtcNow.Ticks); } catch { }
+                try { PruneWireCache(NowUtcTicks()); } catch { }
             }
         }
 
@@ -3464,6 +3721,7 @@ namespace NetPulse.Bypass
                     if (WireCache.TryGetValue(cleanHost + "|1", out wce) && wce != null && wce.WireResponse != null)
                     {
                         wce.WireResponse = ReorderDnsWireARecordsByRtt(wce.WireResponse);
+                        wce.StaleWireResponse = null;
                     }
                 }
                 catch { }
@@ -3500,6 +3758,7 @@ namespace NetPulse.Bypass
                         if (WireCache.TryGetValue(hostKey + "|1", out wce) && wce != null && wce.WireResponse != null)
                         {
                             wce.WireResponse = ReorderDnsWireARecordsByRtt(wce.WireResponse);
+                            wce.StaleWireResponse = null;
                         }
                     }
                     catch { }
@@ -3957,34 +4216,85 @@ namespace NetPulse.Bypass
             if (string.IsNullOrEmpty(qname)) return false;
             string clean = FastNormalizeHost(qname);
             string key = qtype == 1 ? (clean + "|1") : (clean + "|" + qtype);
-            long nowTicks = DateTime.UtcNow.Ticks;
+            long nowTicks = NowUtcTicks();
             WireCacheEntry entry;
-            if (WireCache.TryGetValue(key, out entry) && entry.ExpiresAtTicks > nowTicks)
+            if (!WireCache.TryGetValue(key, out entry) || entry == null)
+                return false;
+
+            byte[] cachedWire = entry.WireResponse;
+            if (cachedWire == null || cachedWire.Length < 12)
+                return false;
+
+            int rcode = cachedWire[3] & 0x0F;
+            if (entry.ExpiresAtTicks > nowTicks)
             {
-                wireResponse = entry.WireResponse;
-                if (wireResponse != null && wireResponse.Length >= 12)
+                wireResponse = cachedWire;
+                if (rcode == 0 && qtype == 1)
                 {
-                    int rcode = wireResponse[3] & 0x0F;
-                    if (rcode == 0 && qtype == 1)
+                    // Live zero-allocation re-rank if a newer POP RTT or RST penalty arrived since caching (<5 us!)
+                    byte[] ranked = ReorderDnsWireARecordsByRtt(wireResponse);
+                    if (!ReferenceEquals(ranked, wireResponse))
                     {
-                        // Live zero-allocation re-rank if a newer POP RTT or RST penalty arrived since caching (<5 us!)
-                        byte[] ranked = ReorderDnsWireARecordsByRtt(wireResponse);
-                        if (!ReferenceEquals(ranked, wireResponse))
-                        {
-                            entry.WireResponse = ranked;
-                            wireResponse = ranked;
-                        }
+                        entry.WireResponse = ranked;
+                        entry.StaleWireResponse = null;
+                        wireResponse = ranked;
                     }
-                    if (rcode == 0 && qtype != 64 && qtype != 65 &&
-                        ShouldTriggerSwr(entry.CreatedAtTicks, entry.ExpiresAtTicks, nowTicks) &&
-                        Interlocked.CompareExchange(ref entry.RefreshStarted, 1, 0) == 0)
+                }
+                if (rcode == 0 && qtype != 64 && qtype != 65 &&
+                    ShouldTriggerSwr(entry.CreatedAtTicks, entry.ExpiresAtTicks, nowTicks) &&
+                    Interlocked.CompareExchange(ref entry.RefreshStarted, 1, 0) == 0)
+                {
+                    if (InFlightBackgroundWireRefreshes.TryAdd(key, 1))
                     {
                         byte[] templateQ = BuildDnsQueryWire(clean, qtype);
-                        TriggerBackgroundWireRefresh(clean, qtype, templateQ, Interlocked.Read(ref _networkEpoch));
+                        TriggerBackgroundWireRefresh(clean, qtype, templateQ, Interlocked.Read(ref _networkEpoch), key);
                     }
-                    return true;
                 }
+                return true;
             }
+
+            // Serve-Stale-While-Revalidate (StaleGraceSeconds = 300):
+            // If a NOERROR entry expired < 300s ago, return cached wire packet immediately (<1ms)
+            // with short 15s TTL clamped on wire while kicking off a deduplicated single-flight background refresh.
+            long staleAgeTicks = nowTicks - entry.ExpiresAtTicks;
+            if (rcode == 0 && qtype != 64 && qtype != 65 &&
+                staleAgeTicks >= 0 && staleAgeTicks < TimeSpan.FromSeconds(StaleGraceSeconds).Ticks)
+            {
+                byte[] baseWire = cachedWire;
+                if (qtype == 1)
+                {
+                    byte[] ranked = ReorderDnsWireARecordsByRtt(baseWire);
+                    if (!ReferenceEquals(ranked, baseWire))
+                    {
+                        entry.WireResponse = ranked;
+                        entry.StaleWireResponse = null;
+                        baseWire = ranked;
+                    }
+                }
+
+                byte[] staleReply = entry.StaleWireResponse;
+                if (staleReply == null)
+                {
+                    staleReply = ClampDnsWireResponseTtls(baseWire, StaleReplyWireTtlSeconds, StaleReplyWireTtlSeconds);
+                    entry.StaleWireResponse = staleReply;
+                }
+
+                wireResponse = staleReply;
+                Interlocked.Increment(ref _serveStaleHits);
+
+                long prevAttempt = Interlocked.Read(ref entry.LastStaleRefreshAttemptTicks);
+                if ((prevAttempt == 0 || (nowTicks - prevAttempt) >= TimeSpan.FromSeconds(10).Ticks) &&
+                    Interlocked.CompareExchange(ref entry.LastStaleRefreshAttemptTicks, nowTicks, prevAttempt) == prevAttempt)
+                {
+                    if (InFlightBackgroundWireRefreshes.TryAdd(key, 1))
+                    {
+                        byte[] templateQ = BuildDnsQueryWire(clean, qtype);
+                        TriggerBackgroundWireRefresh(clean, qtype, templateQ, Interlocked.Read(ref _networkEpoch), key);
+                    }
+                }
+                return true;
+            }
+
             return false;
         }
 
@@ -3996,9 +4306,19 @@ namespace NetPulse.Bypass
                 return;
             try
             {
+                long staleGraceTicks = TimeSpan.FromSeconds(StaleGraceSeconds).Ticks;
                 foreach (var kv in WireCache)
                 {
-                    if (kv.Value == null || kv.Value.ExpiresAtTicks <= nowTicks)
+                    WireCacheEntry e = kv.Value;
+                    if (e == null)
+                    {
+                        WireCacheEntry removed;
+                        WireCache.TryRemove(kv.Key, out removed);
+                        continue;
+                    }
+                    bool allowStale = e.WireResponse != null && e.WireResponse.Length >= 12 && (e.WireResponse[3] & 0x0F) == 0;
+                    long hardExpiryTicks = allowStale ? (e.ExpiresAtTicks + staleGraceTicks) : e.ExpiresAtTicks;
+                    if (hardExpiryTicks <= nowTicks)
                     {
                         WireCacheEntry removed;
                         WireCache.TryRemove(kv.Key, out removed);
@@ -4033,7 +4353,7 @@ namespace NetPulse.Bypass
             if (string.IsNullOrEmpty(qname) || wireResponse == null || wireResponse.Length < 12) return;
             string clean = FastNormalizeHost(qname);
             string key = qtype == 1 ? (clean + "|1") : (clean + "|" + qtype);
-            long nowTicks = DateTime.UtcNow.Ticks;
+            long nowTicks = NowUtcTicks();
             if (WireCache.Count > MaxWireCacheEntries) PruneWireCache(nowTicks);
 
             int rcode = wireResponse[3] & 0x0F;
@@ -4043,9 +4363,11 @@ namespace NetPulse.Bypass
             WireCache[key] = new WireCacheEntry
             {
                 WireResponse = wireResponse,
+                StaleWireResponse = null,
                 CreatedAtTicks = nowTicks,
                 ExpiresAtTicks = nowTicks + TimeSpan.FromSeconds(ttlSec).Ticks,
-                RefreshStarted = 0
+                RefreshStarted = 0,
+                LastStaleRefreshAttemptTicks = 0
             };
             if (rcode == 0 && qtype == 1)
             {
@@ -4091,7 +4413,7 @@ namespace NetPulse.Bypass
                 IPAddress[] ips = await ResolveAsync(qname, timeoutMs).ConfigureAwait(false);
                 if (ips != null && ips.Length > 0)
                 {
-                    int wireTtl = ClampWireReplyTtlSeconds(60);
+                    int wireTtl = ClampWireReplyTtlSeconds(WireReplyMaxTtlSeconds);
                     byte[] synth = BuildDnsARecordWire(queryWire, qname, ips, (uint)wireTtl);
                     if (synth != null)
                     {

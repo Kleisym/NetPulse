@@ -408,6 +408,11 @@ namespace NetPulse.Bypass
             };
         }
 
+        internal static bool IsBackgroundDiscoveryRunning
+        {
+            get { return Volatile.Read(ref _discoveryRunning) != 0; }
+        }
+
         /// <summary>
         /// Runs rapid border-hop discovery first, updates IspStrategyCore immediately, then probes
         /// real ISP behaviors (QUIC block, DNS hijack, 16KB throttle) asynchronously with TTL=117.

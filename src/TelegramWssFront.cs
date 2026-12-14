@@ -56,10 +56,11 @@ namespace NetPulse.Bypass
         public const int KeepalivePingIntervalMs = 30000; // Legacy active-bridge contract constant
         public const int KeepalivePongTimeoutMs = 20000;  // Legacy active-bridge contract constant
         public const int PortReleaseGraceSeconds = 15;    // Let trailing FIN/ACK exit cleanly without NAT loop
+        public static Func<uint, ushort, int, CancellationToken, Stream> SurgicalMasqueDeadDcOpener;
         internal static Func<int, bool, BypassProfile, Tuple<SslStream, Socket, ushort>> FailoverDialOverrideForTest;
         internal static Action<Socket> OnDialSocketCreatedForTest;
 
-        internal const int PooledFirstServerByteWatchdogMs = 900;
+        public const int PooledFirstServerByteWatchdogMs = 450;
 
         public static readonly string[] WhitelistSpoofSnis = PolymorphicStealthCodec.WhitelistBenignSnis;
 
@@ -106,11 +107,21 @@ namespace NetPulse.Bypass
         internal const int NonEuDcEdgeCooldownRepeatSec = 60;
         internal const int NonEuDcDeadCooldownSec = 30;
         internal const int DeepIdleHotFloorPerPrimaryDc = 1;
-        internal const int ActiveBridgeSilentWriteDeadPeerMs = 15000;
+        public const int ActiveBridgeSilentWriteDeadPeerMs = 3500;
+        public const int ActiveMediaBridgeSilentWriteDeadPeerMs = 6000;
+
+        public static bool IsDeadDc135Candidate(int dcId)
+        {
+            if (dcId == int.MinValue) return false;
+            int absDc = Math.Abs(dcId);
+            if (absDc > 10000) absDc %= 10000;
+            return absDc == 1 || absDc == 3 || absDc == 5;
+        }
 
         private static long _lastTelegramProxyActivityTicks;
         private static long _transparentRetryCount;
         private static long _activeBridgeDeadPeerCloses;
+        private static long _surgicalMasqueDeadDcConnections;
         private static int _lastMeasuredWssRttMs;
         internal static int ActiveBridgePingIntervalMsForTest;
         internal static int ActiveBridgePongTimeoutMsForTest;
@@ -121,6 +132,7 @@ namespace NetPulse.Bypass
         public static long LastTelegramProxyActivityTicks => Interlocked.Read(ref _lastTelegramProxyActivityTicks);
         public static long TransparentRetryCount => Interlocked.Read(ref _transparentRetryCount);
         public static long ActiveBridgeDeadPeerCloses => Interlocked.Read(ref _activeBridgeDeadPeerCloses);
+        public static long SurgicalMasqueDeadDcConnections { get { return Interlocked.Read(ref _surgicalMasqueDeadDcConnections); } }
         public static int LastMeasuredWssRttMs => Volatile.Read(ref _lastMeasuredWssRttMs);
         public static int ActiveBridgeCount => _activeBridgeTeardowns.Count;
         public static int PoolReadyCount => PrewarmedWsPool.Count;
@@ -755,11 +767,11 @@ namespace NetPulse.Bypass
             }
         }
 
-        private static readonly int[] SynStaggerDeltasMs = new int[] { 0, 25, 65, 110 }; // Cumulative: 0, 25, 90, 200ms
+        internal static readonly int[] SynStaggerDeltasMs = new int[] { 0, 180, 420 }; // Raised above 99-132ms wire RTT -> zero premature SYN aborts!
 
         /// <summary>
-        /// Races up to 4 staggered parallel TCP SYNs (0, 40, 140, 260ms) to ip:port using WinDivert-excluded
-        /// owned local ports so probabilistic ISP SYN drops (37.5% -> 1.9%) become instant connects without stalling.
+        /// Races up to 3 staggered parallel TCP SYNs (deltas 0, 180, 420ms — above physical wire RTT) to ip:port
+        /// using WinDivert-excluded owned local ports so healthy connections complete on 1 clean SYN with zero RST aborts.
         /// </summary>
         public static Socket DialTrackedEdgeWithRetry(string ip, int port, int timeoutMs, int attempts, out ushort winningLocalPort)
         {
@@ -775,7 +787,7 @@ namespace NetPulse.Bypass
             IPAddress parsed;
             if (!IPAddress.TryParse(ip, out parsed)) return null;
 
-            int count = Math.Max(1, Math.Min(attempts, 4));
+            int count = Math.Max(1, Math.Min(attempts, SynStaggerDeltasMs.Length));
             Socket winner = null;
             ushort winPort = 0;
             int done = 0;
@@ -957,7 +969,7 @@ namespace NetPulse.Bypass
                     {
                         int waitDelta = (idx == 1 && secondSynStaggerMsOverride > 0)
                             ? secondSynStaggerMsOverride
-                            : (idx < SynStaggerDeltasMs.Length ? SynStaggerDeltasMs[idx] : 100);
+                            : (idx < SynStaggerDeltasMs.Length ? SynStaggerDeltasMs[idx] : 240);
                         bool signalled = false;
                         try { signalled = winEvt.Wait(waitDelta, ct); }
                         catch (OperationCanceledException) { signalled = true; }
@@ -1225,8 +1237,8 @@ namespace NetPulse.Bypass
             object lockObj = new object();
 
             bool fastFailDc = (dcId == 1 || dcId == 3 || dcId == 5);
-            int synTimeoutMs = fastFailDc ? Math.Min(timeoutMs, NonEuDcSynTimeoutMs) : Math.Min(timeoutMs, 900);
-            int synAttempts = fastFailDc ? NonEuDcSynAttempts : 4;
+            int synTimeoutMs = fastFailDc ? Math.Min(timeoutMs, NonEuDcSynTimeoutMs) : Math.Min(timeoutMs, 950);
+            int synAttempts = fastFailDc ? NonEuDcSynAttempts : SynStaggerDeltasMs.Length;
             int tlsTimeoutMs = fastFailDc ? Math.Min(timeoutMs, NonEuDcTlsTimeoutMs) : Math.Min(timeoutMs, 1100);
             int secondSynStaggerMs = fastFailDc ? NonEuDcSynStaggerMs : 0;
             bool hasDistinctSecondary = !string.IsNullOrEmpty(secondaryIp) &&
@@ -1254,7 +1266,9 @@ namespace NetPulse.Bypass
                     int localAttempt = attempt;
                     if (localAttempt > 0)
                     {
-                        int hedgeDelayMs = fastFailDc ? NonEuDcSynStaggerMs : (hasDistinctSecondary ? (localAttempt == 1 ? 30 : 80) : 45);
+                        int hedgeDelayMs = fastFailDc
+                            ? NonEuDcSynStaggerMs
+                            : (hasDistinctSecondary ? (localAttempt == 1 ? 180 : 380) : 380);
                         try
                         {
                             if (winEvt.Wait(hedgeDelayMs, raceToken))
@@ -1376,8 +1390,8 @@ namespace NetPulse.Bypass
         /// </summary>
         public static class PrewarmedWsPool
         {
-            public const int MaxAgeMs = 35000;
-            public const int RefreshBeforeExpiryMs = 24000;
+            public const int MaxAgeMs = 45000;
+            public const int RefreshBeforeExpiryMs = 34000;
             public const int PoolKeepalivePingIntervalMs = 18000;
             public const int IdleBackoffThresholdMs = 300000;
             public const int ActiveMaintenanceIntervalMs = 5000;
@@ -1861,7 +1875,8 @@ namespace NetPulse.Bypass
             {
                 if (dcId != 2 && dcId != 4) return 0;
                 if (!tgRecentlyActive) return 1;
-                return isMedia ? 3 : 4;
+                if (isMedia) return (dcId == 2) ? 4 : 3;
+                return 2;
             }
 
             internal static int DesiredDeepIdleFloor(int dcId, bool isMedia)
@@ -1893,12 +1908,14 @@ namespace NetPulse.Bypass
                     int dc;
                     bool media;
                     DecodeBucketKey(DefaultBucketKeys[i], out dc, out media);
+                    int targetFloor = DesiredBucketFloor(dc, media, true);
+                    if (targetFloor <= 0) continue;
                     bool needsWarm = false;
                     lock (PoolLock)
                     {
                         if (!_active) return;
                         LinkedList<PooledWsEntry> list;
-                        if (!Buckets.TryGetValue(DefaultBucketKeys[i], out list) || list.Count < 3)
+                        if (!Buckets.TryGetValue(DefaultBucketKeys[i], out list) || list.Count < targetFloor)
                         {
                             needsWarm = true;
                         }
@@ -2320,7 +2337,7 @@ namespace NetPulse.Bypass
                         {
                             TrimIdleWsBufferPools(8);
                         }
-                        long deepIdleRefreshTicks = TimeSpan.FromMilliseconds(Math.Min(RefreshBeforeExpiryMs, 18000)).Ticks;
+                        long deepIdleRefreshTicks = TimeSpan.FromMilliseconds(Math.Min(RefreshBeforeExpiryMs, 22000)).Ticks;
                         int[] primaryDcs = new int[] { 2, 4 };
                         for (int i = 0; i < primaryDcs.Length; i++)
                         {
@@ -2589,6 +2606,13 @@ namespace NetPulse.Bypass
         internal static SslStream OpenSpoofedWssSession(int dcId, bool isMedia, BypassProfile profile,
             out Socket edgeSocket, out string usedSni, out ushort trackedLocalPort, out bool fromPool, int timeoutMs = 2600)
         {
+            return OpenSpoofedWssSessionInternal(dcId, isMedia, profile, out edgeSocket, out usedSni, out trackedLocalPort, out fromPool, timeoutMs, true);
+        }
+
+        private static SslStream OpenSpoofedWssSessionInternal(int dcId, bool isMedia, BypassProfile profile,
+            out Socket edgeSocket, out string usedSni, out ushort trackedLocalPort, out bool fromPool, int timeoutMs,
+            bool allowMasqueWssFailover)
+        {
             SslStream pooledSsl;
             if (PrewarmedWsPool.TryCheckout(dcId, isMedia, out pooledSsl, out edgeSocket, out usedSni, out trackedLocalPort))
             {
@@ -2598,19 +2622,27 @@ namespace NetPulse.Bypass
 
             fromPool = false;
             return OpenFreshWssSession(dcId, isMedia, profile, CancellationToken.None, null, null,
-                out edgeSocket, out usedSni, out trackedLocalPort, timeoutMs);
+                out edgeSocket, out usedSni, out trackedLocalPort, timeoutMs, false, allowMasqueWssFailover);
         }
 
         internal static SslStream OpenFreshWssSession(int dcId, bool isMedia, BypassProfile profile,
             CancellationToken ct, Action<ushort, Socket> onTrackSocket, Action<ushort> onUntrackSocket,
             out Socket edgeSocket, out string usedSni, out ushort trackedLocalPort, int timeoutMs = 2600,
-            bool singleAttemptForBackground = false)
+            bool singleAttemptForBackground = false, bool allowMasqueWssFailover = true)
         {
             edgeSocket = null;
             usedSni = null;
             trackedLocalPort = 0;
             if (ct.IsCancellationRequested) return null;
-            if (IsDcWssDead(dcId)) return null;
+            if (IsDcWssDead(dcId))
+            {
+                if (!singleAttemptForBackground && allowMasqueWssFailover &&
+                    IsDeadDc135Candidate(dcId) && SurgicalMasqueDeadDcOpener != null)
+                {
+                    return TryOpenDeadDcWssOverSurgicalMasque(dcId, isMedia, Math.Min(timeoutMs, 2600), ct, out usedSni);
+                }
+                return null;
+            }
 
             string[] candidateHosts = CandidateWssHostsForDc(dcId, isMedia);
             string[] edgeIps = VerifiedWssEdgeIpsForDc(dcId);
@@ -2650,6 +2682,11 @@ namespace NetPulse.Bypass
                 if (fastFailDc)
                 {
                     MarkDcWssDead(dcId, NonEuDcDeadCooldownSec);
+                    if (!singleAttemptForBackground && allowMasqueWssFailover &&
+                        IsDeadDc135Candidate(dcId) && SurgicalMasqueDeadDcOpener != null)
+                    {
+                        return TryOpenDeadDcWssOverSurgicalMasque(dcId, isMedia, Math.Min(timeoutMs, 2600), ct, out usedSni);
+                    }
                     return null;
                 }
                 if (cooledIps.Count > 0) orderedIps.AddRange(cooledIps);
@@ -2693,7 +2730,9 @@ namespace NetPulse.Bypass
                 }
             }
 
-            int synBudgetMs = fastFailDc ? Math.Min(timeoutMs, NonEuDcSynTimeoutMs) : Math.Min(timeoutMs, 900);
+            int synBudgetMs = fastFailDc
+                ? Math.Min(timeoutMs, NonEuDcSynTimeoutMs)
+                : (singleAttemptForBackground ? Math.Min(timeoutMs, 1200) : Math.Min(timeoutMs, 950));
             int tlsBudgetMs = fastFailDc ? Math.Min(timeoutMs, NonEuDcTlsTimeoutMs) : Math.Min(timeoutMs, 1100);
             int secondSynStaggerMs = fastFailDc ? NonEuDcSynStaggerMs : 0;
             // For 2-IP DCs (DC2/4), fall back through orderedIps[0..] if the hedged wave hit a transient TLS/HTTP reset;
@@ -2706,7 +2745,10 @@ namespace NetPulse.Bypass
                 for (int i = startIdx; i < maxIdx && !ct.IsCancellationRequested; i++)
                 {
                     string ip = orderedIps[i];
-                    int synRetryCount = IsPrimaryHealthyWssEdge(ip) ? 4 : (fastFailDc ? NonEuDcSynAttempts : 2);
+                    // Background PrewarmedWsPool replenishes MUST use synAttempts = 1 (single clean SYN, ZERO parallel SYNs/aborts!).
+                    int synRetryCount = singleAttemptForBackground
+                        ? 1
+                        : (IsPrimaryHealthyWssEdge(ip) ? SynStaggerDeltasMs.Length : (fastFailDc ? NonEuDcSynAttempts : 2));
                     string spoofSni = NextWhitelistSni();
                     string wssHost = candidateHosts[0];
                     Socket sock;
@@ -2749,6 +2791,145 @@ namespace NetPulse.Bypass
             if (!singleAttemptForBackground && !anyTcpConnected && fastFailDc)
             {
                 MarkDcWssDead(dcId, NonEuDcDeadCooldownSec);
+            }
+            if (!singleAttemptForBackground && allowMasqueWssFailover &&
+                IsDeadDc135Candidate(dcId) && SurgicalMasqueDeadDcOpener != null)
+            {
+                return TryOpenDeadDcWssOverSurgicalMasque(dcId, isMedia, Math.Min(timeoutMs, 2600), ct, out usedSni);
+            }
+            return null;
+        }
+
+        private static bool TryParseIpv4HostOrder(string ipStr, out uint ipHostOrder)
+        {
+            ipHostOrder = 0u;
+            if (string.IsNullOrWhiteSpace(ipStr)) return false;
+            IPAddress parsed;
+            if (!IPAddress.TryParse(ipStr.Trim(), out parsed) || parsed.AddressFamily != AddressFamily.InterNetwork)
+                return false;
+            byte[] b = parsed.GetAddressBytes();
+            ipHostOrder = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+            return true;
+        }
+
+        /// <summary>
+        /// Opens a direct raw TCP stream to a TSPU-blocked Telegram DC1/DC3/DC5 server via the injected
+        /// SurgicalMasqueDeadDcOpener delegate. Strictly gated to dead DC1/DC3/DC5 ONLY — NEVER DC2/DC4!
+        /// </summary>
+        internal static Stream TryOpenDeadDcViaSurgicalMasque(string origDstIp, int origDstPort, int dcId, int timeoutMs, CancellationToken ct)
+        {
+            if (!IsDeadDc135Candidate(dcId)) return null;
+            Func<uint, ushort, int, CancellationToken, Stream> opener = SurgicalMasqueDeadDcOpener;
+            if (opener == null || ct.IsCancellationRequested) return null;
+
+            int normalizedDc = Math.Abs(dcId);
+            if (normalizedDc > 10000) normalizedDc %= 10000;
+            ushort port = (origDstPort == 80 || origDstPort == 443 || origDstPort == 5222)
+                ? (ushort)origDstPort
+                : (ushort)443;
+
+            var candidates = new List<string>(3);
+            if (!string.IsNullOrWhiteSpace(origDstIp))
+            {
+                string trimmed = origDstIp.Trim();
+                int ipDc = DetectTelegramDc(trimmed);
+                if (IsValidPublicTelegramEdgeIpv4(trimmed) && !IsPrimaryHealthyWssEdge(trimmed) && IsDeadDc135Candidate(ipDc))
+                {
+                    candidates.Add(trimmed);
+                }
+            }
+            string[] staticIps = VerifiedDirectMtprotoIpsForDc(normalizedDc);
+            for (int i = 0; i < staticIps.Length && candidates.Count < 3; i++)
+            {
+                string ip = staticIps[i];
+                if (!candidates.Contains(ip) && !IsPrimaryHealthyWssEdge(ip) && IsDeadDc135Candidate(DetectTelegramDc(ip)))
+                {
+                    candidates.Add(ip);
+                }
+            }
+
+            int maxAttempts = Math.Min(2, candidates.Count);
+            int perTryBudget = Math.Max(800, Math.Min(timeoutMs, 2600));
+            for (int i = 0; i < maxAttempts && !ct.IsCancellationRequested; i++)
+            {
+                uint dstIpHostOrder;
+                if (!TryParseIpv4HostOrder(candidates[i], out dstIpHostOrder)) continue;
+                try
+                {
+                    Stream s = opener(dstIpHostOrder, port, perTryBudget, ct);
+                    if (s != null)
+                    {
+                        Interlocked.Increment(ref _surgicalMasqueDeadDcConnections);
+                        return s;
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Opens a TLS + WebSocket (/apiws) session to a TSPU-blocked Telegram DC1/DC3/DC5 WSS edge
+        /// over the injected SurgicalMasqueDeadDcOpener delegate. Strictly gated to DC1/DC3/DC5 ONLY — NEVER DC2/DC4!
+        /// </summary>
+        internal static SslStream TryOpenDeadDcWssOverSurgicalMasque(int dcId, bool isMedia, int timeoutMs,
+            CancellationToken ct, out string usedSni)
+        {
+            usedSni = null;
+            if (!IsDeadDc135Candidate(dcId)) return null;
+            Func<uint, ushort, int, CancellationToken, Stream> opener = SurgicalMasqueDeadDcOpener;
+            if (opener == null || ct.IsCancellationRequested) return null;
+
+            int normalizedDc = Math.Abs(dcId);
+            if (normalizedDc > 10000) normalizedDc %= 10000;
+            string[] candidateHosts = CandidateWssHostsForDc(normalizedDc, isMedia);
+            string[] edgeIps = VerifiedWssEdgeIpsForDc(normalizedDc);
+            int budgetMs = Math.Max(1000, Math.Min(timeoutMs, 2600));
+
+            int maxEdges = Math.Min(2, edgeIps.Length);
+            for (int i = 0; i < maxEdges && !ct.IsCancellationRequested; i++)
+            {
+                string ip = edgeIps[i];
+                if (IsPrimaryHealthyWssEdge(ip)) continue;
+                uint edgeIpHostOrder;
+                if (!TryParseIpv4HostOrder(ip, out edgeIpHostOrder)) continue;
+
+                Stream inner = null;
+                SslStream ssl = null;
+                try
+                {
+                    inner = opener(edgeIpHostOrder, 443, budgetMs, ct);
+                    if (inner == null) continue;
+                    if (inner.CanTimeout)
+                    {
+                        try { inner.ReadTimeout = budgetMs; inner.WriteTimeout = budgetMs; } catch { }
+                    }
+
+                    string wssHost = candidateHosts[0];
+                    ssl = new SslStream(inner, false,
+                        (sender, cert, chain, errors) => VerifyOfficialTelegramCertificate(cert, chain, errors));
+                    inner = null; // owned by ssl now
+                    ssl.AuthenticateAsClient(wssHost, null, DohResolver.SafeClientSslProtocols, false);
+
+                    int httpStatus;
+                    if (!ct.IsCancellationRequested && PerformWebSocketUpgrade(ssl, wssHost, out httpStatus))
+                    {
+                        if (ssl.CanTimeout)
+                        {
+                            try { ssl.ReadTimeout = Timeout.Infinite; ssl.WriteTimeout = Timeout.Infinite; } catch { }
+                        }
+                        usedSni = "WARP-MASQUE -> " + wssHost;
+                        Interlocked.Increment(ref _surgicalMasqueDeadDcConnections);
+                        return ssl;
+                    }
+                    try { ssl.Dispose(); } catch { }
+                    ssl = null;
+                }
+                catch
+                {
+                    if (ssl != null) { try { ssl.Dispose(); } catch { } }
+                    if (inner != null) { try { inner.Dispose(); } catch { } }
+                }
             }
             return null;
         }
@@ -3211,17 +3392,21 @@ namespace NetPulse.Bypass
             int sharedResourceRefs = 2; // 1 for upload worker + 1 for main read loop
             long lastBridgeActivityUtcTicks = DateTime.UtcNow.Ticks;
             long lastClientWriteUtcTicks = initialLen > 0 ? lastBridgeActivityUtcTicks : 0L;
+            long firstUnansweredClientWriteUtcTicks = initialLen > 0 ? lastBridgeActivityUtcTicks : 0L;
             long bridgeId = Interlocked.Increment(ref _nextBridgeId);
             _activeBridgeTeardowns[bridgeId] = () => triggerTeardown(true);
 
+            int defaultSilentWriteDeadPeerMs = isMedia
+                ? ActiveMediaBridgeSilentWriteDeadPeerMs
+                : ActiveBridgeSilentWriteDeadPeerMs;
             int silentWriteDeadPeerMs = ActiveBridgeSilentWriteDeadPeerMsForTest > 0
                 ? ActiveBridgeSilentWriteDeadPeerMsForTest
-                : ActiveBridgeSilentWriteDeadPeerMs;
+                : defaultSilentWriteDeadPeerMs;
             int watchdogPeriodMs = ActiveBridgeWatchdogPeriodMsForTest > 0
                 ? Math.Max(40, ActiveBridgeWatchdogPeriodMsForTest)
                 : (ActiveBridgeSilentWriteDeadPeerMsForTest > 0
-                    ? Math.Min(5000, Math.Max(40, ActiveBridgeSilentWriteDeadPeerMsForTest / 3))
-                    : 5000);
+                    ? Math.Min(1000, Math.Max(40, ActiveBridgeSilentWriteDeadPeerMsForTest / 3))
+                    : 1000);
             int pingIntervalMs = ActiveBridgePingIntervalMsForTest > 0
                 ? ActiveBridgePingIntervalMsForTest
                 : KeepalivePingIntervalMs;
@@ -3273,6 +3458,12 @@ namespace NetPulse.Bypass
 
                     bool clientWaitingForReply = lastCliTicks > lastSrvTicks &&
                         (nowTicks - lastCliTicks) >= unansweredWritePingTicks;
+                    long unansweredSinceTicks = Interlocked.Read(ref firstUnansweredClientWriteUtcTicks);
+                    if (unansweredSinceTicks != 0 && lastSrvTicks > unansweredSinceTicks)
+                    {
+                        Interlocked.CompareExchange(ref firstUnansweredClientWriteUtcTicks, 0L, unansweredSinceTicks);
+                        unansweredSinceTicks = 0L;
+                    }
                     bool allowClientWsPing = ShouldSendClientInitiatedWsPing(ActiveBridgePingIntervalMsForTest);
 
                     // 1. If a liveness Ping is already pending and NO server frame/Pong arrived in time -> dead upstream!
@@ -3317,16 +3508,15 @@ namespace NetPulse.Bypass
                             }
                         }
                     }
-                    // 2b. Production half-open bridge recovery (allowClientWsPing == false):
-                    //     When Telegram client wrote payload to an active non-media chat bridge and zero server frames
-                    //     arrived for >= 15s (lastCliTicks > lastSrvTicks), fast-RST the wedged upstream so Telegram
-                    //     Desktop reconnects instantaneously onto a <10ms hot pooled WSS socket.
+                    // 2b. Production half-open bridge recovery (allowClientWsPing == false) for BOTH chat (3.5s) & media (6.0s):
+                    //     When Telegram client wrote payload and zero server frames arrived for >= silentWriteDeadPeerMs
+                    //     (anchored to first unanswered write so client retries never delay recovery), fast-RST the wedged
+                    //     upstream so Telegram Desktop reconnects instantaneously onto a hot pooled WSS socket.
                     else if (!allowClientWsPing &&
-                             !isMedia &&
                              !clientReadEndedOrErrored &&
-                             Interlocked.Read(ref serverPayloadBytes) > 0 &&
-                             lastCliTicks > lastSrvTicks &&
-                             (nowTicks - lastCliTicks) >= silentWriteDeadPeerTicks)
+                             (Interlocked.Read(ref serverPayloadBytes) > 0 || !canFailover) &&
+                             unansweredSinceTicks != 0 &&
+                             (nowTicks - unansweredSinceTicks) >= silentWriteDeadPeerTicks)
                     {
                         Interlocked.Increment(ref _activeBridgeDeadPeerCloses);
                         triggerTeardown(true);
@@ -3359,6 +3549,7 @@ namespace NetPulse.Bypass
                         long writeNowTicks = DateTime.UtcNow.Ticks;
                         Interlocked.Exchange(ref lastBridgeActivityUtcTicks, writeNowTicks);
                         Interlocked.Exchange(ref lastClientWriteUtcTicks, writeNowTicks);
+                        Interlocked.CompareExchange(ref firstUnansweredClientWriteUtcTicks, writeNowTicks, 0L);
                         long lastGlobalAct = Interlocked.Read(ref _lastTelegramProxyActivityTicks);
                         if (writeNowTicks - lastGlobalAct >= TimeSpan.FromSeconds(30).Ticks)
                         {
@@ -3486,6 +3677,7 @@ namespace NetPulse.Bypass
                         {
                             long rxNowTicks = DateTime.UtcNow.Ticks;
                             Interlocked.Exchange(ref lastBridgeActivityUtcTicks, rxNowTicks);
+                            Interlocked.Exchange(ref firstUnansweredClientWriteUtcTicks, 0L);
                             long lastGlobalActRx = Interlocked.Read(ref _lastTelegramProxyActivityTicks);
                             if (rxNowTicks - lastGlobalActRx >= TimeSpan.FromSeconds(30).Ticks)
                             {
@@ -4325,10 +4517,34 @@ namespace NetPulse.Bypass
             catch { }
         }
 
+        internal static bool IsOfficialTelegramHttpsSni(string sni)
+        {
+            if (string.IsNullOrWhiteSpace(sni)) return false;
+            string s = sni.Trim().ToLowerInvariant();
+            return s == "telegram.org" || s.EndsWith(".telegram.org", StringComparison.Ordinal) ||
+                   s == "t.me" || s.EndsWith(".t.me", StringComparison.Ordinal) ||
+                   s == "telesco.pe" || s.EndsWith(".telesco.pe", StringComparison.Ordinal) ||
+                   s == "tg.dev" || s.EndsWith(".tg.dev", StringComparison.Ordinal) ||
+                   s == "telegra.ph" || s.EndsWith(".telegra.ph", StringComparison.Ordinal) ||
+                   s == "tdesktop.com" || s.EndsWith(".tdesktop.com", StringComparison.Ordinal) ||
+                   s == "fragment.com" || s.EndsWith(".fragment.com", StringComparison.Ordinal) ||
+                   s == "ton.org" || s.EndsWith(".ton.org", StringComparison.Ordinal);
+        }
+
+        internal static bool LooksLikeTelegramFakeTls(byte[] buf, int len, string detectedSni, string origDstIp)
+        {
+            if (buf == null || len < 43 || !TlsDpiSplitter.LooksLikeClientHello(buf, len)) return false;
+            // Official Telegram web/API/CDN always sends a Telegram SNI; a ClientHello aimed at a Telegram DC IP
+            // with an empty or non-Telegram decoy SNI is FakeTLS whose ClientRandom carries an HMAC over the raw record.
+            if (IsOfficialTelegramHttpsSni(detectedSni)) return false;
+            return DetectTelegramDc(origDstIp) > 0;
+        }
+
         /// <summary>
         /// Shared transparent Telegram DC stream handler used by both WinDivert NAT (NetworkStream)
         /// and Wintun Split-Tunnel (TunTcpStream): routes MTProto Obfuscated2 over Spoofed-SNI WSS
-        /// and Telegram HTTPS/TLS over resolved actual host / edge IPs with v6.2 zero-spin userspace desync.
+        /// (with surgical WARP MASQUE failover strictly for dead DC1/DC3/DC5), preserves FakeTLS
+        /// ClientHello records intact (never splitting HMAC), and routes Telegram HTTPS/TLS cleanly.
         /// </summary>
         internal static void HandleTransparentStream(Stream clientStream, string origDstIp, int origDstPort,
             int initialReadTimeoutMs = 6000, Socket clientSocket = null)
@@ -4366,6 +4582,8 @@ namespace NetPulse.Bypass
                 // Case 1: Raw MTProto Obfuscated2 from Telegram Desktop / AyuGram / 64Gram
                 if (firstLen >= 64 && !TlsDpiSplitter.LooksLikeClientHello(firstBuf, firstLen))
                 {
+                    byte origByte60 = firstBuf[60];
+                    byte origByte61 = firstBuf[61];
                     int effectiveDc;
                     bool isMedia;
                     short rawDc;
@@ -4376,9 +4594,9 @@ namespace NetPulse.Bypass
                         string usedSni;
                         ushort trackedPort;
                         bool fromPool;
-                        SslStream wss = OpenSpoofedWssSession(
+                        SslStream wss = OpenSpoofedWssSessionInternal(
                             effectiveDc, isMedia, BypassProfile.SmartMultiSplit,
-                            out wssSock, out usedSni, out trackedPort, out fromPool, 2200);
+                            out wssSock, out usedSni, out trackedPort, out fromPool, 2200, false);
                         if (wss != null)
                         {
                             MarkTelegramProxyActivity();
@@ -4388,7 +4606,50 @@ namespace NetPulse.Bypass
                             return;
                         }
 
-                        // If WSS edges for this DC are TSPU SYN-blocked (e.g. DC1/3/5), fall back immediately to
+                        // Surgical WARP MASQUE failover STRICTLY for TSPU-dead DC1/DC3/DC5 (NEVER DC2/DC4!)
+                        if (IsDeadDc135Candidate(effectiveDc) && SurgicalMasqueDeadDcOpener != null)
+                        {
+                            byte patched60 = firstBuf[60];
+                            byte patched61 = firstBuf[61];
+                            if (rawDc == 0)
+                            {
+                                firstBuf[60] = origByte60;
+                                firstBuf[61] = origByte61;
+                            }
+                            Stream masqueStream = TryOpenDeadDcViaSurgicalMasque(origDstIp, origDstPort, effectiveDc, 2600, CancellationToken.None);
+                            if (masqueStream != null)
+                            {
+                                try
+                                {
+                                    masqueStream.Write(firstBuf, 0, firstLen);
+                                    masqueStream.Flush();
+                                    MarkTelegramProxyActivity();
+                                    closedByBridge = true;
+                                    PumpStreamToStreamBidirectional(clientStream, masqueStream, clientSocket, isMedia);
+                                    return;
+                                }
+                                catch
+                                {
+                                    try { masqueStream.Dispose(); } catch { }
+                                }
+                            }
+
+                            // Secondary MASQUE WSS fallback for DC1/3/5 if raw MTProto TCP via MASQUE did not connect
+                            firstBuf[60] = patched60;
+                            firstBuf[61] = patched61;
+                            string masqueSni;
+                            SslStream masqueWss = TryOpenDeadDcWssOverSurgicalMasque(effectiveDc, isMedia, 2600, CancellationToken.None, out masqueSni);
+                            if (masqueWss != null)
+                            {
+                                MarkTelegramProxyActivity();
+                                closedByBridge = true;
+                                BridgeClientToWssWithFailover(clientSocket, clientStream, masqueWss, null, 0,
+                                    effectiveDc, isMedia, BypassProfile.SmartMultiSplit, false, firstBuf, firstLen, null);
+                                return;
+                            }
+                        }
+
+                        // If WSS edges for this DC are TSPU SYN-blocked (e.g. DC1/3/5 without MASQUE), fall back immediately to
                         // tracked direct MTProto TCP (only if original Obfuscated2 [60..61] wasn't rewritten/zeroed).
                         if (rawDc != 0)
                         {
@@ -4420,7 +4681,7 @@ namespace NetPulse.Bypass
                     }
                 }
 
-                // Case 2: HTTPS/TLS (web.telegram.org, t.me, api.telegram.org, cdn*.telesco.pe)
+                // Case 2: HTTPS/TLS (web.telegram.org, t.me, api.telegram.org, cdn*.telesco.pe) AND Intact FakeTLS
                 if (TlsDpiSplitter.LooksLikeClientHello(firstBuf, firstLen))
                 {
                     int expectedHello = TlsDpiSplitter.ExpectedClientHelloLength(firstBuf, firstLen);
@@ -4442,6 +4703,81 @@ namespace NetPulse.Bypass
 
                     MarkTelegramProxyActivity();
                     string detectedSni = TlsDpiSplitter.ExtractSniHostname(firstBuf, firstLen);
+
+                    // Case 2a: Telegram FakeTLS ClientHello — NEVER split TLS records (breaks ClientRandom HMAC!).
+                    // Pass intact directly first, and for TSPU-dead DC1/3/5 seamlessly route intact via SurgicalMasqueDeadDcOpener.
+                    if (LooksLikeTelegramFakeTls(firstBuf, firstLen, detectedSni, origDstIp))
+                    {
+                        int fakePort = (origDstPort == 80 || origDstPort == 443 || origDstPort == 5222) ? origDstPort : 443;
+                        if (!IsDcDirectDead(fallbackDc) && IsValidPublicTelegramEdgeIpv4(origDstIp))
+                        {
+                            ushort directPort = 0;
+                            Socket directSock = DialTrackedEdgeWithRetry(origDstIp, fakePort, 650, 1, out directPort);
+                            if (directSock != null)
+                            {
+                                try
+                                {
+                                    ConfigureWssSocket(directSock);
+                                    directSock.ReceiveTimeout = 1200;
+                                    directSock.SendTimeout = 1500;
+                                    TlsDpiSplitter.SendAllSocket(directSock, firstBuf, 0, firstLen);
+
+                                    byte[] fakePeek = new byte[512];
+                                    int fakeRespLen = directSock.Receive(fakePeek, 0, fakePeek.Length, SocketFlags.None);
+                                    if (fakeRespLen > 0)
+                                    {
+                                        directSock.ReceiveTimeout = 0;
+                                        directSock.SendTimeout = 0;
+                                        clientStream.Write(fakePeek, 0, fakeRespLen);
+                                        clientStream.Flush();
+                                        closedByBridge = true;
+                                        PumpStreamToSocketBidirectional(clientStream, directSock,
+                                            () =>
+                                            {
+                                                if (clientSocket != null) AbortSocketQuietly(clientSocket, true);
+                                                else
+                                                {
+                                                    IAbortableStream abStream = clientStream as IAbortableStream;
+                                                    if (abStream != null) abStream.Abort();
+                                                }
+                                            },
+                                            clientSocket);
+                                        return;
+                                    }
+                                }
+                                catch { }
+                                finally
+                                {
+                                    try { directSock.Close(); } catch { }
+                                    if (directPort != 0) ReleaseTrackedLocalPort(directPort);
+                                }
+                            }
+                        }
+
+                        if (IsDeadDc135Candidate(fallbackDc) && SurgicalMasqueDeadDcOpener != null)
+                        {
+                            Stream masqueStream = TryOpenDeadDcViaSurgicalMasque(origDstIp, fakePort, fallbackDc, 2600, CancellationToken.None);
+                            if (masqueStream != null)
+                            {
+                                try
+                                {
+                                    masqueStream.Write(firstBuf, 0, firstLen);
+                                    masqueStream.Flush();
+                                    closedByBridge = true;
+                                    PumpStreamToStreamBidirectional(clientStream, masqueStream, clientSocket, false);
+                                    return;
+                                }
+                                catch
+                                {
+                                    try { masqueStream.Dispose(); } catch { }
+                                }
+                            }
+                        }
+
+                        sendRstOnAbort = true;
+                        return;
+                    }
+
                     UserspaceDesyncStrategy[] strats = new UserspaceDesyncStrategy[]
                     {
                         UserspaceDesyncStrategy.Compact4Record,
@@ -4461,7 +4797,7 @@ namespace NetPulse.Bypass
                         if (edgeIp == null) edgeIp = edgeCandidates[attempt % edgeCandidates.Count];
 
                         ushort edgePort = 0;
-                        Socket edgeSock = DialTrackedEdgeWithRetry(edgeIp, 443, 1200, 4, out edgePort);
+                        Socket edgeSock = DialTrackedEdgeWithRetry(edgeIp, 443, 1200, SynStaggerDeltasMs.Length, out edgePort);
                         if (edgeSock == null)
                         {
                             MarkEdgeCooldown(edgeIp, 60);
@@ -4500,6 +4836,57 @@ namespace NetPulse.Bypass
 
                     sendRstOnAbort = true;
                     return;
+                }
+
+                // Case 3: Plain HTTP MTProto transport (e.g. POST /api) — pass intact instead of hard-RSTing
+                if (LooksLikePlainHttpPrefix(firstBuf, firstLen))
+                {
+                    int httpPort = (origDstPort == 80 || origDstPort == 443 || origDstPort == 5222) ? origDstPort : 80;
+                    if (IsDeadDc135Candidate(fallbackDc) && SurgicalMasqueDeadDcOpener != null)
+                    {
+                        Stream masqueStream = TryOpenDeadDcViaSurgicalMasque(origDstIp, httpPort, fallbackDc, 2600, CancellationToken.None);
+                        if (masqueStream != null)
+                        {
+                            try
+                            {
+                                masqueStream.Write(firstBuf, 0, firstLen);
+                                masqueStream.Flush();
+                                MarkTelegramProxyActivity();
+                                closedByBridge = true;
+                                PumpStreamToStreamBidirectional(clientStream, masqueStream, clientSocket, false);
+                                return;
+                            }
+                            catch
+                            {
+                                try { masqueStream.Dispose(); } catch { }
+                            }
+                        }
+                    }
+                    if (!IsDcDirectDead(fallbackDc) && IsValidPublicTelegramEdgeIpv4(origDstIp))
+                    {
+                        ushort directPort = 0;
+                        Socket directSock = DialTrackedEdgeWithRetry(origDstIp, httpPort, 650, 1, out directPort);
+                        if (directSock != null)
+                        {
+                            try
+                            {
+                                using (directSock)
+                                {
+                                    ConfigureWssSocket(directSock);
+                                    TlsDpiSplitter.SendAllSocket(directSock, firstBuf, 0, firstLen);
+                                    MarkTelegramProxyActivity();
+                                    closedByBridge = true;
+                                    PumpStreamToSocketBidirectional(clientStream, directSock, null, clientSocket);
+                                    return;
+                                }
+                            }
+                            catch { }
+                            finally
+                            {
+                                if (directPort != 0) ReleaseTrackedLocalPort(directPort);
+                            }
+                        }
+                    }
                 }
 
                 sendRstOnAbort = true;
@@ -4699,6 +5086,149 @@ namespace NetPulse.Bypass
                 if (clientSocket != null)
                 {
                     try { clientSocket.Shutdown(SocketShutdown.Send); } catch { }
+                }
+                else
+                {
+                    try { clientStream.Dispose(); } catch { }
+                }
+                try { done.Wait(1500); } catch { }
+                if (Interlocked.Decrement(ref refs) == 0)
+                {
+                    try { done.Dispose(); } catch { }
+                }
+            }
+        }
+
+        internal static void PumpStreamToStreamBidirectional(Stream clientStream, Stream remoteStream, Socket clientSocket = null, bool isMedia = false)
+        {
+            var done = new ManualResetEventSlim(false);
+            int refs = 2;
+            int teardownStarted = 0;
+            long nowInit = DateTime.UtcNow.Ticks;
+            long lastActivityTicks = nowInit;
+            long lastSrvTicks = nowInit;
+            long firstUnansweredCliTicks = nowInit;
+            int silentLimitMs = isMedia ? ActiveMediaBridgeSilentWriteDeadPeerMs : ActiveBridgeSilentWriteDeadPeerMs;
+            long silentLimitTicks = TimeSpan.FromMilliseconds(silentLimitMs).Ticks;
+            long idleCapTicks = TimeSpan.FromMinutes(30).Ticks;
+            long bridgeId = Interlocked.Increment(ref _nextBridgeId);
+
+            Action<bool> teardown = delegate(bool forceRst)
+            {
+                if (Interlocked.Exchange(ref teardownStarted, 1) != 0) return;
+                try { remoteStream.Close(); } catch { }
+                if (clientSocket != null)
+                {
+                    AbortSocketQuietly(clientSocket, forceRst);
+                }
+                else
+                {
+                    if (forceRst)
+                    {
+                        IAbortableStream ab = clientStream as IAbortableStream;
+                        if (ab != null)
+                        {
+                            try { ab.Abort(); } catch { }
+                        }
+                        else
+                        {
+                            try { clientStream.Close(); } catch { }
+                        }
+                    }
+                    else
+                    {
+                        try { clientStream.Close(); } catch { }
+                    }
+                }
+            };
+            _activeBridgeTeardowns[bridgeId] = delegate { teardown(true); };
+
+            Timer watchdog = new Timer(delegate
+            {
+                try
+                {
+                    if (Volatile.Read(ref teardownStarted) != 0) return;
+                    long now = DateTime.UtcNow.Ticks;
+                    long unans = Interlocked.Read(ref firstUnansweredCliTicks);
+                    long srv = Interlocked.Read(ref lastSrvTicks);
+                    if (unans != 0 && srv > unans)
+                    {
+                        Interlocked.CompareExchange(ref firstUnansweredCliTicks, 0L, unans);
+                        unans = 0L;
+                    }
+                    if (unans != 0 && (now - unans) >= silentLimitTicks)
+                    {
+                        Interlocked.Increment(ref _activeBridgeDeadPeerCloses);
+                        teardown(true);
+                        return;
+                    }
+                    if ((now - Interlocked.Read(ref lastActivityTicks)) >= idleCapTicks)
+                    {
+                        teardown(false);
+                    }
+                }
+                catch { }
+            }, null, 1000, 1000);
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                byte[] buf = RentWsBuffer();
+                try
+                {
+                    int n;
+                    while ((n = clientStream.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        long t = DateTime.UtcNow.Ticks;
+                        Interlocked.Exchange(ref lastActivityTicks, t);
+                        Interlocked.CompareExchange(ref firstUnansweredCliTicks, t, 0L);
+                        long lastGlobal = Interlocked.Read(ref _lastTelegramProxyActivityTicks);
+                        if (t - lastGlobal >= TimeSpan.FromSeconds(30).Ticks)
+                        {
+                            Interlocked.Exchange(ref _lastTelegramProxyActivityTicks, t);
+                        }
+                        remoteStream.Write(buf, 0, n);
+                        remoteStream.Flush();
+                    }
+                }
+                catch { }
+                finally
+                {
+                    ReturnWsBuffer(buf);
+                    try { remoteStream.Close(); } catch { }
+                    try { done.Set(); } catch { }
+                    if (Interlocked.Decrement(ref refs) == 0)
+                    {
+                        try { done.Dispose(); } catch { }
+                    }
+                }
+            });
+
+            byte[] buf2 = RentWsBuffer();
+            try
+            {
+                int n;
+                while ((n = remoteStream.Read(buf2, 0, buf2.Length)) > 0)
+                {
+                    long t = DateTime.UtcNow.Ticks;
+                    Interlocked.Exchange(ref lastActivityTicks, t);
+                    Interlocked.Exchange(ref lastSrvTicks, t);
+                    Interlocked.Exchange(ref firstUnansweredCliTicks, 0L);
+                    clientStream.Write(buf2, 0, n);
+                    clientStream.Flush();
+                }
+            }
+            catch { }
+            finally
+            {
+                ReturnWsBuffer(buf2);
+                Interlocked.Exchange(ref teardownStarted, 1);
+                Action ignoredCb;
+                _activeBridgeTeardowns.TryRemove(bridgeId, out ignoredCb);
+                try { watchdog.Dispose(); } catch { }
+                try { remoteStream.Dispose(); } catch { }
+                if (clientSocket != null)
+                {
+                    AbortSocketQuietly(clientSocket, false);
                 }
                 else
                 {
