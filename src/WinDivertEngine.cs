@@ -292,9 +292,9 @@ namespace NetPulse.Bypass
             "(ipv6 and ipv6.HopLimit != 117 and ipv6.SrcAddr >= 2:: and ipv6.SrcAddr < ff00::)))" +
             ")";
 
-        // v6.5.1 Zero-Slowdown Kernel Capture Filter:
-        // Captures genuine TLS ClientHello (0x16 0x03 ... 0x01) on HTTPS ports, targeted low-overhead PQ ML-KEM Seg-2 continuations
-        // (PSH 16..800B on 443/8443 excluding TLS 0x14..0x17 0x03 records -> 0% TLS 1.3 AppData/WSS heartbeats & 0% 1460B bulk uploads!),
+        // v6.7 Zero-Slowdown Kernel Capture Filter:
+        // Captures genuine TLS ClientHello (0x16 0x03 ... 0x01) on HTTPS ports, full-range PQ ML-KEM + TLS 1.3 PSK Seg-2 continuations
+        // (PSH 16..1459B on 443/8443 excluding TLS 0x14..0x17 0x03 records -> 100% PQ+PSK ClientHello up to 2919B, 0% TLS 1.3 AppData/WSS heartbeats & 0% 1460B bulk uploads!),
         // HTTP:80, QUIC Initial UDP:443, inbound SYN+ACK/RST/ServerHello, and Discord Voice IP Discovery / STUN / DTLS handshakes (0% SRTP!).
         public const string MainCaptureFilter =
             "!loopback and !impostor and !fragment and (" +
@@ -312,7 +312,7 @@ namespace NetPulse.Bypass
             "(outbound and ((ip and ip.TTL != 117 and " + PublicIpv4DstFilter + " and " + DoHIpv4ExcludeFilter + ") or (ipv6 and ipv6.HopLimit != 117 and " + PublicIpv6DstFilter + " and " + DoHIpv6ExcludeFilter + ")) and (" +
             "(tcp and (tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443 or tcp.DstPort == 8080 or tcp.DstPort == 8880) and " +
              "tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01) or " +
-            "(tcp and (tcp.DstPort == 443 or tcp.DstPort == 8443) and tcp.Psh and tcp.PayloadLength >= 16 and tcp.PayloadLength <= 800 and (tcp.Payload[0] < 0x14 or tcp.Payload[0] > 0x17 or tcp.Payload[1] != 0x03)) or " +
+            "(tcp and (tcp.DstPort == 443 or tcp.DstPort == 8443) and tcp.Psh and tcp.PayloadLength >= 16 and tcp.PayloadLength <= 1459 and (tcp.Payload[0] < 0x14 or tcp.Payload[0] > 0x17 or tcp.Payload[1] != 0x03)) or " +
             "(tcp and tcp.DstPort == 80 and tcp.PayloadLength >= 16 and (tcp.Payload[0] == 0x47 or tcp.Payload[0] == 0x50 or tcp.Payload[0] == 0x48 or tcp.Payload[0] == 0x4F or tcp.Payload[0] == 0x44)) or " +
             "(udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and udp.Payload[0] >= 0xC0 and udp.Payload[0] <= 0xDF) or " +
             "(udp and ip and (" +
@@ -334,7 +334,7 @@ namespace NetPulse.Bypass
               "(udp.PayloadLength >= 20 and udp.PayloadLength <= 160 and udp.Payload[4] == 0x21 and udp.Payload[5] == 0x12 and udp.Payload[6] == 0xA4 and udp.Payload[7] == 0x42) or " +
               "(udp.Payload[0] == 0x16 and udp.Payload[1] == 0xFE and (udp.Payload[2] == 0xFD or udp.Payload[2] == 0xFF)))))) or " +
             "(outbound and ((ip and ip.TTL != 117 and " + PublicIpv4DstFilter + " and " + DoHIpv4ExcludeFilter + ") or (ipv6 and ipv6.HopLimit != 117 and " + PublicIpv6DstFilter + " and " + DoHIpv6ExcludeFilter + ")) and (" +
-            "(tcp and (tcp.DstPort == 443 or tcp.DstPort == 8443) and ((tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01) or (tcp.Psh and tcp.PayloadLength >= 16 and tcp.PayloadLength <= 800 and (tcp.Payload[0] < 0x14 or tcp.Payload[0] > 0x17 or tcp.Payload[1] != 0x03)))) or " +
+            "(tcp and (tcp.DstPort == 443 or tcp.DstPort == 8443) and ((tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01) or (tcp.Psh and tcp.PayloadLength >= 16 and tcp.PayloadLength <= 1459 and (tcp.Payload[0] < 0x14 or tcp.Payload[0] > 0x17 or tcp.Payload[1] != 0x03)))) or " +
             "(tcp and tcp.DstPort == 80 and tcp.PayloadLength >= 16) or " +
             "(udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and udp.Payload[0] >= 0xC0 and udp.Payload[0] <= 0xDF) or " +
             "(udp and ip and (" +
@@ -448,6 +448,15 @@ namespace NetPulse.Bypass
         private volatile bool _running;
         private volatile bool _fatalWorkerExit;
         private volatile bool _workerNeedsSelfHeal;
+        private long _mainProcStartTicks;
+        private long _tgProcStartTicks;
+        private long _dnsProcStartTicks;
+        private long _mainHeartbeatTicks;
+        private long _tgHeartbeatTicks;
+        private long _dnsHeartbeatTicks;
+        private int _antiCheatHandoffNotified;
+        internal const int WatchdogStallThresholdMs = 4500;
+        public event Action<string> OnAntiCheatHandoffRequired;
         private volatile bool _weLoadedWinDivert;
         private volatile KernelBypassMode _mode = KernelBypassMode.Standard;
         private volatile bool _dnsInterceptEnabled = true;
@@ -1047,6 +1056,10 @@ namespace NetPulse.Bypass
             _fatalWorkerExit = false;
             _workerNeedsSelfHeal = false;
             _consecutiveSelfHealFails = 0;
+            Interlocked.Exchange(ref _mainProcStartTicks, 0);
+            Interlocked.Exchange(ref _tgProcStartTicks, 0);
+            Interlocked.Exchange(ref _dnsProcStartTicks, 0);
+            Interlocked.Exchange(ref _antiCheatHandoffNotified, 0);
             _mode = mode;
             _handle = hData;
             _tgHandle = hTg;
@@ -1329,6 +1342,9 @@ namespace NetPulse.Bypass
                 _fatalWorkerExit = false;
                 _workerNeedsSelfHeal = false;
                 _consecutiveSelfHealFails = 0;
+                Interlocked.Exchange(ref _mainProcStartTicks, 0);
+                Interlocked.Exchange(ref _tgProcStartTicks, 0);
+                Interlocked.Exchange(ref _dnsProcStartTicks, 0);
 
                 _recentUnknownHellos.Clear();
                 _lastClientHelloSeqByFlow.Clear();
@@ -1351,10 +1367,33 @@ namespace NetPulse.Bypass
             }
         }
 
+        internal static bool IsAnyLoopProcessingStalled(long nowTicks, long mainProcStartTicks, long dnsProcStartTicks, long tgProcStartTicks, out string stalledLoopName)
+        {
+            stalledLoopName = null;
+            long limitTicks = TimeSpan.FromMilliseconds(WatchdogStallThresholdMs).Ticks;
+            if (mainProcStartTicks > 0 && (nowTicks - mainProcStartTicks) >= limitTicks)
+            {
+                stalledLoopName = "MainCaptureLoop";
+                return true;
+            }
+            if (dnsProcStartTicks > 0 && (nowTicks - dnsProcStartTicks) >= limitTicks)
+            {
+                stalledLoopName = "DnsCaptureLoop";
+                return true;
+            }
+            if (tgProcStartTicks > 0 && (nowTicks - tgProcStartTicks) >= limitTicks)
+            {
+                stalledLoopName = "TelegramCaptureLoop";
+                return true;
+            }
+            return false;
+        }
+
         private void SupervisorLoop()
         {
             int antiThrottleEpoch = -1;
             NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
+            int acCheckTick = 0;
 
             while (_running)
             {
@@ -1364,18 +1403,57 @@ namespace NetPulse.Bypass
                     if (!_running) break;
                     NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
 
+                    // Lightweight 1.5s SCM-only anti-cheat service probe (0 process scans, <0.1ms):
+                    // If user launches EAC / BattlEye / Vanguard AFTER NetPulse started, cleanly hand off to WHQL Wintun!
+                    if ((++acCheckTick % 3) == 0)
+                    {
+                        string liveAc = DetectBlockingAntiCheatServicesFast();
+                        if (!string.IsNullOrEmpty(liveAc))
+                        {
+                            if (Interlocked.CompareExchange(ref _antiCheatHandoffNotified, 1, 0) == 0)
+                            {
+                                Action<string> handoff = OnAntiCheatHandoffRequired;
+                                if (handoff != null)
+                                {
+                                    ThreadPool.QueueUserWorkItem(_ => { try { handoff(liveAc); } catch { } });
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
                     bool dataDead = _workerThread != null && !_workerThread.IsAlive;
                     bool tgDead = _tgThread != null && !_tgThread.IsAlive;
                     bool dnsDead = _dnsThread != null && !_dnsThread.IsAlive;
 
-                    if (_fatalWorkerExit || _workerNeedsSelfHeal || (dataDead && tgDead && dnsDead))
+                    long nowTicks = DateTime.UtcNow.Ticks;
+                    string stalledName;
+                    bool loopStalled = IsAnyLoopProcessingStalled(
+                        nowTicks,
+                        Interlocked.Read(ref _mainProcStartTicks),
+                        Interlocked.Read(ref _dnsProcStartTicks),
+                        Interlocked.Read(ref _tgProcStartTicks),
+                        out stalledName);
+
+                    if (_fatalWorkerExit || _workerNeedsSelfHeal || loopStalled || (dataDead && tgDead && dnsDead))
                     {
-                        if (IsActiveGameAntiCheatBlockingWinDivert(out _))
+                        if (IsActiveGameAntiCheatBlockingWinDivert(out string blockingAc))
                         {
                             _fatalWorkerExit = true;
+                            if (Interlocked.CompareExchange(ref _antiCheatHandoffNotified, 1, 0) == 0)
+                            {
+                                Action<string> handoff = OnAntiCheatHandoffRequired;
+                                if (handoff != null)
+                                {
+                                    ThreadPool.QueueUserWorkItem(_ => { try { handoff(blockingAc); } catch { } });
+                                }
+                            }
                             break;
                         }
-                        PerformWatchdogSelfHeal(_fatalWorkerExit ? "сбой драйвера" : (_workerNeedsSelfHeal ? "серия ошибок" : "остановка потоков"));
+                        string reason = loopStalled
+                            ? ("зависание " + stalledName)
+                            : (_fatalWorkerExit ? "сбой драйвера" : (_workerNeedsSelfHeal ? "серия ошибок" : "остановка потоков"));
+                        PerformWatchdogSelfHeal(reason);
                         continue;
                     }
 
@@ -1745,8 +1823,11 @@ namespace NetPulse.Bypass
                 Interlocked.Exchange(ref _lastSyncedDiscordVersion, 0);
                 Interlocked.Exchange(ref _lastDiscordIpSyncTicks, 0);
                 Interlocked.Exchange(ref _lastDiscordActivityTicks, 0);
-                TelegramWssFront.OnNetworkChanged();
-                DohResolver.OnNetworkChanged();
+                if (BypassProxyEngine.TryClaimGlobalNetworkResetForFingerprint(currentFp))
+                {
+                    TelegramWssFront.OnNetworkChanged();
+                    DohResolver.OnNetworkChanged();
+                }
                 StartBackgroundGameIspProbe(msg =>
                 {
                     GameBypassAutoTriggered = true;
@@ -1858,7 +1939,9 @@ namespace NetPulse.Bypass
                         continue;
                     }
                     errStreak = 0;
-
+                    Interlocked.Exchange(ref _dnsProcStartTicks, DateTime.UtcNow.Ticks);
+                    try
+                    {
                     NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
                     RefreshVpnSymbiosisIfNeeded(false);
                     if (pktCount <= 0) continue;
@@ -2099,7 +2182,7 @@ namespace NetPulse.Bypass
                                         {
                                             byte[] querySlice = new byte[pktMeta.PayloadLength];
                                             Buffer.BlockCopy(pktCopy, pktMeta.PayloadOffset, querySlice, 0, pktMeta.PayloadLength);
-                                            byte[] wireResp = await DohResolver.ResolveDnsPacketWireAsync(querySlice, reqQname, reqQtype, 2400).ConfigureAwait(false);
+                                            byte[] wireResp = await DohResolver.ResolveDnsPacketWireAsync(querySlice, reqQname, reqQtype, 1800).ConfigureAwait(false);
                                             if (wireResp != null)
                                             {
                                                 if (isDiscordQuery)
@@ -2147,9 +2230,17 @@ namespace NetPulse.Bypass
                         try { SendRaw(h, _dnsSendLock, buf, (uint)singleLen, ref addr); } catch { }
                     }
                 }
+                    }
+                    finally
+                    {
+                        long dnsDone = DateTime.UtcNow.Ticks;
+                        Interlocked.Exchange(ref _dnsProcStartTicks, 0);
+                        Interlocked.Exchange(ref _dnsHeartbeatTicks, dnsDone);
+                    }
                 }
                 catch
                 {
+                    Interlocked.Exchange(ref _dnsProcStartTicks, 0);
                     if (!_running) break;
                     try { Thread.Sleep(1); } catch { }
                 }
@@ -2312,6 +2403,9 @@ namespace NetPulse.Bypass
                     continue;
                 }
                 errStreak = 0;
+                Interlocked.Exchange(ref _tgProcStartTicks, DateTime.UtcNow.Ticks);
+                try
+                {
                 NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
                 RefreshVpnSymbiosisIfNeeded(false);
 
@@ -2428,8 +2522,16 @@ namespace NetPulse.Bypass
 
                 FlushPassthroughBatch(h, null, passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
                 }
+                finally
+                {
+                    long tgDone = DateTime.UtcNow.Ticks;
+                    Interlocked.Exchange(ref _tgProcStartTicks, 0);
+                    Interlocked.Exchange(ref _tgHeartbeatTicks, tgDone);
+                }
+                }
                 catch
                 {
+                    Interlocked.Exchange(ref _tgProcStartTicks, 0);
                     if (!_running) break;
                     try { Thread.Sleep(1); } catch { }
                 }
@@ -2497,6 +2599,9 @@ namespace NetPulse.Bypass
                     continue;
                 }
                 errStreak = 0;
+                Interlocked.Exchange(ref _mainProcStartTicks, DateTime.UtcNow.Ticks);
+                try
+                {
                 NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
                 RefreshVpnSymbiosisIfNeeded(false);
 
@@ -2659,8 +2764,16 @@ namespace NetPulse.Bypass
 
                 FlushPassthroughBatch(h, null, passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
                 }
+                finally
+                {
+                    long mainDone = DateTime.UtcNow.Ticks;
+                    Interlocked.Exchange(ref _mainProcStartTicks, 0);
+                    Interlocked.Exchange(ref _mainHeartbeatTicks, mainDone);
+                }
+                }
                 catch
                 {
+                    Interlocked.Exchange(ref _mainProcStartTicks, 0);
                     if (!_running) break;
                     try { Thread.Sleep(1); } catch { }
                 }
@@ -4456,7 +4569,7 @@ namespace NetPulse.Bypass
                 {
                     strategy = KernelTlsStrategy.ExactSeqBadAckSplit;
                 }
-                else if (isContinuation && isKnownStrictHost && !isRetransmit &&
+                else if (isContinuation && (isKnownStrictHost || knownTarget) && !isRetransmit &&
                          strategy == KernelTlsStrategy.FakeLessCompactDisorder &&
                          (!hasPrevPending || prevPending.StrategyUsed == KernelTlsStrategy.FakeLessCompactDisorder))
                 {
@@ -5766,13 +5879,24 @@ namespace NetPulse.Bypass
             return DetectAntiCheatsCore(true);
         }
 
+        internal static string DetectBlockingAntiCheatServicesFast()
+        {
+            string[] driverServices = new[] { "EasyAntiCheat_EOSSys", "EasyAntiCheatSys", "BEDaisy", "vgk" };
+            for (int i = 0; i < driverServices.Length; i++)
+            {
+                if (IsServiceRunning(driverServices[i]))
+                    return driverServices[i];
+            }
+            return "";
+        }
+
         private static string DetectAntiCheatsCore(bool includeCoexistingAc)
         {
             var found = new List<string>();
-            // Live diagnostics proved FACEIT can coexist with WinDivertOpen while EasyAntiCheat_EOS/vgk block WFP callouts.
+            // Live diagnostics proved FACEIT can coexist with WinDivertOpen while EasyAntiCheat_EOS/BEDaisy/vgk conflict with WinDivert64.sys.
             string[] driverServices = includeCoexistingAc
-                ? new[] { "EasyAntiCheat_EOSSys", "EasyAntiCheatSys", "vgk", "FACEIT" }
-                : new[] { "EasyAntiCheat_EOSSys", "EasyAntiCheatSys", "vgk" };
+                ? new[] { "EasyAntiCheat_EOSSys", "EasyAntiCheatSys", "BEDaisy", "vgk", "FACEIT" }
+                : new[] { "EasyAntiCheat_EOSSys", "EasyAntiCheatSys", "BEDaisy", "vgk" };
             foreach (string svc in driverServices)
             {
                 if (IsServiceRunning(svc))
@@ -5791,6 +5915,7 @@ namespace NetPulse.Bypass
                             string name = proc.ProcessName ?? "";
                             if (name.IndexOf("EasyAntiCheat", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 name.Equals("vgtray", StringComparison.OrdinalIgnoreCase) ||
+                                name.Equals("BEService", StringComparison.OrdinalIgnoreCase) ||
                                 (includeCoexistingAc && name.IndexOf("FACEIT", StringComparison.OrdinalIgnoreCase) >= 0))
                             {
                                 if (!found.Contains(name)) found.Add(name);
@@ -5809,7 +5934,7 @@ namespace NetPulse.Bypass
 
         public static bool IsTransientGameAntiCheatActive()
         {
-            if (IsServiceRunning("EasyAntiCheat_EOSSys") || IsServiceRunning("EasyAntiCheatSys"))
+            if (IsServiceRunning("EasyAntiCheat_EOSSys") || IsServiceRunning("EasyAntiCheatSys") || IsServiceRunning("BEDaisy"))
                 return true;
             try
             {
@@ -5818,7 +5943,8 @@ namespace NetPulse.Bypass
                     try
                     {
                         string name = proc.ProcessName ?? "";
-                        if (name.IndexOf("EasyAntiCheat", StringComparison.OrdinalIgnoreCase) >= 0)
+                        if (name.IndexOf("EasyAntiCheat", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            name.Equals("BEService", StringComparison.OrdinalIgnoreCase))
                         {
                             return true;
                         }

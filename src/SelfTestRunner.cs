@@ -479,7 +479,7 @@ namespace NetPulse.Bypass
                     !mf.Contains("ip.DstAddr != 1.1.1.1") ||
                     !mf.Contains("ipv6.DstAddr != 2606:4700:4700::1111") ||
                     !mf.Contains("tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01") ||
-                    !mf.Contains("tcp.Psh and tcp.PayloadLength >= 16 and tcp.PayloadLength <= 800") ||
+                    !mf.Contains("tcp.Psh and tcp.PayloadLength >= 16 and tcp.PayloadLength <= 1459") ||
                     !mf.Contains("tcp.Payload[1] != 0x03") ||
                     mf.Contains("tcp.PayloadLength >= 16 and tcp.PayloadLength <= 1380") ||
                     !mf.Contains("tcp.DstPort == 8080 or tcp.DstPort == 8880") ||
@@ -978,6 +978,66 @@ namespace NetPulse.Bypass
             catch (Exception ex)
             {
                 log.WriteLine("[FAIL] 42. NetPulse 6.7 Tray-Minimized Zero-Drop & EcoQoS Re-Assert Suite: " + ex.Message);
+                failed++;
+            }
+
+            // 43. NetPulse 6.7 YouTube/Shorts PQ+PSK Seg-2 (801..1459B) + Split-Boundary SNI + 0% Bulk 1460B Reliability
+            try
+            {
+                RunV67YoutubeShortsPqPskSeg2ReliabilityTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 43. NetPulse 6.7 YouTube/Shorts PQ+PSK Seg-2 Reliability: " + ex.Message);
+                failed++;
+            }
+
+            // 44. NetPulse 6.7 Telegram Instant 1-RTT Messaging, Hot Chat Pool Floor & DC1/3/5 Fast-Fail
+            try
+            {
+                RunV67TelegramZeroLagAndFastFailDcTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 44. NetPulse 6.7 Telegram Instant Messaging & DC1/3/5 Fast-Fail: " + ex.Message);
+                failed++;
+            }
+
+            // 45. NetPulse 6.7 Fail-Safe Watchdog Heartbeat & Wedged-Handle Zero-Internet-Drop Guard
+            try
+            {
+                RunV67WatchdogStallFailSafeTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 45. NetPulse 6.7 Fail-Safe Watchdog Heartbeat Guard: " + ex.Message);
+                failed++;
+            }
+
+            // 46. NetPulse 6.7 24/7 Zero-Spurious-Reload Fingerprint, Split-VPN & Dual-Reset Dedup Guard
+            try
+            {
+                RunV67ZeroSpuriousReloadAndFingerprintStabilityTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 46. NetPulse 6.7 Zero-Spurious-Reload Fingerprint Stability: " + ex.Message);
+                failed++;
+            }
+
+            // 47. NetPulse 6.7 ECS-First Game/Voice/CDN Geo-DNS & Anti-Cheat / Wintun Route Fail-Safe
+            try
+            {
+                RunV67EcsGeoDnsAndAntiCheatHandoffTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 47. NetPulse 6.7 ECS-First Game/Voice Geo-DNS & Anti-Cheat Fail-Safe: " + ex.Message);
                 failed++;
             }
 
@@ -8546,7 +8606,7 @@ namespace NetPulse.Bypass
                     WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, pktApp, (uint)pktApp.Length, ref outAddr))
                     throw new Exception("v6.5.1 REGRESSION: TLS 1.3 AppData/WSS TCP:443 PSH len=" + len + " matched capture filter!");
 
-                if (len > 800)
+                if (len >= 1460)
                 {
                     byte[] bulkPayload = new byte[len];
                     rng.NextBytes(bulkPayload);
@@ -8557,7 +8617,7 @@ namespace NetPulse.Bypass
                         (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, bulkPayload);
                     if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pktBulk, (uint)pktBulk.Length, ref outAddr) ||
                         WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, pktBulk, (uint)pktBulk.Length, ref outAddr))
-                        throw new Exception("v6.5.1 REGRESSION: Bulk >800B TCP:443 PSH len=" + len + " matched capture filter!");
+                        throw new Exception("v6.7 REGRESSION: Bulk >=1460B TCP:443 PSH len=" + len + " matched capture filter!");
                 }
             }
             byte[] ytCh = BuildSampleTlsClientHello("www.youtube.com");
@@ -10464,6 +10524,264 @@ namespace NetPulse.Bypass
                 throw new Exception("Radmin/Hamachi must remain in excludedIfIndices");
 
             log.WriteLine("[PASS] 42. NetPulse 6.7 Tray-Minimized Zero-Drop & EcoQoS Re-Assert Suite (Zero WorkingSet Eviction, Process+Thread PowerThrottling+MemPrio, Immediate+250ms Re-Assert, WinDivert 122/87 Fallback, DoH Zombie Timeout Recycle, Zero Radmin False VPN Pause) verified");
+        }
+
+        private static void RunV67YoutubeShortsPqPskSeg2ReliabilityTest(TextWriter log)
+        {
+            byte[] cliIp = { 192, 168, 0, 3 };
+            byte[] ggcIp = { 95, 181, 16, 13 };
+            byte[] euGgcIp = { 173, 194, 182, 230 };
+            WinDivertAddress outAddr = new WinDivertAddress();
+            outAddr.Outbound = true;
+            WinDivertAddress inAddr = new WinDivertAddress();
+            inAddr.Outbound = false;
+
+            // 1. Verify MainCaptureFilter & CompactFallbackFilter capture PQ+PSK Seg-2 sizes 942B, 1272B, 1459B
+            //    while keeping 1460B bulk TCP (both non-TLS & 0x17 0x03) and TLS 1.3 AppData strictly 0% captured!
+            int[] pqPskSeg2Sizes = new[] { 402, 942, 1272, 1459 };
+            byte[] gvHostBytes = Encoding.ASCII.GetBytes("rr2---sn-xapbiu-ov1e.googlevideo.com");
+            foreach (int seg2Len in pqPskSeg2Sizes)
+            {
+                byte[] seg2 = new byte[seg2Len];
+                seg2[0] = 0x9B; seg2[1] = 0x41; // Continuation bytes from ML-KEM768 key_share
+                int sniOff = 102;
+                seg2[sniOff] = 0x00; seg2[sniOff + 1] = 0x00;
+                PacketDesyncCodec.WriteUInt16Be(seg2, sniOff + 2, (ushort)(5 + gvHostBytes.Length));
+                PacketDesyncCodec.WriteUInt16Be(seg2, sniOff + 4, (ushort)(3 + gvHostBytes.Length));
+                seg2[sniOff + 6] = 0x00;
+                PacketDesyncCodec.WriteUInt16Be(seg2, sniOff + 7, (ushort)gvHostBytes.Length);
+                Buffer.BlockCopy(gvHostBytes, 0, seg2, sniOff + 9, gvHostBytes.Length);
+
+                byte[] rawSeg2 = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, (ushort)(62300 + (seg2Len & 0xFF)), 443,
+                    0x50000000u + 1460u, 0x60000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, seg2);
+                if (!WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawSeg2, (uint)rawSeg2.Length, ref outAddr) ||
+                    !WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, rawSeg2, (uint)rawSeg2.Length, ref outAddr))
+                    throw new Exception("v6.7 filter missed PQ+PSK Seg-2 continuation of " + seg2Len + "B!");
+            }
+
+            // 1460B bulk TCP (both random encrypted continuation AND 0x17 0x03 AppData) MUST remain 0% captured
+            byte[] bulk1460Rand = new byte[1460];
+            bulk1460Rand[0] = 0x9B; bulk1460Rand[1] = 0x41;
+            byte[] rawBulk1460Rand = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, 62390, 443,
+                0x50000000u, 0x60000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, bulk1460Rand);
+            byte[] rawBulk1460In = BuildSyntheticIpv4TcpPacket(ggcIp, cliIp, 443, 62390,
+                0x60000000u, 0x50000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 55, bulk1460Rand);
+            byte[] appData942 = new byte[942];
+            appData942[0] = 0x17; appData942[1] = 0x03; appData942[2] = 0x03;
+            byte[] rawAppData942 = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, 62391, 443,
+                0x50000000u, 0x60000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, appData942);
+            if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawBulk1460Rand, (uint)rawBulk1460Rand.Length, ref outAddr) ||
+                WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawBulk1460In, (uint)rawBulk1460In.Length, ref inAddr) ||
+                WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawAppData942, (uint)rawAppData942.Length, ref outAddr))
+                throw new Exception("v6.7 filter leaked 1460B bulk TCP or 942B TLS 1.3 AppData!");
+
+            // 2. End-to-end PQ+PSK Seg-1 (1460B) + Seg-2 (960B) googlevideo.com SLD split + bit-exact reassembly
+            IspStrategyCore.ResetForTest();
+            using (var wde = new WinDivertEngine())
+            {
+                wde.ResetSyncStateForTest();
+                byte[] seg2Payload = new byte[960];
+                seg2Payload[0] = 0x8A; seg2Payload[1] = 0x22;
+                int sOff = 102;
+                seg2Payload[sOff] = 0x00; seg2Payload[sOff + 1] = 0x00;
+                PacketDesyncCodec.WriteUInt16Be(seg2Payload, sOff + 2, (ushort)(5 + gvHostBytes.Length));
+                PacketDesyncCodec.WriteUInt16Be(seg2Payload, sOff + 4, (ushort)(3 + gvHostBytes.Length));
+                seg2Payload[sOff + 6] = 0x00;
+                PacketDesyncCodec.WriteUInt16Be(seg2Payload, sOff + 7, (ushort)gvHostBytes.Length);
+                Buffer.BlockCopy(gvHostBytes, 0, seg2Payload, sOff + 9, gvHostBytes.Length);
+
+                byte[] seg1Payload = new byte[1460];
+                seg1Payload[0] = 0x16; seg1Payload[1] = 0x03; seg1Payload[2] = 0x01;
+                PacketDesyncCodec.WriteUInt16Be(seg1Payload, 3, (ushort)(1460 + seg2Payload.Length - 5));
+                seg1Payload[5] = 0x01; seg1Payload[9] = 0x03; seg1Payload[10] = 0x03;
+
+                byte[] rawSeg1 = BuildSyntheticIpv4TcpPacket(cliIp, euGgcIp, 62395, 443,
+                    0x70000000u, 0x80000000u, PacketDesyncCodec.TcpFlagAck, 64, seg1Payload);
+                ParsedPacket p1;
+                ParsedPacket.TryParse(rawSeg1, rawSeg1.Length, out p1);
+                wde.InspectOutboundTcpActionsForTest(rawSeg1, rawSeg1.Length, p1);
+
+                byte[] rawSeg2 = BuildSyntheticIpv4TcpPacket(cliIp, euGgcIp, 62395, 443,
+                    0x70000000u + 1460u, 0x80000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, seg2Payload);
+                ParsedPacket p2;
+                ParsedPacket.TryParse(rawSeg2, rawSeg2.Length, out p2);
+                List<DesyncPacketAction> acts = wde.InspectOutboundTcpActionsForTest(rawSeg2, rawSeg2.Length, p2);
+
+                int realCount = 0;
+                int maxFakePayloadLen = 0;
+                bool anyContainsFullGv = false;
+                var reasm = new SortedDictionary<uint, byte[]>();
+                foreach (var act in acts)
+                {
+                    ParsedPacket sp;
+                    if (!ParsedPacket.TryParse(act.PacketBytes, act.PacketLength, out sp)) continue;
+                    if (act.IsFake)
+                    {
+                        if (sp.PayloadLength > maxFakePayloadLen) maxFakePayloadLen = sp.PayloadLength;
+                        continue;
+                    }
+                    realCount++;
+                    byte[] slice = new byte[sp.PayloadLength];
+                    Buffer.BlockCopy(act.PacketBytes, sp.PayloadOffset, slice, 0, sp.PayloadLength);
+                    if (Encoding.ASCII.GetString(slice).Contains("googlevideo.com")) anyContainsFullGv = true;
+                    reasm[sp.TcpSeq] = slice;
+                }
+                if (realCount < 3 || anyContainsFullGv)
+                    throw new Exception("PQ+PSK 960B Seg-2 failed to shatter googlevideo.com across real TCP segments (realCount=" + realCount + ")");
+                if (maxFakePayloadLen < seg2Payload.Length)
+                    throw new Exception("PQ+PSK 960B Seg-2 continuation decoy did not cover full Seg-2 payload: maxFake=" + maxFakePayloadLen + " < " + seg2Payload.Length);
+                using (var ms = new MemoryStream(seg2Payload.Length))
+                {
+                    foreach (var kv in reasm) ms.Write(kv.Value, 0, kv.Value.Length);
+                    byte[] combined = ms.ToArray();
+                    if (combined.Length != seg2Payload.Length)
+                        throw new Exception("PQ+PSK 960B Seg-2 reassembly length mismatch: " + combined.Length);
+                    for (int i = 0; i < seg2Payload.Length; i++)
+                        if (combined[i] != seg2Payload[i])
+                            throw new Exception("PQ+PSK 960B Seg-2 reassembly byte mismatch at " + i);
+                }
+
+                // 3. Split-across-1460B boundary SNI detector ("-ov1e.googlevideo.com" at byte 0 of Seg 2)
+                byte[] splitTailSeg2 = new byte[480];
+                byte[] tailAscii = Encoding.ASCII.GetBytes("-ov1e.googlevideo.com");
+                Buffer.BlockCopy(tailAscii, 0, splitTailSeg2, 0, tailAscii.Length);
+                string detectedTailHost;
+                int[] tailSpan = PacketDesyncCodec.FindSniSpanInContinuation(splitTailSeg2, 0, splitTailSeg2.Length, out detectedTailHost);
+                if (tailSpan == null || string.IsNullOrEmpty(detectedTailHost) || !detectedTailHost.EndsWith("googlevideo.com", StringComparison.Ordinal))
+                    throw new Exception("Split-boundary SNI tail detection failed on Seg 2 head: " + (detectedTailHost ?? "null"));
+            }
+
+            log.WriteLine("[PASS] 43. NetPulse 6.7 YouTube/Shorts PQ+PSK Seg-2 (942/1272/1459B + Split-Boundary SNI + 0% Bulk 1460B) verified");
+        }
+
+        private static void RunV67TelegramZeroLagAndFastFailDcTest(TextWriter log)
+        {
+            if (TelegramWssFront.PooledFirstServerByteWatchdogMs != 900)
+                throw new Exception("PooledFirstServerByteWatchdogMs expected 900ms, got " + TelegramWssFront.PooledFirstServerByteWatchdogMs);
+
+            if (TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, false, true) != 4 ||
+                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(4, false, true) != 4 ||
+                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, true) != 3 ||
+                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, false, false) != 1)
+                throw new Exception("Telegram active chat/media hot pool floor tuning mismatch");
+
+            // DC1/DC3/DC5 MUST NEVER include 149.154.167.220 (which returns HTTP 302 for kws1/3/5 and causes 2s+ stalls!)
+            foreach (int nonEuDc in new[] { 1, 3, 5 })
+            {
+                string[] edges = TelegramWssFront.VerifiedWssEdgeIpsForDc(nonEuDc);
+                if (Array.Exists(edges, ip => ip == "149.154.167.220"))
+                    throw new Exception("DC" + nonEuDc + " WSS edge list still contains 302-returning 149.154.167.220!");
+            }
+            if (!Array.Exists(TelegramWssFront.VerifiedWssEdgeIpsForDc(2), ip => ip == "149.154.167.220") ||
+                !Array.Exists(TelegramWssFront.VerifiedWssEdgeIpsForDc(4), ip => ip == "149.154.167.220"))
+                throw new Exception("DC2/DC4 missing primary healthy WSS edge 149.154.167.220!");
+
+            log.WriteLine("[PASS] 44. NetPulse 6.7 Telegram Zero-Lag Messaging (900ms failover, 4-slot chat pool, DC1/3/5 zero-302 fast-fail) verified");
+        }
+
+        private static void RunV67WatchdogStallFailSafeTest(TextWriter log)
+        {
+            long baseTicks = DateTime.UtcNow.Ticks;
+            string stalledLoop;
+            // Idle (0) and normal fast batches (50ms) MUST NOT trigger stall watchdog
+            if (WinDivertEngine.IsAnyLoopProcessingStalled(baseTicks, 0, 0, 0, out stalledLoop))
+                throw new Exception("Stall watchdog falsely fired on idle loops");
+            if (WinDivertEngine.IsAnyLoopProcessingStalled(baseTicks, baseTicks - TimeSpan.FromMilliseconds(50).Ticks, 0, 0, out stalledLoop))
+                throw new Exception("Stall watchdog falsely fired on healthy 50ms batch");
+
+            // Stalled >= 4500ms on Main / DNS / TG MUST be caught cleanly so SupervisorLoop releases wedged handles immediately!
+            long staleTicks = baseTicks - TimeSpan.FromMilliseconds(WinDivertEngine.WatchdogStallThresholdMs + 100).Ticks;
+            if (!WinDivertEngine.IsAnyLoopProcessingStalled(baseTicks, staleTicks, 0, 0, out stalledLoop) || stalledLoop != "MainCaptureLoop")
+                throw new Exception("Stall watchdog missed wedged MainCaptureLoop");
+            if (!WinDivertEngine.IsAnyLoopProcessingStalled(baseTicks, 0, staleTicks, 0, out stalledLoop) || stalledLoop != "DnsCaptureLoop")
+                throw new Exception("Stall watchdog missed wedged DnsCaptureLoop");
+            if (!WinDivertEngine.IsAnyLoopProcessingStalled(baseTicks, 0, 0, staleTicks, out stalledLoop) || stalledLoop != "TelegramCaptureLoop")
+                throw new Exception("Stall watchdog missed wedged TelegramCaptureLoop");
+
+            log.WriteLine("[PASS] 45. NetPulse 6.7 Fail-Safe Watchdog Heartbeat & Wedged-Handle Release Guard verified");
+        }
+
+        private static void RunV67ZeroSpuriousReloadAndFingerprintStabilityTest(TextWriter log)
+        {
+            // 1. Transient "unknown" / "none" DHCP blips MUST NOT wipe caches
+            string tracked = "{NIC-1}|192.168.0.3|192.168.0.1|vpn=none";
+            if (BypassProxyEngine.ShouldResetForNetworkFingerprint(ref tracked, "unknown") ||
+                BypassProxyEngine.ShouldResetForNetworkFingerprint(ref tracked, "none") ||
+                BypassProxyEngine.ShouldResetForNetworkFingerprint(ref tracked, "") ||
+                BypassProxyEngine.ShouldResetForNetworkFingerprint(ref tracked, "{NIC-1}|192.168.0.3|192.168.0.1|vpn=none"))
+                throw new Exception("ShouldResetForNetworkFingerprint fired spuriously on transient blip or identical fingerprint!");
+
+            // Genuine network change MUST still trigger reset
+            if (!BypassProxyEngine.ShouldResetForNetworkFingerprint(ref tracked, "{NIC-2}|10.0.0.5|10.0.0.1|vpn=none"))
+                throw new Exception("ShouldResetForNetworkFingerprint missed genuine NIC switch!");
+
+            // 2. Dual-engine global reset dedup (WinDivert 250ms + BypassProxy 500ms)
+            string uniqueFp = "dedup-test-" + Guid.NewGuid().ToString("N");
+            if (!BypassProxyEngine.TryClaimGlobalNetworkResetForFingerprint(uniqueFp))
+                throw new Exception("First claim for new fingerprint failed");
+            if (BypassProxyEngine.TryClaimGlobalNetworkResetForFingerprint(uniqueFp))
+                throw new Exception("Duplicate global network reset within 2s was NOT deduplicated!");
+
+            // 3. Split/overlay LAN VPN (Radmin VPN) MUST produce "none" internet-route VPN token (zero spurious cache wipe!)
+            NetworkAccelerator.SetVpnSymbiosisOverrideForTest(false, new uint[] { 3u }, "Radmin VPN");
+            try
+            {
+                if (NetworkAccelerator.GetInternetRouteVpnFingerprintToken() != "none")
+                    throw new Exception("Split/overlay Radmin VPN altered GetInternetRouteVpnFingerprintToken!");
+                NetworkAccelerator.SetVpnSymbiosisOverrideForTest(true, new uint[] { 9u }, "WireGuard");
+                if (NetworkAccelerator.GetInternetRouteVpnFingerprintToken() != "full:WireGuard")
+                    throw new Exception("Full-tunnel WireGuard missing from GetInternetRouteVpnFingerprintToken!");
+            }
+            finally
+            {
+                NetworkAccelerator.SetVpnSymbiosisOverrideForTest(null);
+            }
+
+            // 4. Active network fingerprint MUST NOT contain volatile IPv6 %scopeId
+            string liveFp = DohResolver.GetActiveNetworkFingerprint();
+            if (!string.IsNullOrEmpty(liveFp) && liveFp.Contains("%"))
+                throw new Exception("GetActiveNetworkFingerprint leaked volatile IPv6 %scopeId: " + liveFp);
+
+            log.WriteLine("[PASS] 46. NetPulse 6.7 Zero-Spurious-Reload Fingerprint Stability (No IPv6 %scope, No Radmin Split Wipe, Dual-Reset Dedup) verified");
+        }
+
+        private static void RunV67EcsGeoDnsAndAntiCheatHandoffTest(TextWriter log)
+        {
+            // 1. ECS-First Geo-DNS steering for Games, Voice & CDNs (while preserving domestic/anti-cheat/discord.com exclusions)
+            string[] ecsYes = new[]
+            {
+                "prod.bhvrdbd.com",
+                "gamelift.eu-central-1.amazonaws.com",
+                "api.steampowered.com",
+                "matchmaking.riotgames.com",
+                "epicgames.com",
+                "battle.net",
+                "ea.com",
+                "rotterdam1.discord.media",
+                "gateway.discord.gg",
+                "www.youtube.com",
+                "rr2---sn-xapbiu-ov1e.googlevideo.com",
+                "usher.ttvnw.net"
+            };
+            foreach (string h in ecsYes)
+            {
+                if (!DohResolver.ShouldPreferGoogleEcs(h))
+                    throw new Exception("ShouldPreferGoogleEcs returned false for game/voice/CDN host: " + h);
+            }
+            string[] ecsNo = new[] { "vk.com", "gosuslugi.ru", "api.easyanticheat.net", "faceit.com", "discord.com" };
+            foreach (string h in ecsNo)
+            {
+                if (DohResolver.ShouldPreferGoogleEcs(h))
+                    throw new Exception("ShouldPreferGoogleEcs returned true for excluded host: " + h);
+            }
+
+            // 2. Fast SCM-only anti-cheat probe & Wintun DeleteAllStaticRoutes no-op safety (0 LUID)
+            string fastAc = WinDivertEngine.DetectBlockingAntiCheatServicesFast();
+            if (fastAc == null)
+                throw new Exception("DetectBlockingAntiCheatServicesFast returned null");
+            WintunHybridEngine.DeleteAllStaticRoutes(0, 0);
+
+            log.WriteLine("[PASS] 47. NetPulse 6.7 ECS-First Game/Voice/CDN Geo-DNS & Anti-Cheat/Wintun Route Fail-Safe verified");
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)

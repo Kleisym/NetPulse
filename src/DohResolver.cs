@@ -676,16 +676,31 @@ namespace NetPulse.Bypass
                         }
                     }
 
-                    var gws = new List<string>(4);
+                    var gwsV4 = new List<string>(4);
+                    var gwsV6 = new List<string>(4);
                     foreach (var gw in props.GatewayAddresses)
                     {
                         if (gw.Address != null && !IPAddress.IsLoopback(gw.Address) &&
                             !gw.Address.Equals(IPAddress.Any) && !gw.Address.Equals(IPAddress.IPv6Any))
                         {
-                            gws.Add(gw.Address.ToString());
+                            if (gw.Address.AddressFamily == AddressFamily.InterNetwork)
+                            {
+                                gwsV4.Add(gw.Address.ToString());
+                            }
+                            else if (gw.Address.AddressFamily == AddressFamily.InterNetworkV6)
+                            {
+                                // Strip volatile Windows %scopeId (e.g. %17 vs %18 on virtual NIC churn)
+                                string gwStr = gw.Address.ToString();
+                                int pct = gwStr.IndexOf('%');
+                                if (pct > 0) gwStr = gwStr.Substring(0, pct);
+                                gwsV6.Add(gwStr);
+                            }
                         }
                     }
 
+                    // Prefer stable IPv4 gateway(s); only include IPv6 gateways if the adapter has no IPv4 gateway
+                    // so link-local IPv6 RA / scope churn never invalidates ISP caches or resets Telegram/DoH pools!
+                    var gws = gwsV4.Count > 0 ? gwsV4 : gwsV6;
                     if (ips.Count == 0 && gws.Count == 0) continue;
                     ips.Sort(StringComparer.Ordinal);
                     gws.Sort(StringComparer.Ordinal);
@@ -694,7 +709,7 @@ namespace NetPulse.Bypass
 
                 if (entries.Count == 0) return "none";
                 entries.Sort(StringComparer.Ordinal);
-                return string.Join(";", entries) + "|vpn=" + NetworkAccelerator.GetVpnFingerprintToken();
+                return string.Join(";", entries) + "|vpn=" + NetworkAccelerator.GetInternetRouteVpnFingerprintToken();
             }
             catch
             {
@@ -1836,35 +1851,59 @@ namespace NetPulse.Bypass
             return null;
         }
 
-        private static async Task<byte[]> QueryPublicUdpDnsWireAsync(byte[] normalizedQuery, int timeoutMs, CancellationToken outerCt)
+        private static async Task<byte[]> QueryPublicUdpDnsWireAsync(byte[] normalizedQuery, int timeoutMs, CancellationToken outerCt, bool preferGoogleEcs = false)
         {
             if (normalizedQuery == null || normalizedQuery.Length < 17 || outerCt.IsCancellationRequested) return null;
-            string[] servers = new string[] { "1.1.1.1", "8.8.8.8" };
+            string[] servers = preferGoogleEcs
+                ? new string[] { "8.8.8.8", "1.1.1.1" }
+                : new string[] { "1.1.1.1", "8.8.8.8" };
             using (var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt))
             {
                 cts.CancelAfter(timeoutMs);
-                var tasks = new List<Task<byte[]>>(servers.Length);
-                for (int i = 0; i < servers.Length; i++)
-                {
-                    tasks.Add(QuerySinglePublicUdpDnsAsync(servers[i], (ushort)(0x4E50 + i), normalizedQuery, timeoutMs, cts.Token));
-                }
+                Task<byte[]> tPrimary = QuerySinglePublicUdpDnsAsync(servers[0], 0x4E50, normalizedQuery, timeoutMs, cts.Token);
+                Task<byte[]> tSecondary = QuerySinglePublicUdpDnsAsync(servers[1], 0x4E51, normalizedQuery, timeoutMs, cts.Token);
+                var tasks = new List<Task>(2) { tPrimary, tSecondary };
+                byte[] nonEcsFallback = null;
+                Task ecsGrace = null;
+
                 while (tasks.Count > 0)
                 {
-                    Task<byte[]> done = await Task.WhenAny(tasks).ConfigureAwait(false);
+                    var waitList = new List<Task>(tasks.Count + 1);
+                    waitList.AddRange(tasks);
+                    if (ecsGrace != null) waitList.Add(ecsGrace);
+                    Task done = await Task.WhenAny(waitList).ConfigureAwait(false);
+                    if (ecsGrace != null && done == ecsGrace)
+                    {
+                        try { cts.Cancel(); } catch { }
+                        return nonEcsFallback;
+                    }
                     tasks.Remove(done);
                     try
                     {
-                        byte[] res = await done.ConfigureAwait(false);
+                        byte[] res = await ((Task<byte[]>)done).ConfigureAwait(false);
                         if (res != null && res.Length >= 12)
                         {
+                            if (!preferGoogleEcs || done == tPrimary || !tasks.Contains(tPrimary))
+                            {
+                                try { cts.Cancel(); } catch { }
+                                return res;
+                            }
+                            if (nonEcsFallback == null)
+                            {
+                                nonEcsFallback = res;
+                                ecsGrace = Task.Delay(Math.Min(75, Math.Max(30, timeoutMs / 5)), cts.Token);
+                            }
+                        }
+                        else if (nonEcsFallback != null && done == tPrimary)
+                        {
                             try { cts.Cancel(); } catch { }
-                            return res;
+                            return nonEcsFallback;
                         }
                     }
                     catch { }
                 }
+                return nonEcsFallback;
             }
-            return null;
         }
 
         private static async Task<DohResolveOutcome> ResolveHostUncachedAsync(string clean, int timeoutMs, bool allowFastUdp)
@@ -1918,7 +1957,8 @@ namespace NetPulse.Bypass
                 CancellationToken ct = raceTimeout.Token;
                 Task<DohResolveOutcome> dohPoolTask = QueryPersistentDohPoolDetailedAsync(clean, raceBudgetMs, ct);
 
-                int hedgeDelayMs = ComputeDohHedgeDelayMs();
+                bool preferEcsHost = ShouldPreferGoogleEcs(clean) && !IsClusterPinnedGgcHost(clean);
+                int hedgeDelayMs = preferEcsHost ? Math.Max(75, ComputeDohHedgeDelayMs()) : ComputeDohHedgeDelayMs();
                 Task<DohResolveOutcome> wave1Task = Task.Run(async () =>
                 {
                     if (hedgeDelayMs > 0)
@@ -1927,8 +1967,10 @@ namespace NetPulse.Bypass
                         catch { return null; }
                     }
                     if (ct.IsCancellationRequested) return null;
-                    Endpoint[] primaryTop = SelectRankedEndpoints(
-                        new Endpoint[] { Endpoints[0], Endpoints[1], Endpoints[2], Endpoints[3], Endpoints[4] }, 3);
+                    Endpoint[] waveCandidates = preferEcsHost
+                        ? new Endpoint[] { Endpoints[1], Endpoints[6], Endpoints[4], Endpoints[2], Endpoints[0] }
+                        : new Endpoint[] { Endpoints[0], Endpoints[1], Endpoints[2], Endpoints[3], Endpoints[4] };
+                    Endpoint[] primaryTop = SelectRankedEndpoints(waveCandidates, 3);
                     return await RaceEncryptedEndpointsAsync(clean,
                         primaryTop,
                         Math.Max(500, raceBudgetMs - hedgeDelayMs), ct).ConfigureAwait(false);
@@ -1940,7 +1982,7 @@ namespace NetPulse.Bypass
                     catch { return null; }
                     if (ct.IsCancellationRequested) return null;
                     byte[] wireQ = BuildDnsQueryWire(clean, 1);
-                    byte[] rawReply = await QueryPublicUdpDnsWireAsync(wireQ, Math.Max(400, raceBudgetMs - 180), ct).ConfigureAwait(false);
+                    byte[] rawReply = await QueryPublicUdpDnsWireAsync(wireQ, Math.Max(400, raceBudgetMs - 180), ct, preferEcsHost).ConfigureAwait(false);
                     if (rawReply == null || rawReply.Length < 12) return null;
                     IPAddress[] rawIps;
                     int rcode;
@@ -2116,10 +2158,31 @@ namespace NetPulse.Bypass
             if (string.IsNullOrWhiteSpace(host)) return false;
             if (PacketDesyncCodec.IsPureDomesticDomain(host) || PacketDesyncCodec.IsAntiCheatDomain(host))
                 return false;
-            return IsGoogleOrYouTubeDomain(host) ||
-                   IsDiscordVoiceOrGatewayDomain(host) ||
-                   ShouldRescueGameDns(host) ||
-                   PacketDesyncCodec.IsPassthroughGameDomain(host);
+            if (IsGoogleOrYouTubeDomain(host) ||
+                IsDiscordVoiceOrGatewayDomain(host) ||
+                ShouldRescueGameDns(host) ||
+                PacketDesyncCodec.IsPassthroughGameDomain(host))
+                return true;
+
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            return h == "twitch.tv" || h.EndsWith(".twitch.tv", StringComparison.Ordinal) ||
+                   h == "ttvnw.net" || h.EndsWith(".ttvnw.net", StringComparison.Ordinal) ||
+                   h == "jtvnw.net" || h.EndsWith(".jtvnw.net", StringComparison.Ordinal) ||
+                   h == "steampowered.com" || h.EndsWith(".steampowered.com", StringComparison.Ordinal) ||
+                   h == "steamstatic.com" || h.EndsWith(".steamstatic.com", StringComparison.Ordinal) ||
+                   h == "steamserver.net" || h.EndsWith(".steamserver.net", StringComparison.Ordinal) ||
+                   h == "riotgames.com" || h.EndsWith(".riotgames.com", StringComparison.Ordinal) ||
+                   h == "pvp.net" || h.EndsWith(".pvp.net", StringComparison.Ordinal) ||
+                   h == "epicgames.com" || h.EndsWith(".epicgames.com", StringComparison.Ordinal) ||
+                   h == "unrealengine.com" || h.EndsWith(".unrealengine.com", StringComparison.Ordinal) ||
+                   h == "faceit.com" || h.EndsWith(".faceit.com", StringComparison.Ordinal) ||
+                   h == "battle.net" || h.EndsWith(".battle.net", StringComparison.Ordinal) ||
+                   h == "blizzard.com" || h.EndsWith(".blizzard.com", StringComparison.Ordinal) ||
+                   h == "ea.com" || h.EndsWith(".ea.com", StringComparison.Ordinal) ||
+                   h == "amazonaws.com" || h.EndsWith(".amazonaws.com", StringComparison.Ordinal) ||
+                   h == "cloudfront.net" || h.EndsWith(".cloudfront.net", StringComparison.Ordinal) ||
+                   h == "akamaihd.net" || h.EndsWith(".akamaihd.net", StringComparison.Ordinal) ||
+                   h == "fastly.net" || h.EndsWith(".fastly.net", StringComparison.Ordinal);
         }
 
         private static readonly string[] DohOverrideDomains = new string[]
@@ -3425,7 +3488,7 @@ namespace NetPulse.Bypass
                             if (fallbackWinner == null)
                             {
                                 fallbackWinner = outcome;
-                                int graceMs = Math.Min(25, Math.Max(15, timeoutMs / 10));
+                                int graceMs = Math.Min(85, Math.Max(45, timeoutMs / 5));
                                 graceDeadline = Task.Delay(graceMs, cts.Token);
                             }
                         }
@@ -3936,8 +3999,9 @@ namespace NetPulse.Bypass
             using (var raceCts = new CancellationTokenSource(raceBudgetMs))
             {
                 CancellationToken ct = raceCts.Token;
+                bool ecsSensitive = preferGoogleEcs && !clusterPinnedGgc;
                 Task<byte[]> poolTask = QueryRawWireDohPoolAsync(normalizedQuery, preferGoogleEcs, clusterPinnedGgc, raceBudgetMs, ct);
-                int hedgeDelayMs = ComputeDohHedgeDelayMs();
+                int hedgeDelayMs = ecsSensitive ? Math.Max(75, ComputeDohHedgeDelayMs()) : ComputeDohHedgeDelayMs();
                 Task<byte[]> wave1Task = Task.Run(async () =>
                 {
                     if (hedgeDelayMs > 0)
@@ -3946,8 +4010,10 @@ namespace NetPulse.Bypass
                         catch { return null; }
                     }
                     if (ct.IsCancellationRequested) return null;
-                    Endpoint[] primaryTop = SelectRankedEndpoints(
-                        new Endpoint[] { Endpoints[0], Endpoints[1], Endpoints[2], Endpoints[3], Endpoints[4] }, 3);
+                    Endpoint[] waveCandidates = ecsSensitive
+                        ? new Endpoint[] { Endpoints[1], Endpoints[6], Endpoints[4], Endpoints[2], Endpoints[0] }
+                        : new Endpoint[] { Endpoints[0], Endpoints[1], Endpoints[2], Endpoints[3], Endpoints[4] };
+                    Endpoint[] primaryTop = SelectRankedEndpoints(waveCandidates, 3);
                     return await RaceEncryptedWireEndpointsAsync(normalizedQuery, qname,
                         primaryTop,
                         Math.Max(450, raceBudgetMs - hedgeDelayMs), ct).ConfigureAwait(false);
@@ -3958,7 +4024,7 @@ namespace NetPulse.Bypass
                     try { await Task.Delay(180, ct).ConfigureAwait(false); }
                     catch { return null; }
                     if (ct.IsCancellationRequested) return null;
-                    return await QueryPublicUdpDnsWireAsync(normalizedQuery, Math.Max(400, raceBudgetMs - 180), ct).ConfigureAwait(false);
+                    return await QueryPublicUdpDnsWireAsync(normalizedQuery, Math.Max(400, raceBudgetMs - 180), ct, ecsSensitive).ConfigureAwait(false);
                 });
 
                 var tasks = new List<Task<byte[]>>(3) { poolTask, wave1Task, publicUdpTask };
@@ -4101,7 +4167,7 @@ namespace NetPulse.Bypass
                                 if (fallbackReply == null)
                                 {
                                     fallbackReply = body;
-                                    int graceMs = Math.Min(25, Math.Max(15, timeoutMs / 10));
+                                    int graceMs = Math.Min(85, Math.Max(45, timeoutMs / 5));
                                     graceDeadline = Task.Delay(graceMs, cts.Token);
                                 }
                             }

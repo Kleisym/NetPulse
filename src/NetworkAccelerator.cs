@@ -1191,6 +1191,20 @@ namespace NetPulse.Bypass
             return GetVpnSymbiosisSnapshot().FingerprintToken;
         }
 
+        /// <summary>
+        /// Internet-route-only VPN token for DohResolver.GetActiveNetworkFingerprint():
+        /// ONLY changes when a Full-Tunnel VPN takes/releases the default internet route.
+        /// Split/overlay LAN mesh adapters (Radmin VPN, Hamachi, ZeroTier, Tailscale) NEVER change the
+        /// default ISP route and therefore NEVER trigger spurious DNS/WSS/ISP-cache wipes!
+        /// </summary>
+        public static string GetInternetRouteVpnFingerprintToken()
+        {
+            VpnSymbiosisSnapshot snap = GetVpnSymbiosisSnapshot();
+            if (!snap.FullTunnelVpnActive) return "none";
+            string name = string.IsNullOrWhiteSpace(snap.ActiveVpnName) ? "vpn" : snap.ActiveVpnName.Trim();
+            return "full:" + name;
+        }
+
         public static int DetectActiveInterfaceMtu(out List<string> activeAdapterIds)
         {
             activeAdapterIds = new List<string>(4);

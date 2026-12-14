@@ -436,12 +436,37 @@ namespace NetPulse.Bypass
             }
         }
 
+        private static readonly object GlobalNetResetLock = new object();
+        private static string _lastGlobalResetFingerprint = "";
+        private static long _lastGlobalResetUtcTicks;
+
+        internal static bool TryClaimGlobalNetworkResetForFingerprint(string currentFingerprint)
+        {
+            long nowTicks = DateTime.UtcNow.Ticks;
+            lock (GlobalNetResetLock)
+            {
+                if (!string.IsNullOrEmpty(currentFingerprint) &&
+                    string.Equals(_lastGlobalResetFingerprint, currentFingerprint, StringComparison.Ordinal) &&
+                    (nowTicks - _lastGlobalResetUtcTicks) < TimeSpan.FromSeconds(2).Ticks)
+                {
+                    return false;
+                }
+                _lastGlobalResetFingerprint = currentFingerprint ?? "";
+                _lastGlobalResetUtcTicks = nowTicks;
+                return true;
+            }
+        }
+
         internal static bool ShouldResetForNetworkFingerprint(ref string previousFingerprint, string currentFingerprint)
         {
-            if (string.IsNullOrEmpty(currentFingerprint) ||
-                string.Equals(currentFingerprint, "unknown", StringComparison.Ordinal))
+            // Ignore transient "unknown" or "none" blips (e.g. 250ms DHCP renew or virtual NIC churn) when we already
+            // have a valid active network fingerprint so we NEVER spuriously wipe DNS/WSS/ISP caches!
+            bool isTransientEmpty = string.IsNullOrEmpty(currentFingerprint) ||
+                string.Equals(currentFingerprint, "unknown", StringComparison.Ordinal) ||
+                string.Equals(currentFingerprint, "none", StringComparison.Ordinal);
+            if (isTransientEmpty)
             {
-                return true;
+                return false;
             }
             if (string.Equals(previousFingerprint, currentFingerprint, StringComparison.Ordinal))
             {
@@ -530,8 +555,11 @@ namespace NetPulse.Bypass
                 }
                 ClearHostStrategyCache();
                 ClearKeepAliveOriginPool();
-                TelegramWssFront.OnNetworkChanged();
-                DohResolver.OnNetworkChanged();
+                if (TryClaimGlobalNetworkResetForFingerprint(currentFp))
+                {
+                    TelegramWssFront.OnNetworkChanged();
+                    DohResolver.OnNetworkChanged();
+                }
                 string netFp = IspFingerprinter.GetCurrentNetworkFingerprint();
                 IspFingerprinter.OnNetworkChanged(netFp, msg => LogEvent(msg, false));
                 LogEvent("Смена сети: кэш DNS/DoH, адаптивная топология и пул соединений обновлены.", true);

@@ -533,9 +533,59 @@ namespace NetPulse.Bypass
                 IntPtr stale = WintunNative.WintunOpenAdapter(AdapterName);
                 if (stale != IntPtr.Zero)
                 {
+                    try
+                    {
+                        ulong staleLuid;
+                        WintunNative.WintunGetAdapterLUID(stale, out staleLuid);
+                        if (staleLuid != 0)
+                        {
+                            WintunNative.MIB_IPINTERFACE_ROW ifRow;
+                            WintunNative.InitializeIpInterfaceEntry(out ifRow);
+                            ifRow.Family = WintunNative.AfInet;
+                            ifRow.InterfaceLuid = staleLuid;
+                            if (WintunNative.GetIpInterfaceEntry(ref ifRow) == 0 && ifRow.InterfaceIndex != 0)
+                            {
+                                DeleteAllStaticRoutes(staleLuid, ifRow.InterfaceIndex);
+                            }
+                        }
+                    }
+                    catch { }
                     WintunNative.WintunCloseAdapter(stale);
                     Thread.Sleep(50);
                 }
+            }
+            catch { }
+        }
+
+        internal static void DeleteAllStaticRoutes(ulong luid, uint ifIdx)
+        {
+            if (luid == 0 || ifIdx == 0) return;
+            for (int i = 0; i < StaticSplitRoutesV4.Length; i++)
+            {
+                SplitRoutePrefix r = StaticSplitRoutesV4[i];
+                DeleteSplitRouteV4(luid, ifIdx, r.NetworkHostOrder, r.PrefixLength);
+            }
+            for (int i = 0; i < TelegramIpv6Prefixes.Length; i++)
+            {
+                DeleteSplitRouteV6(luid, ifIdx, TelegramIpv6Prefixes[i].Key, TelegramIpv6Prefixes[i].Value);
+            }
+        }
+
+        private static void DeleteSplitRouteV6(ulong luid, uint ifIdx, byte[] prefix16, byte prefixLen)
+        {
+            if (luid == 0 || ifIdx == 0 || prefix16 == null || prefix16.Length != 16) return;
+            try
+            {
+                WintunNative.MIB_IPFORWARD_ROW2 row;
+                WintunNative.InitializeIpForwardEntry(out row);
+                row.InterfaceLuid = luid;
+                row.InterfaceIndex = ifIdx;
+                row.DestinationPrefix.Prefix.SetIPv6(prefix16);
+                row.DestinationPrefix.PrefixLength = prefixLen;
+                row.NextHop.SetIPv6(new byte[16]);
+                row.Metric = PoliteRouteMetric;
+                row.Protocol = WintunNative.MibIpProtoNetMgmt;
+                WintunNative.DeleteIpForwardEntry2(ref row);
             }
             catch { }
         }
@@ -739,6 +789,7 @@ namespace NetPulse.Bypass
                 {
                     if (!ConfigureAdapterIpAndRoutes(luid, out ifIdx, out error))
                     {
+                        DeleteAllStaticRoutes(luid, ifIdx);
                         WintunNative.WintunCloseAdapter(adapter);
                         PhysicalInterfaceRouter.ClearActivePhysicalInterface();
                         return false;
@@ -748,6 +799,7 @@ namespace NetPulse.Bypass
                     if (session == IntPtr.Zero)
                     {
                         int sErr = Marshal.GetLastWin32Error();
+                        DeleteAllStaticRoutes(luid, ifIdx);
                         WintunNative.WintunCloseAdapter(adapter);
                         PhysicalInterfaceRouter.ClearActivePhysicalInterface();
                         error = "WintunStartSession error " + sErr;
@@ -758,6 +810,7 @@ namespace NetPulse.Bypass
                     if (stopEvt == IntPtr.Zero)
                     {
                         WintunNative.WintunEndSession(session);
+                        DeleteAllStaticRoutes(luid, ifIdx);
                         WintunNative.WintunCloseAdapter(adapter);
                         PhysicalInterfaceRouter.ClearActivePhysicalInterface();
                         error = "CreateEventW failed";
@@ -829,6 +882,7 @@ namespace NetPulse.Bypass
                 }
                 catch (Exception ex)
                 {
+                    try { DeleteAllStaticRoutes(luid, ifIdx); } catch { }
                     try { WintunNative.WintunCloseAdapter(adapter); } catch { }
                     PhysicalInterfaceRouter.ClearActivePhysicalInterface();
                     error = ex.Message;
@@ -909,6 +963,7 @@ namespace NetPulse.Bypass
                 _hostHintByIp.Clear();
                 _wintunStrategyCache.Clear();
                 ClearAllDynamicRoutes();
+                try { DeleteAllStaticRoutes(_adapterLuid, _adapterIfIndex); } catch { }
 
                 if (_session != IntPtr.Zero)
                 {

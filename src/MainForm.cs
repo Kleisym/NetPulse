@@ -230,6 +230,7 @@ namespace NetPulse.Bypass
 
             _engine.OnLogEvent += OnEngineLog;
             _winDivert.OnLogEvent += OnEngineLog;
+            _winDivert.OnAntiCheatHandoffRequired += OnRuntimeAntiCheatHandoffRequested;
             if (_wintun != null) _wintun.OnLogEvent += OnEngineLog;
             WinDivertEngine.OnIspGameThrottlingDetected += OnIspGameThrottlingDetectedHandler;
             NetworkAccelerator.OnVpnSymbiosisChanged += OnVpnSymbiosisChangedHandler;
@@ -2075,6 +2076,21 @@ namespace NetPulse.Bypass
             try { Application.Exit(); } catch { }
         }
 
+        private void OnRuntimeAntiCheatHandoffRequested(string acName)
+        {
+            if (_exitingCleanly || IsDisposed || !_bypassActive) return;
+            if (Volatile.Read(ref _transitionInFlight) != 0 || Volatile.Read(ref _uacElevationInProgress) != 0) return;
+            SafeBeginInvoke(() =>
+            {
+                if (_exitingCleanly || IsDisposed || !_bypassActive || !_winDivert.IsRunning) return;
+                if (Volatile.Read(ref _transitionInFlight) != 0) return;
+                OnEngineLog("Обнаружен запуск античита (" + (acName ?? "AntiCheat") + ") — бесшовный переход на WHQL Wintun без обрыва сети...");
+                _eacResumeRetryCount = 0;
+                _transientResumeAttempted = false;
+                StartBypassAsync(isAutoResume: true);
+            });
+        }
+
         private void StartTransientAntiCheatWatcher()
         {
             if (_exitingCleanly || IsDisposed) return;
@@ -3026,7 +3042,11 @@ namespace NetPulse.Bypass
             NetworkAccelerator.OnVpnSymbiosisChanged -= OnVpnSymbiosisChangedHandler;
             WinDivertEngine.OnIspGameThrottlingDetected -= OnIspGameThrottlingDetectedHandler;
             if (_engine != null) _engine.OnLogEvent -= OnEngineLog;
-            if (_winDivert != null) _winDivert.OnLogEvent -= OnEngineLog;
+            if (_winDivert != null)
+            {
+                _winDivert.OnLogEvent -= OnEngineLog;
+                _winDivert.OnAntiCheatHandoffRequired -= OnRuntimeAntiCheatHandoffRequested;
+            }
             if (_wintun != null) _wintun.OnLogEvent -= OnEngineLog;
 
             try { _uiRefreshTimer?.Stop(); _uiRefreshTimer?.Dispose(); } catch { }

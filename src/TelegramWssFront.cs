@@ -59,7 +59,7 @@ namespace NetPulse.Bypass
         internal static Func<int, bool, BypassProfile, Tuple<SslStream, Socket, ushort>> FailoverDialOverrideForTest;
         internal static Action<Socket> OnDialSocketCreatedForTest;
 
-        internal const int PooledFirstServerByteWatchdogMs = 1800;
+        internal const int PooledFirstServerByteWatchdogMs = 900;
 
         public static readonly string[] WhitelistSpoofSnis = PolymorphicStealthCodec.WhitelistBenignSnis;
 
@@ -86,12 +86,16 @@ namespace NetPulse.Bypass
         private static readonly ConcurrentDictionary<int, long> _dcWssDeadUntil =
             new ConcurrentDictionary<int, long>();
 
+        private static readonly ConcurrentDictionary<int, long> _dcDirectDeadUntil =
+            new ConcurrentDictionary<int, long>();
+
         private static long _nextBridgeId;
         private static readonly ConcurrentDictionary<long, Action> _activeBridgeTeardowns =
             new ConcurrentDictionary<long, Action>();
 
         private static readonly RNGCryptoServiceProvider SharedRng = new RNGCryptoServiceProvider();
-        private static readonly byte[] WssTcpKeepAliveVals = BuildWssTcpKeepAliveValues(1u, 15000u, 3000u);
+        private static readonly byte[] WssTcpKeepAliveVals = BuildWssTcpKeepAliveValues(1u, 10000u, 1500u);
+        private const SocketOptionName TcpKeepCntOption = (SocketOptionName)16; // Windows 10 1703+ / Win11 TCP_KEEPCNT
 
         private static long _lastTelegramProxyActivityTicks;
         private static long _transparentRetryCount;
@@ -148,6 +152,7 @@ namespace NetPulse.Bypass
             _edgeLastFailureTicks.Clear();
             _preferredEdgeByDc.Clear();
             _dcWssDeadUntil.Clear();
+            _dcDirectDeadUntil.Clear();
             _dohWssEdgesByDc.Clear();
             _dohWssEdgeRefreshTicks.Clear();
             PrewarmedWsPool.HandleNetworkChanged();
@@ -170,6 +175,7 @@ namespace NetPulse.Bypass
             _edgeLastFailureTicks.Clear();
             _preferredEdgeByDc.Clear();
             _dcWssDeadUntil.Clear();
+            _dcDirectDeadUntil.Clear();
             _dohWssEdgesByDc.Clear();
             _dohWssEdgeRefreshTicks.Clear();
 
@@ -228,6 +234,7 @@ namespace NetPulse.Bypass
             try { sock.SendBufferSize = WsSocketBufferSize; } catch { }
             try { sock.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
             try { sock.IOControl(IOControlCode.KeepAliveValues, WssTcpKeepAliveVals, null); } catch { }
+            try { sock.SetSocketOption(SocketOptionLevel.Tcp, TcpKeepCntOption, 3); } catch { }
         }
 
         /// <summary>
@@ -505,11 +512,14 @@ namespace NetPulse.Bypass
         public static string[] VerifiedWssEdgeIpsForDc(int dcId)
         {
             int dc = (dcId >= 1 && dcId <= 5) ? dcId : 2;
+            bool rejectDc24OnlyEdge = (dc == 1 || dc == 3 || dc == 5);
             string[] baseIps = GetStaticVerifiedWssEdgeIpsForDc(dc);
             var combined = new List<string>(8);
             for (int i = 0; i < baseIps.Length; i++)
             {
-                if (IsValidPublicTelegramEdgeIpv4(baseIps[i]) && !combined.Contains(baseIps[i]))
+                if (IsValidPublicTelegramEdgeIpv4(baseIps[i]) &&
+                    (!rejectDc24OnlyEdge || !IsPrimaryHealthyWssEdge(baseIps[i])) &&
+                    !combined.Contains(baseIps[i]))
                     combined.Add(baseIps[i]);
             }
 
@@ -519,7 +529,9 @@ namespace NetPulse.Bypass
             {
                 for (int i = 0; i < cachedDoh.Length; i++)
                 {
-                    if (IsValidPublicTelegramEdgeIpv4(cachedDoh[i]) && !combined.Contains(cachedDoh[i]))
+                    if (IsValidPublicTelegramEdgeIpv4(cachedDoh[i]) &&
+                        (!rejectDc24OnlyEdge || !IsPrimaryHealthyWssEdge(cachedDoh[i])) &&
+                        !combined.Contains(cachedDoh[i]))
                         combined.Add(cachedDoh[i]);
                 }
             }
@@ -534,7 +546,9 @@ namespace NetPulse.Bypass
                     for (int i = 0; i < hostIps.Length; i++)
                     {
                         string ip = hostIps[i].ToString();
-                        if (IsValidPublicTelegramEdgeIpv4(ip) && !combined.Contains(ip))
+                        if (IsValidPublicTelegramEdgeIpv4(ip) &&
+                            (!rejectDc24OnlyEdge || !IsPrimaryHealthyWssEdge(ip)) &&
+                            !combined.Contains(ip))
                             combined.Add(ip);
                     }
                 }
@@ -726,7 +740,7 @@ namespace NetPulse.Bypass
             }
         }
 
-        private static readonly int[] SynStaggerDeltasMs = new int[] { 0, 40, 100, 120 }; // Cumulative: 0, 40, 140, 260ms
+        private static readonly int[] SynStaggerDeltasMs = new int[] { 0, 25, 65, 110 }; // Cumulative: 0, 25, 90, 200ms
 
         /// <summary>
         /// Races up to 4 staggered parallel TCP SYNs (0, 40, 140, 260ms) to ip:port using WinDivert-excluded
@@ -1521,6 +1535,7 @@ namespace NetPulse.Bypass
 
             internal static bool IsDeepIdle(long nowTicks)
             {
+                if (!_activeBridgeTeardowns.IsEmpty) return false;
                 long lastAct = Math.Max(LastTelegramProxyActivityTicks, Interlocked.Read(ref _lastStartOrRefreshTicks));
                 return lastAct > 0 && (nowTicks - lastAct) >= TimeSpan.FromMilliseconds(IdleBackoffThresholdMs).Ticks;
             }
@@ -1818,7 +1833,8 @@ namespace NetPulse.Bypass
             internal static int DesiredBucketFloor(int dcId, bool isMedia, bool tgRecentlyActive)
             {
                 if (dcId != 2 && dcId != 4) return 0;
-                return tgRecentlyActive ? 3 : 1;
+                if (!tgRecentlyActive) return 1;
+                return isMedia ? 3 : 4;
             }
 
             public static void WakeFromIdleAndEnsureActiveFloors()
@@ -3207,8 +3223,9 @@ namespace NetPulse.Bypass
                         }
                     }
 
-                    // 3. Hard total-idle cap (10 min completely silent on both ends) prevents zombie sockets over days of uptime
-                    if (idleTicks >= TimeSpan.FromMinutes(10).Ticks)
+                    // 3. Hard total-idle cap (30 min completely silent on both ends) prevents zombie sockets over days of uptime
+                    //    while never prematurely dropping healthy idle Telegram Desktop chat sessions every 10 minutes!
+                    if (idleTicks >= TimeSpan.FromMinutes(30).Ticks)
                     {
                         triggerTeardown(false);
                     }
@@ -3232,6 +3249,11 @@ namespace NetPulse.Bypass
                         long writeNowTicks = DateTime.UtcNow.Ticks;
                         Interlocked.Exchange(ref lastBridgeActivityUtcTicks, writeNowTicks);
                         Interlocked.Exchange(ref lastClientWriteUtcTicks, writeNowTicks);
+                        long lastGlobalAct = Interlocked.Read(ref _lastTelegramProxyActivityTicks);
+                        if (writeNowTicks - lastGlobalAct >= TimeSpan.FromSeconds(30).Ticks)
+                        {
+                            Interlocked.Exchange(ref _lastTelegramProxyActivityTicks, writeNowTicks);
+                        }
                         // Coalesce small sequential socket chunks already buffered by kernel into one masked WS frame
                         while (clientSocket != null && clientSocket.Available > 0 && n < 32768)
                         {
@@ -3352,7 +3374,13 @@ namespace NetPulse.Bypass
                     {
                         ok = ReadWsFrameToClient(curWss, curWss, writeLock, clientStream, readState, b =>
                         {
-                            Interlocked.Exchange(ref lastBridgeActivityUtcTicks, DateTime.UtcNow.Ticks);
+                            long rxNowTicks = DateTime.UtcNow.Ticks;
+                            Interlocked.Exchange(ref lastBridgeActivityUtcTicks, rxNowTicks);
+                            long lastGlobalActRx = Interlocked.Read(ref _lastTelegramProxyActivityTicks);
+                            if (rxNowTicks - lastGlobalActRx >= TimeSpan.FromSeconds(30).Ticks)
+                            {
+                                Interlocked.Exchange(ref _lastTelegramProxyActivityTicks, rxNowTicks);
+                            }
                             if (b > 0)
                             {
                                 Interlocked.Add(ref serverPayloadBytes, b);
@@ -4396,31 +4424,122 @@ namespace NetPulse.Bypass
             }
         }
 
+        private static bool IsDcDirectDead(int dcId)
+        {
+            long until;
+            if (_dcDirectDeadUntil.TryGetValue(dcId, out until))
+            {
+                if (until > DateTime.UtcNow.Ticks) return true;
+                long ignored;
+                _dcDirectDeadUntil.TryRemove(dcId, out ignored);
+            }
+            return false;
+        }
+
+        internal static bool IsDcDirectDeadForTest(int dcId) => IsDcDirectDead(dcId);
+
         private static bool TryDialDirectMtprotoFallback(string origDstIp, int origDstPort, int dcId, int timeoutMs,
             out Socket sock, out ushort trackedPort)
         {
             sock = null;
             trackedPort = 0;
+            if (IsDcDirectDead(dcId)) return false;
+
             int port = (origDstPort == 80 || origDstPort == 443 || origDstPort == 5222) ? origDstPort : 443;
-            var candidates = new List<string>(4);
+            var candidates = new List<string>(3);
             if (!string.IsNullOrEmpty(origDstIp) && DetectTelegramDc(origDstIp) == dcId)
             {
                 candidates.Add(origDstIp);
             }
             foreach (string ip in VerifiedDirectMtprotoIpsForDc(dcId))
             {
-                if (!candidates.Contains(ip)) candidates.Add(ip);
+                if (!candidates.Contains(ip) && candidates.Count < 3) candidates.Add(ip);
             }
-            foreach (string ip in candidates)
+            if (candidates.Count == 0) return false;
+
+            // Race direct fallback candidates in PARALLEL with a tight 320ms cap so TSPU-blackholed DC1/3/5
+            // fail-fast in <= 350ms (0ms once cached for 120s) instead of stalling Telegram Desktop for 2.2s!
+            int raceBudgetMs = Math.Min(Math.Max(180, timeoutMs), 320);
+            Socket winner = null;
+            ushort winPort = 0;
+            object lockObj = new object();
+            int remaining = candidates.Count;
+            var winEvt = new ManualResetEventSlim(false);
+            var raceCts = new CancellationTokenSource();
+            int refs = 1;
+            Action releaseHandles = () =>
             {
-                ushort p;
-                Socket s = DialTrackedEdgeWithRetry(ip, port, timeoutMs, 1, CancellationToken.None, out p);
-                if (s != null)
+                if (Interlocked.Decrement(ref refs) == 0)
                 {
-                    sock = s;
-                    trackedPort = p;
-                    return true;
+                    try { winEvt.Dispose(); } catch { }
+                    try { raceCts.Dispose(); } catch { }
                 }
+            };
+
+            CancellationToken ct = raceCts.Token;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                string ip = candidates[i];
+                Interlocked.Increment(ref refs);
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    Socket s = null;
+                    ushort p = 0;
+                    bool kept = false;
+                    try
+                    {
+                        if (!ct.IsCancellationRequested)
+                        {
+                            s = DialTrackedEdgeWithRetry(ip, port, raceBudgetMs, 1, ct, out p);
+                            if (s != null)
+                            {
+                                lock (lockObj)
+                                {
+                                    if (winner == null)
+                                    {
+                                        winner = s;
+                                        winPort = p;
+                                        kept = true;
+                                        try { winEvt.Set(); } catch { }
+                                        try { raceCts.Cancel(); } catch { }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (!kept)
+                        {
+                            try { s?.Close(); } catch { }
+                            if (p != 0) ReleaseTrackedLocalPort(p);
+                        }
+                        if (Interlocked.Decrement(ref remaining) <= 0)
+                        {
+                            try { winEvt.Set(); } catch { }
+                        }
+                        releaseHandles();
+                    }
+                });
+            }
+
+            try { winEvt.Wait(raceBudgetMs + 40); } catch { }
+            try { raceCts.Cancel(); } catch { }
+            releaseHandles();
+
+            if (winner != null)
+            {
+                long ignored;
+                _dcDirectDeadUntil.TryRemove(dcId, out ignored);
+                sock = winner;
+                trackedPort = winPort;
+                return true;
+            }
+
+            if (dcId == 1 || dcId == 3 || dcId == 5)
+            {
+                _dcDirectDeadUntil[dcId] = DateTime.UtcNow.AddSeconds(120).Ticks;
             }
             return false;
         }
