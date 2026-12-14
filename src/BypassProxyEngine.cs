@@ -3538,10 +3538,35 @@ namespace NetPulse.Bypass
                         !string.IsNullOrEmpty(rfcGameHint) &&
                         PacketDesyncCodec.IsPassthroughGameDomain(rfcGameHint);
 
-                    if (isAntiCheatTls || isGameTls)
+                    if (isAntiCheatTls)
                     {
-                        // v6.5: 100% RFC-safe 0-fake, 0-OOB split on Packet #1 for DBD/Games & Anti-Cheat CDNs!
-                        SendRfcSafeGameClientHelloSplit(remoteSocket, firstPacket, firstLen, isAntiCheatTls);
+                        // v6.7: 100% RFC-safe 0-fake, 0-OOB intact single-record TCP split for Anti-Cheat CDNs!
+                        SendRfcSafeGameClientHelloSplit(remoteSocket, firstPacket, firstLen, true);
+                    }
+                    else if (isGameTls)
+                    {
+                        // v6.7 DBD/EOS/Game fix:
+                        // Check cached winning strategy first (e.g. Cloudflare api.epicgames.dev blocked on plain split);
+                        // otherwise start with 100% intact single-record TCP split (avoids 2-record TLS blackhole on Cloudflare/EOS/AWS!)
+                        // AND retain retryFirstHello so BidirectionalSaeaPipe auto-escalates & caches if TSPU drops the reply!
+                        pipeHostHint = rfcGameHint;
+                        pipeUseUserspaceV4 = true;
+                        if (firstLen <= 16389)
+                        {
+                            retryFirstHello = new byte[firstLen];
+                            Buffer.BlockCopy(firstPacket, 0, retryFirstHello, 0, firstLen);
+                        }
+                        UserspaceDesyncStrategy cachedGameUs;
+                        if (TryGetCachedUserspaceStrategy(rfcGameHint, out cachedGameUs))
+                        {
+                            pipeUsStrategy = cachedGameUs;
+                            SendUserspaceStrategyPacket(remoteSocket, firstPacket, firstLen, cachedGameUs, rfcGameHint, 0);
+                        }
+                        else
+                        {
+                            pipeUsStrategy = UserspaceDesyncStrategy.SldRecord3Tcp1BFlush;
+                            SendRfcSafeGameClientHelloSplit(remoteSocket, firstPacket, firstLen, true);
+                        }
                     }
                     else if (bypassDesync || (!targetIsLoopback && isPureDomestic))
                     {

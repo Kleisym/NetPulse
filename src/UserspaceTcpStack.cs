@@ -209,6 +209,7 @@ namespace NetPulse.Bypass
             public int RxHead;
             public int RxTail;
             public int RxCount;
+            public int LastAdvertisedFree = RxRingCapacity;
             public bool RemoteFinQueued;
             public uint RemoteFinSeq;
             public bool RemoteFinProcessed;
@@ -282,6 +283,7 @@ namespace NetPulse.Bypass
         private readonly Action<byte[], int> _writePacket;
         private readonly Action<TunTcpStream, uint, ushort> _onAccepted;
         private readonly Action<string> _log;
+        private int _maxMtu = 1500;
         private readonly ConcurrentDictionary<TcpFlowKey, TcpTcb> _flows = new ConcurrentDictionary<TcpFlowKey, TcpTcb>();
         private readonly Timer _sweepTimer;
         private int _sweepTimerArmed;
@@ -311,17 +313,26 @@ namespace NetPulse.Bypass
 
         public int ActiveFlowCount => _flows.Count;
         internal bool IsSweepTimerArmedForTest => Volatile.Read(ref _sweepTimerArmed) != 0;
+        internal int EffectiveMss => Math.Max(536, Math.Min(DefaultMss, Volatile.Read(ref _maxMtu) - 40));
+
+        public void SetInterfaceMtu(int mtu)
+        {
+            int clamped = (mtu >= 576 && mtu <= 9000) ? mtu : 1400;
+            Volatile.Write(ref _maxMtu, clamped);
+        }
 
         internal UserspaceTcpStack(
             uint tunIpHostOrder,
             Action<byte[], int> writePacketToTun,
             Action<TunTcpStream, uint, ushort> onConnectionAccepted,
-            Action<string> logger = null)
+            Action<string> logger = null,
+            int interfaceMtu = 1500)
         {
             _tunIpHostOrder = tunIpHostOrder;
             _writePacket = writePacketToTun ?? throw new ArgumentNullException(nameof(writePacketToTun));
             _onAccepted = onConnectionAccepted ?? throw new ArgumentNullException(nameof(onConnectionAccepted));
             _log = logger;
+            SetInterfaceMtu(interfaceMtu);
             EnsureThreadPoolHeadroom();
             // v6.4 idle-zero: stay parked (Timeout.Infinite) until the first active flow arrives!
             _sweepTimer = new Timer(_ => { try { SweepFlows(); } catch { } }, null, Timeout.Infinite, Timeout.Infinite);
@@ -419,10 +430,11 @@ namespace NetPulse.Bypass
                 tcb.ServerIsn = NextIsn(pkt.SrcPort);
                 tcb.SndUna = tcb.ServerIsn;
                 tcb.SndNxt = unchecked(tcb.ServerIsn + 1u);
-                tcb.PeerMss = peerMss;
+                tcb.PeerMss = Math.Min(peerMss, EffectiveMss);
                 tcb.ClientWsShift = clientWsShift;
                 tcb.OurWsShift = (clientWsShift >= 0) ? ServerWindowShift : 0;
-                tcb.ClientWnd = clientWsShift >= 0 ? ((uint)rawWnd << clientWsShift) : rawWnd;
+                // RFC 7323 §2.2: SYN window field itself is NEVER scaled (scaling starts on post-SYN ACK segments)
+                tcb.ClientWnd = rawWnd;
                 // Defer TunTcpStream allocation + AcquireStreamRef until handshake ACK transitions to Established!
                 _flows[key] = tcb;
                 EnsureSweepTimerArmed();
@@ -744,14 +756,15 @@ namespace NetPulse.Bypass
                 {
                     if (tcb.RxCount > 0)
                     {
-                        bool wasNearlyFull = (RxRingCapacity - tcb.RxCount) < 16384;
                         read = ReadFromRingLocked(tcb, dst, offset, count);
                         tcb.LastActivityTicks = DateTime.UtcNow.Ticks;
                         if (tcb.RxCount == 0 && !tcb.RemoteFinProcessed && !tcb.Aborted)
                         {
                             tcb.RxReady.Reset();
                         }
-                        if (wasNearlyFull && (RxRingCapacity - tcb.RxCount) >= 32768)
+                        int freeNow = Math.Max(0, RxRingCapacity - tcb.RxCount);
+                        int lastAdv = tcb.LastAdvertisedFree;
+                        if ((lastAdv < 16384 && freeNow >= 32768) || (freeNow - lastAdv >= 65536))
                         {
                             sendWindowUpdate = true;
                             seq = tcb.SndNxt;
@@ -814,7 +827,7 @@ namespace NetPulse.Bypass
                     if (budget > 0)
                     {
                         tcb.ZeroWndSinceTicks = 0;
-                        int mss = Math.Max(536, Math.Min(tcb.PeerMss, DefaultMss));
+                        int mss = Math.Max(536, Math.Min(tcb.PeerMss, EffectiveMss));
                         packetsToSend = new List<byte[]>(Math.Max(1, (budget / mss) + 1));
                         long nowTicks = DateTime.UtcNow.Ticks;
                         tcb.LastActivityTicks = nowTicks;
@@ -1140,6 +1153,7 @@ namespace NetPulse.Bypass
         private static ushort ComputeAdvertisedWindowLocked(TcpTcb tcb)
         {
             int free = Math.Max(0, RxRingCapacity - tcb.RxCount);
+            tcb.LastAdvertisedFree = free;
             int scaled = free >> tcb.OurWsShift;
             if (scaled > 65535) scaled = 65535;
             return (ushort)scaled;
@@ -1150,12 +1164,16 @@ namespace NetPulse.Bypass
             bool includeWs;
             uint seq, ack;
             ushort wnd;
+            int advMss = EffectiveMss;
             lock (tcb.Lock)
             {
                 includeWs = (tcb.ClientWsShift >= 0);
                 seq = tcb.ServerIsn;
                 ack = tcb.RcvNxt;
-                wnd = ComputeAdvertisedWindowLocked(tcb);
+                int free = Math.Max(0, RxRingCapacity - tcb.RxCount);
+                tcb.LastAdvertisedFree = free;
+                // RFC 7323 §2.2: Window field in SYN-ACK itself is NEVER scaled
+                wnd = (ushort)Math.Min(65535, free);
             }
 
             int optLen = includeWs ? 8 : 4;
@@ -1180,9 +1198,9 @@ namespace NetPulse.Bypass
             pkt[33] = (byte)(PacketDesyncCodec.TcpFlagSyn | PacketDesyncCodec.TcpFlagAck);
             PacketDesyncCodec.WriteUInt16Be(pkt, 34, wnd);
 
-            // MSS = 1460
+            // MSS clamped to interface MTU - 40 (e.g. 1360 on Wintun MTU=1400, 1460 on default 1500)
             pkt[40] = 2; pkt[41] = 4;
-            PacketDesyncCodec.WriteUInt16Be(pkt, 42, DefaultMss);
+            PacketDesyncCodec.WriteUInt16Be(pkt, 42, (ushort)advMss);
             if (includeWs)
             {
                 // NOP + Window Scale = 6

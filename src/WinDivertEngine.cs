@@ -1552,6 +1552,11 @@ namespace NetPulse.Bypass
 
         public void Stop()
         {
+            Stop(flushWindowsDnsCache: true);
+        }
+
+        public void Stop(bool flushWindowsDnsCache)
+        {
             UnsubscribeNetworkEvents();
             try { _reaperTimer?.Dispose(); } catch { }
             _reaperTimer = null;
@@ -1602,13 +1607,18 @@ namespace NetPulse.Bypass
             if (_weLoadedWinDivert)
             {
                 _weLoadedWinDivert = false;
-                for (int i = 0; i < 6 && IsServiceRunning("WinDivert"); i++)
+                for (int i = 0; i < 12 && IsServiceRunning("WinDivert"); i++)
                 {
                     Thread.Sleep(40);
                 }
                 if (IsServiceRunning("WinDivert"))
                 {
                     TryStopDeleteAndWaitService("WinDivert");
+                }
+                // Wait up to 1.2s for asynchronous SCM unload (handles ERROR_SERVICE_MARKED_FOR_DELETE / 1072 cleanly before EAC starts)
+                for (int i = 0; i < 24 && IsServiceRunning("WinDivert"); i++)
+                {
+                    Thread.Sleep(50);
                 }
             }
 
@@ -1640,8 +1650,13 @@ namespace NetPulse.Bypass
             Interlocked.Exchange(ref _strategyRotationsCount, 0);
             Interlocked.Exchange(ref _quicFastFallbacksCount, 0);
             Interlocked.Exchange(ref _voiceSilentRepunchCount, 0);
-            DohResolver.FlushWindowsDnsCache();
-            Log("WinDivert остановлен, фильтры и кэш DNS очищены.");
+            if (flushWindowsDnsCache)
+            {
+                DohResolver.FlushWindowsDnsCache();
+            }
+            Log(flushWindowsDnsCache
+                ? "WinDivert остановлен, фильтры и кэш DNS очищены."
+                : "WinDivert остановлен для безопасного перехода на Wintun (кэш DNS сохранён до запуска Wintun DNS).");
         }
 
         private void SubscribeNetworkEvents()

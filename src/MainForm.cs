@@ -1126,12 +1126,31 @@ namespace NetPulse.Bypass
                 wtErr = "Wintun engine unavailable";
                 return false;
             }
-            if (_wintun.IsRunning) return true;
-            if (_wintun.Start(out wtErr)) return true;
+            bool started = _wintun.IsRunning || _wintun.Start(out wtErr);
+            if (!started)
+            {
+                try { WintunHybridEngine.CleanupStaleAdapterIfPresent(); } catch { }
+                Thread.Sleep(150);
+                started = _wintun.Start(out wtErr);
+            }
+            if (!started)
+            {
+                try { WintunHybridEngine.CleanupStaleAdapterIfPresent(); } catch { }
+                return false;
+            }
 
-            try { WintunHybridEngine.CleanupStaleAdapterIfPresent(); } catch { }
-            Thread.Sleep(150);
-            return _wintun.Start(out wtErr);
+            // Immediately self-verify real connectivity through Wintun (physical NIC uplink + unpoisoned DoH DNS).
+            // If Wintun fails live verification, roll back ALL routes & NRPT immediately so internet NEVER drops!
+            string verifyDiag;
+            if (!_wintun.VerifyLiveConnectivity(out verifyDiag, 2500))
+            {
+                OnEngineLog("Wintun самопроверка не пройдена (" + verifyDiag + ") — немедленный откат маршрутов без потери сети.");
+                try { _wintun.Stop(); } catch { }
+                try { WintunHybridEngine.CleanupStaleAdapterIfPresent(); } catch { }
+                wtErr = "Wintun self-check failed: " + verifyDiag;
+                return false;
+            }
+            return true;
         }
 
         public void ToggleBypassState()
@@ -1235,7 +1254,8 @@ namespace NetPulse.Bypass
                             {
                                 if (_winDivert != null && _winDivert.IsRunning)
                                 {
-                                    try { _winDivert.Stop(); } catch { }
+                                    // Preserve Windows DNS cache across the sub-second handoff until Wintun's 10.254.254.1 DoH DNS is live!
+                                    try { _winDivert.Stop(flushWindowsDnsCache: false); } catch { }
                                 }
                                 bool isTransientAc = WinDivertEngine.IsTransientGameAntiCheatActive();
                                 detectedAcName = blockingAc ?? "";
@@ -1250,20 +1270,22 @@ namespace NetPulse.Bypass
                                     statusText = "Полная защита активна (совместимость с " + blockingAc + ") · Все сервисы и игры";
                                     statusClr = EmeraldAccent;
                                     trayText = NetPulseBuild.DisplayName + " — Защита активна";
-                                    OnEngineLog("Обнаружен " + blockingAc + " — включён полный WHQL-драйвер Wintun без ограничений.");
+                                    OnEngineLog("Обнаружен " + blockingAc + " — включён полный WHQL-драйвер Wintun с DoH DNS (сеть проверена).");
                                 }
                                 else if (TryStartSystemPacProxy(out pacErr))
                                 {
+                                    try { WintunHybridEngine.CleanupStaleNrptRulesIfPresent(); } catch { }
                                     activeResult = true;
                                     usedAntiCheat = true;
                                     startEacWatcher = isTransientAc && !_transientResumeAttempted;
                                     statusText = "Резервный прокси активен (Wintun недоступен при " + blockingAc + ")";
                                     statusClr = AmberAccent;
                                     trayText = NetPulseBuild.DisplayName + " — Резервный прокси";
-                                    OnEngineLog("Wintun не запустился при " + blockingAc + " (" + (wtErr ?? "unknown") + ") — временный резервный прокси.");
+                                    OnEngineLog("Wintun не запустился при " + blockingAc + " (" + (wtErr ?? "unknown") + ") — все маршруты откачены, работает резервный прокси.");
                                 }
                                 else
                                 {
+                                    try { WintunHybridEngine.CleanupStaleNrptRulesIfPresent(); } catch { }
                                     statusText = "Ошибка запуска: " + (pacErr ?? wtErr ?? "порты заняты");
                                     statusClr = RoseAccent;
                                     trayText = NetPulseBuild.DisplayName + " — Ошибка";
@@ -2079,16 +2101,37 @@ namespace NetPulse.Bypass
         private void OnRuntimeAntiCheatHandoffRequested(string acName)
         {
             if (_exitingCleanly || IsDisposed || !_bypassActive) return;
-            if (Volatile.Read(ref _transitionInFlight) != 0 || Volatile.Read(ref _uacElevationInProgress) != 0) return;
-            SafeBeginInvoke(() =>
+            if (Volatile.Read(ref _uacElevationInProgress) != 0) return;
+
+            Action triggerHandoffOnUi = () => SafeBeginInvoke(() =>
             {
                 if (_exitingCleanly || IsDisposed || !_bypassActive || !_winDivert.IsRunning) return;
                 if (Volatile.Read(ref _transitionInFlight) != 0) return;
-                OnEngineLog("Обнаружен запуск античита (" + (acName ?? "AntiCheat") + ") — бесшовный переход на WHQL Wintun без обрыва сети...");
+                OnEngineLog("Обнаружен запуск античита (" + (acName ?? "AntiCheat") + ") — бесшовный переход на WHQL Wintun + DoH DNS без обрыва сети...");
                 _eacResumeRetryCount = 0;
                 _transientResumeAttempted = false;
                 StartBypassAsync(isAutoResume: true);
             });
+
+            if (Volatile.Read(ref _transitionInFlight) != 0)
+            {
+                // Never drop an anti-cheat handoff if startup/refresh transition is completing right now:
+                // wait briefly off-UI until transition clears, then hand off cleanly.
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    for (int i = 0; i < 40 && Volatile.Read(ref _transitionInFlight) != 0 && !_exitingCleanly; i++)
+                    {
+                        Thread.Sleep(100);
+                    }
+                    if (!_exitingCleanly && !IsDisposed && _bypassActive && Volatile.Read(ref _transitionInFlight) == 0)
+                    {
+                        triggerHandoffOnUi();
+                    }
+                });
+                return;
+            }
+
+            triggerHandoffOnUi();
         }
 
         private void StartTransientAntiCheatWatcher()

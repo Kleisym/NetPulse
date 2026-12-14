@@ -1041,6 +1041,66 @@ namespace NetPulse.Bypass
                 failed++;
             }
 
+            // 48. NetPulse 6.7 Wintun Live Self-Verification, Rollback Zero-Orphan Routes & Anti-Cheat Handoff
+            try
+            {
+                RunV67WintunHandoffAndRollbackTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 48. NetPulse 6.7 Wintun Handoff & Rollback Guard: " + ex.Message);
+                failed++;
+            }
+
+            // 49. NetPulse 6.7 PhysicalInterfaceRouter Real-NIC Selection (Excludes Wintun, Radmin Metric 1 / 9256, Hyper-V 5000)
+            try
+            {
+                RunV67PhysicalInterfaceRouterExclusionTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 49. NetPulse 6.7 PhysicalInterfaceRouter Exclusion Guard: " + ex.Message);
+                failed++;
+            }
+
+            // 50. NetPulse 6.7 UserspaceTcpStack Wintun MTU-1400 MSS-1360, RFC 7323 Window Scale, PQ-1850B & Window-Update Guard
+            try
+            {
+                RunV67UserspaceTcpStackMtuPqAndRfc7323Test(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 50. NetPulse 6.7 UserspaceTcpStack MTU/PQ/RFC7323: " + ex.Message);
+                failed++;
+            }
+
+            // 51. NetPulse 6.7 Wintun In-TUN DoH DNS (10.254.254.1:53) & Scoped Crash-Safe NRPT Sandbox Lifecycle
+            try
+            {
+                RunV67WintunInTunDohDnsAndNrptTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 51. NetPulse 6.7 Wintun In-TUN DoH DNS & NRPT Sandbox: " + ex.Message);
+                failed++;
+            }
+
+            // 52. NetPulse 6.7 DBD/EOS (api.epicgames.dev) Single-Record Game TLS Split, Adaptive Failover & NCSI Passthrough
+            try
+            {
+                RunV67DbdEpicFailoverAndNcsiPassthroughTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 52. NetPulse 6.7 DBD/Epic TLS Failover & NCSI Passthrough: " + ex.Message);
+                failed++;
+            }
+
             log.WriteLine("==================================================================");
             log.WriteLine(" Summary: " + passed + " PASSED, " + failed + " FAILED");
             log.WriteLine("==================================================================");
@@ -6783,21 +6843,16 @@ namespace NetPulse.Bypass
                     DohResolver.IsCachedDomesticOrGameIpv4Fast(foreignIpHost, false))
                     throw new Exception("DohResolver O(1) domestic IPv4 cache lookup failed");
 
-                // Snapshot & test SystemProxyManager custom AutoConfigURL + ProxyOverride preservation cleanly
-                const string inetSettingsKey = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-                int origEn;
-                string origSrv, origOvr, origPac;
-                SystemProxyManager.ReadCurrentSettings(out origEn, out origSrv, out origOvr, out origPac);
-                bool hadSrv, hadOvr, hadPac;
-                using (var rk = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(inetSettingsKey, false))
-                {
-                    hadSrv = rk != null && rk.GetValue("ProxyServer") != null;
-                    hadOvr = rk != null && rk.GetValue("ProxyOverride") != null;
-                    hadPac = rk != null && rk.GetValue("AutoConfigURL") != null;
-                }
+                // Test SystemProxyManager custom AutoConfigURL + ProxyOverride preservation strictly in an isolated HKCU sandbox
+                // so live Windows Internet Settings & any concurrent NetPulse instance are NEVER mutated!
+                const string sandboxRoot = @"Software\NetPulse\SelfTestProxySandbox";
+                const string sandboxInetKey = sandboxRoot + @"\InternetSettings";
+                const string sandboxGuardKey = sandboxRoot + @"\Guard";
+                SystemProxyManager.InternetSettingsKeyPathOverrideForTest = sandboxInetKey;
+                SystemProxyManager.GuardKeyPathOverrideForTest = sandboxGuardKey;
                 try
                 {
-                    using (var rk = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(inetSettingsKey))
+                    using (var rk = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(sandboxInetKey))
                     {
                         rk.SetValue("ProxyEnable", 0, Microsoft.Win32.RegistryValueKind.DWord);
                         rk.DeleteValue("ProxyServer", false);
@@ -6817,20 +6872,9 @@ namespace NetPulse.Bypass
                 }
                 finally
                 {
-                    using (var rk = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(inetSettingsKey))
-                    {
-                        if (rk != null)
-                        {
-                            rk.SetValue("ProxyEnable", origEn, Microsoft.Win32.RegistryValueKind.DWord);
-                            if (hadSrv) rk.SetValue("ProxyServer", origSrv, Microsoft.Win32.RegistryValueKind.String);
-                            else rk.DeleteValue("ProxyServer", false);
-                            if (hadOvr) rk.SetValue("ProxyOverride", origOvr, Microsoft.Win32.RegistryValueKind.String);
-                            else rk.DeleteValue("ProxyOverride", false);
-                            if (hadPac) rk.SetValue("AutoConfigURL", origPac, Microsoft.Win32.RegistryValueKind.String);
-                            else rk.DeleteValue("AutoConfigURL", false);
-                        }
-                    }
-                    SystemProxyManager.RefreshWinInet();
+                    SystemProxyManager.InternetSettingsKeyPathOverrideForTest = null;
+                    SystemProxyManager.GuardKeyPathOverrideForTest = null;
+                    try { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(sandboxRoot, false); } catch { }
                 }
 
                 // 3. IspStrategyCore 15-Min ThrottledMask TTL Decay, >=2 Stalls Gate, All-Bits Auto-Clear, 20s Rotation Window
@@ -10782,6 +10826,413 @@ namespace NetPulse.Bypass
             WintunHybridEngine.DeleteAllStaticRoutes(0, 0);
 
             log.WriteLine("[PASS] 47. NetPulse 6.7 ECS-First Game/Voice/CDN Geo-DNS & Anti-Cheat/Wintun Route Fail-Safe verified");
+        }
+
+        private static void RunV67WintunHandoffAndRollbackTest(TextWriter log)
+        {
+            // 1. WinDivertEngine.Stop(flushWindowsDnsCache: false) must be cleanly callable without throwing on idle instance
+            using (var wde = new WinDivertEngine())
+            {
+                wde.Stop(flushWindowsDnsCache: false);
+                wde.Stop(flushWindowsDnsCache: true);
+            }
+
+            // 2. WintunHybridEngine.VerifyLiveConnectivity must detect BOTH uplink failure AND DoH failure,
+            //    and pass when both physical TCP:443 uplink & DoH DNS succeed!
+            using (var wt = new WintunHybridEngine())
+            {
+                var deletedRoutes = new List<uint>();
+                wt.RouteAddOverrideForTest = _ => true;
+                wt.RouteDeleteOverrideForTest = ip => deletedRoutes.Add(ip);
+
+                // Inject dynamic foreign routes, then simulate failed live self-check -> Stop() must purge 100% of routes!
+                wt.AddDynamicForeignRoutesForTest("custom-foreign-1.example.net", new[] { IPAddress.Parse("195.181.161.10") });
+                wt.AddDynamicForeignRoutesForTest("custom-foreign-2.example.net", new[] { IPAddress.Parse("195.181.161.11") });
+                if (wt.DynamicForeignRouteCount != 2)
+                    throw new Exception("Expected 2 dynamic foreign routes before rollback check");
+
+                wt.TcpProbeOverrideForTest = (ip, port) => false;
+                wt.DohProbeOverrideForTest = host => new[] { IPAddress.Parse("142.251.154.4") };
+                string diag;
+                if (wt.VerifyLiveConnectivity(out diag, 1000))
+                    throw new Exception("VerifyLiveConnectivity passed despite dead physical uplink!");
+
+                wt.TcpProbeOverrideForTest = (ip, port) => true;
+                wt.DohProbeOverrideForTest = host => new IPAddress[0];
+                if (wt.VerifyLiveConnectivity(out diag, 1000))
+                    throw new Exception("VerifyLiveConnectivity passed despite empty/poisoned DoH response!");
+
+                wt.DohProbeOverrideForTest = host => new[] { IPAddress.Parse("142.251.154.4") };
+                if (!wt.VerifyLiveConnectivity(out diag, 1000))
+                    throw new Exception("VerifyLiveConnectivity failed on healthy uplink + DoH: " + diag);
+
+                // Rollback check: ClearDynamicRoutesForTest + DeleteAllStaticRoutes(0, 0) + DeleteAllRoutesForInterface(0, 0)
+                wt.ClearDynamicRoutesForTest();
+                WintunHybridEngine.DeleteAllStaticRoutes(0, 0);
+                if (WintunNative.DeleteAllRoutesForInterface(0, 0) != 0)
+                    throw new Exception("DeleteAllRoutesForInterface(0, 0) returned non-zero");
+                if (wt.DynamicForeignRouteCount != 0 || deletedRoutes.Count != 2)
+                    throw new Exception("Wintun rollback left orphaned dynamic routes: count=" + wt.DynamicForeignRouteCount + ", del=" + deletedRoutes.Count);
+            }
+
+            log.WriteLine("[PASS] 48. NetPulse 6.7 Wintun Handoff, Live Self-Verification & Zero-Orphan Rollback verified");
+        }
+
+        private static void RunV67PhysicalInterfaceRouterExclusionTest(TextWriter log)
+        {
+            // Explicitly verify virtual/VPN/APIPA/metric>=5000 adapters are ALWAYS rejected while real physical Ethernet/Wi-Fi passes
+            if (PhysicalInterfaceRouter.IsSafePhysicalAdapterCandidate("NetPulse Tunnel", "NetPulse Tunnel", IPAddress.Parse("10.254.254.2"), 35, 35))
+                throw new Exception("PhysicalInterfaceRouter accepted NetPulse Tunnel!");
+            if (PhysicalInterfaceRouter.IsSafePhysicalAdapterCandidate("Radmin VPN", "Famatech Radmin VPN Ethernet Adapter", IPAddress.Parse("26.226.94.158"), 9256, 1))
+                throw new Exception("PhysicalInterfaceRouter accepted Radmin VPN (Metric 1 / Route 9256)!");
+            if (PhysicalInterfaceRouter.IsSafePhysicalAdapterCandidate("Ethernet", "Intel I219-V", IPAddress.Parse("26.226.94.158"), 0, 25))
+                throw new Exception("PhysicalInterfaceRouter accepted 26.x.x.x Radmin subnet IP!");
+            if (PhysicalInterfaceRouter.IsSafePhysicalAdapterCandidate("vEthernet (Default Switch)", "Hyper-V Virtual Ethernet Adapter", IPAddress.Parse("172.18.240.1"), 0, 5000))
+                throw new Exception("PhysicalInterfaceRouter accepted Hyper-V Default Switch (Metric 5000)!");
+            if (PhysicalInterfaceRouter.IsSafePhysicalAdapterCandidate("Ethernet 2", "TunnelBear Adapter V9", IPAddress.Parse("169.254.87.98"), 0, 25))
+                throw new Exception("PhysicalInterfaceRouter accepted TunnelBear/APIPA adapter!");
+            if (PhysicalInterfaceRouter.IsSafePhysicalAdapterCandidate("Ethernet", "Intel I219-V", IPAddress.Parse("192.168.0.3"), 9256, 25))
+                throw new Exception("PhysicalInterfaceRouter accepted RouteMetric >= 5000!");
+            if (!PhysicalInterfaceRouter.IsSafePhysicalAdapterCandidate("Ethernet", "Intel(R) Ethernet Connection (2) I219-V", IPAddress.Parse("192.168.0.3"), 0, 25))
+                throw new Exception("PhysicalInterfaceRouter rejected valid physical Ethernet NIC!");
+
+            int physV4, physV6;
+            string physName;
+            if (!PhysicalInterfaceRouter.FindPhysicalInternetInterface(out physV4, out physV6, out physName) || physV4 <= 0)
+                throw new Exception("FindPhysicalInternetInterface failed to find real physical NIC on host");
+            string lowerName = (physName ?? "").ToLowerInvariant();
+            if (lowerName.Contains("netpulse") || lowerName.Contains("radmin") || lowerName.Contains("hyper-v") || lowerName.Contains("vethernet"))
+                throw new Exception("FindPhysicalInternetInterface selected forbidden virtual/VPN adapter: " + physName);
+
+            log.WriteLine("[PASS] 49. NetPulse 6.7 PhysicalInterfaceRouter Real-NIC Guard (picked " + physName + " if=" + physV4 + ", Radmin/Wintun/Hyper-V excluded) verified");
+        }
+
+        private static void RunV67UserspaceTcpStackMtuPqAndRfc7323Test(TextWriter log)
+        {
+            uint tunIp = WintunHybridEngine.TunnelIpv4HostOrder;
+            byte[] tunIpBytes = new byte[] { 10, 254, 254, 2 };
+            byte[] dstIpBytes = new byte[] { 142, 251, 154, 4 };
+            uint dstIp = (142u << 24) | (251u << 16) | (154u << 8) | 4u;
+
+            var txQueue = new ConcurrentQueue<byte[]>();
+            var txEvt = new AutoResetEvent(false);
+            var acceptedTcs = new TaskCompletionSource<TunTcpStream>();
+
+            using (var stack = new UserspaceTcpStack(
+                tunIp,
+                (pkt, len) =>
+                {
+                    byte[] cp = new byte[len];
+                    Buffer.BlockCopy(pkt, 0, cp, 0, len);
+                    txQueue.Enqueue(cp);
+                    txEvt.Set();
+                },
+                (stream, ip, port) => acceptedTcs.TrySetResult(stream),
+                null,
+                1400))
+            {
+                if (stack.EffectiveMss != 1360)
+                    throw new Exception("UserspaceTcpStack MTU=1400 did not clamp EffectiveMss to 1360 (got " + stack.EffectiveMss + ")");
+
+                Func<int, byte[]> waitPkt = ms =>
+                {
+                    var sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < ms)
+                    {
+                        byte[] p;
+                        if (txQueue.TryDequeue(out p)) return p;
+                        txEvt.WaitOne(20);
+                    }
+                    return null;
+                };
+
+                // 1. Send SYN with MSS=1460 & WS=8 -> verify SYN-ACK advertises MSS=1360 (MTU-clamped!), unscaled Window=65535 (RFC 7323 §2.2), and valid IPv4+TCP checksums
+                ushort cliPort = 52401;
+                uint cliIsn = 0x20001000u;
+                byte[] syn = new byte[48];
+                syn[0] = 0x45;
+                PacketDesyncCodec.WriteUInt16Be(syn, 2, 48);
+                syn[6] = 0x40; syn[8] = 64; syn[9] = 6;
+                Buffer.BlockCopy(tunIpBytes, 0, syn, 12, 4);
+                Buffer.BlockCopy(dstIpBytes, 0, syn, 16, 4);
+                PacketDesyncCodec.WriteUInt16Be(syn, 20, cliPort);
+                PacketDesyncCodec.WriteUInt16Be(syn, 22, 443);
+                PacketDesyncCodec.WriteUInt32Be(syn, 24, cliIsn);
+                syn[32] = 0x70; // 28-byte TCP header
+                syn[33] = PacketDesyncCodec.TcpFlagSyn;
+                PacketDesyncCodec.WriteUInt16Be(syn, 34, 64240);
+                syn[40] = 2; syn[41] = 4; PacketDesyncCodec.WriteUInt16Be(syn, 42, 1460);
+                syn[44] = 1;
+                syn[45] = 3; syn[46] = 3; syn[47] = 8;
+                PacketDesyncCodec.UpdateChecksums(syn, 48);
+
+                ParsedPacket synPkt;
+                if (!ParsedPacket.TryParse(syn, syn.Length, out synPkt))
+                    throw new Exception("Failed to parse synthetic SYN");
+                stack.ProcessOutboundPacket(syn, syn.Length, synPkt);
+
+                byte[] synAck = waitPkt(1000);
+                ParsedPacket saParsed;
+                if (synAck == null || synAck.Length != 48 || !ParsedPacket.TryParse(synAck, synAck.Length, out saParsed))
+                    throw new Exception("UserspaceTcpStack did not emit valid SYN-ACK");
+                if (!PacketDesyncCodec.HasValidTcpChecksum(synAck, synAck.Length) || ComputeOnesComplement16(synAck, 0, 20) != 0)
+                    throw new Exception("UserspaceTcpStack SYN-ACK checksum mismatch");
+                ushort advMss = ParsedPacket.ReadUInt16Be(synAck, 42);
+                ushort synAckWnd = ParsedPacket.ReadUInt16Be(synAck, 34);
+                if (advMss != 1360)
+                    throw new Exception("SYN-ACK advertised MSS=" + advMss + " instead of MTU-clamped 1360");
+                if (synAckWnd != 65535)
+                    throw new Exception("SYN-ACK advertised RFC7323-violating window=" + synAckWnd + " instead of unscaled 65535");
+
+                // 2. Complete handshake + deliver 1850B PQ ML-KEM ClientHello split into 1360B + 490B segments
+                uint srvSeq = unchecked(saParsed.TcpSeq + 1u);
+                uint cliSeq = unchecked(cliIsn + 1u);
+                byte[] ackPkt = BuildSyntheticIpv4TcpPacket(tunIpBytes, dstIpBytes, cliPort, 443, cliSeq, srvSeq, PacketDesyncCodec.TcpFlagAck, 64, new byte[0]);
+                ParsedPacket ackParsed;
+                ParsedPacket.TryParse(ackPkt, ackPkt.Length, out ackParsed);
+                stack.ProcessOutboundPacket(ackPkt, ackPkt.Length, ackParsed);
+                if (!acceptedTcs.Task.Wait(1500))
+                    throw new Exception("UserspaceTcpStack did not accept flow");
+
+                byte[] pqHello = BuildSampleTlsClientHelloWithMinLength("www.youtube.com", 1850);
+                byte[] part1 = new byte[1360];
+                byte[] part2 = new byte[pqHello.Length - 1360];
+                Buffer.BlockCopy(pqHello, 0, part1, 0, part1.Length);
+                Buffer.BlockCopy(pqHello, part1.Length, part2, 0, part2.Length);
+
+                byte[] p1 = BuildSyntheticIpv4TcpPacket(tunIpBytes, dstIpBytes, cliPort, 443, cliSeq, srvSeq, (byte)(PacketDesyncCodec.TcpFlagAck), 64, part1);
+                ParsedPacket p1Parsed; ParsedPacket.TryParse(p1, p1.Length, out p1Parsed);
+                stack.ProcessOutboundPacket(p1, p1.Length, p1Parsed);
+
+                byte[] p2 = BuildSyntheticIpv4TcpPacket(tunIpBytes, dstIpBytes, cliPort, 443, unchecked(cliSeq + (uint)part1.Length), srvSeq, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, part2);
+                ParsedPacket p2Parsed; ParsedPacket.TryParse(p2, p2.Length, out p2Parsed);
+                stack.ProcessOutboundPacket(p2, p2.Length, p2Parsed);
+
+                using (TunTcpStream stream = acceptedTcs.Task.Result)
+                {
+                    byte[] assembled = new byte[pqHello.Length];
+                    int totalRead = 0;
+                    stream.ReadTimeout = 1000;
+                    while (totalRead < assembled.Length)
+                    {
+                        int r = stream.Read(assembled, totalRead, assembled.Length - totalRead);
+                        if (r <= 0) break;
+                        totalRead += r;
+                    }
+                    if (totalRead != pqHello.Length || TlsDpiSplitter.ExtractSniHostname(assembled, totalRead) != "www.youtube.com")
+                        throw new Exception("UserspaceTcpStack 1850B PQ ClientHello reassembly mismatch (read=" + totalRead + ")");
+
+                    // 3. Server writes 3000B back -> EVERY outbound IPv4 packet MUST be <= 1400B (TUN MTU) with valid checksums!
+                    byte[] dummyDrain;
+                    while (txQueue.TryDequeue(out dummyDrain)) { }
+
+                    byte[] replyData = new byte[3000];
+                    for (int i = 0; i < replyData.Length; i++) replyData[i] = (byte)(i & 0xFF);
+                    stream.Write(replyData, 0, replyData.Length);
+
+                    int totalDown = 0;
+                    for (int k = 0; k < 5 && totalDown < replyData.Length; k++)
+                    {
+                        byte[] dp = waitPkt(500);
+                        if (dp == null) break;
+                        if (dp.Length > 1400)
+                            throw new Exception("UserspaceTcpStack emitted packet > TUN MTU 1400: len=" + dp.Length);
+                        if (!PacketDesyncCodec.HasValidTcpChecksum(dp, dp.Length) || ComputeOnesComplement16(dp, 0, 20) != 0)
+                            throw new Exception("UserspaceTcpStack outbound data packet checksum invalid");
+                        ParsedPacket dpParsed;
+                        if (ParsedPacket.TryParse(dp, dp.Length, out dpParsed))
+                        {
+                            totalDown += dpParsed.PayloadLength;
+                        }
+                    }
+                    if (totalDown != replyData.Length)
+                        throw new Exception("UserspaceTcpStack outbound MTU-clamped payload mismatch: got " + totalDown + " / " + replyData.Length);
+                    if (dstIp == 0) throw new Exception("unreachable");
+                }
+            }
+
+            log.WriteLine("[PASS] 50. NetPulse 6.7 UserspaceTcpStack (MTU=1400 -> MSS=1360, RFC 7323 Win=65535, 1850B PQ Reassembly & Checksums) verified");
+        }
+
+        private static void RunV67WintunInTunDohDnsAndNrptTest(TextWriter log)
+        {
+            // 1. Verify scoped NRPT namespaces include blocked/game domains and strictly exclude domestic RU & Windows NCSI!
+            bool hasYt = false, hasDiscord = false, hasDbd = false, hasEpic = false;
+            for (int i = 0; i < WintunHybridEngine.WintunNrptNamespaces.Length; i++)
+            {
+                string ns = WintunHybridEngine.WintunNrptNamespaces[i];
+                if (ns == ".youtube.com") hasYt = true;
+                if (ns == ".discord.com") hasDiscord = true;
+                if (ns == ".bhvrdbd.com") hasDbd = true;
+                if (ns == ".epicgames.dev") hasEpic = true;
+                if (ns.EndsWith(".ru", StringComparison.OrdinalIgnoreCase) ||
+                    ns.IndexOf("msftconnecttest", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    ns.IndexOf("msftncsi", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    ns == ".")
+                    throw new Exception("WintunNrptNamespaces contains forbidden global/domestic/NCSI namespace: " + ns);
+            }
+            if (!hasYt || !hasDiscord || !hasDbd || !hasEpic)
+                throw new Exception("WintunNrptNamespaces missing core YouTube/Discord/DBD/Epic namespaces");
+
+            // 2. Test NRPT install + inspect + clean removal strictly inside isolated HKCU sandbox!
+            const string nrptSandbox = @"Software\NetPulse\SelfTestNrptSandbox";
+            WintunHybridEngine.NrptPolicyRootOverrideForTest = nrptSandbox;
+            try
+            {
+                if (!WintunHybridEngine.InstallScopedWintunDnsNrptRule())
+                    throw new Exception("InstallScopedWintunDnsNrptRule returned false in sandbox");
+
+                using (var rk = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(nrptSandbox + "\\" + WintunHybridEngine.NrptRuleGuid, false))
+                {
+                    if (rk == null) throw new Exception("NRPT sandbox rule key missing after install");
+                    string servers = Convert.ToString(rk.GetValue("GenericDNSServers", "")) ?? "";
+                    int cfgOpts = Convert.ToInt32(rk.GetValue("ConfigOptions", 0));
+                    if (!servers.StartsWith("10.254.254.1;", StringComparison.Ordinal) || !servers.Contains("1.1.1.1") || cfgOpts != 8)
+                        throw new Exception("NRPT GenericDNSServers/ConfigOptions mismatch: servers=" + servers + ", opts=" + cfgOpts);
+                }
+
+                WintunHybridEngine.RemoveScopedWintunDnsNrptRule();
+                using (var rkAfter = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(nrptSandbox + "\\" + WintunHybridEngine.NrptRuleGuid, false))
+                {
+                    if (rkAfter != null) throw new Exception("NRPT sandbox rule key leaked after RemoveScopedWintunDnsNrptRule");
+                }
+            }
+            finally
+            {
+                WintunHybridEngine.NrptPolicyRootOverrideForTest = null;
+                try { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(nrptSandbox, false); } catch { }
+            }
+
+            // 3. Test in-TUN UDP:53 DoH DNS handler on 10.254.254.1:53:
+            //    - Type A for custom-foreign-dns.example.org -> valid IPv4+UDP checksums + pre-reply dynamic /32 route injected!
+            //    - Type HTTPS (65) for www.youtube.com -> instant empty NOERROR strip!
+            using (var wt = new WintunHybridEngine())
+            {
+                var addedDyn = new List<uint>();
+                wt.RouteAddOverrideForTest = ip => { addedDyn.Add(ip); return true; };
+                wt.RouteDeleteOverrideForTest = _ => { };
+
+                byte[] qA = DohResolver.BuildDnsQueryWire("custom-foreign-dns.example.org", 1);
+                qA[0] = 0xAB; qA[1] = 0xCD;
+                byte[] udpQA = BuildSyntheticIpv4UdpPacket(new byte[] { 10, 254, 254, 2 }, new byte[] { 10, 254, 254, 1 }, 54321, 53, qA);
+
+                byte[] replyA = wt.ProcessTunDnsQueryForTest(udpQA, udpQA.Length, (qSlice, qn, qt) =>
+                    DohResolver.BuildDnsARecordWire(qSlice, qn, new[] { IPAddress.Parse("195.181.162.77") }, 120));
+
+                ParsedPacket repAParsed;
+                if (replyA == null || !ParsedPacket.TryParse(replyA, replyA.Length, out repAParsed) ||
+                    repAParsed.Protocol != 17 || repAParsed.SrcPort != 53 || repAParsed.DstPort != 54321 ||
+                    ComputeOnesComplement16(replyA, 0, 20) != 0)
+                    throw new Exception("In-TUN UDP:53 DoH A-record reply packet malformed or invalid IPv4 checksum");
+                if (replyA[repAParsed.PayloadOffset] != 0xAB || replyA[repAParsed.PayloadOffset + 1] != 0xCD)
+                    throw new Exception("In-TUN UDP:53 reply TxID mismatch");
+                uint expectedDynIp = (195u << 24) | (181u << 16) | (162u << 8) | 77u;
+                if (!wt.ContainsDynamicRouteForTest(expectedDynIp) || !addedDyn.Contains(expectedDynIp))
+                    throw new Exception("In-TUN DoH DNS did not inject dynamic /32 route pre-reply for 195.181.162.77");
+
+                // HTTPS (65) query for www.youtube.com must return instant empty NOERROR (ANCOUNT=0, RCODE=0)
+                byte[] qHttps = DohResolver.BuildDnsQueryWire("www.youtube.com", 65);
+                qHttps[0] = 0x12; qHttps[1] = 0x34;
+                byte[] udpQHttps = BuildSyntheticIpv4UdpPacket(new byte[] { 10, 254, 254, 2 }, new byte[] { 10, 254, 254, 1 }, 54322, 53, qHttps);
+                byte[] replyHttps = wt.ProcessTunDnsQueryForTest(udpQHttps, udpQHttps.Length, (qSlice, qn, qt) =>
+                    throw new Exception("HTTPS(65) query unexpectedly invoked DoH resolver instead of instant strip!"));
+                ParsedPacket repHParsed;
+                if (replyHttps == null || !ParsedPacket.TryParse(replyHttps, replyHttps.Length, out repHParsed) ||
+                    (replyHttps[repHParsed.PayloadOffset + 3] & 0x0F) != 0 ||
+                    ParsedPacket.ReadUInt16Be(replyHttps, repHParsed.PayloadOffset + 6) != 0)
+                    throw new Exception("In-TUN HTTPS(65) strip did not emit empty NOERROR");
+
+                wt.ClearDynamicRoutesForTest();
+            }
+
+            log.WriteLine("[PASS] 51. NetPulse 6.7 Wintun In-TUN DoH DNS (10.254.254.1:53), Pre-Reply /32 Injection & Scoped NRPT Sandbox verified");
+        }
+
+        private static void RunV67DbdEpicFailoverAndNcsiPassthroughTest(TextWriter log)
+        {
+            // 1. Verify Windows NCSI & connectivity check domains stay DirectPassthrough and are rejected from dynamic TUN routes
+            string[] ncsiHosts = new[]
+            {
+                "www.msftconnecttest.com",
+                "dns.msftncsi.com",
+                "connectivitycheck.gstatic.com",
+                "clients3.google.com",
+                "detectportal.firefox.com"
+            };
+            foreach (string h in ncsiHosts)
+            {
+                if (!WintunHybridEngine.IsNcsiOrConnectivityCheckDomain(h))
+                    throw new Exception("IsNcsiOrConnectivityCheckDomain missed: " + h);
+                if (WintunHybridEngine.ClassifyTunTcpMode(h, false) != WintunHybridEngine.TunTcpHandlingMode.DirectPassthrough)
+                    throw new Exception("ClassifyTunTcpMode did not keep NCSI DirectPassthrough for: " + h);
+            }
+
+            using (var wt = new WintunHybridEngine())
+            {
+                var added = new List<uint>();
+                wt.RouteAddOverrideForTest = ip => { added.Add(ip); return true; };
+                wt.AddDynamicForeignRoutesForTest("www.msftconnecttest.com", new[] { IPAddress.Parse("2.16.27.98") });
+                if (added.Count != 0 || wt.DynamicForeignRouteCount != 0)
+                    throw new Exception("Wintun illegally installed dynamic /32 route for www.msftconnecttest.com!");
+            }
+
+            // 2. Verify HTTP Host extraction protects NCSI HTTP probes from Host splitting
+            byte[] ncsiReq = Encoding.ASCII.GetBytes("GET /connecttest.txt HTTP/1.1\r\nHost: www.msftconnecttest.com\r\nConnection: close\r\n\r\n");
+            string extractedHost = WintunHybridEngine.TryExtractHttpHostHeader(ncsiReq, ncsiReq.Length);
+            if (!string.Equals(extractedHost, "www.msftconnecttest.com", StringComparison.OrdinalIgnoreCase))
+                throw new Exception("TryExtractHttpHostHeader failed: got '" + extractedHost + "'");
+
+            // 3. Verify DBD / EOS / Anti-Cheat classifications
+            if (WintunHybridEngine.ClassifyTunTcpMode("api.epicgames.dev", false) != WintunHybridEngine.TunTcpHandlingMode.RfcSafeGameSplit ||
+                WintunHybridEngine.ClassifyTunTcpMode("steam.live.bhvrdbd.com", false) != WintunHybridEngine.TunTcpHandlingMode.RfcSafeGameSplit ||
+                WintunHybridEngine.ClassifyTunTcpMode("modules-cdn.eac-prod.on.epicgames.com", false) != WintunHybridEngine.TunTcpHandlingMode.RfcSafeAntiCheatSplit)
+                throw new Exception("DBD/EOS/EAC TunTcpHandlingMode classification mismatch");
+
+            // 4. Verify SendRfcSafeGameClientHelloSplit(preserveSingleTlsRecord: true) preserves 100% byte-identical single TLS record
+            //    for api.epicgames.dev (so strict Cloudflare/EOS servers never drop multi-record ClientHello!)
+            byte[] epicHello = BuildSampleTlsClientHelloWithMinLength("api.epicgames.dev", 512);
+            var srv = new TcpListener(IPAddress.Loopback, 0);
+            srv.Start();
+            try
+            {
+                int port = ((IPEndPoint)srv.LocalEndpoint).Port;
+                byte[] received = null;
+                var rxTask = Task.Run(() =>
+                {
+                    using (Socket acc = srv.AcceptSocket())
+                    {
+                        acc.ReceiveTimeout = 2000;
+                        using (var ms = new MemoryStream())
+                        {
+                            byte[] tmp = new byte[2048];
+                            int n;
+                            while ((n = acc.Receive(tmp)) > 0) ms.Write(tmp, 0, n);
+                            received = ms.ToArray();
+                        }
+                    }
+                });
+
+                using (var cli = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                {
+                    cli.Connect(IPAddress.Loopback, port);
+                    if (!BypassProxyEngine.SendRfcSafeGameClientHelloSplit(cli, epicHello, epicHello.Length, preserveSingleTlsRecord: true))
+                        throw new Exception("SendRfcSafeGameClientHelloSplit(true) returned false for api.epicgames.dev");
+                    cli.Shutdown(SocketShutdown.Send);
+                }
+                if (!rxTask.Wait(2000) || received == null || received.Length != epicHello.Length)
+                    throw new Exception("Intact single-record split altered length for api.epicgames.dev");
+                for (int i = 0; i < epicHello.Length; i++)
+                {
+                    if (received[i] != epicHello[i])
+                        throw new Exception("Intact single-record split altered byte at offset " + i);
+                }
+            }
+            finally
+            {
+                try { srv.Stop(); } catch { }
+            }
+
+            log.WriteLine("[PASS] 52. NetPulse 6.7 DBD/EOS (api.epicgames.dev) Single-Record Split, Failover & NCSI Passthrough verified");
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)

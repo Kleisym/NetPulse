@@ -17,6 +17,25 @@ namespace NetPulse.Bypass
         private const string GuardKeyPath = @"Software\NetPulse";
         private const string LegacyGuardKeyPath = @"Software\NetPulseBypass";
 
+        internal static string InternetSettingsKeyPathOverrideForTest;
+        internal static string GuardKeyPathOverrideForTest;
+
+        private static string ActiveInternetSettingsKeyPath =>
+            string.IsNullOrEmpty(InternetSettingsKeyPathOverrideForTest) ? InternetSettingsKeyPath : InternetSettingsKeyPathOverrideForTest;
+
+        private static string ActiveGuardKeyPath =>
+            string.IsNullOrEmpty(GuardKeyPathOverrideForTest) ? GuardKeyPath : GuardKeyPathOverrideForTest;
+
+        private static bool IsSelfTestRegistryOverrideActive =>
+            !string.IsNullOrEmpty(InternetSettingsKeyPathOverrideForTest) || !string.IsNullOrEmpty(GuardKeyPathOverrideForTest);
+
+        private static bool IsStaleSelfTestProxySentinel(string autoConfigUrl, string proxyOverride)
+        {
+            if (IsSelfTestRegistryOverrideActive) return false;
+            return string.Equals(autoConfigUrl, "http://127.0.0.1:7890/clash.pac", StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(proxyOverride, "*.corp.internal;<local>", StringComparison.OrdinalIgnoreCase);
+        }
+
         private const int INTERNET_OPTION_REFRESH = 37;
         private const int INTERNET_OPTION_SETTINGS_CHANGED = 39;
         private const int INTERNET_OPTION_PROXY_SETTINGS_CHANGED = 95;
@@ -74,7 +93,7 @@ namespace NetPulse.Bypass
                     bool wasManaged = false;
                     int savedHttpPort = httpPort;
                     int ownerPid = 0;
-                    using (RegistryKey guardKey = Registry.CurrentUser.OpenSubKey(GuardKeyPath, false))
+                    using (RegistryKey guardKey = Registry.CurrentUser.OpenSubKey(ActiveGuardKeyPath, false))
                     {
                         if (guardKey != null)
                         {
@@ -93,11 +112,12 @@ namespace NetPulse.Bypass
                         return false;
                     }
 
-                    using (RegistryKey inetKey = Registry.CurrentUser.OpenSubKey(InternetSettingsKeyPath, true))
+                    using (RegistryKey inetKey = Registry.CurrentUser.OpenSubKey(ActiveInternetSettingsKeyPath, true))
                     {
                         if (inetKey == null) return false;
                         int proxyEnable = Convert.ToInt32(inetKey.GetValue("ProxyEnable", 0));
                         string proxyServer = Convert.ToString(inetKey.GetValue("ProxyServer", "")) ?? "";
+                        string proxyOverride = Convert.ToString(inetKey.GetValue("ProxyOverride", "")) ?? "";
                         string autoConfigUrl = Convert.ToString(inetKey.GetValue("AutoConfigURL", "")) ?? "";
 
                         bool pointsToLocalBypass =
@@ -109,6 +129,7 @@ namespace NetPulse.Bypass
                             autoConfigUrl.Contains("127.0.0.1:" + savedHttpPort) ||
                             autoConfigUrl.Contains("127.0.0.1:10809") ||
                             autoConfigUrl.Contains("127.0.0.1:10808") ||
+                            IsStaleSelfTestProxySentinel(autoConfigUrl, proxyOverride) ||
                             (autoConfigUrl.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase) &&
                              autoConfigUrl.EndsWith("/proxy.pac", StringComparison.OrdinalIgnoreCase));
 
@@ -172,7 +193,7 @@ namespace NetPulse.Bypass
                     string ourOverride = DefaultProxyOverride;
                     string ourPacUrl = "http://127.0.0.1:" + httpPort + "/proxy.pac";
 
-                    using (RegistryKey inetKey = Registry.CurrentUser.OpenSubKey(InternetSettingsKeyPath, true))
+                    using (RegistryKey inetKey = Registry.CurrentUser.CreateSubKey(ActiveInternetSettingsKeyPath))
                     {
                         if (inetKey == null) return false;
 
@@ -182,21 +203,24 @@ namespace NetPulse.Bypass
                         string prevAutoConfig = Convert.ToString(inetKey.GetValue("AutoConfigURL", "")) ?? "";
 
                         // Save previous user settings only when transitioning from unmanaged state
-                        using (RegistryKey guardKey = Registry.CurrentUser.CreateSubKey(GuardKeyPath))
+                        using (RegistryKey guardKey = Registry.CurrentUser.CreateSubKey(ActiveGuardKeyPath))
                         {
                             if (guardKey != null)
                             {
                                 int alreadyManaged = Convert.ToInt32(guardKey.GetValue("ManagedActive", 0));
                                 if (alreadyManaged == 0)
                                 {
+                                    bool isStaleTestSentinel = IsStaleSelfTestProxySentinel(prevAutoConfig, prevOverride);
                                     bool prevOverrideWasOurs = string.Equals(prevOverride, ourOverride, StringComparison.OrdinalIgnoreCase) ||
-                                                               prevOverride.Contains("bhvrdbd.com");
+                                                               prevOverride.Contains("bhvrdbd.com") ||
+                                                               isStaleTestSentinel;
                                     bool isOurs = prevServer.Contains("127.0.0.1:" + httpPort) ||
                                                   prevServer.Contains("127.0.0.1:10809") ||
                                                   prevServer.Contains("127.0.0.1:10808") ||
                                                   prevAutoConfig.Contains("127.0.0.1:" + httpPort) ||
                                                   prevAutoConfig.Contains("127.0.0.1:10809") ||
-                                                  prevAutoConfig.Contains("127.0.0.1:10808");
+                                                  prevAutoConfig.Contains("127.0.0.1:10808") ||
+                                                  isStaleTestSentinel;
                                     guardKey.SetValue("ManagedActive", 1, RegistryValueKind.DWord);
                                     guardKey.SetValue("ManagedHttpPort", httpPort, RegistryValueKind.DWord);
                                     guardKey.SetValue("ManagedOwnerPid", Process.GetCurrentProcess().Id, RegistryValueKind.DWord);
@@ -254,7 +278,7 @@ namespace NetPulse.Bypass
                     bool needsRestore = _isEnabledByUs;
                     if (!needsRestore)
                     {
-                        using (RegistryKey guardKey = Registry.CurrentUser.OpenSubKey(GuardKeyPath, false))
+                        using (RegistryKey guardKey = Registry.CurrentUser.OpenSubKey(ActiveGuardKeyPath, false))
                         {
                             if (guardKey != null)
                             {
@@ -272,7 +296,7 @@ namespace NetPulse.Bypass
                         }
                     }
 
-                    using (RegistryKey inetKey = Registry.CurrentUser.OpenSubKey(InternetSettingsKeyPath, true))
+                    using (RegistryKey inetKey = Registry.CurrentUser.OpenSubKey(ActiveInternetSettingsKeyPath, true))
                     {
                         if (inetKey != null)
                         {
@@ -280,8 +304,10 @@ namespace NetPulse.Bypass
                             {
                                 string curSrv = Convert.ToString(inetKey.GetValue("ProxyServer", "")) ?? "";
                                 string curPac = Convert.ToString(inetKey.GetValue("AutoConfigURL", "")) ?? "";
+                                string curOvr = Convert.ToString(inetKey.GetValue("ProxyOverride", "")) ?? "";
                                 if (curSrv.Contains("127.0.0.1:10809") || curSrv.Contains("127.0.0.1:10808") ||
-                                    curPac.Contains("127.0.0.1:10809") || curPac.Contains("127.0.0.1:10808"))
+                                    curPac.Contains("127.0.0.1:10809") || curPac.Contains("127.0.0.1:10808") ||
+                                    IsStaleSelfTestProxySentinel(curPac, curOvr))
                                 {
                                     needsRestore = true;
                                 }
@@ -317,7 +343,7 @@ namespace NetPulse.Bypass
 
             try
             {
-                using (RegistryKey guardKey = Registry.CurrentUser.CreateSubKey(GuardKeyPath))
+                using (RegistryKey guardKey = Registry.CurrentUser.CreateSubKey(ActiveGuardKeyPath))
                 {
                     if (guardKey != null)
                     {
@@ -326,16 +352,26 @@ namespace NetPulse.Bypass
                         restoreServer = Convert.ToString(guardKey.GetValue("PrevProxyServer", "")) ?? "";
                         restoreOverride = Convert.ToString(guardKey.GetValue("PrevProxyOverride", "<local>")) ?? "<local>";
                         restoreAutoConfig = Convert.ToString(guardKey.GetValue("PrevAutoConfigURL", "")) ?? "";
+                        if (IsStaleSelfTestProxySentinel(restoreAutoConfig, restoreOverride))
+                        {
+                            restoreAutoConfig = "";
+                            restoreOverride = "";
+                            guardKey.SetValue("PrevAutoConfigURL", "", RegistryValueKind.String);
+                            guardKey.SetValue("PrevProxyOverride", "", RegistryValueKind.String);
+                        }
                         guardKey.SetValue("ManagedActive", 0, RegistryValueKind.DWord);
                         guardKey.SetValue("ManagedOwnerPid", 0, RegistryValueKind.DWord);
                     }
                 }
-                using (RegistryKey legacyGuard = Registry.CurrentUser.OpenSubKey(LegacyGuardKeyPath, true))
+                if (!IsSelfTestRegistryOverrideActive)
                 {
-                    if (legacyGuard != null)
+                    using (RegistryKey legacyGuard = Registry.CurrentUser.OpenSubKey(LegacyGuardKeyPath, true))
                     {
-                        legacyGuard.SetValue("ManagedActive", 0, RegistryValueKind.DWord);
-                        legacyGuard.SetValue("ManagedOwnerPid", 0, RegistryValueKind.DWord);
+                        if (legacyGuard != null)
+                        {
+                            legacyGuard.SetValue("ManagedActive", 0, RegistryValueKind.DWord);
+                            legacyGuard.SetValue("ManagedOwnerPid", 0, RegistryValueKind.DWord);
+                        }
                     }
                 }
             }
@@ -397,7 +433,7 @@ namespace NetPulse.Bypass
             autoConfigUrl = "";
             try
             {
-                using (RegistryKey inetKey = Registry.CurrentUser.OpenSubKey(InternetSettingsKeyPath, false))
+                using (RegistryKey inetKey = Registry.CurrentUser.OpenSubKey(ActiveInternetSettingsKeyPath, false))
                 {
                     if (inetKey != null)
                     {
@@ -413,6 +449,7 @@ namespace NetPulse.Bypass
 
         public static void RefreshWinInet()
         {
+            if (IsSelfTestRegistryOverrideActive) return;
             try
             {
                 InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);

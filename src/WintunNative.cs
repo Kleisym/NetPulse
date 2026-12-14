@@ -480,6 +480,56 @@ namespace NetPulse.Bypass
             catch { return false; }
         }
 
+        public static int DeleteAllRoutesForInterface(ulong luid, uint ifIdx)
+        {
+            if (luid == 0 && ifIdx == 0) return 0;
+            int deleted = 0;
+            ushort[] families = new ushort[] { AfInet, AfInet6 };
+            for (int f = 0; f < families.Length; f++)
+            {
+                IntPtr tbl = IntPtr.Zero;
+                try
+                {
+                    if (GetIpForwardTable2(families[f], out tbl) != 0 || tbl == IntPtr.Zero)
+                        continue;
+
+                    uint num = (uint)Marshal.ReadInt32(tbl, 0);
+                    int rowSize = Marshal.SizeOf(typeof(MIB_IPFORWARD_ROW2));
+                    int maxScan = (int)Math.Min(num, 8192u);
+                    var toDelete = new List<MIB_IPFORWARD_ROW2>(32);
+
+                    for (int i = 0; i < maxScan; i++)
+                    {
+                        IntPtr rowPtr = new IntPtr(tbl.ToInt64() + 8 + (long)i * rowSize);
+                        var row = (MIB_IPFORWARD_ROW2)Marshal.PtrToStructure(rowPtr, typeof(MIB_IPFORWARD_ROW2));
+                        bool matchLuid = (luid != 0 && row.InterfaceLuid == luid);
+                        bool matchIdx = (ifIdx != 0 && row.InterfaceIndex == ifIdx);
+                        if (!matchLuid && !matchIdx) continue;
+                        if (row.Protocol != MibIpProtoNetMgmt) continue;
+                        toDelete.Add(row);
+                    }
+
+                    for (int i = 0; i < toDelete.Count; i++)
+                    {
+                        MIB_IPFORWARD_ROW2 row = toDelete[i];
+                        if (DeleteIpForwardEntry2(ref row) == 0)
+                        {
+                            deleted++;
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (tbl != IntPtr.Zero)
+                    {
+                        try { FreeMibTable(tbl); } catch { }
+                    }
+                }
+            }
+            return deleted;
+        }
+
         private static void OnWintunLoggerCallback(int level, ulong timestamp, string message)
         {
             if (level >= 1 && !string.IsNullOrEmpty(message))
@@ -587,8 +637,7 @@ namespace NetPulse.Bypass
                         if (ua.Address != null && ua.Address.AddressFamily == AddressFamily.InterNetwork &&
                             !IPAddress.IsLoopback(ua.Address))
                         {
-                            byte[] b = ua.Address.GetAddressBytes();
-                            if (!(b[0] == 169 && b[1] == 254))
+                            if (IsSafePhysicalCandidateIpv4(ua.Address))
                             {
                                 hasV4Ip = true;
                                 break;
@@ -603,8 +652,12 @@ namespace NetPulse.Bypass
                         if (gw.Address != null && gw.Address.AddressFamily == AddressFamily.InterNetwork &&
                             !IPAddress.IsLoopback(gw.Address) && !gw.Address.Equals(IPAddress.Any))
                         {
-                            hasV4Gw = true;
-                            break;
+                            byte[] gb = gw.Address.GetAddressBytes();
+                            if (gb[0] != 25 && gb[0] != 26 && !(gb[0] == 10 && gb[1] == 254 && gb[2] == 254))
+                            {
+                                hasV4Gw = true;
+                                break;
+                            }
                         }
                     }
                     if (!hasV4Gw) continue;
@@ -614,6 +667,7 @@ namespace NetPulse.Bypass
                     if (v4Idx <= 0) continue;
 
                     long ifaceMetric = QueryIpv4InterfaceMetric((uint)v4Idx);
+                    if (ifaceMetric >= 5000L) continue;
                     uint routeMetric;
                     long totalMetric = defaultRouteMetrics.TryGetValue((uint)v4Idx, out routeMetric)
                         ? (ifaceMetric + routeMetric)
@@ -684,6 +738,72 @@ namespace NetPulse.Bypass
             catch { }
 
             return false;
+        }
+
+        internal static bool IsSafePhysicalCandidateIpv4(IPAddress addr)
+        {
+            if (addr == null || addr.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(addr))
+                return false;
+            byte[] b = addr.GetAddressBytes();
+            if (b[0] == 0 || b[0] == 127 || b[0] >= 224) return false;
+            if (b[0] == 169 && b[1] == 254) return false;             // APIPA link-local
+            if (b[0] == 25 || b[0] == 26) return false;               // Hamachi / Radmin VPN
+            if (b[0] == 198 && (b[1] == 18 || b[1] == 19)) return false; // Clash / sing-box Fake-IP
+            if (b[0] == 10 && b[1] == 254 && b[2] == 254) return false;  // NetPulse Wintun subnet
+            return true;
+        }
+
+        internal static bool IsSafePhysicalAdapterCandidate(string name, string description, IPAddress ipv4, uint defaultRouteMetric, long ifaceMetric)
+        {
+            if (IsVirtualOrTunnelInterface(name, description)) return false;
+            if (IsVpnOrOwnTunnelInterface(name, description)) return false;
+            if (!IsSafePhysicalCandidateIpv4(ipv4)) return false;
+            if (defaultRouteMetric >= 5000u || ifaceMetric >= 5000L) return false;
+            return true;
+        }
+
+        public static IPAddress FindPhysicalIpv4DnsServer()
+        {
+            try
+            {
+                int activeIf = Volatile.Read(ref _activePhysicalIpv4IfIndex);
+                NetworkInterface[] allNics = NetworkInterface.GetAllNetworkInterfaces();
+                IPAddress fallbackDns = null;
+
+                foreach (NetworkInterface ni in allNics)
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    if (IsVirtualOrTunnelInterface(ni.Name, ni.Description)) continue;
+
+                    IPInterfaceProperties props = ni.GetIPProperties();
+                    if (props == null || props.DnsAddresses == null || props.DnsAddresses.Count == 0) continue;
+
+                    int v4Idx = 0;
+                    try { v4Idx = props.GetIPv4Properties().Index; } catch { }
+                    if (v4Idx <= 0) continue;
+
+                    foreach (IPAddress dns in props.DnsAddresses)
+                    {
+                        if (dns == null || dns.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(dns))
+                            continue;
+                        byte[] b = dns.GetAddressBytes();
+                        if (b[0] == 0 || b[0] == 127 || b[0] >= 224) continue;
+                        if (b[0] == 10 && b[1] == 254 && b[2] == 254) continue; // Never point back to NetPulse Wintun DNS
+
+                        if (activeIf > 0 && v4Idx == activeIf)
+                            return dns;
+                        if (fallbackDns == null)
+                            fallbackDns = dns;
+                    }
+                }
+                return fallbackDns;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static bool IsVpnOrOwnTunnelInterface(string name, string description)
@@ -779,6 +899,7 @@ namespace NetPulse.Bypass
                         row.DestinationPrefix.PrefixLength == 0 &&
                         row.DestinationPrefix.Prefix.Ipv4Addr == 0)
                     {
+                        if (row.Metric >= 5000u) continue;
                         uint existing;
                         if (!map.TryGetValue(row.InterfaceIndex, out existing) || row.Metric < existing)
                         {
