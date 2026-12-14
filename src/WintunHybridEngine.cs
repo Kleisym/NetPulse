@@ -1434,6 +1434,9 @@ namespace NetPulse.Bypass
 
         private void RxLoop()
         {
+            int antiThrottleEpoch = -1;
+            NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
+
             IntPtr readEvt = WintunNative.WintunGetReadWaitEvent(_session);
             IntPtr[] waitHandles = new IntPtr[] { readEvt, _stopEvent };
             byte[] rxBuf = new byte[65536];
@@ -1442,6 +1445,7 @@ namespace NetPulse.Bypass
             {
                 try
                 {
+                    NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
                     bool drainedAny = false;
                     while (_running)
                     {

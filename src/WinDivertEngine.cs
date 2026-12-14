@@ -800,8 +800,8 @@ namespace NetPulse.Bypass
         private readonly byte[] _tgScratchRst = new byte[128];
 
         private readonly byte[] _dnsScratchReply = new byte[4096];
-        private readonly byte[] _dnsRecvBatchBuf = new byte[32768];
-        private readonly WinDivertAddress[] _dnsRecvBatchAddrs = new WinDivertAddress[16];
+        private readonly byte[] _dnsRecvBatchBuf = new byte[65536];
+        private readonly WinDivertAddress[] _dnsRecvBatchAddrs = new WinDivertAddress[32];
         [ThreadStatic] private static uint[] _tsDnsIpv4;
         [ThreadStatic] private static ulong[] _tsDnsIpv6Hi;
         [ThreadStatic] private static ulong[] _tsDnsIpv6Lo;
@@ -1340,6 +1340,7 @@ namespace NetPulse.Bypass
 
                 long count = Interlocked.Increment(ref _selfHealCount);
                 Interlocked.Increment(ref _globalSelfHealCount);
+                NetworkAccelerator.ReassertProcessAntiThrottle(ensureHighPriority: true);
                 StartOrRestartWorkers();
                 Log("Watchdog самовосстановление: переоткрыт WinDivert без разрыва активных сессий (" + reason + ", #" + count + ")");
             }
@@ -1352,12 +1353,16 @@ namespace NetPulse.Bypass
 
         private void SupervisorLoop()
         {
+            int antiThrottleEpoch = -1;
+            NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
+
             while (_running)
             {
                 try
                 {
-                    Thread.Sleep(1500);
+                    Thread.Sleep(500);
                     if (!_running) break;
+                    NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
 
                     bool dataDead = _workerThread != null && !_workerThread.IsAlive;
                     bool tgDead = _tgThread != null && !_tgThread.IsAlive;
@@ -1816,86 +1821,80 @@ namespace NetPulse.Bypass
         /// </summary>
         private void DnsCaptureLoop()
         {
+            int antiThrottleEpoch = -1;
+            NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
+
             byte[] buf = new byte[4096];
+            bool useLegacyRecv = false;
             int errStreak = 0;
 
             while (_running)
             {
-                IntPtr h = _dnsHandle;
-                if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue) break;
-
-                uint recvLen;
-                uint addrLen = (uint)(_dnsRecvBatchAddrs.Length * WinDivertNative.AddressSizeBytes);
-                bool ok = WinDivertNative.WinDivertRecvEx(
-                    h, _dnsRecvBatchBuf, (uint)_dnsRecvBatchBuf.Length, out recvLen, 0,
-                    _dnsRecvBatchAddrs, ref addrLen, IntPtr.Zero);
-                if (!ok)
+                try
                 {
-                    int err = Marshal.GetLastWin32Error();
-                    if (!_running || IsFatalWinDivertError(err))
+                    IntPtr h = _dnsHandle;
+                    if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue) break;
+
+                    uint recvLen;
+                    int pktCount;
+                    int err;
+                    if (!ReceiveBatchWithFallback(h, _dnsRecvBatchBuf, _dnsRecvBatchAddrs, ref useLegacyRecv, out recvLen, out pktCount, out err))
                     {
-                        if (_running && IsFatalWinDivertError(err))
+                        if (!_running || IsFatalWinDivertError(err))
                         {
-                            _fatalWorkerExit = true;
-                            _workerNeedsSelfHeal = true;
+                            if (_running && IsFatalWinDivertError(err))
+                            {
+                                _fatalWorkerExit = true;
+                                _workerNeedsSelfHeal = true;
+                            }
+                            break;
                         }
-                        break;
-                    }
-                    if (++errStreak >= 64)
-                    {
-                        _workerNeedsSelfHeal = true;
-                        break;
-                    }
-                    if (errStreak > 16) Thread.Sleep(1);
-                    continue;
-                }
-                errStreak = 0;
-
-                RefreshVpnSymbiosisIfNeeded(false);
-                int pktCount = (int)(addrLen / (uint)WinDivertNative.AddressSizeBytes);
-                if (pktCount <= 0) continue;
-
-                int batchOffset = 0;
-                for (int pIdx = 0; pIdx < pktCount && batchOffset < (int)recvLen; pIdx++)
-                {
-                    WinDivertAddress addr = _dnsRecvBatchAddrs[pIdx];
-                    int rem = (int)recvLen - batchOffset;
-                    int ipVer = (_dnsRecvBatchBuf[batchOffset] >> 4) & 0x0F;
-                    int singleLen = 0;
-                    if (ipVer == 4 && rem >= 20)
-                    {
-                        singleLen = ((_dnsRecvBatchBuf[batchOffset + 2] & 0xFF) << 8) |
-                                    (_dnsRecvBatchBuf[batchOffset + 3] & 0xFF);
-                    }
-                    else if (ipVer == 6 && rem >= 40)
-                    {
-                        singleLen = 40 + (((_dnsRecvBatchBuf[batchOffset + 4] & 0xFF) << 8) |
-                                          (_dnsRecvBatchBuf[batchOffset + 5] & 0xFF));
-                    }
-
-                    if (singleLen <= 0 || singleLen > rem)
-                    {
-                        if (pktCount == 1) singleLen = rem;
-                        else break;
-                    }
-                    int pktStart = batchOffset;
-                    batchOffset += singleLen;
-
-                    if (singleLen > buf.Length)
-                    {
-                        byte[] largePkt = new byte[singleLen];
-                        Buffer.BlockCopy(_dnsRecvBatchBuf, pktStart, largePkt, 0, singleLen);
-                        SendRaw(_dnsHandle, _dnsSendLock, largePkt, (uint)singleLen, ref addr);
+                        if (++errStreak >= 64)
+                        {
+                            _workerNeedsSelfHeal = true;
+                            break;
+                        }
+                        if (errStreak > 16) Thread.Sleep(1);
                         continue;
                     }
+                    errStreak = 0;
 
-                    Buffer.BlockCopy(_dnsRecvBatchBuf, pktStart, buf, 0, singleLen);
+                    NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
+                    RefreshVpnSymbiosisIfNeeded(false);
+                    if (pktCount <= 0) continue;
 
-                    if (ShouldPassthroughForVpn(addr.NetworkIfIdx))
+                    int batchOffset = 0;
+                    for (int pIdx = 0; pIdx < pktCount && batchOffset < (int)recvLen; pIdx++)
                     {
-                        SendRaw(_dnsHandle, _dnsSendLock, buf, (uint)singleLen, ref addr);
-                        continue;
-                    }
+                        WinDivertAddress addr = _dnsRecvBatchAddrs[pIdx];
+                        int rem = (int)recvLen - batchOffset;
+                        bool isLast = (pIdx == pktCount - 1);
+                        int singleLen = pktCount == 1
+                            ? (int)recvLen
+                            : PacketDesyncCodec.DetermineBatchPacketLength(_dnsRecvBatchBuf, batchOffset, rem, isLast);
+                        if (singleLen <= 0 || singleLen > rem)
+                        {
+                            if (pktCount == 1) singleLen = rem;
+                            else break;
+                        }
+                        int pktStart = batchOffset;
+                        batchOffset += singleLen;
+
+                        if (singleLen > buf.Length)
+                        {
+                            byte[] largePkt = new byte[singleLen];
+                            Buffer.BlockCopy(_dnsRecvBatchBuf, pktStart, largePkt, 0, singleLen);
+                            SendRaw(h, _dnsSendLock, largePkt, (uint)singleLen, ref addr);
+                            continue;
+                        }
+
+                        Buffer.BlockCopy(_dnsRecvBatchBuf, pktStart, buf, 0, singleLen);
+
+                        if (ShouldPassthroughForVpn(addr.NetworkIfIdx))
+                        {
+                            SendRaw(h, _dnsSendLock, buf, (uint)singleLen, ref addr);
+                            continue;
+                        }
 
                     try
                     {
@@ -2141,12 +2140,18 @@ namespace NetPulse.Bypass
                             }
                         }
 
-                        SendRaw(_dnsHandle, _dnsSendLock, buf, (uint)singleLen, ref addr);
+                        SendRaw(h, _dnsSendLock, buf, (uint)singleLen, ref addr);
                     }
                     catch
                     {
-                        try { SendRaw(_dnsHandle, _dnsSendLock, buf, (uint)singleLen, ref addr); } catch { }
+                        try { SendRaw(h, _dnsSendLock, buf, (uint)singleLen, ref addr); } catch { }
                     }
+                }
+                }
+                catch
+                {
+                    if (!_running) break;
+                    try { Thread.Sleep(1); } catch { }
                 }
             }
         }
@@ -2265,6 +2270,9 @@ namespace NetPulse.Bypass
         /// </summary>
         private void TelegramCaptureLoop()
         {
+            int antiThrottleEpoch = -1;
+            NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
+
             byte[] recvBuf = new byte[65536];
             byte[] pktScratch = new byte[65536];
             byte[] passBuf = new byte[65536];
@@ -2276,6 +2284,8 @@ namespace NetPulse.Bypass
 
             while (_running)
             {
+                try
+                {
                 IntPtr h = _tgHandle;
                 if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue) break;
 
@@ -2302,6 +2312,7 @@ namespace NetPulse.Bypass
                     continue;
                 }
                 errStreak = 0;
+                NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
                 RefreshVpnSymbiosisIfNeeded(false);
 
                 int offset = 0;
@@ -2416,6 +2427,12 @@ namespace NetPulse.Bypass
                 }
 
                 FlushPassthroughBatch(h, null, passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
+                }
+                catch
+                {
+                    if (!_running) break;
+                    try { Thread.Sleep(1); } catch { }
+                }
             }
         }
 
@@ -2436,6 +2453,9 @@ namespace NetPulse.Bypass
 
         private void PacketCaptureLoop()
         {
+            int antiThrottleEpoch = -1;
+            NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
+
             byte[] recvBuf = new byte[65536];
             byte[] pktScratch = new byte[65536];
             byte[] passBuf = _mainPassBuf;
@@ -2449,6 +2469,8 @@ namespace NetPulse.Bypass
 
             while (_running)
             {
+                try
+                {
                 IntPtr h = _handle;
                 if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue) break;
 
@@ -2475,6 +2497,7 @@ namespace NetPulse.Bypass
                     continue;
                 }
                 errStreak = 0;
+                NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
                 RefreshVpnSymbiosisIfNeeded(false);
 
                 int offset = 0;
@@ -2635,6 +2658,12 @@ namespace NetPulse.Bypass
                 }
 
                 FlushPassthroughBatch(h, null, passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
+                }
+                catch
+                {
+                    if (!_running) break;
+                    try { Thread.Sleep(1); } catch { }
+                }
             }
         }
 
@@ -2644,6 +2673,20 @@ namespace NetPulse.Bypass
             int plen = pkt.PayloadLength;
             if (plen < 11 || off + 6 > len) return false;
             return buf[off] == 0x16 && buf[off + 1] == 0x03 && buf[off + 5] == 0x02;
+        }
+
+        internal static bool ShouldRetrySinglePacketRecv(int recvExWin32Error, ref bool useLegacyRecv)
+        {
+            if (recvExWin32Error == 87) // ERROR_INVALID_PARAMETER: permanently fall back to WinDivertRecv
+            {
+                useLegacyRecv = true;
+                return true;
+            }
+            if (recvExWin32Error == 122) // ERROR_INSUFFICIENT_BUFFER: one-shot single-packet drain without self-heal teardown!
+            {
+                return true;
+            }
+            return false;
         }
 
         private static bool ReceiveBatchWithFallback(
@@ -2661,11 +2704,7 @@ namespace NetPulse.Bypass
                     return true;
                 }
                 win32Err = Marshal.GetLastWin32Error();
-                if (win32Err == 87) // ERROR_INVALID_PARAMETER fallback
-                {
-                    useLegacyRecv = true;
-                }
-                else
+                if (!ShouldRetrySinglePacketRecv(win32Err, ref useLegacyRecv))
                 {
                     pktCount = 0;
                     return false;

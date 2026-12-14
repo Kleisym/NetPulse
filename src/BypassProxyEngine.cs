@@ -1466,11 +1466,15 @@ namespace NetPulse.Bypass
 
         private void AcceptSocksLoop()
         {
+            int antiThrottleEpoch = -1;
+            NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
+
             while (_isRunning)
             {
                 try
                 {
                     Socket client = _socksListener.AcceptSocket();
+                    NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
                     ThreadPool.QueueUserWorkItem(_ => HandleSocks5Client(client));
                 }
                 catch
@@ -1483,11 +1487,15 @@ namespace NetPulse.Bypass
 
         private void AcceptHttpLoop()
         {
+            int antiThrottleEpoch = -1;
+            NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
+
             while (_isRunning)
             {
                 try
                 {
                     Socket client = _httpListener.AcceptSocket();
+                    NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
                     ThreadPool.QueueUserWorkItem(_ => HandleHttpClient(client));
                 }
                 catch

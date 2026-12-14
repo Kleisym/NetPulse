@@ -827,6 +827,10 @@ namespace NetPulse.Bypass
 
                     if (row.DestinationPrefix.PrefixLength == 0 && row.DestinationPrefix.Prefix.Ipv4Addr == 0)
                     {
+                        // Ignore dummy sentinel fallback default routes (e.g. Radmin VPN's 0.0.0.0/0 metric 9256)
+                        // so transient physical NIC hiccups never falsely crown a LAN overlay as the default internet route.
+                        if (row.Metric >= 5000u)
+                            continue;
                         uint cur;
                         if (!zeroRoutes.TryGetValue(row.InterfaceIndex, out cur) || row.Metric < cur)
                             zeroRoutes[row.InterfaceIndex] = row.Metric;

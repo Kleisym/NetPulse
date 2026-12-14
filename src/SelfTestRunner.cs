@@ -969,6 +969,18 @@ namespace NetPulse.Bypass
                 failed++;
             }
 
+            // 42. NetPulse 6.7 Tray-Minimized Zero-Drop, EcoQoS/ThreadPowerThrottling Re-Assert, Zero Working-Set Eviction & Recovery Suite
+            try
+            {
+                RunV67TrayZeroDropAndEcoQosReassertTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 42. NetPulse 6.7 Tray-Minimized Zero-Drop & EcoQoS Re-Assert Suite: " + ex.Message);
+                failed++;
+            }
+
             log.WriteLine("==================================================================");
             log.WriteLine(" Summary: " + passed + " PASSED, " + failed + " FAILED");
             log.WriteLine("==================================================================");
@@ -10258,6 +10270,200 @@ namespace NetPulse.Bypass
             log.WriteLine(string.Format(
                 "[PASS] 41. NetPulse 6.7 Universal Games UDP (DBD/Steam/Valorant/LoL/Roblox/SRTP=0% capture) + 250Mbps Bulk 0% + 0-Sleep Desync ({0:F4}ms <0.5ms) verified",
                 avgDesyncMs));
+        }
+
+        private static void RunV67TrayZeroDropAndEcoQosReassertTest(TextWriter log)
+        {
+            // 1. Source hygiene guard: MainForm.cs MUST NEVER call SetProcessWorkingSetSize / EmptyWorkingSet / GC.Collect on minimize!
+            string[] srcCands =
+            {
+                Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"..\src")),
+                Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), @"src")),
+                Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), @"BypassPC\src"))
+            };
+            foreach (string cand in srcCands)
+            {
+                string mfPath = Path.Combine(cand, "MainForm.cs");
+                if (File.Exists(mfPath))
+                {
+                    foreach (string rawLine in File.ReadAllLines(mfPath, Encoding.UTF8))
+                    {
+                        string trimmed = rawLine.Trim();
+                        if (trimmed.StartsWith("//")) continue;
+                        if (trimmed.Contains("SetProcessWorkingSetSize(") ||
+                            trimmed.Contains("EmptyWorkingSet(") ||
+                            trimmed.Contains("GC.Collect("))
+                            throw new Exception("MainForm.cs still invokes working-set eviction or forced GC.Collect: " + trimmed);
+                    }
+                    break;
+                }
+            }
+
+            // 2. Process + Thread SetThreadInformation(ThreadPowerThrottling) + MemoryPriority + Epoch Sync + Clean Restore
+            long threadBefore = NetworkAccelerator.ThreadAntiThrottleApplyCountForTest;
+            bool procApplied = NetworkAccelerator.ApplyProcessAntiThrottle();
+            try
+            {
+                if (!procApplied || !NetworkAccelerator.IsEcoQoSDisabled || !NetworkAccelerator.IsLowLatencyGcActive)
+                    throw new Exception("ApplyProcessAntiThrottle failed to activate EcoQoS opt-out / SustainedLowLatency GC");
+                if (!NetworkAccelerator.HasActiveAntiThrottleGuardTimerForTest)
+                    throw new Exception("Periodic 15s Win11 anti-throttle guard timer was not armed");
+
+                int localEpoch = -1;
+                bool threadOk = false;
+                var workerThr = new Thread(() =>
+                {
+                    threadOk = NetworkAccelerator.ApplyCurrentThreadAntiThrottle();
+                    NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref localEpoch);
+                    long countAfterFirst = NetworkAccelerator.ThreadAntiThrottleApplyCountForTest;
+                    // Steady-state call with unchanged epoch must NOT invoke syscall again
+                    NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref localEpoch);
+                    if (NetworkAccelerator.ThreadAntiThrottleApplyCountForTest != countAfterFirst)
+                        threadOk = false;
+                    // Advance epoch via ReassertProcessAntiThrottle -> next sync MUST re-apply
+                    NetworkAccelerator.ReassertProcessAntiThrottle(false);
+                    NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref localEpoch);
+                    if (NetworkAccelerator.ThreadAntiThrottleApplyCountForTest <= countAfterFirst)
+                        threadOk = false;
+                }) { IsBackground = true };
+                workerThr.Start();
+                if (!workerThr.Join(5000) || !threadOk || NetworkAccelerator.ThreadAntiThrottleApplyCountForTest <= threadBefore)
+                    throw new Exception("ThreadPowerThrottling (SetThreadInformation) or epoch re-sync verification failed");
+
+                // 3. Live WinForms MainForm.HideToTray() Zero-Working-Set-Eviction + Immediate & Delayed (+250ms) Re-Assert
+                byte[] hotBufferSim = new byte[16 * 1024 * 1024];
+                for (int i = 0; i < hotBufferSim.Length; i += 4096) hotBufferSim[i] = 0x5A;
+
+                long wsBeforeHide = 0;
+                long wsAfterHide = 0;
+                long trayCountBefore = NetworkAccelerator.TrayReassertCountForTest;
+                long trayCountImmediate = 0;
+                long trayCountDelayed = 0;
+                int epochBeforeHide = NetworkAccelerator.AntiThrottleEpoch;
+                int epochAfterHide = 0;
+                Exception uiEx = null;
+
+                var sta = new Thread(() =>
+                {
+                    try
+                    {
+                        using (var eng = new BypassProxyEngine())
+                        using (var wde = new WinDivertEngine())
+                        using (var wt = new WintunHybridEngine())
+                        using (var form = new MainForm(eng, wde, wt, autoStartOnLoad: false, startMinimized: false))
+                        {
+                            form.Show();
+                            System.Windows.Forms.Application.DoEvents();
+                            using (var cur = Process.GetCurrentProcess()) { wsBeforeHide = cur.WorkingSet64; }
+
+                            form.HideToTray();
+                            System.Windows.Forms.Application.DoEvents();
+
+                            using (var cur = Process.GetCurrentProcess()) { wsAfterHide = cur.WorkingSet64; }
+                            trayCountImmediate = NetworkAccelerator.TrayReassertCountForTest;
+                            epochAfterHide = NetworkAccelerator.AntiThrottleEpoch;
+
+                            if (form.Visible)
+                                throw new Exception("MainForm stayed visible after HideToTray()");
+                            if (!NetworkAccelerator.IsEcoQoSDisabled ||
+                                System.Runtime.GCSettings.LatencyMode != System.Runtime.GCLatencyMode.SustainedLowLatency)
+                                throw new Exception("Anti-throttle or SustainedLowLatency GC lost immediately after HideToTray()");
+
+                            // Wait past +250ms DWM post-hide delayed re-assert timer
+                            Thread.Sleep(450);
+                            System.Windows.Forms.Application.DoEvents();
+                            trayCountDelayed = NetworkAccelerator.TrayReassertCountForTest;
+                            form.Close();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        uiEx = ex;
+                    }
+                });
+                sta.SetApartmentState(ApartmentState.STA);
+                sta.IsBackground = true;
+                sta.Start();
+                if (!sta.Join(12000))
+                    throw new Exception("Tray-minimized HideToTray verification timed out");
+                if (uiEx != null)
+                    throw new Exception("Tray-minimized HideToTray verification failed: " + uiEx.Message, uiEx);
+
+                GC.KeepAlive(hotBufferSim);
+                if (trayCountImmediate <= trayCountBefore || epochAfterHide <= epochBeforeHide)
+                    throw new Exception("HideToTray() did not immediately re-assert EcoQoS & bump AntiThrottleEpoch");
+                if (trayCountDelayed <= trayCountImmediate)
+                    throw new Exception("Delayed +250ms post-hide Win11 DWM anti-throttle re-assert did not fire");
+                if (wsBeforeHide > 0 && wsAfterHide < (wsBeforeHide / 2))
+                    throw new Exception("WorkingSet collapsed on HideToTray (" + (wsBeforeHide / 1048576) + "MB -> " + (wsAfterHide / 1048576) + "MB) — working-set eviction regression!");
+            }
+            finally
+            {
+                NetworkAccelerator.RestoreProcessAntiThrottle();
+            }
+
+            if (NetworkAccelerator.IsEcoQoSDisabled || NetworkAccelerator.IsLowLatencyGcActive ||
+                NetworkAccelerator.HasActiveAntiThrottleGuardTimerForTest)
+                throw new Exception("RestoreProcessAntiThrottle did not cleanly stop guard timer and restore state");
+
+            // 4. WinDivert ReceiveBatchWithFallback ERROR_INSUFFICIENT_BUFFER (122) & ERROR_INVALID_PARAMETER (87) Contract
+            bool legacyFlag = false;
+            if (!WinDivertEngine.ShouldRetrySinglePacketRecv(122, ref legacyFlag) || legacyFlag)
+                throw new Exception("WinDivert 122 (ERROR_INSUFFICIENT_BUFFER) must one-shot fallback without latching legacy mode");
+            if (!WinDivertEngine.ShouldRetrySinglePacketRecv(87, ref legacyFlag) || !legacyFlag)
+                throw new Exception("WinDivert 87 (ERROR_INVALID_PARAMETER) must latch legacy single-packet fallback");
+            bool fatalLegacy = false;
+            if (WinDivertEngine.ShouldRetrySinglePacketRecv(995, ref fatalLegacy) ||
+                WinDivertEngine.ShouldRetrySinglePacketRecv(6, ref fatalLegacy))
+                throw new Exception("Fatal WinDivert errors (995/6) must NOT trigger single-packet retry");
+
+            // 5. DoH Zombie Keep-Alive Timeout (OperationCanceledException with !callerCancelled) Recovery
+            DohResolver.ResetEndpointHealth();
+            DohResolver.ResetHttpRecycleCooldownForTest();
+            try
+            {
+                var clientBefore = DohResolver.SharedDohHttpClientForTest;
+                for (int i = 0; i < 5; i++)
+                {
+                    DohResolver.HandleDohCancellationForTest("https://1.1.1.1/dns-query", callerCancelled: true);
+                }
+                if (!DohResolver.IsEndpointHealthy("https://1.1.1.1/dns-query") ||
+                    !ReferenceEquals(clientBefore, DohResolver.SharedDohHttpClientForTest))
+                    throw new Exception("Caller-cancelled DoH query must NOT penalize endpoint or recycle HttpClient");
+
+                string[] allUrls = { "https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "https://94.140.14.14/dns-query", "https://9.9.9.9/dns-query" };
+                foreach (string u in allUrls)
+                {
+                    for (int i = 0; i < 3; i++)
+                        DohResolver.HandleDohCancellationForTest(u, callerCancelled: false);
+                }
+                if (DohResolver.HasAnyHealthyDohUrlForTest())
+                    throw new Exception("Zombie HttpClient.Timeout (!callerCancelled) failed to mark stalled DoH endpoints unhealthy");
+                if (ReferenceEquals(clientBefore, DohResolver.SharedDohHttpClientForTest))
+                    throw new Exception("All-unhealthy zombie HttpClient.Timeout did not recycle SharedDohHttpClient");
+            }
+            finally
+            {
+                DohResolver.ResetEndpointHealth();
+                DohResolver.ResetHttpRecycleCooldownForTest();
+            }
+
+            // 6. Zero False VPN-Symbiosis Pause on LAN Overlay Mesh Adapters (Radmin VPN / Hamachi) during NIC Flap
+            var meshOnlyAdapters = new NetworkAccelerator.VpnAdapterProbeInfo[]
+            {
+                new NetworkAccelerator.VpnAdapterProbeInfo { Name = "Radmin VPN", Description = "Famatech Radmin VPN Ethernet Adapter", IsUp = true, Ipv4IfIndex = 3 },
+                new NetworkAccelerator.VpnAdapterProbeInfo { Name = "Hamachi", Description = "LogMeIn Hamachi Virtual Ethernet Adapter", IsUp = true, Ipv4IfIndex = 7 }
+            };
+            bool meshFull;
+            string meshName, meshFp;
+            uint[] meshEx;
+            NetworkAccelerator.EvaluateVpnAdapters(meshOnlyAdapters, 3, 3, 3, 3, out meshFull, out meshName, out meshEx, out meshFp);
+            if (meshFull)
+                throw new Exception("Radmin VPN falsely triggered FullTunnelVpnActive=true during transient Ethernet flap!");
+            if (Array.IndexOf(meshEx, 3u) < 0 || Array.IndexOf(meshEx, 7u) < 0)
+                throw new Exception("Radmin/Hamachi must remain in excludedIfIndices");
+
+            log.WriteLine("[PASS] 42. NetPulse 6.7 Tray-Minimized Zero-Drop & EcoQoS Re-Assert Suite (Zero WorkingSet Eviction, Process+Thread PowerThrottling+MemPrio, Immediate+250ms Re-Assert, WinDivert 122/87 Fallback, DoH Zombie Timeout Recycle, Zero Radmin False VPN Pause) verified");
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)

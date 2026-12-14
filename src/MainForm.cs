@@ -178,9 +178,6 @@ namespace NetPulse.Bypass
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyIcon(IntPtr hIcon);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
-
         public MainForm(
             BypassProxyEngine engine,
             WinDivertEngine winDivert,
@@ -250,15 +247,6 @@ namespace NetPulse.Bypass
             ClientSize.Width <= 1 || ClientSize.Height <= 1;
 
         private bool IsWintunRunning() => _wintun != null && _wintun.IsRunning;
-
-        private static void TrimWorkingSetGently()
-        {
-            try
-            {
-                SetProcessWorkingSetSize(new IntPtr(-1), new IntPtr(-1), new IntPtr(-1));
-            }
-            catch { }
-        }
 
         private void ComputeDpiScale()
         {
@@ -986,7 +974,9 @@ namespace NetPulse.Bypass
             if (_startMinimized)
             {
                 _minimizedToTray = true;
-                TrimWorkingSetGently();
+                // Never evict working set on minimize: paging out WinDivert packet buffers & JIT code pages
+                // causes page-fault storms and kernel queue drops. Re-assert Win11 anti-throttle instead!
+                NetworkAccelerator.OnWindowHiddenToTray(ensureHighPriority: IsFullParityEngineActive());
             }
 
             // Load Windows autostart status asynchronously (never block UI)
@@ -2371,6 +2361,10 @@ namespace NetPulse.Bypass
         {
             base.OnVisibleChanged(e);
             UpdateUiRefreshTimerState();
+            if (!Visible && !_exitingCleanly && !IsDisposed && _bypassActive)
+            {
+                NetworkAccelerator.ReassertProcessAntiThrottle(ensureHighPriority: IsFullParityEngineActive());
+            }
             if (!IsUiPaused)
             {
                 if (_advancedExpanded) FlushUiLogBatch();
@@ -2892,7 +2886,10 @@ namespace NetPulse.Bypass
                 Program.AppendStartupLog("HideToTray recovered: " + ex.Message);
             }
             UpdateUiRefreshTimerState();
-            TrimWorkingSetGently();
+            // CRITICAL (Win11 22H2-25H2): Never trim/evict working set on hide (causes WinDivert buffer page-fault stalls
+            // & packet drops). Immediately re-assert EcoQoS/Timer-Resolution/MemoryPriority/High-Priority lock + delayed
+            // +250ms & +1500ms re-assertions right after Hide() to defeat DWM's async post-hide throttling!
+            NetworkAccelerator.OnWindowHiddenToTray(ensureHighPriority: IsFullParityEngineActive());
         }
 
         public void RestoreFromTray()
@@ -2947,6 +2944,10 @@ namespace NetPulse.Bypass
             }
 
             UpdateUiRefreshTimerState();
+            if (_bypassActive)
+            {
+                NetworkAccelerator.ReassertProcessAntiThrottle(ensureHighPriority: IsFullParityEngineActive());
+            }
             if (_advancedExpanded) FlushUiLogBatch();
             RefreshTelemetrySummary();
             SafeInvalidate();
@@ -3020,6 +3021,7 @@ namespace NetPulse.Bypass
 
         private void CleanupUiResources()
         {
+            try { NetworkAccelerator.CancelPendingTrayReasserts(); } catch { }
             try { SystemPowerCoordinator.UnregisterResumeHandler(OnPowerResumeUi); } catch { }
             NetworkAccelerator.OnVpnSymbiosisChanged -= OnVpnSymbiosisChangedHandler;
             WinDivertEngine.OnIspGameThrottlingDetected -= OnIspGameThrottlingDetectedHandler;

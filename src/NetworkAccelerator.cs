@@ -47,11 +47,19 @@ namespace NetPulse.Bypass
         [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
         private static extern uint NativeTimeEndPeriod(uint uPeriod);
 
-        // Windows 10/11 EcoQoS / Efficiency Mode & Timer-Resolution-Coalescing opt-out (prevents 200-500ms tray spikes!)
+        // Windows 10/11 EcoQoS / Efficiency Mode, Timer-Resolution-Coalescing & Memory-Priority opt-out
+        // (prevents 200-500ms tray spikes, E-core throttling & background working-set eviction!)
+        private const int ProcessMemoryPriorityInfoClass = 0;
         private const int ProcessPowerThrottlingInfoClass = 4;
+        private const int ThreadMemoryPriorityInfoClass = 0;
+        private const int ThreadPowerThrottlingInfoClass = 3;
         private const uint PowerThrottlingCurrentVersion = 1;
         private const uint PowerThrottlingExecutionSpeed = 0x1u;
         private const uint PowerThrottlingIgnoreTimerResolution = 0x4u;
+        private const uint MemoryPriorityNormal = 5u;
+        internal const int PeriodicAntiThrottleIntervalMs = 15000;
+        internal const int TrayReassertShortDelayMs = 250;
+        internal const int TrayReassertLongDelayMs = 1500;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct PROCESS_POWER_THROTTLING_STATE
@@ -61,8 +69,17 @@ namespace NetPulse.Bypass
             public uint StateMask;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MEMORY_PRIORITY_INFORMATION
+        {
+            public uint MemoryPriority;
+        }
+
         [DllImport("kernel32.dll")]
         private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentThread();
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -72,14 +89,47 @@ namespace NetPulse.Bypass
             ref PROCESS_POWER_THROTTLING_STATE ProcessInformation,
             uint ProcessInformationSize);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetProcessInformation(
+            IntPtr hProcess,
+            int ProcessInformationClass,
+            ref MEMORY_PRIORITY_INFORMATION ProcessInformation,
+            uint ProcessInformationSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetThreadInformation(
+            IntPtr hThread,
+            int ThreadInformationClass,
+            ref PROCESS_POWER_THROTTLING_STATE ThreadInformation,
+            uint ThreadInformationSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetThreadInformation(
+            IntPtr hThread,
+            int ThreadInformationClass,
+            ref MEMORY_PRIORITY_INFORMATION ThreadInformation,
+            uint ThreadInformationSize);
+
         private static readonly object SyncLock = new object();
         private static int _timerRefCount;
         private static int _processExitHooked;
         private static bool _applyOwnsTimer;
         private static bool _kernelTweaksApplied;
         private static bool _ecoQosDisabled;
+        private static bool _memoryPriorityLocked;
         private static bool _lowLatencyGcActive;
         private static GCLatencyMode _savedGcLatencyMode = GCLatencyMode.Interactive;
+        private static int _antiThrottleEpoch;
+        private static long _processAntiThrottleApplyCount;
+        private static long _threadAntiThrottleApplyCount;
+        private static long _trayReassertCount;
+        private static Timer _antiThrottleGuardTimer;
+        private static Timer _trayReassertShortTimer;
+        private static Timer _trayReassertLongTimer;
+        private static int _trayEnsureHighPriorityFlag;
         private static int _lastDetectedMtu = 1500;
         private static string _lastSummary = "Готов к ускорению";
 
@@ -88,11 +138,18 @@ namespace NetPulse.Bypass
         public static bool IsTimerBoostActive => Volatile.Read(ref _timerRefCount) > 0;
         public static bool AreKernelTweaksApplied => _kernelTweaksApplied;
         public static bool IsEcoQoSDisabled => _ecoQosDisabled;
+        public static bool IsMemoryPriorityLocked => _memoryPriorityLocked;
         public static bool IsLowLatencyGcActive => _lowLatencyGcActive;
+        public static int AntiThrottleEpoch => Volatile.Read(ref _antiThrottleEpoch);
+        internal static long ProcessAntiThrottleApplyCountForTest => Interlocked.Read(ref _processAntiThrottleApplyCount);
+        internal static long ThreadAntiThrottleApplyCountForTest => Interlocked.Read(ref _threadAntiThrottleApplyCount);
+        internal static long TrayReassertCountForTest => Interlocked.Read(ref _trayReassertCount);
+        internal static bool HasActiveAntiThrottleGuardTimerForTest => Volatile.Read(ref _antiThrottleGuardTimer) != null;
 
         /// <summary>
-        /// Opts this process out of Windows 11 Efficiency Mode (EcoQoS) and background timer-resolution ignoring
-        /// when minimized to tray, AND enables GCSettings.SustainedLowLatency to eliminate 200-500ms packet stalls.
+        /// Opts this process out of Windows 11 Efficiency Mode (EcoQoS), background timer-resolution ignoring,
+        /// and background memory-priority trimming when minimized to tray, AND locks GCSettings.SustainedLowLatency
+        /// + a lightweight 15s re-assertion guard so Windows 11 DWM can never silently re-throttle NetPulse.
         /// Pure Win32 API (zero CLI spawns), 100% reversible via RestoreProcessAntiThrottle().
         /// </summary>
         public static bool ApplyProcessAntiThrottle()
@@ -101,8 +158,122 @@ namespace NetPulse.Bypass
             lock (SyncLock)
             {
                 bool ecoOk = DisableProcessEcoQoSLocked();
+                ApplyProcessMemoryPriorityLocked();
                 EnableSustainedLowLatencyGcLocked();
+                EnsureAntiThrottleGuardTimerLocked();
+                Interlocked.Increment(ref _antiThrottleEpoch);
+                Interlocked.Increment(ref _processAntiThrottleApplyCount);
                 return ecoOk || _lowLatencyGcActive;
+            }
+        }
+
+        /// <summary>
+        /// Explicitly re-asserts Win11 ProcessPowerThrottling opt-out, MEMORY_PRIORITY_NORMAL,
+        /// SustainedLowLatency GC, and (when active) ProcessPriorityClass.High, and bumps AntiThrottleEpoch
+        /// so every hot packet thread re-asserts ThreadPowerThrottling on its very next loop iteration.
+        /// </summary>
+        public static bool ReassertProcessAntiThrottle(bool ensureHighPriority = false)
+        {
+            EnsureProcessExitCleanupHooked();
+            bool ok;
+            lock (SyncLock)
+            {
+                bool ecoOk = DisableProcessEcoQoSLocked();
+                ApplyProcessMemoryPriorityLocked();
+                EnableSustainedLowLatencyGcLocked();
+                EnsureAntiThrottleGuardTimerLocked();
+                Interlocked.Increment(ref _antiThrottleEpoch);
+                Interlocked.Increment(ref _processAntiThrottleApplyCount);
+                ok = ecoOk || _lowLatencyGcActive;
+            }
+
+            if (ensureHighPriority || WinDivertEngine.IsAnyInstanceRunning || WintunHybridEngine.IsAnyInstanceRunning)
+            {
+                EnsureHighProcessPrioritySafe();
+            }
+            return ok;
+        }
+
+        /// <summary>
+        /// Called right after MainForm.Hide() inside HideToTray() (and on --minimized start):
+        /// immediately re-asserts EcoQoS / Timer-Resolution / Memory-Priority / High-Priority lock
+        /// and schedules delayed +250ms &amp; +1500ms re-assertions to defeat Windows 11 DWM's async post-hide throttling.
+        /// </summary>
+        public static void OnWindowHiddenToTray(bool ensureHighPriority)
+        {
+            Interlocked.Exchange(ref _trayEnsureHighPriorityFlag, ensureHighPriority ? 1 : 0);
+            ReassertProcessAntiThrottle(ensureHighPriority);
+            Interlocked.Increment(ref _trayReassertCount);
+            ScheduleDelayedTrayReassertsLockedSafe();
+        }
+
+        public static void CancelPendingTrayReasserts()
+        {
+            lock (SyncLock)
+            {
+                DisposeTrayReassertTimersLocked();
+            }
+        }
+
+        /// <summary>
+        /// Opts the calling hot packet/network thread out of Windows 10/11 ThreadPowerThrottling (EcoQoS E-core parking)
+        /// and locks ThreadMemoryPriority = MEMORY_PRIORITY_NORMAL (5). Lock-free &amp; safe on Windows 7-11.
+        /// </summary>
+        public static bool ApplyCurrentThreadAntiThrottle()
+        {
+            bool powerOk = false;
+            try
+            {
+                IntPtr hThread = GetCurrentThread();
+                uint sz = (uint)Marshal.SizeOf(typeof(PROCESS_POWER_THROTTLING_STATE));
+                // Try combined mask first (future-proof), then Win10/11 standard THREAD_POWER_THROTTLING_EXECUTION_SPEED (0x1)
+                var stateFull = new PROCESS_POWER_THROTTLING_STATE
+                {
+                    Version = PowerThrottlingCurrentVersion,
+                    ControlMask = PowerThrottlingExecutionSpeed | PowerThrottlingIgnoreTimerResolution,
+                    StateMask = 0u
+                };
+                if (SetThreadInformation(hThread, ThreadPowerThrottlingInfoClass, ref stateFull, sz))
+                {
+                    powerOk = true;
+                }
+                else
+                {
+                    var stateExec = new PROCESS_POWER_THROTTLING_STATE
+                    {
+                        Version = PowerThrottlingCurrentVersion,
+                        ControlMask = PowerThrottlingExecutionSpeed,
+                        StateMask = 0u
+                    };
+                    if (SetThreadInformation(hThread, ThreadPowerThrottlingInfoClass, ref stateExec, sz))
+                    {
+                        powerOk = true;
+                    }
+                }
+
+                var memPrio = new MEMORY_PRIORITY_INFORMATION { MemoryPriority = MemoryPriorityNormal };
+                SetThreadInformation(hThread, ThreadMemoryPriorityInfoClass, ref memPrio, (uint)Marshal.SizeOf(typeof(MEMORY_PRIORITY_INFORMATION)));
+            }
+            catch { }
+
+            if (powerOk)
+            {
+                Interlocked.Increment(ref _threadAntiThrottleApplyCount);
+            }
+            return powerOk;
+        }
+
+        /// <summary>
+        /// Zero-allocation hot-path helper (~1 ns steady-state): re-applies thread-level EcoQoS opt-out only
+        /// when AntiThrottleEpoch advances (e.g. right after HideToTray or periodic 15s guard tick).
+        /// </summary>
+        public static void EnsureCurrentThreadAntiThrottleSynced(ref int localEpoch)
+        {
+            int curEpoch = Volatile.Read(ref _antiThrottleEpoch);
+            if (localEpoch != curEpoch)
+            {
+                localEpoch = curEpoch;
+                ApplyCurrentThreadAntiThrottle();
             }
         }
 
@@ -110,9 +281,151 @@ namespace NetPulse.Bypass
         {
             lock (SyncLock)
             {
+                DisposeTrayReassertTimersLocked();
+                DisposeAntiThrottleGuardTimerLocked();
                 RestoreProcessEcoQoSLocked();
+                _memoryPriorityLocked = false;
                 RestoreGcLatencyModeLocked();
             }
+        }
+
+        private static void EnsureHighProcessPrioritySafe()
+        {
+            try
+            {
+                using (var proc = Process.GetCurrentProcess())
+                {
+                    ProcessPriorityClass cur = proc.PriorityClass;
+                    if (cur != ProcessPriorityClass.High && cur != ProcessPriorityClass.RealTime)
+                    {
+                        proc.PriorityClass = ProcessPriorityClass.High;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void ScheduleDelayedTrayReassertsLockedSafe()
+        {
+            lock (SyncLock)
+            {
+                if (!_ecoQosDisabled) return;
+                try
+                {
+                    if (_trayReassertShortTimer == null)
+                    {
+                        _trayReassertShortTimer = new Timer(_ => RunDelayedTrayReassertTick(), null, TrayReassertShortDelayMs, Timeout.Infinite);
+                    }
+                    else
+                    {
+                        _trayReassertShortTimer.Change(TrayReassertShortDelayMs, Timeout.Infinite);
+                    }
+                }
+                catch { }
+                try
+                {
+                    if (_trayReassertLongTimer == null)
+                    {
+                        _trayReassertLongTimer = new Timer(_ => RunDelayedTrayReassertTick(), null, TrayReassertLongDelayMs, Timeout.Infinite);
+                    }
+                    else
+                    {
+                        _trayReassertLongTimer.Change(TrayReassertLongDelayMs, Timeout.Infinite);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static void RunDelayedTrayReassertTick()
+        {
+            try
+            {
+                if (!_ecoQosDisabled) return;
+                bool highPrio = Volatile.Read(ref _trayEnsureHighPriorityFlag) != 0 ||
+                                WinDivertEngine.IsAnyInstanceRunning ||
+                                WintunHybridEngine.IsAnyInstanceRunning;
+                ReassertProcessAntiThrottle(highPrio);
+                Interlocked.Increment(ref _trayReassertCount);
+            }
+            catch { }
+        }
+
+        private static void EnsureAntiThrottleGuardTimerLocked()
+        {
+            if (_antiThrottleGuardTimer != null) return;
+            try
+            {
+                _antiThrottleGuardTimer = new Timer(
+                    _ => RunPeriodicAntiThrottleGuardTick(),
+                    null,
+                    PeriodicAntiThrottleIntervalMs,
+                    PeriodicAntiThrottleIntervalMs);
+            }
+            catch { }
+        }
+
+        private static void RunPeriodicAntiThrottleGuardTick()
+        {
+            try
+            {
+                if (!_ecoQosDisabled) return;
+                bool enginesActive = WinDivertEngine.IsAnyInstanceRunning || WintunHybridEngine.IsAnyInstanceRunning;
+                lock (SyncLock)
+                {
+                    if (!_ecoQosDisabled) return;
+                    DisableProcessEcoQoSLocked();
+                    ApplyProcessMemoryPriorityLocked();
+                    EnableSustainedLowLatencyGcLocked();
+                    Interlocked.Increment(ref _antiThrottleEpoch);
+                    Interlocked.Increment(ref _processAntiThrottleApplyCount);
+                }
+                if (enginesActive)
+                {
+                    EnsureHighProcessPrioritySafe();
+                }
+            }
+            catch { }
+        }
+
+        private static void DisposeAntiThrottleGuardTimerLocked()
+        {
+            Timer t = _antiThrottleGuardTimer;
+            _antiThrottleGuardTimer = null;
+            if (t != null)
+            {
+                try { t.Dispose(); } catch { }
+            }
+        }
+
+        private static void DisposeTrayReassertTimersLocked()
+        {
+            Timer ts = _trayReassertShortTimer;
+            _trayReassertShortTimer = null;
+            if (ts != null)
+            {
+                try { ts.Dispose(); } catch { }
+            }
+            Timer tl = _trayReassertLongTimer;
+            _trayReassertLongTimer = null;
+            if (tl != null)
+            {
+                try { tl.Dispose(); } catch { }
+            }
+        }
+
+        private static void ApplyProcessMemoryPriorityLocked()
+        {
+            try
+            {
+                IntPtr hProc = GetCurrentProcess();
+                var memPrio = new MEMORY_PRIORITY_INFORMATION { MemoryPriority = MemoryPriorityNormal };
+                if (SetProcessInformation(hProc, ProcessMemoryPriorityInfoClass, ref memPrio, (uint)Marshal.SizeOf(typeof(MEMORY_PRIORITY_INFORMATION))))
+                {
+                    _memoryPriorityLocked = true;
+                }
+            }
+            catch { }
         }
 
         private static bool DisableProcessEcoQoSLocked()
@@ -170,11 +483,13 @@ namespace NetPulse.Bypass
 
         private static void EnableSustainedLowLatencyGcLocked()
         {
-            if (_lowLatencyGcActive) return;
             try
             {
-                _savedGcLatencyMode = GCSettings.LatencyMode;
-                if (_savedGcLatencyMode != GCLatencyMode.SustainedLowLatency)
+                if (!_lowLatencyGcActive)
+                {
+                    _savedGcLatencyMode = GCSettings.LatencyMode;
+                }
+                if (GCSettings.LatencyMode != GCLatencyMode.SustainedLowLatency)
                 {
                     GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
                 }
@@ -438,6 +753,15 @@ namespace NetPulse.Bypass
                    combined.Contains("zerotier");
         }
 
+        public static bool IsPureLanMeshNoInternetAdapter(string name, string description)
+        {
+            string combined = ((name ?? "") + " " + (description ?? "")).ToLowerInvariant();
+            if (combined.Length == 0) return false;
+            // Radmin VPN (26/8, dummy metric 9256 0.0.0.0/0) and Hamachi (25/8) are strictly LAN mesh adapters
+            // and NEVER act as full-tunnel internet VPNs even during transient Ethernet/Wi-Fi DHCP flaps.
+            return combined.Contains("radmin") || combined.Contains("hamachi");
+        }
+
         public struct VpnAdapterProbeInfo
         {
             public string Name;
@@ -694,7 +1018,7 @@ namespace NetPulse.Bypass
                         if (!activeNames.Contains(label)) activeNames.Add(label);
 
                         bool ownsBestRoute = false;
-                        if (a.Ipv4IfIndex > 0)
+                        if (a.Ipv4IfIndex > 0 && !IsPureLanMeshNoInternetAdapter(a.Name, a.Description))
                         {
                             bool isOverlayMesh = IsOverlayOnlyMeshVpnAdapter(a.Name, a.Description);
                             bool ownsDefault = defaultRouteOwnerIf > 0 && a.Ipv4IfIndex == defaultRouteOwnerIf;
@@ -768,6 +1092,7 @@ namespace NetPulse.Bypass
             try { WintunNative.GetBestInterface(webProbeNetOrder, out bestIfWeb); } catch { bestIfWeb = 0; }
             uint defaultRouteOwnerIf = PhysicalInterfaceRouter.QueryLowestMetricDefaultIpv4IfIndex();
 
+            bool enumSucceeded = false;
             try
             {
                 foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
@@ -811,8 +1136,12 @@ namespace NetPulse.Bypass
                     }
                     catch { }
                 }
+                enumSucceeded = true;
             }
             catch { }
+
+            if (!enumSucceeded)
+                return;
 
             bool evalFull;
             string evalName, evalFp;
@@ -945,6 +1274,12 @@ namespace NetPulse.Bypass
                     {
                         ReleaseAllTimerResolution();
                     }
+                    // Keep process EcoQoS / MemoryPriority / SustainedLowLatency GC locked while bypass runs
+                    // so disabling registry tweaks never exposes WinDivert to Win11 tray throttling.
+                    DisableProcessEcoQoSLocked();
+                    ApplyProcessMemoryPriorityLocked();
+                    EnableSustainedLowLatencyGcLocked();
+                    EnsureAntiThrottleGuardTimerLocked();
                     _lastSummary = "MTU " + mtu;
                     return _lastSummary;
                 }
@@ -956,7 +1291,9 @@ namespace NetPulse.Bypass
                 }
 
                 DisableProcessEcoQoSLocked();
+                ApplyProcessMemoryPriorityLocked();
                 EnableSustainedLowLatencyGcLocked();
+                EnsureAntiThrottleGuardTimerLocked();
 
                 bool isAdmin = WinDivertNative.IsAdministrator();
                 int tunedNics = 0;
@@ -989,7 +1326,10 @@ namespace NetPulse.Bypass
             {
                 _applyOwnsTimer = false;
                 ReleaseAllTimerResolution();
+                DisposeTrayReassertTimersLocked();
+                DisposeAntiThrottleGuardTimerLocked();
                 RestoreProcessEcoQoSLocked();
+                _memoryPriorityLocked = false;
                 RestoreGcLatencyModeLocked();
             }
         }
@@ -1003,7 +1343,10 @@ namespace NetPulse.Bypass
             {
                 _applyOwnsTimer = false;
                 ReleaseAllTimerResolution();
+                DisposeTrayReassertTimersLocked();
+                DisposeAntiThrottleGuardTimerLocked();
                 RestoreProcessEcoQoSLocked();
+                _memoryPriorityLocked = false;
                 RestoreGcLatencyModeLocked();
                 if (!WinDivertNative.IsAdministrator())
                 {

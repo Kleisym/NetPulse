@@ -4563,11 +4563,15 @@ namespace NetPulse.Bypass
 
         private void AcceptLoop()
         {
+            int antiThrottleEpoch = -1;
+            NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
+
             while (_running)
             {
                 try
                 {
                     Socket client = _listener.AcceptSocket();
+                    NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
                     ThreadPool.QueueUserWorkItem(_ => HandleRedirectedClient(client));
                 }
                 catch

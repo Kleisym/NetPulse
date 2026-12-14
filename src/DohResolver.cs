@@ -523,6 +523,14 @@ namespace NetPulse.Bypass
         internal static int ComputeDohHedgeDelayMs() => (DohTlsPool.IsEmpty || !HasAnyHealthyDohUrl()) ? 0 : FastDohHedgeDelayMs;
         internal static void ResetHttpRecycleCooldownForTest() => Interlocked.Exchange(ref _lastHttpRecycleTicks, 0);
         internal static void TriggerHttpPoolFailureForTest(string url) => RecordHttpPoolFailure(url);
+        internal static void HandleDohCancellationForTest(string url, bool callerCancelled)
+        {
+            if (!callerCancelled)
+            {
+                RecordEndpointFailure(url);
+                RecordHttpPoolFailure(url);
+            }
+        }
 
         private static void RecordHttpPoolSuccess()
         {
@@ -4161,13 +4169,13 @@ namespace NetPulse.Bypass
                 return null;
             }
             var sw = Stopwatch.StartNew();
+            HttpClient client = _sharedDohHttpClient;
             try
             {
                 using (var req = new HttpRequestMessage(HttpMethod.Post, url))
                 {
                     req.Content = new ByteArrayContent(wireQuery);
                     req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/dns-message");
-                    HttpClient client = _sharedDohHttpClient;
                     using (HttpResponseMessage resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false))
                     {
                         if (!resp.IsSuccessStatusCode)
@@ -4186,6 +4194,15 @@ namespace NetPulse.Bypass
             }
             catch (OperationCanceledException)
             {
+                // In .NET Framework HttpClient, HttpClient.Timeout (1800ms) throws TaskCanceledException (OperationCanceledException)
+                // with caller ct.IsCancellationRequested == false. Distinguish real zombie-socket timeouts from OnNetworkChanged() swaps!
+                if (!ct.IsCancellationRequested &&
+                    ReferenceEquals(client, _sharedDohHttpClient) &&
+                    sw.ElapsedMilliseconds >= 1000)
+                {
+                    RecordEndpointFailure(url);
+                    RecordHttpPoolFailure(url);
+                }
                 return null;
             }
             catch
@@ -4255,13 +4272,13 @@ namespace NetPulse.Bypass
                 return null;
             }
             var sw = Stopwatch.StartNew();
+            HttpClient client = _sharedDohHttpClient;
             try
             {
                 using (var req = new HttpRequestMessage(HttpMethod.Post, url))
                 {
                     req.Content = new ByteArrayContent(wireQuery);
                     req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/dns-message");
-                    HttpClient client = _sharedDohHttpClient;
                     using (HttpResponseMessage resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false))
                     {
                         if (!resp.IsSuccessStatusCode)
@@ -4307,6 +4324,15 @@ namespace NetPulse.Bypass
             }
             catch (OperationCanceledException)
             {
+                // In .NET Framework HttpClient, HttpClient.Timeout (1800ms) throws TaskCanceledException (OperationCanceledException)
+                // with caller ct.IsCancellationRequested == false. Distinguish real zombie-socket timeouts from OnNetworkChanged() swaps!
+                if (!ct.IsCancellationRequested &&
+                    ReferenceEquals(client, _sharedDohHttpClient) &&
+                    sw.ElapsedMilliseconds >= 1000)
+                {
+                    RecordEndpointFailure(url);
+                    RecordHttpPoolFailure(url);
+                }
                 return null;
             }
             catch
