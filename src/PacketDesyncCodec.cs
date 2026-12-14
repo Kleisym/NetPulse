@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
@@ -376,6 +377,37 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
+        /// Checks whether an IPv4 address + UDP destination port belongs to live-observed Discord Voice Cloudflare Spectrum
+        /// (104.29.128.0/19 ports 19000..20000) or Finland GCP europe-north1 (35.217.0.0/16 ports 50000..65535) voice pools.
+        /// </summary>
+        public static bool IsKnownDiscordSpectrumOrGcpVoiceIPv4(uint ipHostOrder, ushort port)
+        {
+            uint b0 = (ipHostOrder >> 24) & 0xFF;
+            uint b1 = (ipHostOrder >> 16) & 0xFF;
+            uint b2 = (ipHostOrder >> 8) & 0xFF;
+            if (b0 == 104 && b1 == 29 && b2 >= 128 && b2 <= 159 && port >= 19000 && port <= 20000)
+                return true;
+            if (b0 == 35 && b1 == 217 && port >= 50000 && port <= 65535)
+                return true;
+            return false;
+        }
+
+        /// <summary>
+        /// Major online game gameplay UDP port blocks (0ms passthrough, never receive voice decoys):
+        /// Xbox/CoD (3074), Riot/LoL (5000-5500), Valorant+DBD/Unreal (7000-8500), Fortnite/Epic (9000-9100),
+        /// Steam SDR/CS2/Dota2 (27000-27200), Apex/EA (37000-40000).
+        /// </summary>
+        public static bool IsKnownGameUdpPort(ushort port)
+        {
+            return port == 3074 ||
+                   (port >= 5000 && port <= 5500) ||
+                   (port >= 7000 && port <= 8500) ||
+                   (port >= 9000 && port <= 9100) ||
+                   (port >= 27000 && port <= 27200) ||
+                   (port >= 37000 && port <= 40000);
+        }
+
+        /// <summary>
         /// Checks whether an IPv6 packet's destination address belongs to official Telegram DC IPv6 prefixes
         /// (2001:b28:f23c::/48, 2001:b28:f23d::/48, 2001:b28:f23f::/48, 2001:67c:4e8::/48, 2a0a:f280::/32).
         /// </summary>
@@ -404,14 +436,60 @@ namespace NetPulse.Bypass
             return ((ip >> 24) & 0xFF) + "." + ((ip >> 16) & 0xFF) + "." + ((ip >> 8) & 0xFF) + "." + (ip & 0xFF);
         }
 
+        public static bool IsLocalOnlyHostname(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return true;
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (h.StartsWith("[") && h.EndsWith("]") && h.Length > 2) h = h.Substring(1, h.Length - 2);
+            if (h.Length == 0 || h == "localhost") return true;
+            if (h.IndexOf('.') >= 0 || h.IndexOf(':') >= 0)
+            {
+                System.Net.IPAddress ip;
+                if (System.Net.IPAddress.TryParse(h, out ip))
+                    return !DohResolver.IsValidPublicUnicastIp(ip);
+            }
+            if (!h.Contains(".")) return true;
+            return h.EndsWith(".localhost", StringComparison.Ordinal) ||
+                   h.EndsWith(".local", StringComparison.Ordinal) ||
+                   h.EndsWith(".lan", StringComparison.Ordinal) ||
+                   h.EndsWith(".home", StringComparison.Ordinal) ||
+                   h.EndsWith(".home.arpa", StringComparison.Ordinal) ||
+                   h.EndsWith(".arpa", StringComparison.Ordinal) ||
+                   h.EndsWith(".internal", StringComparison.Ordinal) ||
+                   h.EndsWith(".mshome.net", StringComparison.Ordinal) ||
+                   h.EndsWith(".localdomain", StringComparison.Ordinal) ||
+                   h.EndsWith(".corp", StringComparison.Ordinal) ||
+                   h.EndsWith(".intranet", StringComparison.Ordinal) ||
+                   h == "wpad" || h.StartsWith("wpad.", StringComparison.Ordinal) ||
+                   h == "isatap" || h.StartsWith("isatap.", StringComparison.Ordinal);
+        }
+
+        public static bool IsNcsiOrConnectivityDomain(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (h.Length == 0) return false;
+            return MatchesDomainSuffix(h, "msftconnecttest.com") ||
+                   MatchesDomainSuffix(h, "msftncsi.com") ||
+                   MatchesDomainSuffix(h, "captive.apple.com") ||
+                   MatchesDomainSuffix(h, "detectportal.firefox.com") ||
+                   MatchesDomainSuffix(h, "nmcheck.gnome.org") ||
+                   MatchesDomainSuffix(h, "networkcheck.kde.org");
+        }
+
         public static bool IsPureDomesticDomain(string host)
         {
             if (string.IsNullOrWhiteSpace(host)) return false;
             string h = host.Trim().TrimEnd('.').ToLowerInvariant();
             if (h.StartsWith("[") && h.EndsWith("]") && h.Length > 2) h = h.Substring(1, h.Length - 2);
-            if (h.Length == 0 || !h.Contains(".") || h == "localhost") return true;
-            System.Net.IPAddress ip;
-            if (System.Net.IPAddress.TryParse(h, out ip)) return true;
+            if (h.Length == 0 || h == "localhost") return true;
+            if (h.IndexOf('.') >= 0 || h.IndexOf(':') >= 0)
+            {
+                System.Net.IPAddress ip;
+                if (System.Net.IPAddress.TryParse(h, out ip))
+                    return !DohResolver.IsValidPublicUnicastIp(ip);
+            }
+            if (!h.Contains(".")) return true;
 
             return h.EndsWith(".ru", StringComparison.Ordinal) ||
                    h.EndsWith(".xn--p1ai", StringComparison.Ordinal) ||
@@ -539,6 +617,7 @@ namespace NetPulse.Bypass
             "deadbydaylight.com",
             "epicgames.com",
             "epicgames.dev",
+            "epicgames.net",
             "epic.gm",
             "fortnite.com",
             "unrealengine.com",
@@ -548,6 +627,7 @@ namespace NetPulse.Bypass
             "steamstatic.com",
             "steamserver.net",
             "steamgames.com",
+            "steam-chat.com",
             "valvesoftware.com",
             "vivox.com",
             "playfabapi.com",
@@ -571,7 +651,9 @@ namespace NetPulse.Bypass
             "nintendo.net",
             "rockstargames.com",
             "ubisoft.com",
+            "ubi.com",
             "ea.com",
+            "origin.com",
             "blizzard.com",
             "battle.net",
             "facepunch.com",
@@ -618,7 +700,9 @@ namespace NetPulse.Bypass
                    MatchesDomainSuffix(h, "vanguard.riotgames.com") ||
                    MatchesDomainSuffix(h, "vgk.riotgames.com") ||
                    MatchesDomainSuffix(h, "vgc.riotgames.com") ||
-                   MatchesDomainSuffix(h, "vanguard");
+                   MatchesDomainSuffix(h, "vanguard") ||
+                   MatchesDomainSuffix(h, "eaanticheat.com") ||
+                   MatchesDomainSuffix(h, "anticheatexpert.com");
         }
 
         /// <summary>
@@ -1013,6 +1097,46 @@ namespace NetPulse.Bypass
             }
         }
 
+        private const int MaxDynamicBlockpageIpv4s = 128;
+        private static readonly ConcurrentDictionary<uint, byte> _dynamicBlockpageIpv4s =
+            new ConcurrentDictionary<uint, byte>();
+
+        /// <summary>
+        /// Rejects known Russian ISP RKN blockpage IPv4 prefixes (195.82.146.0/24, 217.10.34.0/24)
+        /// plus runtime-learned ISP sinkhole/blockpage IPs (bounded cap 128).
+        /// </summary>
+        public static bool IsKnownIspBlockpageIpv4(uint ipHostOrder)
+        {
+            if (ipHostOrder == 0) return false;
+            uint b0 = (ipHostOrder >> 24) & 0xFF;
+            uint b1 = (ipHostOrder >> 16) & 0xFF;
+            uint b2 = (ipHostOrder >> 8) & 0xFF;
+            if (b0 == 195 && b1 == 82 && b2 == 146) return true; // 195.82.146.0/24
+            if (b0 == 217 && b1 == 10 && b2 == 34) return true;  // 217.10.34.0/24
+            return !_dynamicBlockpageIpv4s.IsEmpty && _dynamicBlockpageIpv4s.ContainsKey(ipHostOrder);
+        }
+
+        public static void RecordDynamicBlockpageIpv4(uint ipHostOrder)
+        {
+            if (ipHostOrder == 0) return;
+            if (_dynamicBlockpageIpv4s.Count >= MaxDynamicBlockpageIpv4s)
+            {
+                int target = Math.Max(1, _dynamicBlockpageIpv4s.Count / 2);
+                foreach (var kv in _dynamicBlockpageIpv4s)
+                {
+                    if (target-- <= 0) break;
+                    byte ignored;
+                    _dynamicBlockpageIpv4s.TryRemove(kv.Key, out ignored);
+                }
+            }
+            _dynamicBlockpageIpv4s[ipHostOrder] = 1;
+        }
+
+        internal static void ClearDynamicBlockpageIpv4s()
+        {
+            _dynamicBlockpageIpv4s.Clear();
+        }
+
         public static bool IsSinkholeOrBogonIpv4(uint ipHostOrder)
         {
             uint b0 = (ipHostOrder >> 24) & 0xFF;
@@ -1023,6 +1147,7 @@ namespace NetPulse.Bypass
             if (b0 == 172 && b1 >= 16 && b1 <= 31) return true;
             if (b0 == 192 && b1 == 168) return true;
             if (b0 == 198 && (b1 == 18 || b1 == 19)) return true;
+            if (IsKnownIspBlockpageIpv4(ipHostOrder)) return true;
             return false;
         }
 
@@ -1171,12 +1296,13 @@ namespace NetPulse.Bypass
             "cloudflare.com"
         };
 
-        internal static int[] FindSplitBoundarySniTailInContinuation(byte[] buf, int offset, int len, out string hostname)
+        public static int[] FindSplitBoundarySniTailInContinuation(byte[] buf, int offset, int len, out string hostname)
         {
             hostname = null;
-            if (buf == null || offset < 0 || len < 6 || offset + len > buf.Length) return null;
+            if (buf == null || offset < 0 || len < 4 || offset + len > buf.Length) return null;
             // Only scan the first 96 bytes of Seg 2 where a Seg-1/Seg-2 boundary-straddling SNI tail can appear
             int scanLimit = offset + Math.Min(len, 96);
+            int bufEnd = offset + len;
             for (int s = 0; s < SplitBoundaryTargetSuffixes.Length; s++)
             {
                 string suffix = SplitBoundaryTargetSuffixes[s];
@@ -1204,7 +1330,7 @@ namespace NetPulse.Bypass
                     }
                     int end = i + slen;
                     // Reject if followed by another ASCII letter/digit (e.g. ".comx")
-                    if (end < offset + len)
+                    if (end < bufEnd)
                     {
                         int nextC = buf[end] & 0xFF;
                         if ((nextC >= 'a' && nextC <= 'z') || (nextC >= 'A' && nextC <= 'Z') || (nextC >= '0' && nextC <= '9'))
@@ -1217,6 +1343,114 @@ namespace NetPulse.Bypass
                         return new int[] { start, end };
                     }
                 }
+            }
+
+            // Universal fallback: scan first 96B for ANY valid ASCII DNS hostname tail ([a-z0-9-]+\.[a-z]{2,12}, len 4..64)
+            int pos = offset;
+            while (pos < scanLimit)
+            {
+                int c0 = buf[pos] & 0xFF;
+                bool isDnsChar = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') ||
+                                 (c0 >= '0' && c0 <= '9') || c0 == '.' || c0 == '-';
+                if (!isDnsChar)
+                {
+                    pos++;
+                    continue;
+                }
+
+                int runStart = pos;
+                int runCap = Math.Min(bufEnd, scanLimit + 32);
+                while (pos < runCap)
+                {
+                    int c = buf[pos] & 0xFF;
+                    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                              (c >= '0' && c <= '9') || c == '.' || c == '-';
+                    if (!ok) break;
+                    pos++;
+                }
+                int runEnd = pos;
+
+                // Trim leading/trailing dots and hyphens while keeping exact buffer indices
+                while (runStart < runEnd && (buf[runStart] == (byte)'.' || buf[runStart] == (byte)'-')) runStart++;
+                while (runEnd > runStart && (buf[runEnd - 1] == (byte)'.' || buf[runEnd - 1] == (byte)'-')) runEnd--;
+
+                int candLen = runEnd - runStart;
+                if (candLen < 4 || candLen > 64) continue;
+                if (runEnd < bufEnd)
+                {
+                    int nextC = buf[runEnd] & 0xFF;
+                    if ((nextC >= 'a' && nextC <= 'z') || (nextC >= 'A' && nextC <= 'Z') || (nextC >= '0' && nextC <= '9'))
+                        continue;
+                }
+
+                int lastDot = -1;
+                int prevDot = runStart - 1;
+                bool validLabels = true;
+                int labelLen = 0;
+                for (int k = runStart; k < runEnd; k++)
+                {
+                    byte b = buf[k];
+                    if (b == (byte)'.')
+                    {
+                        if (labelLen == 0 || labelLen > 63 || buf[k - 1] == (byte)'-')
+                        {
+                            validLabels = false;
+                            break;
+                        }
+                        prevDot = lastDot >= 0 ? lastDot : prevDot;
+                        lastDot = k;
+                        labelLen = 0;
+                    }
+                    else
+                    {
+                        if (labelLen == 0 && b == (byte)'-')
+                        {
+                            validLabels = false;
+                            break;
+                        }
+                        labelLen++;
+                    }
+                }
+                if (!validLabels || lastDot <= runStart || labelLen < 2 || labelLen > 12) continue;
+
+                // TLD must be strictly ASCII letters [a-z]{2,12}
+                bool tldAlpha = true;
+                for (int k = lastDot + 1; k < runEnd; k++)
+                {
+                    int tc = buf[k] & 0xFF;
+                    if (!((tc >= 'a' && tc <= 'z') || (tc >= 'A' && tc <= 'Z')))
+                    {
+                        tldAlpha = false;
+                        break;
+                    }
+                }
+                if (!tldAlpha) continue;
+
+                // SLD must contain at least one ASCII letter and have sensible length
+                int sldStart = prevDot >= runStart ? (prevDot + 1) : runStart;
+                int sldLen = lastDot - sldStart;
+                if (sldLen < 1 || (labelLen == 2 && sldLen < 2)) continue;
+                bool sldHasLetter = false;
+                for (int k = sldStart; k < lastDot; k++)
+                {
+                    int sc = buf[k] & 0xFF;
+                    if ((sc >= 'a' && sc <= 'z') || (sc >= 'A' && sc <= 'Z'))
+                    {
+                        sldHasLetter = true;
+                        break;
+                    }
+                }
+                if (!sldHasLetter) continue;
+
+                string cand = Encoding.ASCII.GetString(buf, runStart, candLen).ToLowerInvariant();
+                if (IsPureDomesticDomain(cand) || IsAntiCheatDomain(cand) ||
+                    IsLocalOnlyHostname(cand) || IsNcsiOrConnectivityDomain(cand))
+                {
+                    continue;
+                }
+
+                hostname = cand;
+                return new int[] { runStart, runEnd };
             }
             return null;
         }

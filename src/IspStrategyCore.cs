@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "6.7";
-        public const string Version = "6.7.0.0";
-        public const string SemVer = "6.7.0";
+        public const string ShortVersion = "7.0";
+        public const string Version = "7.0.0.0";
+        public const string SemVer = "7.0.0";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -32,6 +32,14 @@ namespace NetPulse.Bypass
         ExactSeqNoAckFlagSplit = 4,
         FakeLessMicroInOrder = 5,
         SeqOverlapAndMultiFooling = 6
+    }
+
+    public enum UdpDesyncEscalationLevel : int
+    {
+        TtlLowRtp = 0,       // Live-wire #1259: 6x full-TTL (128) valid-checksum PolymorphicVoiceUdpDecoy
+        TtlMidQuic = 1,      // Live-wire #1259: 8x full-TTL (128) valid-checksum PolymorphicVoiceUdpDecoy (48..72B)
+        TtlHighStunDtls = 2, // Live-wire #1259: 8x full-TTL (128) ZERO64 decoy (live-proven 15/15)
+        PostRealAndPad = 3   // Live-wire #1259: 6x pre-real + 2x post-real full-TTL (128) padded 96..192B (0x80..0xBF)
     }
 
     public sealed class IspTopologyProfile
@@ -71,18 +79,20 @@ namespace NetPulse.Bypass
     }
 
     /// <summary>
-    /// Thread-safe, lock-free hot-path strategy matrix and per-network ISP topology cache (v6.7).
+    /// Thread-safe, lock-free hot-path strategy matrix and per-network ISP topology cache (v7.0).
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "6.7";
+        public const string CacheVersionString = "7.0";
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
 
         private const int MaxTargetEntries = 1024;
+        private const int MaxBlackholedTcp443Entries = 1024;
         private const int MaxPersistedTargetsPerNetwork = 128;
         private const int MaxSavedNetworks = 16;
         private const int MaxCachedServerHops = 64;
+        private static readonly long BlackholedTcp443TtlTicks = TimeSpan.FromSeconds(120).Ticks;
         private static readonly long ThrottledMaskTtlTicks = TimeSpan.FromMinutes(15).Ticks;
         private static readonly long LockedEntryTtlTicks = TimeSpan.FromMinutes(45).Ticks;
         private static readonly long StallWindowTicks = TimeSpan.FromSeconds(30).Ticks;
@@ -111,6 +121,7 @@ namespace NetPulse.Bypass
             public int PendingStallMask;
             public long StallWindowStartUtcTicks;
             public long LastUsedTicks;
+            public string OwnerSld;
         }
 
         private sealed class StrategySnapshot
@@ -122,6 +133,7 @@ namespace NetPulse.Bypass
             public readonly int ProvisionalWins;
             public readonly int RotationCount;
             public readonly long LastUsedTicks;
+            public readonly string OwnerSld;
 
             public StrategySnapshot(TargetStrategyEntry e)
             {
@@ -132,6 +144,7 @@ namespace NetPulse.Bypass
                 ProvisionalWins = e.ProvisionalWins;
                 RotationCount = e.RotationCount;
                 LastUsedTicks = e.LastUsedTicks;
+                OwnerSld = e.OwnerSld;
             }
         }
 
@@ -218,6 +231,8 @@ namespace NetPulse.Bypass
             new Dictionary<string, TargetStrategyEntry>(StringComparer.Ordinal);
         private static readonly ConcurrentDictionary<string, StrategySnapshot> _hotSnapshots =
             new ConcurrentDictionary<string, StrategySnapshot>(StringComparer.Ordinal);
+        private static readonly ConcurrentDictionary<uint, long> _blackholedTcp443Ips =
+            new ConcurrentDictionary<uint, long>();
         private static long _totalRotations;
         private static long _totalLocks;
         private static int _midStreamThrottlesDetected;
@@ -402,6 +417,83 @@ namespace NetPulse.Bypass
             return table[0];
         }
 
+        /// <summary>
+        /// Live-wire-proven (#1259) full-TTL (128) UDP voice/STUN/DTLS decoy burst schedule across 4 escalation levels:
+        /// - L0 (TtlLowRtp):       6x TTL=128 valid-checksum PolymorphicVoiceUdpDecoy
+        /// - L1 (TtlMidQuic):      8x TTL=128 valid-checksum PolymorphicVoiceUdpDecoy (48..72B)
+        /// - L2 (TtlHighStunDtls): 8x TTL=128 valid-checksum ZERO64 decoy
+        /// - L3 (PostRealAndPad):  6x TTL=128 pre-real (callers emit 2x post-real at TTL=128)
+        /// NEVER caps at TTL &lt;= 6 or &lt;= 8 so all decoys reach border TSPU nodes regardless of hop count.
+        /// </summary>
+        public static byte[] GetEscalatedUdpDecoyTtls(UdpDesyncEscalationLevel level, byte measuredServerHops = 0)
+        {
+            switch (level)
+            {
+                case UdpDesyncEscalationLevel.TtlMidQuic:
+                    return new byte[] { 128, 128, 128, 128, 128, 128, 128, 128 };
+                case UdpDesyncEscalationLevel.TtlHighStunDtls:
+                    return new byte[] { 128, 128, 128, 128, 128, 128, 128, 128 };
+                case UdpDesyncEscalationLevel.PostRealAndPad:
+                    return new byte[] { 128, 128, 128, 128, 128, 128 };
+                case UdpDesyncEscalationLevel.TtlLowRtp:
+                default:
+                    return new byte[] { 128, 128, 128, 128, 128, 128 };
+            }
+        }
+
+        public static bool IsBlackholedTcp443Ip(uint ipHostOrder)
+        {
+            if (ipHostOrder == 0 || _blackholedTcp443Ips.IsEmpty) return false;
+            long expiresAt;
+            if (_blackholedTcp443Ips.TryGetValue(ipHostOrder, out expiresAt))
+            {
+                if (NowUtcTicks() < expiresAt) return true;
+                long removed;
+                _blackholedTcp443Ips.TryRemove(ipHostOrder, out removed);
+            }
+            return false;
+        }
+
+        public static void RecordBlackholedTcp443Ip(uint ipHostOrder, string hostHint = null)
+        {
+            if (ipHostOrder == 0) return;
+            long now = NowUtcTicks();
+            if (_blackholedTcp443Ips.Count >= MaxBlackholedTcp443Entries)
+            {
+                foreach (var kv in _blackholedTcp443Ips)
+                {
+                    if (kv.Value <= now)
+                    {
+                        long expired;
+                        _blackholedTcp443Ips.TryRemove(kv.Key, out expired);
+                    }
+                }
+                if (_blackholedTcp443Ips.Count >= MaxBlackholedTcp443Entries)
+                {
+                    int target = Math.Max(1, _blackholedTcp443Ips.Count / 2);
+                    foreach (var kv in _blackholedTcp443Ips)
+                    {
+                        if (target-- <= 0) break;
+                        long evicted;
+                        _blackholedTcp443Ips.TryRemove(kv.Key, out evicted);
+                    }
+                }
+            }
+            _blackholedTcp443Ips[ipHostOrder] = now + BlackholedTcp443TtlTicks;
+        }
+
+        public static void ClearBlackholedTcp443Ips()
+        {
+            _blackholedTcp443Ips.Clear();
+        }
+
+        internal static void ClearBlackholedTcp443Ip(uint ipHostOrder)
+        {
+            if (ipHostOrder == 0 || _blackholedTcp443Ips.IsEmpty) return;
+            long removed;
+            _blackholedTcp443Ips.TryRemove(ipHostOrder, out removed);
+        }
+
         private static string NormalizeHost(string hostKey)
         {
             if (string.IsNullOrWhiteSpace(hostKey)) return null;
@@ -458,48 +550,87 @@ namespace NetPulse.Bypass
         private static bool ShouldPropagateIpCache(string normHost)
         {
             if (string.IsNullOrEmpty(normHost)) return true;
-            return normHost.EndsWith(".googlevideo.com", StringComparison.Ordinal) ||
-                   normHost == "googlevideo.com" ||
-                   normHost.EndsWith(".youtube.com", StringComparison.Ordinal) ||
-                   normHost == "youtube.com" ||
-                   normHost.EndsWith(".youtube-nocookie.com", StringComparison.Ordinal) ||
-                   normHost == "youtube-nocookie.com" ||
-                   normHost == "youtubei.googleapis.com" ||
-                   normHost == "jnn-pa.googleapis.com" ||
-                   normHost.EndsWith(".ytimg.com", StringComparison.Ordinal) ||
-                   normHost == "ytimg.com" ||
-                   normHost.EndsWith(".ggpht.com", StringComparison.Ordinal) ||
-                   normHost == "ggpht.com" ||
-                   normHost == "yt3.googleusercontent.com" ||
-                   normHost == "lh3.googleusercontent.com" ||
-                   normHost.EndsWith(".youtu.be", StringComparison.Ordinal) ||
-                   normHost == "youtu.be" ||
-                   normHost.EndsWith(".instagram.com", StringComparison.Ordinal) ||
-                   normHost == "instagram.com" ||
-                   normHost.EndsWith(".cdninstagram.com", StringComparison.Ordinal) ||
-                   normHost.EndsWith(".discord.media", StringComparison.Ordinal) ||
-                   normHost.EndsWith(".discord.com", StringComparison.Ordinal) ||
-                   normHost.EndsWith(".discordapp.com", StringComparison.Ordinal) ||
-                   normHost.EndsWith(".discord.gg", StringComparison.Ordinal) ||
-                   normHost.EndsWith(".soundcloud.com", StringComparison.Ordinal) ||
-                   normHost.EndsWith(".sndcdn.com", StringComparison.Ordinal);
+            if (PacketDesyncCodec.IsPureDomesticDomain(normHost) ||
+                PacketDesyncCodec.IsAntiCheatDomain(normHost) ||
+                PacketDesyncCodec.IsPassthroughGameDomain(normHost) ||
+                PacketDesyncCodec.IsLocalOnlyHostname(normHost) ||
+                PacketDesyncCodec.IsNcsiOrConnectivityDomain(normHost))
+            {
+                return false;
+            }
+            int lastDot = normHost.LastIndexOf('.');
+            if (lastDot > 0)
+            {
+                int prevDot = normHost.LastIndexOf('.', lastDot - 1);
+                string sld = prevDot >= 0 ? normHost.Substring(prevDot + 1) : normHost;
+                if (IsMultiTenantSharedDomain(sld)) return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Selects the globally preferred cold-start TLS strategy for this ISP:
+        /// - Clean ISP: preserves 0-fake S0 FakeLessCompactDisorder.
+        /// - TSPU ISP with locked winning strategies (S1/S2/S4/S3/S6): immediately applies the proven ISP winner
+        ///   so unlisted foreign domains do not burn 1-3s on S0 + TCP RTO retries.
+        /// </summary>
+        public static KernelTlsStrategy GetGlobalPreferredInitialStrategy(bool isStrictTarget, bool isAggressiveMode)
+        {
+            IspTopologyProfile prof = _activeProfile;
+            bool isCleanIsp = prof != null && prof.IsCleanIsp;
+            if (isCleanIsp)
+                return KernelTlsStrategy.FakeLessCompactDisorder;
+
+            if (!_hotSnapshots.IsEmpty)
+            {
+                long now = NowUtcTicks();
+                int[] lockCounts = new int[StrategyCount];
+                int[] winSums = new int[StrategyCount];
+                foreach (var kv in _hotSnapshots)
+                {
+                    if (kv.Key == null || kv.Key.StartsWith("i:", StringComparison.Ordinal)) continue;
+                    StrategySnapshot snap = kv.Value;
+                    if (!IsSnapshotLockActive(snap, now)) continue;
+                    int idx = (int)snap.Strategy;
+                    if (idx <= 0 || idx >= StrategyCount) continue;
+                    lockCounts[idx]++;
+                    winSums[idx] += Math.Max(1, snap.SuccessCount);
+                }
+
+                // Prefer proven RFC-5961/disorder winners in priority order S1 -> S2 -> S4 -> S3 -> S6 -> S5
+                int[] order = new int[] { 1, 2, 4, 3, 6, 5 };
+                int bestIdx = -1;
+                int bestLocks = 0;
+                int bestWins = 0;
+                for (int i = 0; i < order.Length; i++)
+                {
+                    int s = order[i];
+                    if (lockCounts[s] >= 2 || winSums[s] >= 3)
+                    {
+                        if (bestIdx < 0 || lockCounts[s] > bestLocks || (lockCounts[s] == bestLocks && winSums[s] > bestWins))
+                        {
+                            bestIdx = s;
+                            bestLocks = lockCounts[s];
+                            bestWins = winSums[s];
+                        }
+                    }
+                }
+                if (bestIdx > 0)
+                    return (KernelTlsStrategy)bestIdx;
+            }
+
+            if (isStrictTarget || isAggressiveMode)
+                return KernelTlsStrategy.ExactSeqBadAckSplit;
+
+            if (prof != null && (prof.Has16KbThrottle || prof.HasDnsPoisoning || prof.EstimatedTspuHop > 0))
+                return KernelTlsStrategy.ExactSeqBadAckSplit;
+
+            return KernelTlsStrategy.FakeLessCompactDisorder;
         }
 
         private static KernelTlsStrategy GetDefaultStrategy(bool isStrictTarget, bool isAggressiveMode)
         {
-            IspTopologyProfile prof = _activeProfile;
-            bool isCleanIsp = prof != null && prof.IsCleanIsp;
-            if (isStrictTarget)
-            {
-                // v6.5.1: On TSPU ISPs (!IsCleanIsp), start strict targets (Discord, YouTube, GGC, X, Meta)
-                // directly on RFC-5961-safe S1 ExactSeqBadAckSplit so cold-start Attempt #1 succeeds cleanly
-                // without burning a 4-tuple on fake-less S0. Preserve 0-fake S0 when IsCleanIsp == true.
-                return isCleanIsp
-                    ? KernelTlsStrategy.FakeLessCompactDisorder
-                    : KernelTlsStrategy.ExactSeqBadAckSplit;
-            }
-            if (isAggressiveMode) return KernelTlsStrategy.ExactSeqBadAckSplit;
-            return KernelTlsStrategy.FakeLessCompactDisorder;
+            return GetGlobalPreferredInitialStrategy(isStrictTarget, isAggressiveMode);
         }
 
         private static bool IsSnapshotLockActive(StrategySnapshot snap, long now)
@@ -545,7 +676,9 @@ namespace NetPulse.Bypass
                 if (!string.IsNullOrEmpty(normIp) &&
                     ShouldPropagateIpCache(normHost) &&
                     _hotSnapshots.TryGetValue("i:" + normIp, out snap) && snap != null &&
-                    IsSnapshotLockActive(snap, now))
+                    IsSnapshotLockActive(snap, now) &&
+                    (string.IsNullOrEmpty(snap.OwnerSld) || string.IsNullOrEmpty(parentSld) ||
+                     string.Equals(snap.OwnerSld, parentSld, StringComparison.Ordinal)))
                 {
                     return snap.Strategy;
                 }
@@ -765,6 +898,7 @@ namespace NetPulse.Bypass
                 _targets.Clear();
                 _hotSnapshots.Clear();
             }
+            ClearBlackholedTcp443Ips();
         }
 
         /// <summary>
@@ -818,9 +952,22 @@ namespace NetPulse.Bypass
                 }
                 if (!string.IsNullOrEmpty(normIp) && (string.IsNullOrEmpty(normHost) || ShouldPropagateIpCache(normHost)))
                 {
-                    var e = UpsertTargetLocked("i:" + normIp, strategy, true, true, false, now, (int)strategy);
-                    if (e != null && e.ProvisionalWins < 2) e.ProvisionalWins = 2;
-                    if (e != null) SyncHotSnapshotLocked("i:" + normIp, e);
+                    TargetStrategyEntry existingIp;
+                    bool foreignSldLocked = !string.IsNullOrEmpty(parentSld) &&
+                        _targets.TryGetValue("i:" + normIp, out existingIp) && existingIp != null &&
+                        existingIp.Locked && (existingIp.LockedUntilUtcTicks <= 0 || now < existingIp.LockedUntilUtcTicks) &&
+                        !string.IsNullOrEmpty(existingIp.OwnerSld) &&
+                        !string.Equals(existingIp.OwnerSld, parentSld, StringComparison.Ordinal);
+                    if (!foreignSldLocked)
+                    {
+                        var e = UpsertTargetLocked("i:" + normIp, strategy, true, true, false, now, (int)strategy);
+                        if (e != null)
+                        {
+                            if (e.ProvisionalWins < 2) e.ProvisionalWins = 2;
+                            if (!string.IsNullOrEmpty(parentSld)) e.OwnerSld = parentSld;
+                            SyncHotSnapshotLocked("i:" + normIp, e);
+                        }
+                    }
                 }
                 _totalLocks++;
             }
@@ -908,8 +1055,11 @@ namespace NetPulse.Bypass
                             cur.LockedUntilUtcTicks = 0;
                         }
                     }
+                    bool foreignSldLocked = cur != null && cur.Locked && !string.IsNullOrEmpty(parentSld) &&
+                        !string.IsNullOrEmpty(cur.OwnerSld) &&
+                        !string.Equals(cur.OwnerSld, parentSld, StringComparison.Ordinal);
                     bool throttled = cur != null && (cur.ThrottledMask & sBit) != 0;
-                    if (!throttled)
+                    if (!throttled && !foreignSldLocked)
                     {
                         bool wasLocked = cur != null && cur.Locked;
                         int nextProv = (cur != null && cur.Strategy == strategy) ? cur.ProvisionalWins + 1 : 1;
@@ -918,6 +1068,7 @@ namespace NetPulse.Bypass
                         if (updated != null)
                         {
                             updated.ProvisionalWins = nextProv;
+                            if (!string.IsNullOrEmpty(parentSld)) updated.OwnerSld = parentSld;
                             SyncHotSnapshotLocked("i:" + normIp, updated);
                         }
                     }
@@ -1114,7 +1265,9 @@ namespace NetPulse.Bypass
                     if (!string.IsNullOrEmpty(normIp) &&
                         ShouldPropagateIpCache(normHost) &&
                         _targets.TryGetValue("i:" + normIp, out iEntry) &&
-                        iEntry.Strategy == (KernelTlsStrategy)curIdx)
+                        iEntry.Strategy == (KernelTlsStrategy)curIdx &&
+                        (string.IsNullOrEmpty(iEntry.OwnerSld) || string.IsNullOrEmpty(parentSld) ||
+                         string.Equals(iEntry.OwnerSld, parentSld, StringComparison.Ordinal)))
                     {
                         iEntry.Locked = false;
                         iEntry.LockedUntilUtcTicks = 0;
@@ -1254,6 +1407,7 @@ namespace NetPulse.Bypass
             {
                 _targets.Clear();
                 _hotSnapshots.Clear();
+                ClearBlackholedTcp443Ips();
                 long now = NowUtcTicks();
                 NetworkCacheRecord match;
                 if (allRecords != null && allRecords.TryGetValue(fp, out match) && match != null)
@@ -1406,11 +1560,13 @@ namespace NetPulse.Bypass
                 return;
             }
             SaveCacheQuietly();
+            ClearBlackholedTcp443Ips();
             LoadCacheForNetwork(fp);
         }
 
         public static void OnPowerResume(string currentNetworkFingerprint = null)
         {
+            ClearBlackholedTcp443Ips();
             string fp = string.IsNullOrWhiteSpace(currentNetworkFingerprint)
                 ? (_activeProfile != null ? _activeProfile.NetworkFingerprint : "default")
                 : currentNetworkFingerprint.Trim();
@@ -1458,6 +1614,7 @@ namespace NetPulse.Bypass
                 System.Threading.Volatile.Write(ref _midStreamThrottlesDetected, 0);
                 System.Threading.Volatile.Write(ref _sldSharedHits, 0);
             }
+            ClearBlackholedTcp443Ips();
             PacketDesyncCodec.SetActiveInterfaceMtu(1500);
         }
 

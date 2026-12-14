@@ -107,9 +107,13 @@ namespace NetPulse.Bypass
         public static void WaitMicroFlush(int microseconds)
         {
             if (microseconds <= 0) return;
-            if (microseconds >= 500)
+            int clampedUs = microseconds > 2000 ? 2000 : microseconds;
+            long waitTicks = (StopwatchTicksPerSecond * clampedUs) / 1000000L;
+            if (waitTicks <= 0) waitTicks = 1;
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            while ((System.Diagnostics.Stopwatch.GetTimestamp() - start) < waitTicks)
             {
-                Thread.Yield();
+                Thread.SpinWait(16);
             }
         }
 
@@ -819,7 +823,7 @@ namespace NetPulse.Bypass
             }
 
             string detectedSni = ExtractSniHostname(buf, len);
-            if (strategy == UserspaceDesyncStrategy.Compact4Record && len >= 900)
+            if (strategy == UserspaceDesyncStrategy.Compact4Record && len >= 64)
             {
                 List<byte[]> compactRecs = BuildCompact4Records(buf, 0, len, out detectedSni);
                 for (int i = 0; i < compactRecs.Count; i++)
@@ -846,8 +850,10 @@ namespace NetPulse.Bypass
                 if (rec2 != null && rec2.Length == 2)
                 {
                     string effectiveHost = !string.IsNullOrEmpty(detectedSni) ? detectedSni : targetHostHint;
-                    bool usePreHeaderOob = retryAttempt == 0 && !string.IsNullOrEmpty(effectiveHost) &&
-                        PacketDesyncCodec.IsYoutubeOrGoogleVideoHost(effectiveHost);
+                    bool usePreHeaderOob = retryAttempt == 0 &&
+                        (string.IsNullOrEmpty(effectiveHost) ||
+                         (!PacketDesyncCodec.IsPureDomesticDomain(effectiveHost) &&
+                          !PacketDesyncCodec.IsAntiCheatDomain(effectiveHost)));
                     if (usePreHeaderOob)
                     {
                         byte preOobByte = PolymorphicStealthCodec.NextNonZeroOobByte();

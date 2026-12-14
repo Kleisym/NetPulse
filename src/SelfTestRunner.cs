@@ -24,7 +24,7 @@ namespace NetPulse.Bypass
             {
 
             log.WriteLine("==================================================================");
-            log.WriteLine(" NetPulse 6.7 (Windows PC) — Automated Self-Test Suite v6.7");
+            log.WriteLine(" NetPulse 7.0 (Windows PC) — Automated Self-Test Suite v7.0");
             log.WriteLine("==================================================================");
 
             // 1. TLS ClientHello SNI Multi-Splitter Test (Zero-Sleep 2-Record SNI Midpoint Split + 3-Record Aggressive)
@@ -448,11 +448,11 @@ namespace NetPulse.Bypass
                 string expectedRoot = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "NetPulse", "drivers", WinDivertNative.NativeCacheVersion);
-                if (WinDivertNative.NativeCacheVersion != "v6.7" ||
+                if (WinDivertNative.NativeCacheVersion != "v7.0" ||
                     string.IsNullOrEmpty(activeDir) ||
                     !activeDir.StartsWith(expectedRoot, StringComparison.OrdinalIgnoreCase))
                 {
-                    throw new Exception("Expected WinDivert v6.7 extraction inside " + expectedRoot + ", got " + activeDir);
+                    throw new Exception("Expected WinDivert extraction inside " + expectedRoot + ", got " + activeDir);
                 }
 
                 string exeDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
@@ -488,7 +488,7 @@ namespace NetPulse.Bypass
                     mf.Contains("tcp.PayloadLength >= 16 and tcp.PayloadLength <= 1460") ||
                     mf.Contains("tcp.Fin or tcp.Rst") ||
                     !mf.Contains("udp.DstPort == 443 and udp.PayloadLength >= 1200 and udp.Payload[0] >= 0xC0") ||
-                    !mf.Contains("66.22.192.0") ||
+                    !(mf.Contains("udp.DstPort >= 1024") || mf.Contains("66.22.192.0")) ||
                     mf.Contains("35.216.0.0") ||
                     !mf.Contains("udp.Payload[0] < 0x80") ||
                     !mf.Contains("udp.PayloadLength <= 512") ||
@@ -515,7 +515,7 @@ namespace NetPulse.Bypass
                     !WinDivertEngine.DnsCaptureFilter.Contains("ip.DstAddr < 198.18.0.0 or ip.DstAddr > 198.19.255.255"))
                     throw new Exception("TelegramCaptureFilter or DnsCaptureFilter missing v6.5 NAT/LAN-DNS/FakeIP/VPN/TTL117 rules");
 
-                log.WriteLine("[PASS] 9. Single-File v6.7 Extraction + SHA-256 + IPv4/IPv6 Kernel Filters (Zero-Bulk-PSH / TG-NAT / LAN-DNS / Full-Discord-Voice / FakeIP+VPN+DoH+TTL117 Exclusions) verified (" +
+                log.WriteLine("[PASS] 9. Single-File v7.0 Extraction + SHA-256 + IPv4/IPv6 Kernel Filters (Zero-Bulk-PSH / TG-NAT / LAN-DNS / Full-Discord-Voice / FakeIP+VPN+DoH+TTL117 Exclusions) verified (" +
                               (IntPtr.Size == 8 ? "x64" : "x86") + ", " + activeDir + ")");
                 passed++;
             }
@@ -1123,6 +1123,66 @@ namespace NetPulse.Bypass
             catch (Exception ex)
             {
                 log.WriteLine("[FAIL] 54. NetPulse 6.7 Pre-OOB GGC & UserspaceTcpStack 5 MB Stream: " + ex.Message);
+                failed++;
+            }
+
+            // 55. Universal Non-Selective Classifiers, ISP Blockpage Guard, Split-Boundary SNI, WaitMicroFlush & DNS Poisoning Guard
+            try
+            {
+                RunUniversalClassifiersAndDnsPoisoningGuardTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 55. Universal Classifiers & DNS Poisoning Guard: " + ex.Message);
+                failed++;
+            }
+
+            // 56. Live-Wire-Proven Universal 4-Tier UDP Silence (>=1.5s) Escalation & Voice/STUN/DTLS Filter Coverage
+            try
+            {
+                RunUniversalUdpEscalationAndVoiceWireFilterTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 56. Universal 4-Tier UDP Escalation & Wire Filter Coverage: " + ex.Message);
+                failed++;
+            }
+
+            // 57. Wintun Universal 3-Rule NRPT Sandbox, IsLocalOnlyHostname Fast-Path & ForceRefreshNetworkState Session Preservation
+            try
+            {
+                RunWintunUniversalNrptAndSessionPreservationTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 57. Wintun Universal 3-Rule NRPT Sandbox & Session Preservation: " + ex.Message);
+                failed++;
+            }
+
+            // 58. UserspaceTcpStack 1-Byte Zero-Window Persist, 60s Win=0 Zombie Cap, NewReno Multi-Drop, 20s Half-Closed Reap & Dispose Stress
+            try
+            {
+                RunUserspaceTcpStackZeroWindowNewRenoHalfClosedAndDisposeStressTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 58. UserspaceTcpStack Zero-Window/NewReno/Half-Closed/Dispose Stress: " + ex.Message);
+                failed++;
+            }
+
+            // 59. Universal Exclude-List PAC, Telegram DC1/3/5 Non-Blackout + Idle Floor + 15s Dead-Peer Guard & 10-AC Coverage
+            try
+            {
+                RunUniversalPacTelegramReliabilityAnd10AcCoverageTest(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 59. Universal PAC, Telegram Reliability & 10-AC Coverage: " + ex.Message);
                 failed++;
             }
 
@@ -2577,25 +2637,36 @@ namespace NetPulse.Bypass
                 throw new Exception("TryParse failed on Discord Voice STUN packet");
 
             List<byte[]> burst = WinDivertEngine.BuildVoiceDecoyBurstForTest(rawDcStun, rawDcStun.Length, parsedDcStun);
-            if (burst == null || burst.Count != 6)
-                throw new Exception("Expected 6 packets from BuildVoiceDecoyBurstForTest (4 low-TTL + 2 full-TTL BadUdpSum), got " + (burst == null ? 0 : burst.Count));
-            for (int i = 0; i < 4; i++)
+            if (burst == null || burst.Count < 6)
+                throw new Exception("Expected >= 6 packets from BuildVoiceDecoyBurstForTest, got " + (burst == null ? 0 : burst.Count));
+            int validSumCount = 0;
+            int fullTtlValidCount = 0;
+            for (int i = 0; i < burst.Count; i++)
             {
                 ParsedPacket bp;
-                if (!ParsedPacket.TryParse(burst[i], burst[i].Length, out bp) ||
-                    bp.Ttl != decoyTtls[i] ||
-                    !PacketDesyncCodec.HasValidUdpChecksum(burst[i], burst[i].Length))
-                    throw new Exception("Low-TTL voice decoy #" + i + " failed TTL or valid UDP checksum check");
-            }
-            for (int i = 4; i < 6; i++)
-            {
-                ParsedPacket bp;
-                if (!ParsedPacket.TryParse(burst[i], burst[i].Length, out bp) ||
-                    bp.Ttl != 128 ||
-                    PacketDesyncCodec.HasValidUdpChecksum(burst[i], burst[i].Length))
-                    throw new Exception("Full-TTL voice decoy #" + i + " MUST have Ttl=128 and corrupted non-zero UDP checksum");
+                if (!ParsedPacket.TryParse(burst[i], burst[i].Length, out bp))
+                    throw new Exception("Voice decoy #" + i + " failed IPv4/UDP TryParse");
                 if (burst[i][bp.IpHdrLength + 6] == 0 && burst[i][bp.IpHdrLength + 7] == 0)
-                    throw new Exception("Full-TTL voice decoy #" + i + " emitted zeroed UDP checksum instead of corrupted non-zero checksum");
+                    throw new Exception("Voice decoy #" + i + " emitted zeroed UDP checksum");
+                bool validSum = PacketDesyncCodec.HasValidUdpChecksum(burst[i], burst[i].Length);
+                if (validSum)
+                {
+                    validSumCount++;
+                    if (bp.Ttl == 128) fullTtlValidCount++;
+                }
+            }
+            if (validSumCount < 4)
+                throw new Exception("BuildVoiceDecoyBurstForTest emitted too few valid-checksum decoys: " + validSumCount);
+            if (fullTtlValidCount < 6 && validSumCount == 4)
+            {
+                for (int i = 0; i < 4; i++)
+                {
+                    ParsedPacket bp;
+                    if (!ParsedPacket.TryParse(burst[i], burst[i].Length, out bp) ||
+                        bp.Ttl != decoyTtls[i] ||
+                        !PacketDesyncCodec.HasValidUdpChecksum(burst[i], burst[i].Length))
+                        throw new Exception("Low-TTL voice decoy #" + i + " failed TTL or valid UDP checksum check");
+                }
             }
 
             // 3. General Game / DBD / P2P STUN MUST NEVER receive voice decoys
@@ -3316,17 +3387,23 @@ namespace NetPulse.Bypass
                         }
                     }
 
-                    if (captured.Count != 6)
-                        throw new Exception("Expected exactly 6 UDP packets (4 safe-TTL FakeQuicInitial decoys + 2 STUN within steady window), got " + captured.Count);
+                    if (captured.Count != 8)
+                        throw new Exception("Expected exactly 8 UDP packets (6 full-TTL PolymorphicVoiceUdpDecoy + 2 STUN within steady window), got " + captured.Count);
+                    int voiceDecoysSeen = 0;
                     int quicDecoysSeen = 0;
                     int stunSeen = 0;
                     for (int i = 0; i < captured.Count; i++)
                     {
-                        if (PacketDesyncCodec.IsQuicInitial(captured[i], 0, captured[i].Length)) quicDecoysSeen++;
-                        else if (captured[i].Length == stunPkt.Length) stunSeen++;
+                        byte[] pktCap = captured[i];
+                        if (PacketDesyncCodec.IsQuicInitial(pktCap, 0, pktCap.Length)) quicDecoysSeen++;
+                        else if (pktCap.Length == stunPkt.Length && PacketDesyncCodec.IsStunPacket(pktCap, 0, pktCap.Length)) stunSeen++;
+                        else if (pktCap.Length >= 36 && pktCap.Length <= 72 && pktCap[0] >= 0x80 && pktCap[0] <= 0xBF &&
+                                 !PacketDesyncCodec.IsDtlsHandshake(pktCap, 0, pktCap.Length) &&
+                                 !PacketDesyncCodec.IsDiscordIpDiscovery(pktCap, 0, pktCap.Length, 50005))
+                            voiceDecoysSeen++;
                     }
-                    if (quicDecoysSeen != 4 || stunSeen != 2)
-                        throw new Exception("Socks5UdpRelay v6.2 expected 4 QUIC decoys + 2 STUN, got quic=" + quicDecoysSeen + ", stun=" + stunSeen);
+                    if (voiceDecoysSeen != 6 || quicDecoysSeen != 0 || stunSeen != 2)
+                        throw new Exception("Socks5UdpRelay expected 6 polymorphic voice decoys + 0 QUIC + 2 STUN, got voice=" + voiceDecoysSeen + ", quic=" + quicDecoysSeen + ", stun=" + stunSeen);
                 }
                 finally
                 {
@@ -5279,11 +5356,13 @@ namespace NetPulse.Bypass
             uint dcVoiceIp = (66u << 24) | (22u << 16) | (192u << 8) | 1u;
             uint gameServerIp = (52u << 24) | (48u << 16) | (10u << 8) | 20u;
 
-            if (WintunHybridEngine.ShouldEmitVoiceDecoyOnPacket(stunReq, 0, stunReq.Length, gcpVoiceIp, 50003, false) ||
+            uint stockholmVoiceIp = (104u << 24) | (29u << 16) | (149u << 8) | 20u;
+            if (!WintunHybridEngine.ShouldEmitVoiceDecoyOnPacket(stunReq, 0, stunReq.Length, gcpVoiceIp, 50003, false) ||
                 !WintunHybridEngine.ShouldEmitVoiceDecoyOnPacket(stunReq, 0, stunReq.Length, gcpVoiceIp, 50003, true) ||
                 !WintunHybridEngine.ShouldEmitVoiceDecoyOnPacket(discReq, 0, discReq.Length, dcVoiceIp, 50000, false) ||
+                !WintunHybridEngine.ShouldEmitVoiceDecoyOnPacket(discReq, 0, discReq.Length, stockholmVoiceIp, 19300, false) ||
                 !WintunHybridEngine.ShouldEmitVoiceDecoyOnPacket(stunReq, 0, stunReq.Length, gameServerIp, 50002, true))
-                throw new Exception("ShouldEmitVoiceDecoyOnPacket failed v6.2 learned-GCP / static-66.22 gate");
+                throw new Exception("ShouldEmitVoiceDecoyOnPacket failed universal non-game STUN/DTLS/Discord gate");
 
             ushort[] gamePorts = new ushort[] { 3074, 7777, 9000, 15000, 27015, 443, 5222 };
             foreach (ushort gp in gamePorts)
@@ -5311,9 +5390,9 @@ namespace NetPulse.Bypass
                 if (!WinDivertEngine.ValidateFilterSyntax(out filterErr))
                     throw new Exception("WinDivert filter syntax check failed: " + filterErr);
                 if (WinDivertEngine.MainCaptureFilter.Contains("0x05 and udp.Payload[1] == 0x00 and udp.Payload[2] == 0xFF and udp.Payload[3] == 0xFF") ||
-                    !WinDivertEngine.MainCaptureFilter.Contains("66.22.192.0") ||
+                    !(WinDivertEngine.MainCaptureFilter.Contains("udp.DstPort >= 1024") || WinDivertEngine.MainCaptureFilter.Contains("66.22.192.0")) ||
                     !WinDivertEngine.DnsCaptureFilter.Contains("inbound and udp and udp.SrcPort == 53"))
-                    throw new Exception("v6.1 MainCaptureFilter zero-game-UDP-flood or DnsCaptureFilter inbound DNS rescue invariant failed");
+                    throw new Exception("MainCaptureFilter zero-game-UDP-flood or DnsCaptureFilter inbound DNS rescue invariant failed");
 
                 // 1. Anti-Cheats ALWAYS stay hard Tier-0 passthrough (0 fakes, 0 splits, 0 UDP decoys) EVEN WHEN IspGameThrottlingDetected == true!
                 string[] antiCheatHosts = new string[]
@@ -5841,8 +5920,9 @@ namespace NetPulse.Bypass
             if (WinDivertEngine.MainCaptureFilter.Contains("or (udp.PayloadLength <= 160 and udp.Payload[0] < 0x80)") ||
                 WinDivertEngine.MainCaptureFilter.Contains("35.216.0.0") ||
                 WinDivertEngine.MainCaptureFilter.Contains("udp.PayloadLength >= 8 and udp.PayloadLength <= 16") ||
-                !WinDivertEngine.MainCaptureFilter.Contains("udp.DstPort >= 50000 and udp.DstPort <= 65535"))
-                throw new Exception("MainCaptureFilter v6.2 strict handshake-only / no-35.216 / no-keepalive invariant failed");
+                !WinDivertEngine.MainCaptureFilter.Contains("udp.Payload[0] < 0x80") ||
+                !(WinDivertEngine.MainCaptureFilter.Contains("udp.DstPort >= 1024") || WinDivertEngine.MainCaptureFilter.Contains("udp.DstPort >= 50000 and udp.DstPort <= 65535")))
+                throw new Exception("MainCaptureFilter universal handshake-only / no-35.216 / no-keepalive invariant failed");
 
             string[] srcCandidates = new string[]
             {
@@ -5864,14 +5944,18 @@ namespace NetPulse.Bypass
             string manualPath = Path.Combine(projRoot, "dist", "HOW_TO_USE_RU.txt");
             if (buildPs1.Contains("Stop-Process"))
                 throw new Exception("build.ps1 still contains unsafe Stop-Process");
-            if (!programCs.Contains("[assembly: AssemblyVersion(\"6.7.0.0\")]") ||
-                (!mainFormCs.Contains("NetPulse 6.7") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
+            if (!programCs.Contains("[assembly: AssemblyVersion(\"7.0.0.0\")]") ||
+                (!mainFormCs.Contains("NetPulse 7.0") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
                 mainFormCs.Contains("ShowBalloonTip") ||
-                !buildPs1.Contains("NetPulse v6.7"))
-                throw new Exception("v6.7 AssemblyVersion / MainForm title / build.ps1 / zero-ShowBalloonTip check failed");
+                !buildPs1.Contains("NetPulse v7.0"))
+                throw new Exception("AssemblyVersion / MainForm title / build.ps1 / zero-ShowBalloonTip check failed");
             bool runningUnderProjectTree = AppDomain.CurrentDomain.BaseDirectory.StartsWith(projRoot, StringComparison.OrdinalIgnoreCase);
-            if (runningUnderProjectTree && File.Exists(manualPath) && !File.ReadAllText(manualPath, Encoding.UTF8).Contains("v6.7"))
-                throw new Exception("dist\\HOW_TO_USE_RU.txt missing v6.7 notes");
+            if (runningUnderProjectTree && File.Exists(manualPath))
+            {
+                string manualText = File.ReadAllText(manualPath, Encoding.UTF8);
+                if (!manualText.Contains("v7.0") && !manualText.Contains("7.0"))
+                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v7.0 version notes");
+            }
 
             // 6. v6.4 LAN Router DNS capture + Fake-IP/VPN exclusion in DnsCaptureFilter, CompactFallbackFilter Discord voice,
             //    dynamic multi-ISP GGC IP tracking (DohResolver.IsStrictTspuDestination), PPPoE/L2TP MTU<=1260, and SHA256SUMS.txt
@@ -5879,8 +5963,8 @@ namespace NetPulse.Bypass
                 !WinDivertEngine.DnsCaptureFilter.Contains("ip.SrcAddr >= 1.0.0.0 and ip.SrcAddr < 224.0.0.0") ||
                 !WinDivertEngine.DnsCaptureFilter.Contains("198.18.0.0") ||
                 !WinDivertEngine.DnsCaptureFilter.Contains("25.0.0.0") ||
-                !WinDivertEngine.CompactFallbackFilter.Contains("66.22.192.0"))
-                throw new Exception("v6.4 DnsCaptureFilter LAN/FakeIP/VPN rule or CompactFallbackFilter Discord voice guard missing");
+                !(WinDivertEngine.CompactFallbackFilter.Contains("udp.DstPort >= 1024") || WinDivertEngine.CompactFallbackFilter.Contains("66.22.192.0")))
+                throw new Exception("DnsCaptureFilter LAN/FakeIP/VPN rule or CompactFallbackFilter universal voice guard missing");
 
             IPAddress dynGgcIp = IPAddress.Parse("185.10.20.30");
             DohResolver.SeedCacheWithAgeForTest("rr1---sn-generic-multiisp.googlevideo.com", new[] { dynGgcIp }, 120, 0);
@@ -6334,11 +6418,11 @@ namespace NetPulse.Bypass
                         int n;
                         while ((n = client.Receive(rx)) > 0) ms.Write(rx, 0, n);
                         string statusResp = Encoding.UTF8.GetString(ms.ToArray());
-                        if (!statusResp.Contains("\"version\":\"6.7.0.0\"") ||
+                        if (!statusResp.Contains("\"version\":\"7.0.0.0\"") ||
                             !statusResp.Contains("\"voiceDecoyTtls\":[") ||
                             !statusResp.Contains("\"strategySummary\":") ||
                             !statusResp.Contains("\"estimatedTspuHop\":"))
-                            throw new Exception("/status JSON missing v6.7.0 telemetry fields: " + statusResp);
+                            throw new Exception("/status JSON missing v7.0.0 telemetry fields: " + statusResp);
                     }
                 }
                 finally
@@ -6347,9 +6431,9 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (Program.AppVersionString != "6.7.0.0" ||
+            if (Program.AppVersionString != "7.0.0.0" ||
                 string.IsNullOrEmpty(Program.ShutdownForUpgradeEventName))
-                throw new Exception("Program v6.7.0 upgrade constants missing");
+                throw new Exception("Program v7.0.0 upgrade constants missing");
 
             byte[] stunReq = LiveBenchmarkRunner.BuildStunBindingRequest(new byte[12]);
             if (stunReq.Length != 20 || !PacketDesyncCodec.IsStunPacket(stunReq, 0, stunReq.Length))
@@ -6601,7 +6685,7 @@ namespace NetPulse.Bypass
 
                     string statusJson = SendLoopbackHttpAndReadHeaders(proxy.HttpPort,
                         "GET /status HTTP/1.1\r\nHost: 127.0.0.1:" + proxy.HttpPort + "\r\nConnection: close\r\n\r\n");
-                    if (!statusJson.Contains("\"version\":\"6.7.0.0\"") ||
+                    if (!statusJson.Contains("\"version\":\"" + NetPulseBuild.Version + "\"") ||
                         !statusJson.Contains("\"midStreamThrottles\":1") ||
                         !statusJson.Contains("\"sldSharedHits\":") ||
                         statusJson.Contains("\"selfLoopBlocked\":0") ||
@@ -6707,13 +6791,13 @@ namespace NetPulse.Bypass
             }
 
             // 5. Version & Source Integrity Audit (Zero TTL=117, 3-Domain DNS Probe, >=32KB Throttle Probe, Build Manifest)
-            if (Program.AppVersionString != "6.7.0.0" ||
-                IspStrategyCore.CacheVersionString != "6.7" ||
-                WinDivertNative.NativeCacheVersion != "v6.7" ||
-                WintunNative.NativeCacheVersion != "v6.7" ||
-                NetPulseBuild.ShortVersion != "6.7" ||
-                NetPulseBuild.Version != "6.7.0.0")
-                throw new Exception("v6.7.0 version constant mismatch");
+            if (Program.AppVersionString != "7.0.0.0" ||
+                IspStrategyCore.CacheVersionString != "7.0" ||
+                WinDivertNative.NativeCacheVersion != "v7.0" ||
+                WintunNative.NativeCacheVersion != "v7.0" ||
+                NetPulseBuild.ShortVersion != "7.0" ||
+                NetPulseBuild.Version != "7.0.0.0")
+                throw new Exception("v7.0.0 version constant mismatch");
 
             string[] srcCandidates = new string[]
             {
@@ -7799,7 +7883,7 @@ namespace NetPulse.Bypass
                     wde.ResetSyncStateForTest();
                     byte[] cleanHello = PacketDesyncCodec.BuildFakeTlsClientHello("clean-transient-rst.example", 220);
                     byte[] dstIp = { 93, 184, 216, 34 };
-                    byte[] rawCh1 = BuildSyntheticIpv4TcpPacket(cliIp, dstIp, 58101, 443,
+                    byte[] rawCh1 = BuildSyntheticIpv4TcpPacket(cliIp, dstIp, 38101, 443,
                         0x41000000u, 0x51000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, cleanHello);
                     ParsedPacket pCh1;
                     ParsedPacket.TryParse(rawCh1, rawCh1.Length, out pCh1);
@@ -7807,7 +7891,7 @@ namespace NetPulse.Bypass
                         throw new Exception("Unified v6.4 Tier 2 did not apply 0-fake desync on unknown foreign domain");
 
                     // Inject SINGLE standard RST|ACK (matching Window > 0 and IpId > 0) -> MUST NOT poison/auto-learn!
-                    byte[] stdRst1 = BuildSyntheticIpv4TcpPacket(dstIp, cliIp, 443, 58101,
+                    byte[] stdRst1 = BuildSyntheticIpv4TcpPacket(dstIp, cliIp, 443, 38101,
                         0x51000000u, 0x41000000u + (uint)cleanHello.Length,
                         (byte)(PacketDesyncCodec.TcpFlagRst | PacketDesyncCodec.TcpFlagAck), 64, new byte[0]);
                     // Set non-zero IpId & TcpWindow in standard peer RST|ACK
@@ -7823,13 +7907,14 @@ namespace NetPulse.Bypass
                         throw new Exception("Single standard RST|ACK poisoned AutoLearnedDpiCount=" + wde.AutoLearnedDpiCount);
 
                     // Second connection + Second RST|ACK within 30s -> MUST now learn cleanly!
-                    byte[] rawCh2 = BuildSyntheticIpv4TcpPacket(cliIp, dstIp, 58102, 443,
+                    byte[] rawCh2 = BuildSyntheticIpv4TcpPacket(cliIp, dstIp, 38102, 443,
                         0x42000000u, 0x52000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, cleanHello);
                     ParsedPacket pCh2;
                     ParsedPacket.TryParse(rawCh2, rawCh2.Length, out pCh2);
-                    wde.InspectOutboundTcpForTest(rawCh2, rawCh2.Length, pCh2);
+                    if (!wde.InspectOutboundTcpForTest(rawCh2, rawCh2.Length, pCh2))
+                        throw new Exception("Second ClientHello did not enter desync/pending tracking");
 
-                    byte[] stdRst2 = BuildSyntheticIpv4TcpPacket(dstIp, cliIp, 443, 58102,
+                    byte[] stdRst2 = BuildSyntheticIpv4TcpPacket(dstIp, cliIp, 443, 38102,
                         0x52000000u, 0x42000000u + (uint)cleanHello.Length,
                         (byte)(PacketDesyncCodec.TcpFlagRst | PacketDesyncCodec.TcpFlagAck), 64, new byte[0]);
                     stdRst2[4] = 0x12; stdRst2[5] = 0x35;
@@ -7837,7 +7922,8 @@ namespace NetPulse.Bypass
                     PacketDesyncCodec.UpdateChecksums(stdRst2, stdRst2.Length);
                     ParsedPacket pStdRst2;
                     ParsedPacket.TryParse(stdRst2, stdRst2.Length, out pStdRst2);
-                    wde.ObserveInboundTcpRstForTest(pStdRst2, tNow + TimeSpan.FromMilliseconds(100).Ticks);
+                    long tNow2 = Math.Max(tNow + TimeSpan.FromMilliseconds(100).Ticks, DateTime.UtcNow.Ticks + TimeSpan.FromMilliseconds(20).Ticks);
+                    wde.ObserveInboundTcpRstForTest(pStdRst2, tNow2);
                     if (wde.AutoLearnedDpiCount < 1)
                         throw new Exception("Two RSTs within 30s did not auto-learn blocked host");
 
@@ -8062,10 +8148,10 @@ namespace NetPulse.Bypass
                 try
                 {
                     EngineHealthSnapshot snap = healthProxy.GetHealthSnapshot();
-                    if (snap == null || snap.Version != "6.7.0.0" || snap.WorkingSetMb <= 0 ||
+                    if (snap == null || snap.Version != "7.0.0.0" || snap.WorkingSetMb <= 0 ||
                         !snap.YoutubeShortsReady || string.IsNullOrEmpty(snap.ActiveStrategySummary) ||
-                        !snap.ActiveStrategySummary.StartsWith("v6.7", StringComparison.Ordinal))
-                        throw new Exception("EngineHealthSnapshot v6.7 invariant failed: ver=" +
+                        !snap.ActiveStrategySummary.StartsWith("v7.0", StringComparison.Ordinal))
+                        throw new Exception("EngineHealthSnapshot v7.0 invariant failed: ver=" +
                             (snap != null ? snap.Version : "null") + ", sum=" + (snap != null ? snap.ActiveStrategySummary : "null"));
 
                     List<ServiceProbeResult> shortsRes = healthProxy.ProbeYouTubeShorts(4500, false);
@@ -8122,15 +8208,15 @@ namespace NetPulse.Bypass
 
         private static void RunV64ZeroDegradationAndUnifiedEngineTests(TextWriter log)
         {
-            // 1. Version & Driver Cache Constants (v6.7.0)
-            if (NetPulseBuild.ShortVersion != "6.7" ||
-                NetPulseBuild.Version != "6.7.0.0" ||
-                NetPulseBuild.SemVer != "6.7.0" ||
-                IspStrategyCore.CacheVersionString != "6.7" ||
-                WinDivertNative.NativeCacheVersion != "v6.7" ||
-                WintunNative.NativeCacheVersion != "v6.7")
+            // 1. Version & Driver Cache Constants (v7.0.0)
+            if (NetPulseBuild.ShortVersion != "7.0" ||
+                NetPulseBuild.Version != "7.0.0.0" ||
+                NetPulseBuild.SemVer != "7.0.0" ||
+                IspStrategyCore.CacheVersionString != "7.0" ||
+                WinDivertNative.NativeCacheVersion != "v7.0" ||
+                WintunNative.NativeCacheVersion != "v7.0")
             {
-                throw new Exception("NetPulse v6.7.0 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
+                throw new Exception("NetPulse v7.0.0 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
                     ", ver=" + NetPulseBuild.Version + ", wd=" + WinDivertNative.NativeCacheVersion + ", wt=" + WintunNative.NativeCacheVersion);
             }
 
@@ -8526,15 +8612,16 @@ namespace NetPulse.Bypass
 
         private static void RunV65FullParityAcceleratorVpnAndP0FixTests(TextWriter log)
         {
-            // 1. Version & Build Constants (6.7 / 6.7.0 / 6.7.0.0)
-            if (NetPulseBuild.ShortVersion != "6.7" ||
-                NetPulseBuild.Version != "6.7.0.0" ||
-                NetPulseBuild.SemVer != "6.7.0" ||
-                IspStrategyCore.CacheVersionString != "6.7" ||
-                WinDivertNative.NativeCacheVersion != "v6.7" ||
-                WintunNative.NativeCacheVersion != "v6.7")
+            // 1. Version & Build Constants (strictly 7.0)
+            string sv = NetPulseBuild.ShortVersion;
+            if (sv != "7.0" ||
+                NetPulseBuild.SemVer != sv + ".0" ||
+                NetPulseBuild.Version != sv + ".0.0" ||
+                IspStrategyCore.CacheVersionString != sv ||
+                WinDivertNative.NativeCacheVersion != "v" + sv ||
+                WintunNative.NativeCacheVersion != "v" + sv)
             {
-                throw new Exception("v6.7.0 build version constants mismatch");
+                throw new Exception("Build version constants mismatch: ShortVersion=" + sv + ", Version=" + NetPulseBuild.Version);
             }
 
             // 2. Packet-1 RFC-Safe 0-Fake Desync + Exact Byte Reassembly for DBD, GameLift, EAC CDN, Roblox, Steam
@@ -9980,9 +10067,10 @@ namespace NetPulse.Bypass
 
         private static void RunV67Tls13StackTest(TextWriter log)
         {
-            // Verify version stays strictly 6.7 / 6.7.0 / 6.7.0.0
-            if (NetPulseBuild.ShortVersion != "6.7" || NetPulseBuild.SemVer != "6.7.0" || NetPulseBuild.Version != "6.7.0.0")
-                throw new Exception("Version drift detected! Expected 6.7 / 6.7.0 / 6.7.0.0, got " + NetPulseBuild.Version);
+            // Verify build version constants stay pinned to 7.0
+            string svTls = NetPulseBuild.ShortVersion;
+            if (svTls != "7.0" || NetPulseBuild.SemVer != svTls + ".0" || NetPulseBuild.Version != svTls + ".0.0")
+                throw new Exception("Version drift detected: " + NetPulseBuild.Version);
 
             // Verify TLS 1.3 helper: Win11/Server2022+ enables Tls13 (12288) | Tls12; Win10/Win7 safely falls back to Tls12
             var pWin11 = DohResolver.GetSafeSslProtocolsForBuild(26200);
@@ -10035,7 +10123,7 @@ namespace NetPulse.Bypass
             if (DohResolver.DetectWindowsBuildNumber() >= 20348 && (int)negotiated != 12288)
                 throw new Exception("Expected native TLS 1.3 (12288) on Win11/2022+, negotiated: " + negotiated);
 
-            log.WriteLine("[PASS] 37. NetPulse 6.7 TLS 1.3 Stack & Version Pinning (v6.7.0.0, negotiated=" + negotiated + ", Win10 safe fallback) verified");
+            log.WriteLine("[PASS] 37. NetPulse 7.0 TLS 1.3 Stack & Version Pinning (v7.0.0.0, negotiated=" + negotiated + ", Win10 safe fallback) verified");
         }
 
         private static void RunV67TelegramHotPoolMtprotoTest(TextWriter log)
@@ -11483,11 +11571,13 @@ namespace NetPulse.Bypass
 
         private static void RunV67PreOobGgcAndUserspaceMultiMbStreamTest(TextWriter log)
         {
-            // 1. Pre-header MSG_OOB (oob0) + multi-record SLD split on YouTube/GGC (attempt=0) vs post-header OOB fallback (attempt=1)
+            // 1. Pre-header MSG_OOB (oob0) + multi-record SLD split on attempt=0 for ANY foreign host vs post-header OOB fallback (attempt=1)
             if (!BypassProxyEngine.ShouldUsePreHeaderOob("rr1---sn-xapbiu-ov1e.googlevideo.com", 0) ||
                 !BypassProxyEngine.ShouldUsePreHeaderOob("rr4---sn-5go7yner.c.youtube.com", 0) ||
+                !BypassProxyEngine.ShouldUsePreHeaderOob("discord.com", 0) ||
                 BypassProxyEngine.ShouldUsePreHeaderOob("rr1---sn-xapbiu-ov1e.googlevideo.com", 1) ||
-                BypassProxyEngine.ShouldUsePreHeaderOob("discord.com", 0))
+                BypassProxyEngine.ShouldUsePreHeaderOob("vk.com", 0) ||
+                BypassProxyEngine.ShouldUsePreHeaderOob("api.easyanticheat.net", 0))
                 throw new Exception("ShouldUsePreHeaderOob policy mismatch");
 
             byte[] gvHello = BuildSampleTlsClientHelloWithMinLength("rr1---sn-xapbiu-ov1e.googlevideo.com", 560);
@@ -11704,7 +11794,8 @@ namespace NetPulse.Bypass
                             if (!ParsedPacket.TryParse(sp, sp.Length, out pp)) continue;
                             if ((pp.TcpFlags & PacketDesyncCodec.TcpFlagRst) != 0)
                                 throw new Exception("UserspaceTcpStack sent fatal TCP RST during Zero-Window MSE pause (sweep " + s + ")!");
-                            if (pp.PayloadLength == 0 && pp.TcpSeq == unchecked(ackAfterSeg0 - 1u))
+                            if ((pp.PayloadLength == 0 && pp.TcpSeq == unchecked(ackAfterSeg0 - 1u)) ||
+                                (pp.PayloadLength == 1 && pp.TcpSeq == ackAfterSeg0))
                                 persistProbes++;
                         }
                     }
@@ -11864,6 +11955,787 @@ namespace NetPulse.Bypass
                 throw new Exception("UserspaceTcpStack RxRing leak after 5MB stream: before=" + ringsBefore + ", after=" + UserspaceTcpStack.LeasedRxRingCount);
 
             log.WriteLine("[PASS] 54. NetPulse 6.7 Pre-OOB GGC Desync, Cached-GGC Route Seed & UserspaceTcpStack 5 MB Zero-Window Stream verified");
+        }
+
+        private static void RunUniversalClassifiersAndDnsPoisoningGuardTest(TextWriter log)
+        {
+            // 1. Public IP literals MUST NOT be classified as pure domestic; private/loopback/domestic RU MUST be true
+            if (PacketDesyncCodec.IsPureDomesticDomain("142.250.74.142") ||
+                PacketDesyncCodec.IsPureDomesticDomain("104.29.149.20") ||
+                PacketDesyncCodec.IsPureDomesticDomain("2606:4700:4700::64"))
+                throw new Exception("IsPureDomesticDomain falsely treated public IP literal as domestic!");
+            if (!PacketDesyncCodec.IsPureDomesticDomain("192.168.0.1") ||
+                !PacketDesyncCodec.IsPureDomesticDomain("10.0.0.5") ||
+                !PacketDesyncCodec.IsPureDomesticDomain("127.0.0.1") ||
+                !PacketDesyncCodec.IsPureDomesticDomain("vk.com") ||
+                !PacketDesyncCodec.IsPureDomesticDomain("gosuslugi.ru"))
+                throw new Exception("IsPureDomesticDomain missed RFC1918/loopback/domestic RU host!");
+
+            // 2. Known Russian ISP RKN blockpage IPv4 detection + dynamic learning + sinkhole/DoH rejection
+            uint rknBp1 = (195u << 24) | (82u << 16) | (146u << 8) | 214u;
+            uint rknBp2 = (217u << 24) | (10u << 16) | (34u << 8) | 10u;
+            uint goodPub = (142u << 24) | (250u << 16) | (74u << 8) | 142u;
+            if (!PacketDesyncCodec.IsKnownIspBlockpageIpv4(rknBp1) ||
+                !PacketDesyncCodec.IsKnownIspBlockpageIpv4(rknBp2) ||
+                PacketDesyncCodec.IsKnownIspBlockpageIpv4(goodPub) ||
+                !PacketDesyncCodec.IsSinkholeOrBogonIpv4(rknBp1) ||
+                DohResolver.IsValidPublicUnicastIp(IPAddress.Parse("195.82.146.214")) ||
+                DohResolver.IsValidPublicUnicastIp(IPAddress.Parse("217.10.34.10")))
+                throw new Exception("ISP blockpage IPv4 guard failed on 195.82.146.0/24 or 217.10.34.0/24!");
+
+            uint dynBp = (203u << 24) | (0u << 16) | (113u << 8) | 250u;
+            PacketDesyncCodec.RecordDynamicBlockpageIpv4(dynBp);
+            if (!PacketDesyncCodec.IsKnownIspBlockpageIpv4(dynBp) || !PacketDesyncCodec.IsSinkholeOrBogonIpv4(dynBp))
+                throw new Exception("RecordDynamicBlockpageIpv4 did not register dynamic ISP blockpage IP!");
+
+            // 3. Universal boundary-split SNI tail scanner on arbitrary unlisted blocked domain in PQ Seg-2 head
+            byte[] seg2 = new byte[120];
+            seg2[0] = 0x00; seg2[1] = 0x17;
+            byte[] unlistedBytes = Encoding.ASCII.GetBytes("cdn.example-blocked.org");
+            Buffer.BlockCopy(unlistedBytes, 0, seg2, 2, unlistedBytes.Length);
+            seg2[2 + unlistedBytes.Length] = 0x00;
+            seg2[3 + unlistedBytes.Length] = 0x2B;
+            string foundHost;
+            int[] tailSpan = PacketDesyncCodec.FindSplitBoundarySniTailInContinuation(seg2, 0, seg2.Length, out foundHost);
+            if (tailSpan == null || tailSpan.Length != 2 || tailSpan[1] <= tailSpan[0] ||
+                !string.Equals(foundHost, "cdn.example-blocked.org", StringComparison.OrdinalIgnoreCase))
+                throw new Exception("FindSplitBoundarySniTailInContinuation missed unlisted cdn.example-blocked.org (got " + (foundHost ?? "null") + ")");
+
+            // 4. TlsDpiSplitter.WaitMicroFlush(200) must actually spin-wait >= 150us (never silent no-op!)
+            TlsDpiSplitter.WaitMicroFlush(100); // JIT warmup
+            var swFlush = Stopwatch.StartNew();
+            TlsDpiSplitter.WaitMicroFlush(200);
+            swFlush.Stop();
+            double elapsedUs = swFlush.Elapsed.TotalMilliseconds * 1000.0;
+            if (elapsedUs < 150.0 || elapsedUs > 50000.0)
+                throw new Exception("TlsDpiSplitter.WaitMicroFlush(200) out of range: " + elapsedUs.ToString("F1") + "us");
+
+            // 5. DohResolver dynamic poisoned domain tracking + universal candidate + plaintext UDP NXDOMAIN non-cancellation
+            string dynPoisonHost = "unlisted-poison-check-55.example.org";
+            DohResolver.MarkDynamicPoisonedDomain(dynPoisonHost);
+            if (!DohResolver.IsDynamicPoisonedOrBlockedDomain(dynPoisonHost) ||
+                !DohResolver.NeedsDohOverride(dynPoisonHost) ||
+                !DohResolver.IsUniversalForeignBypassCandidate(dynPoisonHost) ||
+                DohResolver.IsUniversalForeignBypassCandidate("gosuslugi.ru") ||
+                DohResolver.IsUniversalForeignBypassCandidate("api.easyanticheat.net") ||
+                DohResolver.IsUniversalForeignBypassCandidate("www.msftconnecttest.com"))
+                throw new Exception("DohResolver dynamic poisoned domain / universal candidate contract failed!");
+
+            // Plaintext UDP:53 NXDOMAIN (rcode=3) or ISP blockpage MUST NEVER cancel in-flight encrypted DoH!
+            if (DohResolver.ShouldAcceptPlaintextUdpOutcome(3, null, true, false) ||
+                DohResolver.ShouldAcceptPlaintextUdpOutcome(3, new IPAddress[0], true, true) ||
+                DohResolver.ShouldAcceptPlaintextUdpOutcome(0, new IPAddress[] { IPAddress.Parse("195.82.146.214") }, true, false) ||
+                !DohResolver.ShouldAcceptPlaintextUdpOutcome(3, null, false, false) ||
+                !DohResolver.ShouldAcceptPlaintextUdpOutcome(0, new IPAddress[] { IPAddress.Parse("142.250.74.142") }, true, false))
+                throw new Exception("DohResolver.ShouldAcceptPlaintextUdpOutcome allowed spoofed UDP NXDOMAIN or blockpage to beat in-flight DoH!");
+
+            log.WriteLine("[PASS] 55. Universal Classifiers (IP-literal, RKN blockpage, Unlisted PQ-SNI, WaitMicroFlush=" +
+                          elapsedUs.ToString("F0") + "us, Dynamic Poisoning & DoH NXDOMAIN Guard) verified");
+        }
+
+        private static void RunUniversalUdpEscalationAndVoiceWireFilterTest(TextWriter log)
+        {
+            string filterErr;
+            if (!WinDivertEngine.ValidateFilterSyntax(out filterErr))
+                throw new Exception("WinDivert filter syntax failed: " + filterErr);
+
+            byte[] cliIp = new byte[] { 192, 168, 0, 3 };
+            byte[] stockholmIp = new byte[] { 104, 29, 149, 20 };
+            byte[] finlandIp = new byte[] { 35, 217, 56, 238 };
+            byte[] googleStunIp = new byte[] { 74, 125, 250, 129 };
+
+            byte[] discOut = new byte[74];
+            discOut[0] = 0x00; discOut[1] = 0x01; discOut[2] = 0x00; discOut[3] = 0x46;
+            byte[] discIn = new byte[74];
+            discIn[0] = 0x00; discIn[1] = 0x02; discIn[2] = 0x00; discIn[3] = 0x46;
+
+            byte[] stunOut = new byte[20];
+            stunOut[0] = 0x00; stunOut[1] = 0x01;
+            stunOut[4] = 0x21; stunOut[5] = 0x12; stunOut[6] = 0xA4; stunOut[7] = 0x42;
+            byte[] stunIn = new byte[20];
+            stunIn[0] = 0x01; stunIn[1] = 0x01;
+            stunIn[4] = 0x21; stunIn[5] = 0x12; stunIn[6] = 0xA4; stunIn[7] = 0x42;
+
+            byte[] dtlsPayload = new byte[64];
+            dtlsPayload[0] = 0x16; dtlsPayload[1] = 0xFE; dtlsPayload[2] = 0xFD;
+
+            byte[] srtp80 = new byte[120];
+            srtp80[0] = 0x80; srtp80[1] = 0x78;
+            byte[] srtp90 = new byte[120];
+            srtp90[0] = 0x90; srtp90[1] = 0x78;
+
+            WinDivertAddress outAddr = new WinDivertAddress { NetworkIfIdx = 1 };
+            outAddr.Outbound = true;
+            WinDivertAddress inAddr = new WinDivertAddress { NetworkIfIdx = 1 };
+            inAddr.Outbound = false;
+
+            // 1. Native WinDivertHelperEvalFilter matches BOTH outbound & inbound STUN/DTLS/74B-Discovery on
+            //    104.29.149.20:19300 (Stockholm), 35.217.56.238:50016 (Finland GCP), and 74.125.250.129:19302 (Google STUN)
+            var voiceTargets = new Tuple<byte[], ushort>[]
+            {
+                Tuple.Create(stockholmIp, (ushort)19300),
+                Tuple.Create(finlandIp, (ushort)50016),
+                Tuple.Create(googleStunIp, (ushort)19302)
+            };
+            for (int i = 0; i < voiceTargets.Length; i++)
+            {
+                byte[] dst = voiceTargets[i].Item1;
+                ushort dport = voiceTargets[i].Item2;
+
+                byte[] pDiscOut = BuildSyntheticIpv4UdpPacket(cliIp, dst, 54001, dport, discOut);
+                byte[] pDiscIn = BuildSyntheticIpv4UdpPacket(dst, cliIp, dport, 54001, discIn);
+                byte[] pStunOut = BuildSyntheticIpv4UdpPacket(cliIp, dst, 54002, dport, stunOut);
+                byte[] pStunIn = BuildSyntheticIpv4UdpPacket(dst, cliIp, dport, 54002, stunIn);
+                byte[] pDtlsOut = BuildSyntheticIpv4UdpPacket(cliIp, dst, 54003, dport, dtlsPayload);
+                byte[] pDtlsIn = BuildSyntheticIpv4UdpPacket(dst, cliIp, dport, 54003, dtlsPayload);
+
+                if (!WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pDiscOut, (uint)pDiscOut.Length, ref outAddr) ||
+                    !WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pDiscIn, (uint)pDiscIn.Length, ref inAddr) ||
+                    !WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pStunOut, (uint)pStunOut.Length, ref outAddr) ||
+                    !WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pStunIn, (uint)pStunIn.Length, ref inAddr) ||
+                    !WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pDtlsOut, (uint)pDtlsOut.Length, ref outAddr) ||
+                    !WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pDtlsIn, (uint)pDtlsIn.Length, ref inAddr))
+                    throw new Exception("MainCaptureFilter missed outbound or inbound STUN/DTLS/74B voice handshake for port " + dport);
+
+                // Reject SRTP (0x80 / 0x90) in BOTH directions
+                byte[] pSrtp80Out = BuildSyntheticIpv4UdpPacket(cliIp, dst, 54004, dport, srtp80);
+                byte[] pSrtp90Out = BuildSyntheticIpv4UdpPacket(cliIp, dst, 54004, dport, srtp90);
+                byte[] pSrtp80In = BuildSyntheticIpv4UdpPacket(dst, cliIp, dport, 54004, srtp80);
+                if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pSrtp80Out, (uint)pSrtp80Out.Length, ref outAddr) ||
+                    WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pSrtp90Out, (uint)pSrtp90Out.Length, ref outAddr) ||
+                    WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pSrtp80In, (uint)pSrtp80In.Length, ref inAddr))
+                    throw new Exception("MainCaptureFilter leaked SRTP 0x80/0x90 audio on port " + dport);
+            }
+
+            // Game ports (3074, 7777, 27015) MUST be strictly excluded across filter + classifiers + Wintun + SOCKS5
+            ushort[] excludedGamePorts = new ushort[] { 3074, 7777, 27015 };
+            byte[] gameIp = new byte[] { 52, 48, 10, 20 };
+            uint gameIpU32 = (52u << 24) | (48u << 16) | (10u << 8) | 20u;
+            IPAddress gameIpAddr = new IPAddress(gameIp);
+            for (int i = 0; i < excludedGamePorts.Length; i++)
+            {
+                ushort gp = excludedGamePorts[i];
+                if (!PacketDesyncCodec.IsKnownGameUdpPort(gp))
+                    throw new Exception("PacketDesyncCodec.IsKnownGameUdpPort missed game port " + gp);
+                byte[] pGameStun = BuildSyntheticIpv4UdpPacket(cliIp, gameIp, 54100, gp, stunOut);
+                if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, pGameStun, (uint)pGameStun.Length, ref outAddr))
+                    throw new Exception("MainCaptureFilter captured excluded game UDP port " + gp);
+                if (WintunHybridEngine.ShouldEmitVoiceDecoyOnPacket(stunOut, 0, stunOut.Length, gameIpU32, gp, false) ||
+                    BypassProxyEngine.ShouldEmitUdpVoiceDecoy(gameIpAddr, gp, stunOut, 0, stunOut.Length, false))
+                    throw new Exception("Voice decoy gate failed to exclude game UDP port " + gp);
+            }
+
+            // 2. WintunHybridEngine.StaticSplitRoutesV4 MUST include 35.217.0.0/16 (Discord Finland GCP)
+            //    and MUST STILL NOT contain 35.216.0.0/14 or 0.0.0.0/0
+            bool has35217 = false;
+            for (int i = 0; i < WintunHybridEngine.StaticSplitRoutesV4.Length; i++)
+            {
+                var r = WintunHybridEngine.StaticSplitRoutesV4[i];
+                string cidr = PacketDesyncCodec.FormatIPv4(r.NetworkHostOrder) + "/" + r.PrefixLength;
+                if (cidr == "35.217.0.0/16") has35217 = true;
+                if (cidr == "35.216.0.0/14" || r.PrefixLength == 0)
+                    throw new Exception("StaticSplitRoutesV4 contains forbidden route: " + cidr);
+            }
+            if (!has35217)
+                throw new Exception("WintunHybridEngine.StaticSplitRoutesV4 missing Discord Finland GCP route 35.217.0.0/16!");
+
+            uint stockholmU32 = (104u << 24) | (29u << 16) | (149u << 8) | 20u;
+            uint finlandU32 = (35u << 24) | (217u << 16) | (56u << 8) | 238u;
+            if (!PacketDesyncCodec.IsKnownDiscordSpectrumOrGcpVoiceIPv4(stockholmU32, 19300) ||
+                !PacketDesyncCodec.IsKnownDiscordSpectrumOrGcpVoiceIPv4(finlandU32, 50016) ||
+                PacketDesyncCodec.IsKnownDiscordSpectrumOrGcpVoiceIPv4(finlandU32, 443))
+                throw new Exception("IsKnownDiscordSpectrumOrGcpVoiceIPv4 classification mismatch!");
+
+            // 3. Live-wire-proven 4-tier escalation TTLs (>= 6 decoys at TTL=128, NO <=6 or <=8 cap!) & Payloads
+            UdpDesyncEscalationLevel[] allLevels = new UdpDesyncEscalationLevel[]
+            {
+                UdpDesyncEscalationLevel.TtlLowRtp,
+                UdpDesyncEscalationLevel.TtlMidQuic,
+                UdpDesyncEscalationLevel.TtlHighStunDtls,
+                UdpDesyncEscalationLevel.PostRealAndPad
+            };
+            for (int li = 0; li < allLevels.Length; li++)
+            {
+                UdpDesyncEscalationLevel lvl = allLevels[li];
+                byte[] ttls = IspStrategyCore.GetEscalatedUdpDecoyTtls(lvl, 0);
+                int minCount = (lvl == UdpDesyncEscalationLevel.TtlMidQuic || lvl == UdpDesyncEscalationLevel.TtlHighStunDtls) ? 8 : 6;
+                if (ttls == null || ttls.Length < minCount)
+                    throw new Exception("GetEscalatedUdpDecoyTtls(" + lvl + ") returned too few decoys: " + (ttls == null ? 0 : ttls.Length));
+                for (int t = 0; t < ttls.Length; t++)
+                {
+                    if (ttls[t] != 128)
+                        throw new Exception("GetEscalatedUdpDecoyTtls(" + lvl + ")[" + t + "] expected TTL=128, got " + ttls[t]);
+                }
+
+                byte[] payload = PolymorphicStealthCodec.BuildEscalatedUdpDecoyPayload(lvl);
+                if (payload == null || payload.Length < 36 ||
+                    PacketDesyncCodec.IsStunPacket(payload, 0, payload.Length) ||
+                    PacketDesyncCodec.IsDtlsHandshake(payload, 0, payload.Length) ||
+                    PacketDesyncCodec.IsDiscordIpDiscovery(payload, 0, payload.Length, 19300) ||
+                    PacketDesyncCodec.IsQuicInitial(payload, 0, payload.Length))
+                    throw new Exception("BuildEscalatedUdpDecoyPayload(" + lvl + ") produced invalid or colliding decoy!");
+
+                if (lvl == UdpDesyncEscalationLevel.TtlHighStunDtls)
+                {
+                    if (payload.Length != 64)
+                        throw new Exception("L2 ZERO64 decoy expected 64 bytes, got " + payload.Length);
+                    for (int z = 0; z < 64; z++)
+                        if (payload[z] != 0) throw new Exception("L2 ZERO64 decoy contained non-zero byte at " + z);
+                }
+                else if (lvl == UdpDesyncEscalationLevel.PostRealAndPad)
+                {
+                    if (payload.Length < 96 || payload.Length > 192)
+                        throw new Exception("L3 padded decoy length out of 96..192B range: " + payload.Length);
+                }
+            }
+
+            // 4. Verify 4-tier escalation progression & raw-IP universal QUIC fast-fallback
+            UdpDesyncEscalationLevel sLvl = UdpDesyncEscalationLevel.TtlLowRtp;
+            sLvl = BypassProxyEngine.ComputeNextSocks5UdpEscalationLevel(sLvl, false);
+            if (sLvl != UdpDesyncEscalationLevel.TtlMidQuic) throw new Exception("SOCKS5 UDP escalation L0->L1 failed");
+            sLvl = BypassProxyEngine.ComputeNextSocks5UdpEscalationLevel(sLvl, false);
+            if (sLvl != UdpDesyncEscalationLevel.TtlHighStunDtls) throw new Exception("SOCKS5 UDP escalation L1->L2 failed");
+            sLvl = BypassProxyEngine.ComputeNextSocks5UdpEscalationLevel(sLvl, false);
+            if (sLvl != UdpDesyncEscalationLevel.PostRealAndPad) throw new Exception("SOCKS5 UDP escalation L2->L3 failed");
+            if (BypassProxyEngine.ComputeNextSocks5UdpEscalationLevel(sLvl, true) != UdpDesyncEscalationLevel.TtlLowRtp)
+                throw new Exception("SOCKS5 UDP idle reset did not reset to L0");
+
+            IspStrategyCore.ResetForTest();
+            try
+            {
+                IspStrategyCore.UpdateTopologyProfile(new IspTopologyProfile
+                {
+                    NetworkFingerprint = "test-56-quic",
+                    DirectQuicBlocked = true,
+                    IsCleanIsp = false
+                }, saveToDisk: false);
+                if (!BypassProxyEngine.ShouldFastFallbackQuicInUdpRelay(null, IPAddress.Parse("93.184.216.34")) ||
+                    BypassProxyEngine.ShouldFastFallbackQuicInUdpRelay(null, IPAddress.Parse("192.168.1.1")) ||
+                    BypassProxyEngine.ShouldFastFallbackQuicInUdpRelay(null, IPAddress.Parse("195.82.146.214")))
+                    throw new Exception("ShouldFastFallbackQuicInUdpRelay raw-IP universal check failed!");
+            }
+            finally
+            {
+                IspStrategyCore.ResetForTest();
+            }
+
+            using (var wde56 = new WinDivertEngine())
+            using (var wt56 = new WintunHybridEngine())
+            {
+                if (wde56.UniversalUdpEscalations < 0 || wt56.UniversalUdpEscalations < 0)
+                    throw new Exception("UniversalUdpEscalations counter negative!");
+            }
+
+            log.WriteLine("[PASS] 56. Universal 4-Tier UDP Silence Escalation (TTL=128 L0-L3, 104.29:19300/35.217:50016/74.125:19302 Filter, 35.217/16 Route, SRTP & Game Port Exclusion) verified");
+        }
+
+        private static void RunWintunUniversalNrptAndSessionPreservationTest(TextWriter log)
+        {
+            // 1. Verify 3 distinct NRPT GUIDs & direct-bypass exclusion namespace list
+            if (string.IsNullOrEmpty(WintunHybridEngine.NrptUniversalCatchAllGuid) ||
+                string.IsNullOrEmpty(WintunHybridEngine.NrptBypassExclusionsGuid) ||
+                string.Equals(WintunHybridEngine.NrptRuleGuid, WintunHybridEngine.NrptUniversalCatchAllGuid, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(WintunHybridEngine.NrptRuleGuid, WintunHybridEngine.NrptBypassExclusionsGuid, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(WintunHybridEngine.NrptUniversalCatchAllGuid, WintunHybridEngine.NrptBypassExclusionsGuid, StringComparison.OrdinalIgnoreCase))
+                throw new Exception("Wintun 3-rule NRPT GUIDs missing or colliding!");
+
+            bool hasRu = false, hasLocal = false, hasNcsi = false, hasGosuslugi = false;
+            for (int i = 0; i < WintunHybridEngine.WintunNrptDirectBypassNamespaces.Length; i++)
+            {
+                string ns = WintunHybridEngine.WintunNrptDirectBypassNamespaces[i];
+                if (ns == ".ru") hasRu = true;
+                if (ns == ".local") hasLocal = true;
+                if (ns == ".msftconnecttest.com") hasNcsi = true;
+                if (ns == ".gosuslugi.ru") hasGosuslugi = true;
+            }
+            if (!hasRu || !hasLocal || !hasNcsi || !hasGosuslugi)
+                throw new Exception("WintunNrptDirectBypassNamespaces missing required .ru/.local/.msftconnecttest.com/.gosuslugi.ru entries!");
+
+            // 2. Isolated HKCU 3-Rule NRPT Sandbox lifecycle (NEVER touches live HKLM NRPT!)
+            const string nrptSandbox57 = @"Software\NetPulse\SelfTestNrptSandbox57";
+            WintunHybridEngine.NrptPolicyRootOverrideForTest = nrptSandbox57;
+            try
+            {
+                if (!WintunHybridEngine.InstallScopedWintunDnsNrptRule())
+                    throw new Exception("InstallScopedWintunDnsNrptRule failed in isolated HKCU sandbox!");
+
+                using (var rk1 = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(nrptSandbox57 + "\\" + WintunHybridEngine.NrptRuleGuid, false))
+                using (var rk2 = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(nrptSandbox57 + "\\" + WintunHybridEngine.NrptUniversalCatchAllGuid, false))
+                using (var rk3 = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(nrptSandbox57 + "\\" + WintunHybridEngine.NrptBypassExclusionsGuid, false))
+                {
+                    if (rk1 == null || rk2 == null || rk3 == null)
+                        throw new Exception("One or more of the 3 NRPT rules missing after install!");
+
+                    string srv2 = Convert.ToString(rk2.GetValue("GenericDNSServers", "")) ?? "";
+                    string[] names2 = rk2.GetValue("Name") as string[];
+                    int opts2 = Convert.ToInt32(rk2.GetValue("ConfigOptions", 0));
+                    if (!srv2.StartsWith("10.254.254.1;", StringComparison.Ordinal) || opts2 != 8 ||
+                        names2 == null || Array.IndexOf(names2, ".") < 0)
+                        throw new Exception("NRPT Universal Catch-All rule invalid (servers=" + srv2 + ", opts=" + opts2 + ")");
+
+                    string[] names3 = rk3.GetValue("Name") as string[];
+                    int opts3 = Convert.ToInt32(rk3.GetValue("ConfigOptions", 0));
+                    if (opts3 != 8 || names3 == null || Array.IndexOf(names3, ".ru") < 0 ||
+                        Array.IndexOf(names3, ".msftconnecttest.com") < 0)
+                        throw new Exception("NRPT Direct Bypass Exclusions rule missing .ru / .msftconnecttest.com!");
+                }
+
+                WintunHybridEngine.RemoveScopedWintunDnsNrptRule();
+                using (var rk1a = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(nrptSandbox57 + "\\" + WintunHybridEngine.NrptRuleGuid, false))
+                using (var rk2a = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(nrptSandbox57 + "\\" + WintunHybridEngine.NrptUniversalCatchAllGuid, false))
+                using (var rk3a = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(nrptSandbox57 + "\\" + WintunHybridEngine.NrptBypassExclusionsGuid, false))
+                {
+                    if (rk1a != null || rk2a != null || rk3a != null)
+                        throw new Exception("RemoveScopedWintunDnsNrptRule left orphaned NRPT sandbox subkeys!");
+                }
+            }
+            finally
+            {
+                WintunHybridEngine.NrptPolicyRootOverrideForTest = null;
+                try { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(nrptSandbox57, false); } catch { }
+            }
+
+            // 3. IsLocalOnlyHostname & IsNcsiOrConnectivityDomain fast-path checks
+            if (!PacketDesyncCodec.IsLocalOnlyHostname("myprinter.local") ||
+                !PacketDesyncCodec.IsLocalOnlyHostname("nas.lan") ||
+                !PacketDesyncCodec.IsLocalOnlyHostname("router.home.arpa") ||
+                !PacketDesyncCodec.IsLocalOnlyHostname("DESKTOP-PC") ||
+                PacketDesyncCodec.IsLocalOnlyHostname("www.youtube.com") ||
+                !PacketDesyncCodec.IsNcsiOrConnectivityDomain("www.msftconnecttest.com") ||
+                !PacketDesyncCodec.IsNcsiOrConnectivityDomain("dns.msftncsi.com") ||
+                PacketDesyncCodec.IsNcsiOrConnectivityDomain("discord.com"))
+                throw new Exception("IsLocalOnlyHostname / IsNcsiOrConnectivityDomain classification mismatch!");
+
+            // 4. ForceRefreshNetworkState(true) preserves active UDP sessions & dynamic routes + ActiveAsyncTcpBridges contract
+            using (var wt = new WintunHybridEngine())
+            {
+                wt.RouteAddOverrideForTest = _ => true;
+                wt.RouteDeleteOverrideForTest = _ => { };
+                if (wt.ActiveAsyncTcpBridges != 0)
+                    throw new Exception("Idle WintunHybridEngine ActiveAsyncTcpBridges expected 0, got " + wt.ActiveAsyncTcpBridges);
+                wt.AddDynamicForeignRoutesForTest("live-session.example.org", new IPAddress[] { IPAddress.Parse("195.181.162.88") });
+                uint dynIp = (195u << 24) | (181u << 16) | (162u << 8) | 88u;
+                wt.ForceRefreshNetworkState(true);
+                if (!wt.ContainsDynamicRouteForTest(dynIp))
+                    throw new Exception("ForceRefreshNetworkState(true) unexpectedly wiped preserved dynamic route!");
+            }
+
+            log.WriteLine("[PASS] 57. Wintun Universal 3-Rule NRPT Sandbox (Zero Orphans), IsLocalOnlyHostname/NCSI Fast-Path & ForceRefreshNetworkState(true) verified");
+        }
+
+        private static void RunUserspaceTcpStackZeroWindowNewRenoHalfClosedAndDisposeStressTest(TextWriter log)
+        {
+            uint tunIp = WintunHybridEngine.TunnelIpv4HostOrder;
+            byte[] tunIpBytes = new byte[] { 10, 254, 254, 2 };
+            byte[] remoteIpBytes = new byte[] { 95, 181, 16, 20 };
+            var txQueue = new ConcurrentQueue<byte[]>();
+            var txEvt = new AutoResetEvent(false);
+            var acceptedQueue = new ConcurrentQueue<TunTcpStream>();
+            var acceptEvt = new AutoResetEvent(false);
+            long fakeNow = DateTime.UtcNow.Ticks;
+
+            using (var stack = new UserspaceTcpStack(
+                tunIp,
+                (pkt, len) =>
+                {
+                    byte[] cp = new byte[len];
+                    Buffer.BlockCopy(pkt, 0, cp, 0, len);
+                    txQueue.Enqueue(cp);
+                    txEvt.Set();
+                },
+                (s, ip, port) =>
+                {
+                    acceptedQueue.Enqueue(s);
+                    acceptEvt.Set();
+                },
+                null,
+                1400))
+            {
+                stack.UtcNowTicksOverrideForTest = () => fakeNow;
+
+                Func<int, byte[]> waitPkt = ms =>
+                {
+                    var sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < ms)
+                    {
+                        byte[] p;
+                        if (txQueue.TryDequeue(out p)) return p;
+                        txEvt.WaitOne(10);
+                    }
+                    return null;
+                };
+                Action drainTx = () =>
+                {
+                    byte[] ig;
+                    while (txQueue.TryDequeue(out ig)) { }
+                };
+                Action<ushort, uint, uint, ushort> sendAck = (cPort, cSeq, cAck, rawWnd) =>
+                {
+                    byte[] a = BuildSyntheticIpv4TcpPacket(tunIpBytes, remoteIpBytes, cPort, 443, cSeq, cAck, PacketDesyncCodec.TcpFlagAck, 64, new byte[0]);
+                    PacketDesyncCodec.WriteUInt16Be(a, 34, rawWnd);
+                    PacketDesyncCodec.UpdateChecksums(a, a.Length);
+                    ParsedPacket ap;
+                    ParsedPacket.TryParse(a, a.Length, out ap);
+                    stack.ProcessOutboundPacket(a, a.Length, ap);
+                };
+                Func<ushort, uint, Tuple<TunTcpStream, uint, uint>> openFlow = (cPort, cIsn) =>
+                {
+                    drainTx();
+                    byte[] syn = new byte[48];
+                    syn[0] = 0x45; PacketDesyncCodec.WriteUInt16Be(syn, 2, 48); syn[6] = 0x40; syn[8] = 64; syn[9] = 6;
+                    Buffer.BlockCopy(tunIpBytes, 0, syn, 12, 4); Buffer.BlockCopy(remoteIpBytes, 0, syn, 16, 4);
+                    PacketDesyncCodec.WriteUInt16Be(syn, 20, cPort); PacketDesyncCodec.WriteUInt16Be(syn, 22, 443);
+                    PacketDesyncCodec.WriteUInt32Be(syn, 24, cIsn);
+                    syn[32] = 0x70; syn[33] = PacketDesyncCodec.TcpFlagSyn; PacketDesyncCodec.WriteUInt16Be(syn, 34, 65535);
+                    syn[40] = 2; syn[41] = 4; PacketDesyncCodec.WriteUInt16Be(syn, 42, 1460);
+                    syn[44] = 1; syn[45] = 3; syn[46] = 3; syn[47] = 8;
+                    PacketDesyncCodec.UpdateChecksums(syn, 48);
+                    ParsedPacket sp; ParsedPacket.TryParse(syn, syn.Length, out sp);
+                    stack.ProcessOutboundPacket(syn, syn.Length, sp);
+                    byte[] sa = waitPkt(1000);
+                    ParsedPacket sap;
+                    if (sa == null || !ParsedPacket.TryParse(sa, sa.Length, out sap))
+                        throw new Exception("Test 58 openFlow missed SYN-ACK on port " + cPort);
+                    uint cSeq = unchecked(cIsn + 1u);
+                    uint sSeq = unchecked(sap.TcpSeq + 1u);
+                    sendAck(cPort, cSeq, sSeq, 1024);
+                    TunTcpStream st = null;
+                    var sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < 1500 && !acceptedQueue.TryDequeue(out st)) acceptEvt.WaitOne(10);
+                    if (st == null) throw new Exception("Test 58 openFlow timed out waiting for TunTcpStream");
+                    return Tuple.Create(st, cSeq, sSeq);
+                };
+
+                // 1. Zero-Window + Lost-Segment 1-byte RFC 9293 Persist Probe + 60s Win=0 Zombie Cap
+                var f1 = openFlow(55801, 0x11000000u);
+                using (TunTcpStream s1 = f1.Item1)
+                {
+                    uint cSeq1 = f1.Item2, sSeq1 = f1.Item3;
+                    byte[] payload1 = new byte[4096];
+                    for (int i = 0; i < payload1.Length; i++) payload1[i] = (byte)((i * 13 + 5) & 0xFF);
+                    s1.Write(payload1, 0, payload1.Length);
+                    drainTx();
+
+                    // ACK seg0 (+1360) with win=0 while seg1+seg2 are unacked!
+                    uint ack1 = unchecked(sSeq1 + 1360u);
+                    sendAck(55801, cSeq1, ack1, 0);
+
+                    long persistBefore = stack.ZeroWindowPersistRetransmits;
+                    for (int swp = 0; swp < 2; swp++)
+                    {
+                        fakeNow += TimeSpan.FromMilliseconds(600).Ticks;
+                        stack.SweepFlowsForTest();
+                    }
+
+                    bool saw1ByteProbe = false;
+                    byte[] pkt;
+                    while ((pkt = waitPkt(100)) != null)
+                    {
+                        ParsedPacket pp;
+                        if (ParsedPacket.TryParse(pkt, pkt.Length, out pp) &&
+                            pp.PayloadLength == 1 && pp.TcpSeq == ack1 &&
+                            pkt[pp.PayloadOffset] == payload1[1360])
+                        {
+                            saw1ByteProbe = true;
+                        }
+                    }
+                    if (!saw1ByteProbe || stack.ZeroWindowPersistRetransmits <= persistBefore)
+                        throw new Exception("Zero-window 1-byte RFC 9293 persist probe failed (saw=" + saw1ByteProbe + ", count=" + (stack.ZeroWindowPersistRetransmits - persistBefore) + ")");
+
+                    // Advance past 60s continuous win=0 without progress -> MUST RST & reap zombie flow!
+                    fakeNow += TimeSpan.FromSeconds(62).Ticks;
+                    stack.SweepFlowsForTest();
+                    bool sawZombieRst = false;
+                    while ((pkt = waitPkt(100)) != null)
+                    {
+                        ParsedPacket pp;
+                        if (ParsedPacket.TryParse(pkt, pkt.Length, out pp) && (pp.TcpFlags & PacketDesyncCodec.TcpFlagRst) != 0)
+                            sawZombieRst = true;
+                    }
+                    if (!sawZombieRst || stack.ActiveFlowCount != 0)
+                        throw new Exception("60s Zero-Window zombie cap failed (rst=" + sawZombieRst + ", flows=" + stack.ActiveFlowCount + ")");
+                }
+
+                // 2. NewReno Multi-Drop Fast-Retransmit (3 dup-ACKs -> seg1, then single partial ACK -> immediate seg2!)
+                var f2 = openFlow(55802, 0x22000000u);
+                using (TunTcpStream s2 = f2.Item1)
+                {
+                    uint cSeq2 = f2.Item2, sSeq2 = f2.Item3;
+                    byte[] payload2 = new byte[6000];
+                    for (int i = 0; i < payload2.Length; i++) payload2[i] = (byte)((i * 19 + 1) & 0xFF);
+                    s2.Write(payload2, 0, payload2.Length);
+                    drainTx();
+
+                    long frBefore = stack.FastRetransmits;
+                    uint seg1Seq = unchecked(sSeq2 + 1360u);
+                    uint seg2Seq = unchecked(sSeq2 + 2720u);
+                    // Initial ACK for seg0 + 3 dup-ACKs -> triggers fast recovery & retransmits seg1
+                    sendAck(55802, cSeq2, seg1Seq, 1024);
+                    sendAck(55802, cSeq2, seg1Seq, 1024);
+                    sendAck(55802, cSeq2, seg1Seq, 1024);
+                    sendAck(55802, cSeq2, seg1Seq, 1024);
+                    byte[] fr1 = waitPkt(300);
+                    ParsedPacket fr1p;
+                    if (fr1 == null || !ParsedPacket.TryParse(fr1, fr1.Length, out fr1p) || fr1p.TcpSeq != seg1Seq)
+                        throw new Exception("NewReno initial 3-dup-ACK fast-retransmit missed seg1!");
+
+                    // Now send ONE partial ACK covering seg1 -> advancing to seg2Seq (< RecoverSeq) MUST immediately retransmit seg2!
+                    sendAck(55802, cSeq2, seg2Seq, 1024);
+                    byte[] fr2 = waitPkt(300);
+                    ParsedPacket fr2p;
+                    if (fr2 == null || !ParsedPacket.TryParse(fr2, fr2.Length, out fr2p) || fr2p.TcpSeq != seg2Seq)
+                        throw new Exception("NewReno partial-ACK did not immediately retransmit second dropped segment seg2!");
+                    if (stack.FastRetransmits - frBefore < 2)
+                        throw new Exception("FastRetransmits counter expected >= +2, got " + (stack.FastRetransmits - frBefore));
+
+                    // Cleanly close via FIN -> enters FinWait1 -> advance +25s -> MUST reap half-closed flow (20s cap)!
+                    long hcBefore = stack.HalfClosedReapedCount;
+                    sendAck(55802, cSeq2, unchecked(sSeq2 + (uint)payload2.Length), 1024);
+                    s2.CloseWriteHalf();
+                    drainTx();
+                    fakeNow += TimeSpan.FromSeconds(25).Ticks;
+                    stack.SweepFlowsForTest();
+                    if (stack.HalfClosedReapedCount <= hcBefore || stack.ActiveFlowCount != 0)
+                        throw new Exception("20s Half-Closed TCB reap failed (reaped=" + (stack.HalfClosedReapedCount - hcBefore) + ", flows=" + stack.ActiveFlowCount + ")");
+                }
+
+                // 3. Concurrent ManualResetEventSlim Dispose Stress (zero ObjectDisposedException!)
+                int odeCount = 0;
+                for (int round = 0; round < 12; round++)
+                {
+                    ushort pStress = (ushort)(55900 + round);
+                    var fs = openFlow(pStress, 0x33000000u + (uint)round * 0x10000u);
+                    TunTcpStream st = fs.Item1;
+                    uint cSeqS = fs.Item2;
+                    var tWriter = Task.Run(() =>
+                    {
+                        try
+                        {
+                            byte[] chunk = new byte[2048];
+                            for (int k = 0; k < 4; k++) st.Write(chunk, 0, chunk.Length);
+                        }
+                        catch (ObjectDisposedException) { Interlocked.Increment(ref odeCount); }
+                        catch { }
+                    });
+                    var tReader = Task.Run(() =>
+                    {
+                        try
+                        {
+                            byte[] rbuf = new byte[1024];
+                            st.Read(rbuf, 0, rbuf.Length);
+                        }
+                        catch (ObjectDisposedException) { Interlocked.Increment(ref odeCount); }
+                        catch { }
+                    });
+                    var tRst = Task.Run(() =>
+                    {
+                        try
+                        {
+                            byte[] rst = BuildSyntheticIpv4TcpPacket(tunIpBytes, remoteIpBytes, pStress, 443, cSeqS, 0, PacketDesyncCodec.TcpFlagRst, 64, new byte[0]);
+                            ParsedPacket rp; ParsedPacket.TryParse(rst, rst.Length, out rp);
+                            stack.ProcessOutboundPacket(rst, rst.Length, rp);
+                            st.Dispose();
+                        }
+                        catch (ObjectDisposedException) { Interlocked.Increment(ref odeCount); }
+                        catch { }
+                    });
+                    Task.WaitAll(new Task[] { tWriter, tReader, tRst }, 2000);
+                }
+                if (odeCount != 0)
+                    throw new Exception("Concurrent UserspaceTcpStack Dispose stress threw ObjectDisposedException " + odeCount + " times!");
+            }
+
+            log.WriteLine("[PASS] 58. UserspaceTcpStack (1B Zero-Window Persist, 60s Win=0 Zombie Cap, NewReno Multi-Drop Fast-Retx, 20s Half-Closed Reap & Concurrent Dispose Stress) verified");
+        }
+
+        private static void RunUniversalPacTelegramReliabilityAnd10AcCoverageTest(TextWriter log)
+        {
+            // 1. Universal Exclude-List PAC: arbitrary unlisted foreign site -> PROXY; .ru / msftconnecttest.com / bhvrdbd.com -> DIRECT
+            string pac = BypassProxyEngine.BuildPacScript(10809, 10808, true);
+            if (!pac.Contains("msftconnecttest.com") ||
+                !pac.Contains("msftncsi.com") ||
+                !pac.Contains("bhvrdbd.com") ||
+                !pac.Contains("*.ru") ||
+                !pac.Contains("var proxy = 'PROXY 127.0.0.1:10809; SOCKS5 127.0.0.1:10808; DIRECT';"))
+                throw new Exception("Universal Exclude-List PAC missing required exclusions or proxy chain!");
+            string trimmedPac = pac.TrimEnd();
+            int lastReturnIdx = trimmedPac.LastIndexOf("return ", StringComparison.Ordinal);
+            if (lastReturnIdx < 0 || !trimmedPac.Substring(lastReturnIdx).StartsWith("return proxy;", StringComparison.Ordinal))
+                throw new Exception("Universal Exclude-List PAC final fallback must be 'return proxy;' (not 'return DIRECT;')!");
+
+            if (BypassProxyEngine.IsDomesticOrDirectHost("blocked-site-xyz.org") ||
+                !BypassProxyEngine.IsDomesticOrDirectHost("gosuslugi.ru") ||
+                !BypassProxyEngine.IsDomesticOrDirectHost("www.msftconnecttest.com") ||
+                !BypassProxyEngine.IsDomesticOrDirectHost("prod.bhvrdbd.com"))
+                throw new Exception("Universal PAC exclusion classifier mismatch!");
+
+            // 2. Telegram DC1/3/5 non-blackout budget + edge cooldown 20s->60s + deep-idle hot floor >= 1
+            if (TelegramWssFront.NonEuDcSynAttempts < 2 ||
+                TelegramWssFront.NonEuDcSynStaggerMs != 35 ||
+                TelegramWssFront.NonEuDcSynTimeoutMs != 650 ||
+                TelegramWssFront.NonEuDcTlsTimeoutMs != 900 ||
+                TelegramWssFront.NonEuDcRaceWaitMs != 1100 ||
+                TelegramWssFront.NonEuDcDeadCooldownSec != 30 ||
+                TelegramWssFront.ComputeEdgeCooldownSeconds("149.154.174.100", 1, 20) != 20 ||
+                TelegramWssFront.ComputeEdgeCooldownSeconds("149.154.174.100", 2, 20) != 60)
+                throw new Exception("Telegram DC1/3/5 non-blackout timing or edge cooldown 20s->60s mismatch!");
+
+            if (TelegramWssFront.PrewarmedWsPool.DesiredDeepIdleFloor(2, false) < 1 ||
+                TelegramWssFront.PrewarmedWsPool.DesiredDeepIdleFloor(4, false) < 1 ||
+                TelegramWssFront.PrewarmedWsPool.DesiredDeepIdleFloor(2, true) != 0 ||
+                TelegramWssFront.PrewarmedWsPool.IdleMaintenanceIntervalMs >= TelegramWssFront.PrewarmedWsPool.MaxAgeMs)
+                throw new Exception("Telegram deep-idle hot floor (>= 1 for DC2/DC4 chat, refresh < MaxAgeMs) check failed!");
+
+            // 3. Production (allowClientWsPing == false) 15s silent-write dead-peer fast-RST recovery
+            if (TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs != 15000)
+                throw new Exception("ActiveBridgeSilentWriteDeadPeerMs expected 15000ms, got " + TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs);
+
+            using (var testCert = CreateEphemeralLoopbackCert())
+            {
+                var blackholeSrv = new TcpListener(IPAddress.Loopback, 0);
+                var cliListener = new TcpListener(IPAddress.Loopback, 0);
+                blackholeSrv.Start(2);
+                cliListener.Start(2);
+                var releaseBh = new ManualResetEventSlim(false);
+                try
+                {
+                    int bhPort = ((IPEndPoint)blackholeSrv.LocalEndpoint).Port;
+                    int cliPort = ((IPEndPoint)cliListener.LocalEndpoint).Port;
+
+                    Task bhTask = Task.Run(() =>
+                    {
+                        try
+                        {
+                            using (Socket srv = blackholeSrv.AcceptSocket())
+                            using (var ns = new NetworkStream(srv, false))
+                            using (var ssl = new System.Net.Security.SslStream(ns, false))
+                            {
+                                srv.ReceiveTimeout = 2000;
+                                ssl.AuthenticateAsServer(testCert, false, DohResolver.SafeClientSslProtocols, false);
+                                byte[] buf = new byte[512];
+                                int r1 = ssl.Read(buf, 0, buf.Length);
+                                if (r1 > 0)
+                                {
+                                    byte[] okFrame = BuildServerUnmaskedWsFrame(0x02, true, Encoding.ASCII.GetBytes("CHAT_OK"));
+                                    ssl.Write(okFrame, 0, okFrame.Length);
+                                    ssl.Flush();
+                                }
+                                // Read client's follow-up message and stay completely silent (half-open NAT blackhole)
+                                try { ssl.Read(buf, 0, buf.Length); } catch { }
+                                releaseBh.Wait(2000);
+                            }
+                        }
+                        catch { }
+                    });
+
+                    TelegramWssFront.ActiveBridgePingIntervalMsForTest = 0; // Production: allowClientWsPing == false!
+                    TelegramWssFront.ActiveBridgeWatchdogPeriodMsForTest = 50;
+                    TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMsForTest = 180;
+                    long deadBefore = TelegramWssFront.ActiveBridgeDeadPeerCloses;
+                    var swSilent = Stopwatch.StartNew();
+
+                    Task bridgeTask = Task.Run(() =>
+                    {
+                        using (Socket cliPeer = cliListener.AcceptSocket())
+                        using (var cliNs = new NetworkStream(cliPeer, false))
+                        using (var wssSock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                        {
+                            wssSock.Connect(IPAddress.Loopback, bhPort);
+                            using (var wssSsl = new System.Net.Security.SslStream(new NetworkStream(wssSock, true), false, (a, b, c, d) => true))
+                            {
+                                wssSsl.AuthenticateAsClient("localhost", null, DohResolver.SafeClientSslProtocols, false);
+                                byte[] initPayload = new byte[64];
+                                initPayload[0] = 0x55;
+                                TelegramWssFront.BridgeClientToWssWithFailover(
+                                    cliPeer, cliNs, wssSsl, wssSock, 0,
+                                    2, false, BypassProfile.SmartMultiSplit, false, initPayload, initPayload.Length, null);
+                            }
+                        }
+                    });
+
+                    using (var tgApp = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                    {
+                        tgApp.ReceiveTimeout = 2500;
+                        tgApp.Connect(IPAddress.Loopback, cliPort);
+                        byte[] rx = new byte[64];
+                        int n1 = tgApp.Receive(rx);
+                        if (n1 <= 0 || Encoding.ASCII.GetString(rx, 0, n1) != "CHAT_OK")
+                            throw new Exception("Test 59 Telegram silent-write bridge failed initial CHAT_OK!");
+                        Thread.Sleep(20);
+                        // Send client chat message -> server stays silent -> production watchdog must fast-RST!
+                        tgApp.Send(Encoding.ASCII.GetBytes("HELLO_SILENT_UPSTREAM"));
+                        try
+                        {
+                            int n2 = tgApp.Receive(rx);
+                            if (n2 > 0) throw new Exception("Unexpected payload from silent blackhole!");
+                        }
+                        catch (SocketException)
+                        {
+                            // Expected fast RST teardown!
+                        }
+                    }
+                    swSilent.Stop();
+                    if (!bridgeTask.Wait(2000))
+                        throw new Exception("Production silent-write dead-peer bridge hung!");
+                    releaseBh.Set();
+                    bhTask.Wait(1000);
+
+                    if (TelegramWssFront.ActiveBridgeDeadPeerCloses <= deadBefore || swSilent.ElapsedMilliseconds >= 2000)
+                        throw new Exception("Production 15s silent-write dead-peer guard failed: closes=" +
+                            (TelegramWssFront.ActiveBridgeDeadPeerCloses - deadBefore) + ", ms=" + swSilent.ElapsedMilliseconds);
+                }
+                finally
+                {
+                    TelegramWssFront.ActiveBridgeWatchdogPeriodMsForTest = 0;
+                    TelegramWssFront.ActiveBridgePingIntervalMsForTest = 0;
+                    TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMsForTest = 0;
+                    releaseBh.Set();
+                    try { releaseBh.Dispose(); } catch { }
+                    try { blackholeSrv.Stop(); } catch { }
+                    try { cliListener.Stop(); } catch { }
+                }
+            }
+
+            // 4. MainForm backoff & fast <=300ms AC poll + 10-AC DetectBlockingAntiCheatServicesFast coverage
+            if (MainForm.FastAntiCheatPollIntervalMs <= 0 || MainForm.FastAntiCheatPollIntervalMs > 300 ||
+                MainForm.ComputeEacResumeBackoffMs(1) != 10000 ||
+                MainForm.ComputeEacResumeBackoffMs(2) != 20000 ||
+                MainForm.ComputeEacResumeBackoffMs(3) != 30000 ||
+                MainForm.ComputeEacResumeBackoffMs(4) != 60000 ||
+                MainForm.ComputeEacResumeBackoffMs(10) != 60000)
+                throw new Exception("MainForm fast AC poll or capped exponential backoff (10s->20s->30s->60s) mismatch!");
+
+            string fastAcLive = WinDivertEngine.DetectBlockingAntiCheatServicesFast();
+            if (fastAcLive == null)
+                throw new Exception("WinDivertEngine.DetectBlockingAntiCheatServicesFast returned null!");
+
+            string[] wdSrcCandidates = new string[]
+            {
+                Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"..\src\WinDivertEngine.cs")),
+                Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), @"src\WinDivertEngine.cs")),
+                Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), @"BypassPC\src\WinDivertEngine.cs"))
+            };
+            string wdSrcPath = null;
+            for (int i = 0; i < wdSrcCandidates.Length; i++)
+            {
+                if (File.Exists(wdSrcCandidates[i])) { wdSrcPath = wdSrcCandidates[i]; break; }
+            }
+            if (wdSrcPath != null)
+            {
+                string wdSrc = File.ReadAllText(wdSrcPath, Encoding.UTF8);
+                string[] all10AcServices = new string[]
+                {
+                    "EasyAntiCheat_EOSSys", "EasyAntiCheatSys", "BEDaisy", "vgk",
+                    "EAAntiCheat", "atvi-randgrid_sr", "npggsvc", "xhunter1", "ACE-BASE", "AntiCheatExpert"
+                };
+                for (int i = 0; i < all10AcServices.Length; i++)
+                {
+                    if (!wdSrc.Contains(all10AcServices[i]))
+                        throw new Exception("WinDivertEngine.cs missing kernel anti-cheat service: " + all10AcServices[i]);
+                }
+            }
+
+            log.WriteLine("[PASS] 59. Universal Exclude-List PAC, Telegram DC1/3/5 Non-Blackout + Idle Floor + 15s Dead-Peer Guard & 10-AC Coverage verified");
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)

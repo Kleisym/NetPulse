@@ -798,6 +798,39 @@ namespace NetPulse.Bypass
                             fallbackDns = dns;
                     }
                 }
+                if (fallbackDns != null)
+                    return fallbackDns;
+
+                // Fallback 2 (Hyper-V / VM / Cloud PC where the sole internet NIC is a guest adapter):
+                // accept activeIf or any non-VPN/non-NetPulse UP interface's IPv4 DNS server.
+                foreach (NetworkInterface ni in allNics)
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    if (IsVpnOrOwnTunnelInterface(ni.Name, ni.Description)) continue;
+
+                    IPInterfaceProperties props = ni.GetIPProperties();
+                    if (props == null || props.DnsAddresses == null || props.DnsAddresses.Count == 0) continue;
+
+                    int v4Idx = 0;
+                    try { v4Idx = props.GetIPv4Properties().Index; } catch { }
+                    if (v4Idx <= 0) continue;
+
+                    foreach (IPAddress dns in props.DnsAddresses)
+                    {
+                        if (dns == null || dns.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(dns))
+                            continue;
+                        byte[] b = dns.GetAddressBytes();
+                        if (b[0] == 0 || b[0] == 127 || b[0] >= 224) continue;
+                        if (b[0] == 10 && b[1] == 254 && b[2] == 254) continue;
+
+                        if (activeIf > 0 && v4Idx == activeIf)
+                            return dns;
+                        if (fallbackDns == null)
+                            fallbackDns = dns;
+                    }
+                }
                 return fallbackDns;
             }
             catch

@@ -97,6 +97,17 @@ namespace NetPulse.Bypass
         private static readonly byte[] WssTcpKeepAliveVals = BuildWssTcpKeepAliveValues(1u, 10000u, 1500u);
         private const SocketOptionName TcpKeepCntOption = (SocketOptionName)16; // Windows 10 1703+ / Win11 TCP_KEEPCNT
 
+        internal const int NonEuDcSynAttempts = 2;
+        internal const int NonEuDcSynStaggerMs = 35;
+        internal const int NonEuDcSynTimeoutMs = 650;
+        internal const int NonEuDcTlsTimeoutMs = 900;
+        internal const int NonEuDcRaceWaitMs = 1100;
+        internal const int NonEuDcEdgeCooldownFirstSec = 20;
+        internal const int NonEuDcEdgeCooldownRepeatSec = 60;
+        internal const int NonEuDcDeadCooldownSec = 30;
+        internal const int DeepIdleHotFloorPerPrimaryDc = 1;
+        internal const int ActiveBridgeSilentWriteDeadPeerMs = 15000;
+
         private static long _lastTelegramProxyActivityTicks;
         private static long _transparentRetryCount;
         private static long _activeBridgeDeadPeerCloses;
@@ -105,6 +116,7 @@ namespace NetPulse.Bypass
         internal static int ActiveBridgePongTimeoutMsForTest;
         internal static int ActiveBridgeUnansweredWritePingMsForTest;
         internal static int ActiveBridgeWatchdogPeriodMsForTest;
+        internal static int ActiveBridgeSilentWriteDeadPeerMsForTest;
 
         public static long LastTelegramProxyActivityTicks => Interlocked.Read(ref _lastTelegramProxyActivityTicks);
         public static long TransparentRetryCount => Interlocked.Read(ref _transparentRetryCount);
@@ -210,7 +222,10 @@ namespace NetPulse.Bypass
         private static void MarkDcWssDead(int dcId, int seconds)
         {
             // DC2 and DC4 carry primary reachable WSS edge (149.154.167.220); never blacklist whole DC2/4 permanently.
-            int effectiveSec = (dcId == 2 || dcId == 4) ? Math.Min(seconds, 10) : Math.Max(15, seconds);
+            // DC1/3/5 cool down for 30s (never 120s on a single drop) so transient ISP drops recover quickly.
+            int effectiveSec = (dcId == 2 || dcId == 4)
+                ? Math.Min(seconds, 10)
+                : Math.Max(15, Math.Min(seconds, NonEuDcEdgeCooldownRepeatSec));
             _dcWssDeadUntil[dcId] = DateTime.UtcNow.AddSeconds(effectiveSec).Ticks;
             PrewarmedWsPool.PurgeOnDemandDc(dcId);
         }
@@ -752,7 +767,8 @@ namespace NetPulse.Bypass
         }
 
         internal static Socket DialTrackedEdgeWithRetry(string ip, int port, int timeoutMs, int attempts,
-            CancellationToken ct, out ushort winningLocalPort, Action<ushort, Socket> onTrackSocket = null, Action<ushort> onUntrackSocket = null)
+            CancellationToken ct, out ushort winningLocalPort, Action<ushort, Socket> onTrackSocket = null, Action<ushort> onUntrackSocket = null,
+            int secondSynStaggerMsOverride = 0)
         {
             winningLocalPort = 0;
             if (ct.IsCancellationRequested) return null;
@@ -939,7 +955,9 @@ namespace NetPulse.Bypass
                 {
                     if (idx > 0)
                     {
-                        int waitDelta = idx < SynStaggerDeltasMs.Length ? SynStaggerDeltasMs[idx] : 100;
+                        int waitDelta = (idx == 1 && secondSynStaggerMsOverride > 0)
+                            ? secondSynStaggerMsOverride
+                            : (idx < SynStaggerDeltasMs.Length ? SynStaggerDeltasMs[idx] : 100);
                         bool signalled = false;
                         try { signalled = winEvt.Wait(waitDelta, ct); }
                         catch (OperationCanceledException) { signalled = true; }
@@ -998,6 +1016,19 @@ namespace NetPulse.Bypass
             return ip == "149.154.167.220";
         }
 
+        internal static int ComputeEdgeCooldownSeconds(string ip, int consecutiveFails, int requestedSeconds)
+        {
+            if (IsPrimaryHealthyWssEdge(ip))
+            {
+                return (consecutiveFails < 2) ? 0 : Math.Min(requestedSeconds, 10);
+            }
+            if (consecutiveFails >= 2)
+            {
+                return Math.Max(requestedSeconds, NonEuDcEdgeCooldownRepeatSec);
+            }
+            return Math.Min(Math.Max(requestedSeconds, NonEuDcEdgeCooldownFirstSec), 30);
+        }
+
         private static void MarkEdgeCooldown(string ip, int seconds)
         {
             long nowTicks = DateTime.UtcNow.Ticks;
@@ -1010,17 +1041,9 @@ namespace NetPulse.Bypass
                 ? (_edgeConsecutiveFailures[ip] = 1)
                 : _edgeConsecutiveFailures.AddOrUpdate(ip, 1, (_, cur) => cur + 1);
 
-            // Protect only proven primary edge .220 against 1st transient jitter; immediately cool down dead/blackholed
-            // edges (including .99 and DC1/3/5 edges) for 60s -> 180s on SYN fail so zero stalls occur.
-            int effectiveSec;
-            if (IsPrimaryHealthyWssEdge(ip))
-            {
-                effectiveSec = (fails < 2) ? 0 : Math.Min(seconds, 10);
-            }
-            else
-            {
-                effectiveSec = fails >= 2 ? Math.Max(seconds, 180) : Math.Max(seconds, 60);
-            }
+            // Protect primary .220 edge against 1st transient jitter; cool down secondary / DC1/3/5 edges
+            // gradually 20s -> 60s instead of 60s -> 180s so single SYN drops never trigger multi-minute blackouts.
+            int effectiveSec = ComputeEdgeCooldownSeconds(ip, fails, seconds);
             if (effectiveSec > 0)
             {
                 _edgeFailureCooldownUntil[ip] = nowTicks + TimeSpan.FromSeconds(effectiveSec).Ticks;
@@ -1072,7 +1095,8 @@ namespace NetPulse.Bypass
         private static SslStream TrySingleWssHandshake(string ip, string wssHost, string spoofSni,
             int connectTimeoutMs, int synAttempts, int tlsTimeoutMs,
             CancellationToken ct, Action<ushort, Socket> onTrackSocket, Action<ushort> onUntrackSocket,
-            out Socket edgeSocket, out ushort trackedLocalPort, out int httpStatusCode, out bool tcpConnected)
+            out Socket edgeSocket, out ushort trackedLocalPort, out int httpStatusCode, out bool tcpConnected,
+            int secondSynStaggerMsOverride = 0)
         {
             edgeSocket = null;
             trackedLocalPort = 0;
@@ -1084,7 +1108,8 @@ namespace NetPulse.Bypass
             ushort localPort = 0;
             try
             {
-                sock = DialTrackedEdgeWithRetry(ip, 443, connectTimeoutMs, synAttempts, ct, out localPort, onTrackSocket, onUntrackSocket);
+                sock = DialTrackedEdgeWithRetry(ip, 443, connectTimeoutMs, synAttempts, ct, out localPort,
+                    onTrackSocket, onUntrackSocket, secondSynStaggerMsOverride);
                 if (sock == null) return null;
 
                 tcpConnected = true;
@@ -1200,9 +1225,10 @@ namespace NetPulse.Bypass
             object lockObj = new object();
 
             bool fastFailDc = (dcId == 1 || dcId == 3 || dcId == 5);
-            int synTimeoutMs = fastFailDc ? Math.Min(timeoutMs, 350) : Math.Min(timeoutMs, 900);
-            int synAttempts = fastFailDc ? 1 : 4;
-            int tlsTimeoutMs = fastFailDc ? Math.Min(timeoutMs, 500) : Math.Min(timeoutMs, 1100);
+            int synTimeoutMs = fastFailDc ? Math.Min(timeoutMs, NonEuDcSynTimeoutMs) : Math.Min(timeoutMs, 900);
+            int synAttempts = fastFailDc ? NonEuDcSynAttempts : 4;
+            int tlsTimeoutMs = fastFailDc ? Math.Min(timeoutMs, NonEuDcTlsTimeoutMs) : Math.Min(timeoutMs, 1100);
+            int secondSynStaggerMs = fastFailDc ? NonEuDcSynStaggerMs : 0;
             bool hasDistinctSecondary = !string.IsNullOrEmpty(secondaryIp) &&
                                         !string.Equals(primaryIp, secondaryIp, StringComparison.Ordinal) &&
                                         (!fastFailDc ? !IsEdgeOnCooldown(secondaryIp) : true);
@@ -1228,7 +1254,7 @@ namespace NetPulse.Bypass
                     int localAttempt = attempt;
                     if (localAttempt > 0)
                     {
-                        int hedgeDelayMs = fastFailDc ? 15 : (hasDistinctSecondary ? (localAttempt == 1 ? 30 : 80) : 45);
+                        int hedgeDelayMs = fastFailDc ? NonEuDcSynStaggerMs : (hasDistinctSecondary ? (localAttempt == 1 ? 30 : 80) : 45);
                         try
                         {
                             if (winEvt.Wait(hedgeDelayMs, raceToken))
@@ -1252,7 +1278,7 @@ namespace NetPulse.Bypass
                             : primaryIp;
                         int attSynCount = IsPrimaryHealthyWssEdge(ipToDial)
                             ? (localAttempt == 0 ? synAttempts : 2)
-                            : 1;
+                            : (fastFailDc ? NonEuDcSynAttempts : 2);
                         string spoofSni = NextWhitelistSni();
                         string wssHost = candidateHosts[0];
 
@@ -1268,7 +1294,8 @@ namespace NetPulse.Bypass
                             ssl = TrySingleWssHandshake(ipToDial, wssHost, spoofSni,
                                 synTimeoutMs, attSynCount, tlsTimeoutMs,
                                 raceToken, onTrackSocket, onUntrackSocket,
-                                out sock, out port, out httpStatus, out tcpOk);
+                                out sock, out port, out httpStatus, out tcpOk,
+                                secondSynStaggerMs);
                             if (tcpOk) Interlocked.Exchange(ref tcpOkFlag, 1);
 
                             if (ssl != null)
@@ -1292,7 +1319,7 @@ namespace NetPulse.Bypass
                             }
                             else if (!tcpOk && !raceToken.IsCancellationRequested)
                             {
-                                MarkEdgeCooldown(ipToDial, 60);
+                                MarkEdgeCooldown(ipToDial, NonEuDcEdgeCooldownFirstSec);
                             }
                             else if (tcpOk && !raceToken.IsCancellationRequested)
                             {
@@ -1321,7 +1348,7 @@ namespace NetPulse.Bypass
                     });
                 }
 
-                try { winEvt.Wait(Math.Min(timeoutMs, fastFailDc ? 420 : 1250), ct); } catch { }
+                try { winEvt.Wait(Math.Min(timeoutMs, fastFailDc ? NonEuDcRaceWaitMs : 1250), ct); } catch { }
                 try { winEvt.Set(); } catch { }
                 try { raceCts.Cancel(); } catch { }
             }
@@ -1354,7 +1381,7 @@ namespace NetPulse.Bypass
             public const int PoolKeepalivePingIntervalMs = 18000;
             public const int IdleBackoffThresholdMs = 300000;
             public const int ActiveMaintenanceIntervalMs = 5000;
-            public const int IdleMaintenanceIntervalMs = 60000;
+            public const int IdleMaintenanceIntervalMs = 20000;
             public const int MaxPerBucket = 6;
             public const int MaxTotalEntries = 32;
             internal static readonly bool UseNonDestructivePoolMaintenance = true;
@@ -1837,6 +1864,12 @@ namespace NetPulse.Bypass
                 return isMedia ? 3 : 4;
             }
 
+            internal static int DesiredDeepIdleFloor(int dcId, bool isMedia)
+            {
+                if (isMedia) return 0;
+                return (dcId == 2 || dcId == 4) ? DeepIdleHotFloorPerPrimaryDc : 0;
+            }
+
             public static void WakeFromIdleAndEnsureActiveFloors()
             {
                 if (!_active) return;
@@ -2268,8 +2301,9 @@ namespace NetPulse.Bypass
 
                     if (deepIdle)
                     {
-                        // Adaptive v6.4 idle backoff: Telegram inactive > 5 min -> ZERO periodic TLS handshake churn!
-                        // Expire stale on-demand targets and trim excess pooled buffers until Telegram activity resumes.
+                        // Adaptive deep-idle backoff (> 5 min inactive): prune stale on-demand buckets & trim buffers,
+                        // while maintaining a minimal 1-socket hot floor for DC2 chat + DC4 chat (refreshing before 35s expiry)
+                        // so returning to Telegram after hours idle still achieves <100ms first-message RTT!
                         if (!OnDemandTargets.IsEmpty)
                         {
                             long demandCutoffIdle = nowTicks - TimeSpan.FromSeconds(120).Ticks;
@@ -2285,6 +2319,30 @@ namespace NetPulse.Bypass
                         if (_activeBridgeTeardowns.IsEmpty)
                         {
                             TrimIdleWsBufferPools(8);
+                        }
+                        long deepIdleRefreshTicks = TimeSpan.FromMilliseconds(Math.Min(RefreshBeforeExpiryMs, 18000)).Ticks;
+                        int[] primaryDcs = new int[] { 2, 4 };
+                        for (int i = 0; i < primaryDcs.Length; i++)
+                        {
+                            int dc = primaryDcs[i];
+                            int floor = DesiredDeepIdleFloor(dc, false);
+                            if (floor <= 0) continue;
+                            int key = MakeBucketKey(dc, false);
+                            bool needsWarm = false;
+                            lock (PoolLock)
+                            {
+                                if (!_active) return;
+                                LinkedList<PooledWsEntry> list;
+                                if (!Buckets.TryGetValue(key, out list) || list.Count < floor)
+                                {
+                                    needsWarm = true;
+                                }
+                                else if (nowTicks - list.Last.Value.CreatedAtTicks >= deepIdleRefreshTicks)
+                                {
+                                    needsWarm = true;
+                                }
+                            }
+                            if (needsWarm) ReplenishAsync(dc, false);
                         }
                         return;
                     }
@@ -2572,11 +2630,26 @@ namespace NetPulse.Bypass
                 else orderedIps.Add(ip);
             }
             bool fastFailDc = (dcId == 1 || dcId == 3 || dcId == 5);
+            bool refreshedDohThisCall = false;
+            if (orderedIps.Count == 0 && fastFailDc && !singleAttemptForBackground && !ct.IsCancellationRequested)
+            {
+                RefreshDohWssEdgesForDcNow(dcId, Math.Min(timeoutMs, 500));
+                refreshedDohThisCall = true;
+                string[] refreshedEdges = VerifiedWssEdgeIpsForDc(dcId);
+                for (int ri = 0; ri < refreshedEdges.Length; ri++)
+                {
+                    string rip = refreshedEdges[ri];
+                    if (!orderedIps.Contains(rip) && !IsEdgeOnCooldown(rip))
+                    {
+                        orderedIps.Add(rip);
+                    }
+                }
+            }
             if (orderedIps.Count == 0)
             {
                 if (fastFailDc)
                 {
-                    MarkDcWssDead(dcId, 120);
+                    MarkDcWssDead(dcId, NonEuDcDeadCooldownSec);
                     return null;
                 }
                 if (cooledIps.Count > 0) orderedIps.AddRange(cooledIps);
@@ -2596,6 +2669,21 @@ namespace NetPulse.Bypass
                 }
             }
 
+            // Include freshly discovered DoH edges for DC1/3/5 before failing or cooling down the whole DC
+            if (fastFailDc && !singleAttemptForBackground && !refreshedDohThisCall && !ct.IsCancellationRequested)
+            {
+                RefreshDohWssEdgesForDcNow(dcId, Math.Min(timeoutMs, 500));
+                string[] refreshedEdges = VerifiedWssEdgeIpsForDc(dcId);
+                for (int ri = 0; ri < refreshedEdges.Length; ri++)
+                {
+                    string rip = refreshedEdges[ri];
+                    if (!orderedIps.Contains(rip) && !IsEdgeOnCooldown(rip))
+                    {
+                        orderedIps.Add(rip);
+                    }
+                }
+            }
+
             // Append cooled-down edges ONLY as fallback if primary healthy edge race failed
             if (!fastFailDc && cooledIps.Count > 0)
             {
@@ -2605,10 +2693,11 @@ namespace NetPulse.Bypass
                 }
             }
 
-            int synBudgetMs = fastFailDc ? Math.Min(timeoutMs, 350) : Math.Min(timeoutMs, 900);
-            int tlsBudgetMs = fastFailDc ? Math.Min(timeoutMs, 500) : Math.Min(timeoutMs, 1100);
+            int synBudgetMs = fastFailDc ? Math.Min(timeoutMs, NonEuDcSynTimeoutMs) : Math.Min(timeoutMs, 900);
+            int tlsBudgetMs = fastFailDc ? Math.Min(timeoutMs, NonEuDcTlsTimeoutMs) : Math.Min(timeoutMs, 1100);
+            int secondSynStaggerMs = fastFailDc ? NonEuDcSynStaggerMs : 0;
             // For 2-IP DCs (DC2/4), fall back through orderedIps[0..] if the hedged wave hit a transient TLS/HTTP reset;
-            // for fastFailDc (DC1/3/5), only try unattempted edges >2 to avoid stalling on already-dead IPs.
+            // for fastFailDc (DC1/3/5), try remaining edges >= 2 (including newly discovered DoH edges).
             int startIdx = singleAttemptForBackground ? 0 : (fastFailDc ? 2 : (orderedIps.Count <= 2 ? 0 : 2));
             int maxIdx = singleAttemptForBackground ? Math.Min(2, orderedIps.Count) : orderedIps.Count;
             int bgMaxPasses = (singleAttemptForBackground && !fastFailDc) ? 2 : 1;
@@ -2617,7 +2706,7 @@ namespace NetPulse.Bypass
                 for (int i = startIdx; i < maxIdx && !ct.IsCancellationRequested; i++)
                 {
                     string ip = orderedIps[i];
-                    int synRetryCount = IsPrimaryHealthyWssEdge(ip) ? 4 : 1;
+                    int synRetryCount = IsPrimaryHealthyWssEdge(ip) ? 4 : (fastFailDc ? NonEuDcSynAttempts : 2);
                     string spoofSni = NextWhitelistSni();
                     string wssHost = candidateHosts[0];
                     Socket sock;
@@ -2626,10 +2715,10 @@ namespace NetPulse.Bypass
                     bool tcpOk;
                     SslStream ssl = TrySingleWssHandshake(ip, wssHost, spoofSni,
                         synBudgetMs, synRetryCount, tlsBudgetMs, ct, onTrackSocket, onUntrackSocket,
-                        out sock, out localPort, out httpStatus, out tcpOk);
+                        out sock, out localPort, out httpStatus, out tcpOk, secondSynStaggerMs);
                     if (!tcpOk)
                     {
-                        MarkEdgeCooldown(ip, 60);
+                        MarkEdgeCooldown(ip, NonEuDcEdgeCooldownFirstSec);
                         continue;
                     }
                     anyTcpConnected = true;
@@ -2641,7 +2730,7 @@ namespace NetPulse.Bypass
                         spoofSni = NextWhitelistSni();
                         ssl = TrySingleWssHandshake(ip, wssHost, spoofSni,
                             synBudgetMs, synRetryCount, tlsBudgetMs, ct, onTrackSocket, onUntrackSocket,
-                            out sock, out localPort, out httpStatus, out tcpOk);
+                            out sock, out localPort, out httpStatus, out tcpOk, secondSynStaggerMs);
                     }
 
                     if (ssl != null)
@@ -2659,7 +2748,7 @@ namespace NetPulse.Bypass
 
             if (!singleAttemptForBackground && !anyTcpConnected && fastFailDc)
             {
-                MarkDcWssDead(dcId, 120);
+                MarkDcWssDead(dcId, NonEuDcDeadCooldownSec);
             }
             return null;
         }
@@ -3125,9 +3214,14 @@ namespace NetPulse.Bypass
             long bridgeId = Interlocked.Increment(ref _nextBridgeId);
             _activeBridgeTeardowns[bridgeId] = () => triggerTeardown(true);
 
+            int silentWriteDeadPeerMs = ActiveBridgeSilentWriteDeadPeerMsForTest > 0
+                ? ActiveBridgeSilentWriteDeadPeerMsForTest
+                : ActiveBridgeSilentWriteDeadPeerMs;
             int watchdogPeriodMs = ActiveBridgeWatchdogPeriodMsForTest > 0
                 ? Math.Max(40, ActiveBridgeWatchdogPeriodMsForTest)
-                : 5000;
+                : (ActiveBridgeSilentWriteDeadPeerMsForTest > 0
+                    ? Math.Min(5000, Math.Max(40, ActiveBridgeSilentWriteDeadPeerMsForTest / 3))
+                    : 5000);
             int pingIntervalMs = ActiveBridgePingIntervalMsForTest > 0
                 ? ActiveBridgePingIntervalMsForTest
                 : KeepalivePingIntervalMs;
@@ -3140,6 +3234,7 @@ namespace NetPulse.Bypass
             long pingIntervalTicks = TimeSpan.FromMilliseconds(pingIntervalMs).Ticks;
             long pongTimeoutTicks = TimeSpan.FromMilliseconds(pongTimeoutMs).Ticks;
             long unansweredWritePingTicks = TimeSpan.FromMilliseconds(unansweredWritePingMs).Ticks;
+            long silentWriteDeadPeerTicks = TimeSpan.FromMilliseconds(silentWriteDeadPeerMs).Ticks;
             long activeReplyPongTimeoutTicks = ActiveBridgePongTimeoutMsForTest > 0
                 ? pongTimeoutTicks
                 : Math.Min(pongTimeoutTicks, TimeSpan.FromSeconds(10).Ticks);
@@ -3221,6 +3316,21 @@ namespace NetPulse.Bypass
                                 Interlocked.CompareExchange(ref readState.PendingPingSentTicks, nowTicks, 0);
                             }
                         }
+                    }
+                    // 2b. Production half-open bridge recovery (allowClientWsPing == false):
+                    //     When Telegram client wrote payload to an active non-media chat bridge and zero server frames
+                    //     arrived for >= 15s (lastCliTicks > lastSrvTicks), fast-RST the wedged upstream so Telegram
+                    //     Desktop reconnects instantaneously onto a <10ms hot pooled WSS socket.
+                    else if (!allowClientWsPing &&
+                             !isMedia &&
+                             !clientReadEndedOrErrored &&
+                             Interlocked.Read(ref serverPayloadBytes) > 0 &&
+                             lastCliTicks > lastSrvTicks &&
+                             (nowTicks - lastCliTicks) >= silentWriteDeadPeerTicks)
+                    {
+                        Interlocked.Increment(ref _activeBridgeDeadPeerCloses);
+                        triggerTeardown(true);
+                        return;
                     }
 
                     // 3. Hard total-idle cap (30 min completely silent on both ends) prevents zombie sockets over days of uptime

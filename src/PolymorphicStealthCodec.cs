@@ -1425,17 +1425,47 @@ namespace NetPulse.Bypass
 
         public static byte[] BuildPolymorphicVoiceUdpDecoy()
         {
+            return BuildPolymorphicVoiceUdpDecoyRange(36, 73);
+        }
+
+        private static byte[] BuildPolymorphicVoiceUdpDecoyRange(int minLenInclusive, int maxLenExclusive)
+        {
             Interlocked.Increment(ref _voiceDecoysBuilt);
-            int len = NextInt(36, 73);
+            int len = NextInt(minLenInclusive, maxLenExclusive);
+            if (len == 74) len = 72; // Never collide with 74B Discord IP Discovery
             byte[] buf = new byte[len];
             FillRandomBytes(buf, 0, len);
             buf[0] = (byte)(0x80 | (buf[0] & 0x3F));
             // Ensure zero accidental STUN magic cookie collision
-            if (buf[4] == 0x21 && buf[5] == 0x12 && buf[6] == 0xA4 && buf[7] == 0x42)
+            if (len >= 8 && buf[4] == 0x21 && buf[5] == 0x12 && buf[6] == 0xA4 && buf[7] == 0x42)
             {
                 buf[4] ^= 0x37;
             }
             return buf;
+        }
+
+        /// <summary>
+        /// Live-wire-proven (#1259) UDP voice/STUN/DTLS decoy payload generator across 4 escalation levels:
+        /// - L0 (TtlLowRtp):       36..72B polymorphic voice decoy (0x80..0xBF, non-STUN/non-DTLS/non-74B)
+        /// - L1 (TtlMidQuic):      48..72B polymorphic voice decoy (0x80..0xBF, non-STUN/non-DTLS/non-74B; NO QUIC Initial!)
+        /// - L2 (TtlHighStunDtls): 64-byte ZERO64 payload (live-proven 15/15 on Discord voice)
+        /// - L3 (PostRealAndPad):  96..192B padded polymorphic voice decoy (0x80..0xBF, non-STUN/non-DTLS/non-74B)
+        /// </summary>
+        public static byte[] BuildEscalatedUdpDecoyPayload(UdpDesyncEscalationLevel level)
+        {
+            switch (level)
+            {
+                case UdpDesyncEscalationLevel.TtlMidQuic:
+                    return BuildPolymorphicVoiceUdpDecoyRange(48, 73);
+                case UdpDesyncEscalationLevel.TtlHighStunDtls:
+                    Interlocked.Increment(ref _voiceDecoysBuilt);
+                    return new byte[64];
+                case UdpDesyncEscalationLevel.PostRealAndPad:
+                    return BuildPolymorphicVoiceUdpDecoyRange(96, 193);
+                case UdpDesyncEscalationLevel.TtlLowRtp:
+                default:
+                    return BuildPolymorphicVoiceUdpDecoy();
+            }
         }
 
         public static uint PickRandomQuicGreaseVersion()

@@ -143,21 +143,32 @@ namespace NetPulse.Bypass
             "apresolve.spotify.com",
             "bhvrdbd.com",
             "prod.bhvrdbd.com",
+            "steam.live.bhvrdbd.com",
             "deadbydaylight.com",
             "gamelift.eu-central-1.amazonaws.com",
             "ec2.eu-central-1.amazonaws.com",
             "eac-cdn.com",
             "easyanticheat.net",
+            "api.easyanticheat.net",
+            "cdn.easy.ac",
+            "modules-cdn.eac-prod.on.epicgames.com",
             "battleye.com",
             "roblox.com",
             "rbxcdn.com",
             "apis.roblox.com",
             "steampowered.com",
+            "api.steampowered.com",
             "store.steampowered.com",
             "steamcommunity.com",
             "steamstatic.com",
+            "clientconfig.akamai.steamstatic.com",
             "epicgames.com",
-            "riotgames.com"
+            "api.epicgames.dev",
+            "account-public-service-prod.ol.epicgames.com",
+            "riotgames.com",
+            "auth.riotgames.com",
+            "api.ea.com",
+            "public-ubiservices.ubi.com"
         };
 
         private static readonly string[] KnownDohUrls = new string[]
@@ -377,6 +388,9 @@ namespace NetPulse.Bypass
         private static readonly ConcurrentDictionary<string, long> PreWarmedGgcClusters =
             new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         private const int MaxPreWarmedGgcClusters = 128;
+        private const int MaxDynamicPoisonedDomains = 2048;
+        private static readonly ConcurrentDictionary<string, long> DynamicPoisonedDomains =
+            new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
         private static readonly Timer DohTlsPoolReaperTimer =
             new Timer(_ => PruneAllCachesPeriodic(), null, 30000, 30000);
@@ -1268,11 +1282,10 @@ namespace NetPulse.Bypass
             PreWarmedGgcClusters.Clear();
             InFlightWireQueries.Clear();
             WireCache.Clear();
-            TcpSubnetRttV4.Clear();
-            PopPenaltyCounts.Clear();
-            PreWarmedGgcClusters.Clear();
             MetaEnrichedCache.Clear();
             MetaEnrichInFlight.Clear();
+            DynamicPoisonedDomains.Clear();
+            PacketDesyncCodec.ClearDynamicBlockpageIpv4s();
             ClearDohTlsPool();
             Volatile.Write(ref _ipv6ConnectivityState, -1);
             Volatile.Write(ref _ipv6CheckedExpiresAtTicks, 0);
@@ -1332,6 +1345,8 @@ namespace NetPulse.Bypass
                 if (b0 == 198 && (b1 == 18 || b1 == 19)) return false;// Benchmark / Fake-IP 198.18.0.0/15
                 if (b0 == 25 || b0 == 26) return false;               // Hamachi 25.0.0.0/8 & Radmin VPN 26.0.0.0/8
                 if (b0 >= 224) return false;                          // Multicast / reserved
+                uint ipHostOrder = ((uint)b0 << 24) | ((uint)b1 << 16) | ((uint)(b[2] & 0xFF) << 8) | (uint)(b[3] & 0xFF);
+                if (PacketDesyncCodec.IsKnownIspBlockpageIpv4(ipHostOrder)) return false;
                 return true;
             }
 
@@ -1361,11 +1376,94 @@ namespace NetPulse.Bypass
             return list.ToArray();
         }
 
+        public static bool IsDynamicPoisonedOrBlockedDomain(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host) || DynamicPoisonedDomains.IsEmpty) return false;
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (h.Length == 0 ||
+                PacketDesyncCodec.IsPureDomesticDomain(h) ||
+                PacketDesyncCodec.IsAntiCheatDomain(h) ||
+                PacketDesyncCodec.IsLocalOnlyHostname(h) ||
+                PacketDesyncCodec.IsNcsiOrConnectivityDomain(h))
+                return false;
+
+            if (DynamicPoisonedDomains.ContainsKey(h)) return true;
+
+            int dot = h.IndexOf('.');
+            while (dot > 0 && dot + 1 < h.Length)
+            {
+                string parent = h.Substring(dot + 1);
+                if (parent.IndexOf('.') < 0) break;
+                if (DynamicPoisonedDomains.ContainsKey(parent)) return true;
+                dot = h.IndexOf('.', dot + 1);
+            }
+            return false;
+        }
+
+        public static void MarkDynamicPoisonedDomain(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return;
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (h.Length == 0 ||
+                PacketDesyncCodec.IsPureDomesticDomain(h) ||
+                PacketDesyncCodec.IsAntiCheatDomain(h) ||
+                PacketDesyncCodec.IsLocalOnlyHostname(h) ||
+                PacketDesyncCodec.IsNcsiOrConnectivityDomain(h))
+                return;
+
+            if (DynamicPoisonedDomains.Count >= MaxDynamicPoisonedDomains)
+            {
+                EvictHalfEntries(DynamicPoisonedDomains);
+            }
+            DynamicPoisonedDomains[h] = NowUtcTicks();
+
+            // Evict any cached negative entry so the next query immediately resolves via encrypted DoH
+            CacheEntry existing;
+            if (Cache.TryGetValue(h, out existing) && existing != null && existing.IsNegative)
+            {
+                CacheEntry removed;
+                Cache.TryRemove(h, out removed);
+            }
+        }
+
+        public static bool IsUniversalForeignBypassCandidate(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (h.StartsWith("[") && h.EndsWith("]") && h.Length > 2)
+                h = h.Substring(1, h.Length - 2);
+            if (h.Length == 0) return false;
+            return !PacketDesyncCodec.IsPureDomesticDomain(h) &&
+                   !PacketDesyncCodec.IsLocalOnlyHostname(h) &&
+                   !PacketDesyncCodec.IsNcsiOrConnectivityDomain(h) &&
+                   !PacketDesyncCodec.IsAntiCheatDomain(h) &&
+                   !PacketDesyncCodec.IsPassthroughGameDomain(h);
+        }
+
+        internal static bool ShouldAcceptPlaintextUdpOutcome(
+            int rcode, IPAddress[] addrs, bool encryptedDohStillPending, bool isPoisonProne)
+        {
+            // Plaintext UDP:53 NXDOMAIN MUST NEVER cancel or beat in-flight encrypted DoH!
+            if (rcode == 3)
+                return !encryptedDohStillPending;
+            if (rcode != 0 || addrs == null || addrs.Length == 0)
+                return false;
+            for (int i = 0; i < addrs.Length; i++)
+            {
+                if (!IsValidPublicUnicastIp(addrs[i]))
+                    return false;
+            }
+            if (encryptedDohStillPending && isPoisonProne)
+                return false;
+            return true;
+        }
+
         private static bool IsKnownPoisonedDomain(string host)
         {
             if (string.IsNullOrEmpty(host)) return false;
             if (PacketDesyncCodec.IsDomesticDomain(host) || PacketDesyncCodec.IsPassthroughGameDomain(host))
                 return false;
+            if (IsDynamicPoisonedOrBlockedDomain(host)) return true;
             if (KnownDnsPoisonedDomains.Contains(host)) return true;
             foreach (string poisoned in KnownDnsPoisonedDomains)
             {
@@ -1413,11 +1511,15 @@ namespace NetPulse.Bypass
             CachedAntiCheatIpv6s.Clear();
             CachedPassthroughGameIpv6s.Clear();
             WireCache.Clear();
+            TcpReachableRttV4.Clear();
             TcpSubnetRttV4.Clear();
             PopPenaltyCounts.Clear();
+            TcpProbeInFlight.Clear();
             PreWarmedGgcClusters.Clear();
+            InFlightWireQueries.Clear();
             MetaEnrichedCache.Clear();
             MetaEnrichInFlight.Clear();
+            DynamicPoisonedDomains.Clear();
             ClearDohTlsPool();
             Interlocked.Increment(ref _discordAddressVersion);
             FlushWindowsDnsCache();
@@ -1913,7 +2015,13 @@ namespace NetPulse.Bypass
             int resolvedTtl = 120;
             string winnerProvider = null;
 
-            bool isPoisonProne = IsKnownPoisonedDomain(clean) || NeedsDohOverride(clean) ||
+            IspTopologyProfile activeProfile = IspStrategyCore.ActiveProfile;
+            bool ispDnsPoisoned = activeProfile != null && activeProfile.HasDnsPoisoning &&
+                !PacketDesyncCodec.IsPureDomesticDomain(clean) && !PacketDesyncCodec.IsLocalOnlyHostname(clean);
+            bool isPoisonProne = ispDnsPoisoned ||
+                IsKnownPoisonedDomain(clean) ||
+                IsDynamicPoisonedOrBlockedDomain(clean) ||
+                NeedsDohOverride(clean) ||
                 (WinDivertEngine.IspGameThrottlingDetected && ShouldRescueGameDns(clean));
             Task<IPAddress[]> udpTask = null;
             if (allowFastUdp && !isPoisonProne)
@@ -1952,6 +2060,8 @@ namespace NetPulse.Bypass
             var sw = Stopwatch.StartNew();
             IPAddress[] resolved = null;
             bool authoritativeNxDomain = false;
+            DohResolveOutcome deferredPlaintextNx = null;
+            DohResolveOutcome deferredPlaintextIps = null;
             int raceBudgetMs = Math.Min(timeoutMs, 1400);
 
             using (var raceTimeout = new CancellationTokenSource(raceBudgetMs))
@@ -1986,6 +2096,11 @@ namespace NetPulse.Bypass
                     byte[] wireQ = BuildDnsQueryWire(clean, 1);
                     byte[] rawReply = await QueryPublicUdpDnsWireAsync(wireQ, Math.Max(400, raceBudgetMs - 180), ct, preferEcsHost).ConfigureAwait(false);
                     if (rawReply == null || rawReply.Length < 12) return null;
+                    if (PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(rawReply, 0, rawReply.Length, clean))
+                    {
+                        MarkDynamicPoisonedDomain(clean);
+                        return null;
+                    }
                     IPAddress[] rawIps;
                     int rcode;
                     int ttl;
@@ -2020,7 +2135,33 @@ namespace NetPulse.Bypass
                         if (winner == delayTask) break;
                         pending.Remove(winner);
 
-                        if (winner == dohPoolTask || winner == wave1Task || winner == publicUdpFallbackTask)
+                        if (winner == publicUdpFallbackTask)
+                        {
+                            var tPlain = (Task<DohResolveOutcome>)winner;
+                            DohResolveOutcome plainOutcome = tPlain.IsFaulted ? null : await tPlain.ConfigureAwait(false);
+                            if (plainOutcome == null) continue;
+                            bool encryptedStillPending = pending.Contains(dohPoolTask) || pending.Contains(wave1Task);
+                            if (plainOutcome.Rcode == 3)
+                            {
+                                // Plaintext UDP:53 NXDOMAIN MUST NEVER cancel in-flight encrypted DoH!
+                                deferredPlaintextNx = plainOutcome;
+                                continue;
+                            }
+                            if (plainOutcome.Addresses != null && plainOutcome.Addresses.Length > 0)
+                            {
+                                if (ShouldAcceptPlaintextUdpOutcome(0, plainOutcome.Addresses, encryptedStillPending, isPoisonProne))
+                                {
+                                    resolved = plainOutcome.Addresses;
+                                    resolvedTtl = plainOutcome.TtlSeconds;
+                                    winnerProvider = plainOutcome.Provider ?? _lastActiveProvider;
+                                    _lastActiveProvider = winnerProvider;
+                                    raceTimeout.Cancel();
+                                    break;
+                                }
+                                deferredPlaintextIps = plainOutcome;
+                            }
+                        }
+                        else if (winner == dohPoolTask || winner == wave1Task)
                         {
                             var tOutcome = (Task<DohResolveOutcome>)winner;
                             DohResolveOutcome outcome = tOutcome.IsFaulted ? null : await tOutcome.ConfigureAwait(false);
@@ -2097,6 +2238,25 @@ namespace NetPulse.Bypass
                     if (wave2Outcome.TtlSeconds > 0) resolvedTtl = wave2Outcome.TtlSeconds;
                     if (!string.IsNullOrEmpty(wave2Outcome.Provider)) winnerProvider = wave2Outcome.Provider;
                 }
+            }
+
+            if ((resolved == null || resolved.Length == 0) && deferredPlaintextIps != null &&
+                deferredPlaintextIps.Addresses != null && deferredPlaintextIps.Addresses.Length > 0)
+            {
+                resolved = deferredPlaintextIps.Addresses;
+                resolvedTtl = deferredPlaintextIps.TtlSeconds > 0 ? deferredPlaintextIps.TtlSeconds : resolvedTtl;
+                winnerProvider = deferredPlaintextIps.Provider;
+            }
+
+            if ((resolved == null || resolved.Length == 0) && deferredPlaintextNx != null)
+            {
+                return new DohResolveOutcome
+                {
+                    Addresses = new IPAddress[0],
+                    Rcode = 3,
+                    TtlSeconds = Math.Max(5, Math.Min(15, deferredPlaintextNx.TtlSeconds)),
+                    Provider = deferredPlaintextNx.Provider
+                };
             }
 
             if ((resolved == null || resolved.Length == 0) && udpTask != null)
@@ -2430,11 +2590,16 @@ namespace NetPulse.Bypass
             "steampowered.com",
             "steamserver.net",
             "steamcontent.com",
+            "steamstatic.com",
             "steamgames.com",
+            "valvesoftware.com",
             "riotgames.com",
             "valorant.com",
             "battle.net",
             "blizzard.com",
+            "ea.com",
+            "ubisoft.com",
+            "ubi.com",
             "multiplay.com",
             "hathora.dev",
             "edgegap.com",
@@ -2476,6 +2641,8 @@ namespace NetPulse.Bypass
             string h = host.Trim().TrimEnd('.').ToLowerInvariant();
             if (PacketDesyncCodec.IsDomesticDomain(h) || PacketDesyncCodec.IsPassthroughGameDomain(h))
                 return false;
+            if (IsDynamicPoisonedOrBlockedDomain(h))
+                return true;
 
             for (int i = 0; i < DohOverrideDomains.Length; i++)
             {
@@ -3994,9 +4161,17 @@ namespace NetPulse.Bypass
 
             bool preferGoogleEcs = ShouldPreferGoogleEcs(qname);
             bool clusterPinnedGgc = IsClusterPinnedGgcHost(qname);
+            IspTopologyProfile wireProf = IspStrategyCore.ActiveProfile;
+            bool isWirePoisonProne = (wireProf != null && wireProf.HasDnsPoisoning &&
+                    !PacketDesyncCodec.IsPureDomesticDomain(qname) && !PacketDesyncCodec.IsLocalOnlyHostname(qname)) ||
+                IsKnownPoisonedDomain(qname) ||
+                IsDynamicPoisonedOrBlockedDomain(qname) ||
+                NeedsDohOverride(qname);
             var sw = Stopwatch.StartNew();
             int raceBudgetMs = Math.Min(timeoutMs, 1300);
             byte[] rawReply = null;
+            byte[] deferredPlaintextWireOk = null;
+            byte[] deferredPlaintextWireNx = null;
 
             using (var raceCts = new CancellationTokenSource(raceBudgetMs))
             {
@@ -4037,12 +4212,34 @@ namespace NetPulse.Bypass
                     try
                     {
                         byte[] candidate = await done.ConfigureAwait(false);
-                        if (IsAcceptableDnsWireReply(candidate))
+                        if (!IsAcceptableDnsWireReply(candidate)) continue;
+
+                        if (done == publicUdpTask)
                         {
-                            rawReply = candidate;
-                            raceCts.Cancel();
-                            break;
+                            // Reject ISP sinkhole / bogon / blockpage answers from plaintext UDP:53
+                            if (PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(candidate, 0, candidate.Length, qname))
+                            {
+                                MarkDynamicPoisonedDomain(qname);
+                                continue;
+                            }
+                            int candRcode = candidate[3] & 0x0F;
+                            bool encryptedStillPending = tasks.Contains(poolTask) || tasks.Contains(wave1Task);
+                            if (candRcode == 3)
+                            {
+                                // NEVER let plaintext UDP:53 NXDOMAIN cancel in-flight encrypted DoH!
+                                deferredPlaintextWireNx = candidate;
+                                continue;
+                            }
+                            if (encryptedStillPending && isWirePoisonProne)
+                            {
+                                deferredPlaintextWireOk = candidate;
+                                continue;
+                            }
                         }
+
+                        rawReply = candidate;
+                        raceCts.Cancel();
+                        break;
                     }
                     catch { }
                 }
@@ -4055,6 +4252,15 @@ namespace NetPulse.Bypass
                     new Endpoint[] { Endpoints[5], Endpoints[6], Endpoints[7], Endpoints[8], Endpoints[9], Endpoints[10] }, 3);
                 rawReply = await RaceEncryptedWireEndpointsAsync(normalizedQuery, qname,
                     backupTop, remMs, CancellationToken.None).ConfigureAwait(false);
+            }
+
+            if ((rawReply == null || rawReply.Length < 12) && deferredPlaintextWireOk != null)
+            {
+                rawReply = deferredPlaintextWireOk;
+            }
+            else if ((rawReply == null || rawReply.Length < 12) && deferredPlaintextWireNx != null)
+            {
+                rawReply = deferredPlaintextWireNx;
             }
 
             if (rawReply != null && rawReply.Length >= 12)

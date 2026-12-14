@@ -16,6 +16,7 @@ dist/*.log
 dist/*.exe
 dist/*.zip
 dist/SHA256SUMS.txt
+dist/HOW_TO_USE_RU.txt
 dist/*-report.txt
 dist/*-err.txt
 dist/selftest-*.txt

@@ -12,16 +12,16 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("NetPulse")]
-[assembly: AssemblyDescription("NetPulse — Low-Latency Adaptive Network Utility & Connection Optimizer")]
+[assembly: AssemblyDescription("NetPulse 7.0 — Zero-Delay Adaptive Network Utility & Game Optimizer")]
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("NetPulse")]
 [assembly: AssemblyProduct("NetPulse")]
 [assembly: AssemblyCopyright("Copyright © 2026 NetPulse")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
-[assembly: AssemblyVersion("6.7.0.0")]
-[assembly: AssemblyFileVersion("6.7.0.0")]
-[assembly: AssemblyInformationalVersion("6.7.0")]
+[assembly: AssemblyVersion("7.0.0.0")]
+[assembly: AssemblyFileVersion("7.0.0.0")]
+[assembly: AssemblyInformationalVersion("7.0.0.0")]
 
 namespace NetPulse.Bypass
 {
@@ -404,6 +404,31 @@ namespace NetPulse.Bypass
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool AttachConsole(int dwProcessId);
 
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        private static void TryEnableHighDpiAwareness()
+        {
+            try
+            {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (IntPtr)(-4)
+                if (SetProcessDpiAwarenessContext(new IntPtr(-4)))
+                {
+                    return;
+                }
+            }
+            catch { }
+
+            try
+            {
+                SetProcessDPIAware();
+            }
+            catch { }
+        }
+
         [STAThread]
         private static int Main(string[] args)
         {
@@ -506,7 +531,7 @@ namespace NetPulse.Bypass
                              string.Equals(arg, "--autostart-proxy", StringComparison.OrdinalIgnoreCase) ||
                              string.Equals(arg, "--autostart-wintun", StringComparison.OrdinalIgnoreCase))
                     {
-                        // Backwards-compatible legacy CLI switches — v6.5 always runs the unified automatic engine
+                        // Backwards-compatible legacy CLI switches — v7.0 always runs the unified automatic engine
                         autoStart = true;
                     }
                 }
@@ -649,6 +674,7 @@ namespace NetPulse.Bypass
                     };
                     Application.ApplicationExit += (s, e) => runCleanupOnce();
 
+                    TryEnableHighDpiAwareness();
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
 

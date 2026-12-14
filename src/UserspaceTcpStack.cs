@@ -103,6 +103,35 @@ namespace NetPulse.Bypass
             _stack.WriteToTcb(_tcb, buffer, offset, count, _writeTimeoutMs);
         }
 
+        public void CloseWriteHalf()
+        {
+            if (Volatile.Read(ref _closed) == 0)
+            {
+                _stack.CloseTcbGracefully(_tcb);
+            }
+        }
+
+        internal int TryReadNonBlocking(byte[] buffer, int offset, int count, Action onReady, out bool eof, out bool aborted)
+        {
+            if (Volatile.Read(ref _closed) != 0)
+            {
+                eof = false;
+                aborted = true;
+                return 0;
+            }
+            return _stack.TryReadFromTcbNonBlocking(_tcb, buffer, offset, count, onReady, out eof, out aborted);
+        }
+
+        internal int TryWriteNonBlocking(byte[] buffer, int offset, int count, Action onReady, out bool closed)
+        {
+            if (Volatile.Read(ref _closed) != 0)
+            {
+                closed = true;
+                return 0;
+            }
+            return _stack.TryWriteToTcbNonBlocking(_tcb, buffer, offset, count, onReady, out closed);
+        }
+
         public void Abort()
         {
             if (Interlocked.Exchange(ref _closed, 1) == 0)
@@ -143,15 +172,23 @@ namespace NetPulse.Bypass
         private const int RxRingCapacity = 524288;    // 512 KB per flow
         private const int MaxUnackedBytes = 262144;   // 256 KB in-flight per flow
         private const int MaxTxBurstBytes = 32768;    // 32 KB per burst (~24 segments) to prevent Wintun ring overflow
-        private const int MaxOooSegments = 16;
+        private const int MaxOooSegments = 64;
         private const int DefaultMss = 1460;
         private const int ServerWindowShift = 6;      // 512 KB >> 6 = 8192
         private const int IdleTimeoutMinutes = 45;
+        private const int HalfClosedFinTimeoutSeconds = 20;
+        private const int CloseWaitTimeoutSeconds = 60;
+        private const int ZeroWindowZombieTimeoutSeconds = 60;
+        private const int SegmentSlabSize = 1500;
+        private const int MaxPooledSegmentSlabs = 1024;
 
         internal sealed class UnackedSegment
         {
             public uint Seq;
             public byte[] Payload; // null/empty if pure FIN
+            public int PayloadOffset;
+            public int PayloadLength;
+            public bool PayloadPooled;
             public bool IsFin;
             public long SentTicks;
             public int RetransmitCount;
@@ -161,11 +198,23 @@ namespace NetPulse.Bypass
         {
             public uint Seq;
             public byte[] Data;
+            public int Length;
+            public bool DataPooled;
+        }
+
+        private struct PooledPacket
+        {
+            public byte[] Buffer;
+            public int Length;
+            public bool Pooled;
         }
 
         private const int MaxPooledRxRings = 24;
         private static readonly ConcurrentStack<byte[]> _rxRingPool = new ConcurrentStack<byte[]>();
+        private static readonly ConcurrentStack<byte[]> _segmentSlabPool = new ConcurrentStack<byte[]>();
         private static long _leasedRxRings;
+        [ThreadStatic]
+        private static int _tlsSweepAntiThrottleEpochPlusOne;
 
         public static long LeasedRxRingCount => Math.Max(0, Interlocked.Read(ref _leasedRxRings));
 
@@ -181,6 +230,31 @@ namespace NetPulse.Bypass
             {
                 _rxRingPool.Push(ring);
             }
+        }
+
+        private static byte[] RentSegmentSlab(int requiredSize)
+        {
+            if (requiredSize <= SegmentSlabSize)
+            {
+                byte[] buf;
+                if (_segmentSlabPool.TryPop(out buf)) return buf;
+                return new byte[SegmentSlabSize];
+            }
+            return new byte[requiredSize];
+        }
+
+        private static void ReturnSegmentSlab(byte[] buf)
+        {
+            if (buf != null && buf.Length == SegmentSlabSize && _segmentSlabPool.Count < MaxPooledSegmentSlabs)
+            {
+                _segmentSlabPool.Push(buf);
+            }
+        }
+
+        private static void TrimSegmentSlabPool(int maxRetain)
+        {
+            byte[] dropped;
+            while (_segmentSlabPool.Count > maxRetain && _segmentSlabPool.TryPop(out dropped)) { }
         }
 
         internal sealed class TcpTcb
@@ -205,6 +279,8 @@ namespace NetPulse.Bypass
             public int OurWsShift;
             public uint ClientWnd = 65535;
             public int DupAckCount;
+            public bool InFastRecovery;
+            public uint RecoverSeq;
 
             public byte[] RxRing;
             public int RxHead;
@@ -216,6 +292,9 @@ namespace NetPulse.Bypass
             public bool RemoteFinProcessed;
             public bool Aborted;
             public bool LocalFinSent;
+            public bool EventsDisposed;
+            public Action OnRxAvailable;
+            public Action OnTxAvailable;
 
             public readonly List<OutOfOrderSegment> OooList = new List<OutOfOrderSegment>(8);
             public readonly LinkedList<UnackedSegment> UnackedTx = new LinkedList<UnackedSegment>();
@@ -225,6 +304,7 @@ namespace NetPulse.Bypass
             public long LastActivityTicks;
             public long StateTimestampTicks;
             public long ZeroWndSinceTicks;
+            public long ZeroWindowStartTicks;
             public int SynAckRetries;
 
             private int _resourceRefs = 1; // 1 = stack (_flows); AcquireStreamRef adds +1 for TunTcpStream
@@ -267,15 +347,56 @@ namespace NetPulse.Bypass
             {
                 if (Interlocked.Decrement(ref _resourceRefs) == 0)
                 {
-                    Interlocked.Exchange(ref ResourcesDisposed, 1);
+                    Action rxCb = null;
+                    Action txCb = null;
+                    lock (Lock)
+                    {
+                        EventsDisposed = true;
+                        Interlocked.Exchange(ref ResourcesDisposed, 1);
+                        rxCb = OnRxAvailable;
+                        OnRxAvailable = null;
+                        txCb = OnTxAvailable;
+                        OnTxAvailable = null;
+
+                        foreach (UnackedSegment seg in UnackedTx)
+                        {
+                            if (seg != null && seg.PayloadPooled && seg.Payload != null)
+                            {
+                                ReturnSegmentSlab(seg.Payload);
+                                seg.Payload = null;
+                                seg.PayloadPooled = false;
+                            }
+                        }
+                        UnackedTx.Clear();
+                        UnackedBytes = 0;
+
+                        for (int i = 0; i < OooList.Count; i++)
+                        {
+                            OutOfOrderSegment ooo = OooList[i];
+                            if (ooo != null && ooo.DataPooled && ooo.Data != null)
+                            {
+                                ReturnSegmentSlab(ooo.Data);
+                                ooo.Data = null;
+                                ooo.DataPooled = false;
+                            }
+                        }
+                        OooList.Clear();
+
+                        try { RxReady.Set(); } catch { }
+                        try { TxReady.Set(); } catch { }
+                        try { RxReady.Dispose(); } catch { }
+                        try { TxReady.Dispose(); } catch { }
+                    }
+
                     byte[] ring = Interlocked.Exchange(ref RxRing, null);
                     if (ring != null)
                     {
                         Interlocked.Decrement(ref _leasedRxRings);
                         ReturnRxRing(ring);
                     }
-                    try { RxReady.Dispose(); } catch { }
-                    try { TxReady.Dispose(); } catch { }
+
+                    if (rxCb != null) ScheduleCallback(rxCb);
+                    if (txCb != null) ScheduleCallback(txCb);
                 }
             }
         }
@@ -293,17 +414,55 @@ namespace NetPulse.Bypass
         private readonly object _ctlLock = new object();
         private int _isnSeed = Environment.TickCount ^ 0x4E505431;
         private int _disposed;
+        private long _zeroWindowPersistRetransmits;
+        private long _fastRetransmits;
+        private long _halfClosedReapedCount;
 
-        private static void SafeSetEvent(ManualResetEventSlim evt)
+        public long ZeroWindowPersistRetransmits => Interlocked.Read(ref _zeroWindowPersistRetransmits);
+        public long FastRetransmits => Interlocked.Read(ref _fastRetransmits);
+        public long HalfClosedReapedCount => Interlocked.Read(ref _halfClosedReapedCount);
+
+        private static void SafeSetEventLocked(TcpTcb tcb, ManualResetEventSlim evt)
         {
-            if (evt == null) return;
+            if (tcb == null || evt == null || tcb.EventsDisposed || Volatile.Read(ref tcb.ResourcesDisposed) != 0)
+                return;
             try { evt.Set(); } catch (ObjectDisposedException) { } catch { }
         }
 
-        private static void SafeResetEvent(ManualResetEventSlim evt)
+        private static void SafeResetEventLocked(TcpTcb tcb, ManualResetEventSlim evt)
         {
-            if (evt == null) return;
+            if (tcb == null || evt == null || tcb.EventsDisposed || Volatile.Read(ref tcb.ResourcesDisposed) != 0)
+                return;
             try { evt.Reset(); } catch (ObjectDisposedException) { } catch { }
+        }
+
+        private static void SignalRxReadyLocked(TcpTcb tcb, ref Action rxCb)
+        {
+            SafeSetEventLocked(tcb, tcb.RxReady);
+            if (tcb.OnRxAvailable != null)
+            {
+                rxCb = tcb.OnRxAvailable;
+                tcb.OnRxAvailable = null;
+            }
+        }
+
+        private static void SignalTxReadyLocked(TcpTcb tcb, ref Action txCb)
+        {
+            SafeSetEventLocked(tcb, tcb.TxReady);
+            if (tcb.OnTxAvailable != null)
+            {
+                txCb = tcb.OnTxAvailable;
+                tcb.OnTxAvailable = null;
+            }
+        }
+
+        private static void ScheduleCallback(Action cb)
+        {
+            if (cb == null) return;
+            ThreadPool.UnsafeQueueUserWorkItem(state =>
+            {
+                try { ((Action)state)(); } catch { }
+            }, cb);
         }
 
         private static void TrimIdleRxRingPool(int maxRetain)
@@ -465,11 +624,13 @@ namespace NetPulse.Bypass
             }
 
             bool dispatchAccepted = false;
-            byte[] fastRetransmitPkt = null;
+            PooledPacket fastRetransmitPkt = default(PooledPacket);
             bool sendAckNow = false;
             uint ackSeqToSend = 0, ackAckToSend = 0;
             ushort ackWndToSend = 0;
             bool removeFlowNow = false;
+            Action rxCb = null;
+            Action txCb = null;
 
             lock (existing.Lock)
             {
@@ -479,8 +640,8 @@ namespace NetPulse.Bypass
                 {
                     existing.Aborted = true;
                     existing.State = TcpTcbState.Closed;
-                    existing.RxReady.Set();
-                    existing.TxReady.Set();
+                    SignalRxReadyLocked(existing, ref rxCb);
+                    SignalTxReadyLocked(existing, ref txCb);
                     removeFlowNow = true;
                 }
                 else
@@ -499,11 +660,15 @@ namespace NetPulse.Bypass
                                 existing.UnackedTx.First.Value.SentTicks = nowTicks;
                             }
                             existing.ZeroWndSinceTicks = 0;
-                            existing.TxReady.Set();
+                            existing.ZeroWindowStartTicks = 0;
+                            SignalTxReadyLocked(existing, ref txCb);
                         }
-                        else if (existing.ZeroWndSinceTicks == 0)
+                        else
                         {
-                            existing.ZeroWndSinceTicks = nowTicks;
+                            if (existing.ZeroWndSinceTicks == 0)
+                                existing.ZeroWndSinceTicks = nowTicks;
+                            if (existing.ZeroWindowStartTicks == 0)
+                                existing.ZeroWindowStartTicks = nowTicks;
                         }
 
                         if (existing.State == TcpTcbState.SynReceived)
@@ -529,7 +694,27 @@ namespace NetPulse.Bypass
                             existing.SndUna = pkt.TcpAck;
                             existing.DupAckCount = 0;
                             PruneAckedSegmentsLocked(existing, pkt.TcpAck);
-                            existing.TxReady.Set();
+                            existing.ZeroWindowStartTicks = (existing.ClientWnd == 0) ? nowTicks : 0;
+                            SignalTxReadyLocked(existing, ref txCb);
+
+                            if (existing.InFastRecovery)
+                            {
+                                if (SeqLessThan(pkt.TcpAck, existing.RecoverSeq) && existing.UnackedTx.Count > 0)
+                                {
+                                    // RFC 6582 NewReno Partial ACK: retransmit next unacked segment immediately without waiting for 3 dup-ACKs!
+                                    UnackedSegment nextLost = existing.UnackedTx.First.Value;
+                                    if (!nextLost.IsFin)
+                                    {
+                                        nextLost.SentTicks = nowTicks;
+                                        fastRetransmitPkt = BuildDataPacket(existing, nextLost);
+                                        Interlocked.Increment(ref _fastRetransmits);
+                                    }
+                                }
+                                else
+                                {
+                                    existing.InFastRecovery = false;
+                                }
+                            }
 
                             if (existing.State == TcpTcbState.FinWait1 && existing.LocalFinSent && existing.SndUna == existing.SndNxt)
                             {
@@ -556,8 +741,14 @@ namespace NetPulse.Bypass
                                     if (existing.DupAckCount == 3 ||
                                         (nowTicks - headSeg.SentTicks) >= TimeSpan.FromMilliseconds(100).Ticks)
                                     {
+                                        if (!existing.InFastRecovery)
+                                        {
+                                            existing.InFastRecovery = true;
+                                            existing.RecoverSeq = existing.SndNxt;
+                                        }
                                         headSeg.SentTicks = nowTicks;
-                                        fastRetransmitPkt = BuildDataPacketBytes(existing, headSeg);
+                                        fastRetransmitPkt = BuildDataPacket(existing, headSeg);
+                                        Interlocked.Increment(ref _fastRetransmits);
                                     }
                                 }
                             }
@@ -573,7 +764,7 @@ namespace NetPulse.Bypass
                         int accepted = IngestInboundDataLocked(existing, buf, pkt.PayloadOffset, pkt.PayloadLength, pkt.TcpSeq);
                         if (accepted > 0)
                         {
-                            existing.RxReady.Set();
+                            SignalRxReadyLocked(existing, ref rxCb);
                         }
                         sendAckNow = true;
                     }
@@ -593,7 +784,7 @@ namespace NetPulse.Bypass
                     {
                         existing.RemoteFinProcessed = true;
                         existing.RcvNxt = unchecked(existing.RcvNxt + 1u);
-                        existing.RxReady.Set();
+                        SignalRxReadyLocked(existing, ref rxCb);
                         sendAckNow = true;
                         if (existing.State == TcpTcbState.Established)
                         {
@@ -624,15 +815,17 @@ namespace NetPulse.Bypass
                     removed.ReleaseStackRef();
                 }
             }
-            if (fastRetransmitPkt != null)
+            if (fastRetransmitPkt.Buffer != null)
             {
-                WriteSafe(fastRetransmitPkt, fastRetransmitPkt.Length);
+                SendAndReleasePacket(fastRetransmitPkt);
             }
             if (sendAckNow)
             {
                 SendControlPacket(key.ServerIp, key.ServerPort, key.ClientIp, key.ClientPort,
                     ackSeqToSend, ackAckToSend, PacketDesyncCodec.TcpFlagAck, ackWndToSend);
             }
+            if (rxCb != null) ScheduleCallback(rxCb);
+            if (txCb != null) ScheduleCallback(txCb);
             if (dispatchAccepted)
             {
                 EnsureThreadPoolHeadroom();
@@ -690,9 +883,15 @@ namespace NetPulse.Bypass
                 }
                 if (!dup)
                 {
-                    byte[] copy = new byte[payloadLen];
+                    byte[] copy = RentSegmentSlab(payloadLen);
                     Buffer.BlockCopy(buf, payloadOff, copy, 0, payloadLen);
-                    tcb.OooList.Add(new OutOfOrderSegment { Seq = seq, Data = copy });
+                    tcb.OooList.Add(new OutOfOrderSegment
+                    {
+                        Seq = seq,
+                        Data = copy,
+                        Length = payloadLen,
+                        DataPooled = (copy.Length == SegmentSlabSize)
+                    });
                 }
             }
 
@@ -713,7 +912,7 @@ namespace NetPulse.Bypass
                     int diff = unchecked((int)(seg.Seq - tcb.RcvNxt));
                     if (diff <= 0)
                     {
-                        int rem = diff + seg.Data.Length;
+                        int rem = diff + seg.Length;
                         if (rem > 0)
                         {
                             int avail = RxRingCapacity - tcb.RxCount;
@@ -726,6 +925,12 @@ namespace NetPulse.Bypass
                                 if (take == rem)
                                 {
                                     tcb.OooList.RemoveAt(i);
+                                    if (seg.DataPooled && seg.Data != null)
+                                    {
+                                        ReturnSegmentSlab(seg.Data);
+                                        seg.Data = null;
+                                        seg.DataPooled = false;
+                                    }
                                     progressed = true;
                                 }
                             }
@@ -733,6 +938,12 @@ namespace NetPulse.Bypass
                         else
                         {
                             tcb.OooList.RemoveAt(i);
+                            if (seg.DataPooled && seg.Data != null)
+                            {
+                                ReturnSegmentSlab(seg.Data);
+                                seg.Data = null;
+                                seg.DataPooled = false;
+                            }
                             progressed = true;
                         }
                     }
@@ -774,9 +985,151 @@ namespace NetPulse.Bypass
             return take;
         }
 
+        private static bool ShouldSendWindowUpdateLocked(TcpTcb tcb)
+        {
+            int freeNow = Math.Max(0, RxRingCapacity - tcb.RxCount);
+            int effectiveFree = (tcb.OurWsShift == 0) ? Math.Min(65535, freeNow) : freeNow;
+            int lastAdv = tcb.LastAdvertisedFree;
+            return (lastAdv < 16384 && effectiveFree >= 16384) || (effectiveFree - lastAdv >= 65536);
+        }
+
+        internal int TryReadFromTcbNonBlocking(TcpTcb tcb, byte[] dst, int offset, int count, Action onReady, out bool eof, out bool aborted)
+        {
+            eof = false;
+            aborted = false;
+            ushort sendAckWnd = 0;
+            uint seq = 0, ack = 0;
+            bool sendWindowUpdate = false;
+            int read = 0;
+
+            lock (tcb.Lock)
+            {
+                if (tcb.RxCount > 0)
+                {
+                    read = ReadFromRingLocked(tcb, dst, offset, count);
+                    tcb.LastActivityTicks = NowUtcTicks();
+                    if (tcb.RxCount == 0 && !tcb.RemoteFinProcessed && !tcb.Aborted)
+                    {
+                        SafeResetEventLocked(tcb, tcb.RxReady);
+                    }
+                    if (ShouldSendWindowUpdateLocked(tcb))
+                    {
+                        sendWindowUpdate = true;
+                        seq = tcb.SndNxt;
+                        ack = tcb.RcvNxt;
+                        sendAckWnd = ComputeAdvertisedWindowLocked(tcb);
+                    }
+                }
+                else if (tcb.RemoteFinProcessed)
+                {
+                    eof = true;
+                    return 0;
+                }
+                else if (tcb.Aborted || tcb.State == TcpTcbState.Closed || tcb.EventsDisposed || Volatile.Read(ref _disposed) != 0)
+                {
+                    aborted = true;
+                    return 0;
+                }
+                else
+                {
+                    SafeResetEventLocked(tcb, tcb.RxReady);
+                    tcb.OnRxAvailable = onReady;
+                    return -1;
+                }
+            }
+
+            if (sendWindowUpdate)
+            {
+                SendControlPacket(tcb.Key.ServerIp, tcb.Key.ServerPort, tcb.Key.ClientIp, tcb.Key.ClientPort,
+                    seq, ack, PacketDesyncCodec.TcpFlagAck, sendAckWnd);
+            }
+            return read;
+        }
+
+        internal int TryWriteToTcbNonBlocking(TcpTcb tcb, byte[] src, int offset, int count, Action onReady, out bool closed)
+        {
+            closed = false;
+            if (count <= 0) return 0;
+
+            List<PooledPacket> packetsToSend = null;
+            int written = 0;
+
+            lock (tcb.Lock)
+            {
+                if (tcb.Aborted || tcb.LocalFinSent || tcb.State == TcpTcbState.Closed || tcb.EventsDisposed || Volatile.Read(ref _disposed) != 0)
+                {
+                    closed = true;
+                    return 0;
+                }
+
+                int seqInFlight = Math.Max(0, unchecked((int)(tcb.SndNxt - tcb.SndUna)));
+                int inFlight = Math.Max(tcb.UnackedBytes, seqInFlight);
+                long winSpace = (long)tcb.ClientWnd - inFlight;
+                int canQueue = MaxUnackedBytes - inFlight;
+                int budget = (int)Math.Min(MaxTxBurstBytes, Math.Min(count, Math.Min(Math.Max(0, winSpace), Math.Max(0, canQueue))));
+
+                if (budget > 0)
+                {
+                    tcb.ZeroWndSinceTicks = 0;
+                    tcb.ZeroWindowStartTicks = 0;
+                    int mss = Math.Max(536, Math.Min(tcb.PeerMss, EffectiveMss));
+                    packetsToSend = new List<PooledPacket>(Math.Max(1, (budget / mss) + 1));
+                    long nowTicks = NowUtcTicks();
+                    tcb.LastActivityTicks = nowTicks;
+
+                    while (written < budget)
+                    {
+                        int chunkLen = Math.Min(mss, budget - written);
+                        byte[] copy = RentSegmentSlab(chunkLen);
+                        Buffer.BlockCopy(src, offset + written, copy, 0, chunkLen);
+
+                        var seg = new UnackedSegment
+                        {
+                            Seq = tcb.SndNxt,
+                            Payload = copy,
+                            PayloadOffset = 0,
+                            PayloadLength = chunkLen,
+                            PayloadPooled = (copy.Length == SegmentSlabSize),
+                            IsFin = false,
+                            SentTicks = nowTicks,
+                            RetransmitCount = 0
+                        };
+                        tcb.SndNxt = unchecked(tcb.SndNxt + (uint)chunkLen);
+                        tcb.UnackedTx.AddLast(seg);
+                        tcb.UnackedBytes += chunkLen;
+                        written += chunkLen;
+
+                        bool isLast = (written >= count) || (written >= budget);
+                        packetsToSend.Add(BuildDataPacket(tcb, seg, isLast));
+                    }
+                }
+                else
+                {
+                    if (tcb.ClientWnd == 0)
+                    {
+                        long nowTicks = NowUtcTicks();
+                        if (tcb.ZeroWndSinceTicks == 0) tcb.ZeroWndSinceTicks = nowTicks;
+                        if (tcb.ZeroWindowStartTicks == 0) tcb.ZeroWindowStartTicks = nowTicks;
+                    }
+                    SafeResetEventLocked(tcb, tcb.TxReady);
+                    tcb.OnTxAvailable = onReady;
+                    return 0;
+                }
+            }
+
+            if (packetsToSend != null)
+            {
+                for (int i = 0; i < packetsToSend.Count; i++)
+                {
+                    SendAndReleasePacket(packetsToSend[i]);
+                }
+            }
+            return written;
+        }
+
         internal int ReadFromTcb(TcpTcb tcb, byte[] dst, int offset, int count, int timeoutMs)
         {
-            long deadlineTicks = timeoutMs > 0 ? DateTime.UtcNow.AddMilliseconds(timeoutMs).Ticks : 0;
+            long deadlineTicks = timeoutMs > 0 ? NowUtcTicks() + (long)timeoutMs * TimeSpan.TicksPerMillisecond : 0;
             while (true)
             {
                 ushort sendAckWnd = 0;
@@ -789,14 +1142,12 @@ namespace NetPulse.Bypass
                     if (tcb.RxCount > 0)
                     {
                         read = ReadFromRingLocked(tcb, dst, offset, count);
-                        tcb.LastActivityTicks = DateTime.UtcNow.Ticks;
+                        tcb.LastActivityTicks = NowUtcTicks();
                         if (tcb.RxCount == 0 && !tcb.RemoteFinProcessed && !tcb.Aborted)
                         {
-                            tcb.RxReady.Reset();
+                            SafeResetEventLocked(tcb, tcb.RxReady);
                         }
-                        int freeNow = Math.Max(0, RxRingCapacity - tcb.RxCount);
-                        int lastAdv = tcb.LastAdvertisedFree;
-                        if ((lastAdv < 32768 && freeNow >= 65536) || (freeNow - lastAdv >= 65536))
+                        if (ShouldSendWindowUpdateLocked(tcb))
                         {
                             sendWindowUpdate = true;
                             seq = tcb.SndNxt;
@@ -819,36 +1170,38 @@ namespace NetPulse.Bypass
 
                     if (tcb.RemoteFinProcessed)
                         return 0;
-                    if (tcb.Aborted || tcb.State == TcpTcbState.Closed || Volatile.Read(ref _disposed) != 0)
+                    if (tcb.Aborted || tcb.State == TcpTcbState.Closed || tcb.EventsDisposed || Volatile.Read(ref _disposed) != 0)
                         throw new IOException("Connection reset by peer");
 
-                    tcb.RxReady.Reset();
+                    SafeResetEventLocked(tcb, tcb.RxReady);
                 }
 
                 int waitSlice = 500;
                 if (deadlineTicks > 0)
                 {
-                    long remMs = (deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond;
+                    long remMs = (deadlineTicks - NowUtcTicks()) / TimeSpan.TicksPerMillisecond;
                     if (remMs <= 0)
                         throw new IOException("Read timed out", new SocketException((int)SocketError.TimedOut));
                     waitSlice = (int)Math.Min(500, remMs);
                 }
 
-                try { tcb.RxReady.Wait(waitSlice); } catch { }
+                if (Volatile.Read(ref tcb.ResourcesDisposed) != 0)
+                    throw new IOException("Connection reset by peer");
+                try { tcb.RxReady.Wait(waitSlice); } catch (ObjectDisposedException) { } catch { }
             }
         }
 
         internal void WriteToTcb(TcpTcb tcb, byte[] src, int offset, int count, int timeoutMs)
         {
             int written = 0;
-            long deadlineTicks = timeoutMs > 0 ? DateTime.UtcNow.AddMilliseconds(timeoutMs).Ticks : 0;
+            long deadlineTicks = timeoutMs > 0 ? NowUtcTicks() + (long)timeoutMs * TimeSpan.TicksPerMillisecond : 0;
 
             while (written < count)
             {
-                List<byte[]> packetsToSend = null;
+                List<PooledPacket> packetsToSend = null;
                 lock (tcb.Lock)
                 {
-                    if (tcb.Aborted || tcb.LocalFinSent || tcb.State == TcpTcbState.Closed || Volatile.Read(ref _disposed) != 0)
+                    if (tcb.Aborted || tcb.LocalFinSent || tcb.State == TcpTcbState.Closed || tcb.EventsDisposed || Volatile.Read(ref _disposed) != 0)
                         throw new IOException("TCP connection closed");
 
                     int seqInFlight = Math.Max(0, unchecked((int)(tcb.SndNxt - tcb.SndUna)));
@@ -860,8 +1213,9 @@ namespace NetPulse.Bypass
                     if (budget > 0)
                     {
                         tcb.ZeroWndSinceTicks = 0;
+                        tcb.ZeroWindowStartTicks = 0;
                         int mss = Math.Max(536, Math.Min(tcb.PeerMss, EffectiveMss));
-                        packetsToSend = new List<byte[]>(Math.Max(1, (budget / mss) + 1));
+                        packetsToSend = new List<PooledPacket>(Math.Max(1, (budget / mss) + 1));
                         long nowTicks = NowUtcTicks();
                         tcb.LastActivityTicks = nowTicks;
 
@@ -869,13 +1223,16 @@ namespace NetPulse.Bypass
                         while (written < end)
                         {
                             int chunkLen = Math.Min(mss, end - written);
-                            byte[] copy = new byte[chunkLen];
+                            byte[] copy = RentSegmentSlab(chunkLen);
                             Buffer.BlockCopy(src, offset + written, copy, 0, chunkLen);
 
                             var seg = new UnackedSegment
                             {
                                 Seq = tcb.SndNxt,
                                 Payload = copy,
+                                PayloadOffset = 0,
+                                PayloadLength = chunkLen,
+                                PayloadPooled = (copy.Length == SegmentSlabSize),
                                 IsFin = false,
                                 SentTicks = nowTicks,
                                 RetransmitCount = 0
@@ -886,16 +1243,18 @@ namespace NetPulse.Bypass
                             written += chunkLen;
 
                             bool isLast = (written >= count) || (written >= end);
-                            packetsToSend.Add(BuildDataPacketBytes(tcb, seg, isLast));
+                            packetsToSend.Add(BuildDataPacket(tcb, seg, isLast));
                         }
                     }
                     else
                     {
-                        if (tcb.ClientWnd == 0 && tcb.ZeroWndSinceTicks == 0)
+                        if (tcb.ClientWnd == 0)
                         {
-                            tcb.ZeroWndSinceTicks = NowUtcTicks();
+                            long nowTicks = NowUtcTicks();
+                            if (tcb.ZeroWndSinceTicks == 0) tcb.ZeroWndSinceTicks = nowTicks;
+                            if (tcb.ZeroWindowStartTicks == 0) tcb.ZeroWindowStartTicks = nowTicks;
                         }
-                        tcb.TxReady.Reset();
+                        SafeResetEventLocked(tcb, tcb.TxReady);
                     }
                 }
 
@@ -903,7 +1262,7 @@ namespace NetPulse.Bypass
                 {
                     for (int i = 0; i < packetsToSend.Count; i++)
                     {
-                        WriteSafe(packetsToSend[i], packetsToSend[i].Length);
+                        SendAndReleasePacket(packetsToSend[i]);
                     }
                     continue;
                 }
@@ -911,26 +1270,30 @@ namespace NetPulse.Bypass
                 int waitSlice = 250;
                 if (deadlineTicks > 0)
                 {
-                    long remMs = (deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond;
+                    long remMs = (deadlineTicks - NowUtcTicks()) / TimeSpan.TicksPerMillisecond;
                     if (remMs <= 0)
                         throw new IOException("Write timed out", new SocketException((int)SocketError.TimedOut));
                     waitSlice = (int)Math.Min(250, remMs);
                 }
 
-                try { tcb.TxReady.Wait(waitSlice); } catch { }
+                if (Volatile.Read(ref tcb.ResourcesDisposed) != 0)
+                    throw new IOException("TCP connection closed");
+                try { tcb.TxReady.Wait(waitSlice); } catch (ObjectDisposedException) { } catch { }
             }
         }
 
         internal void CloseTcbGracefully(TcpTcb tcb)
         {
-            byte[] finPkt = null;
+            PooledPacket finPkt = default(PooledPacket);
+            Action rxCb = null;
+            Action txCb = null;
             lock (tcb.Lock)
             {
                 if (tcb.Aborted || tcb.LocalFinSent || tcb.State == TcpTcbState.Closed)
                     return;
 
                 tcb.LocalFinSent = true;
-                long nowTicks = DateTime.UtcNow.Ticks;
+                long nowTicks = NowUtcTicks();
                 tcb.LastActivityTicks = nowTicks;
                 tcb.StateTimestampTicks = nowTicks;
 
@@ -938,6 +1301,9 @@ namespace NetPulse.Bypass
                 {
                     Seq = tcb.SndNxt,
                     Payload = null,
+                    PayloadOffset = 0,
+                    PayloadLength = 0,
+                    PayloadPooled = false,
                     IsFin = true,
                     SentTicks = nowTicks,
                     RetransmitCount = 0
@@ -945,15 +1311,17 @@ namespace NetPulse.Bypass
                 tcb.SndNxt = unchecked(tcb.SndNxt + 1u);
                 tcb.UnackedTx.AddLast(finSeg);
                 tcb.State = (tcb.State == TcpTcbState.CloseWait) ? TcpTcbState.LastAck : TcpTcbState.FinWait1;
-                finPkt = BuildDataPacketBytes(tcb, finSeg, false);
-                tcb.RxReady.Set();
-                tcb.TxReady.Set();
+                finPkt = BuildDataPacket(tcb, finSeg, false);
+                SignalRxReadyLocked(tcb, ref rxCb);
+                SignalTxReadyLocked(tcb, ref txCb);
             }
 
-            if (finPkt != null)
+            if (finPkt.Buffer != null)
             {
-                WriteSafe(finPkt, finPkt.Length);
+                SendAndReleasePacket(finPkt);
             }
+            if (rxCb != null) ScheduleCallback(rxCb);
+            if (txCb != null) ScheduleCallback(txCb);
         }
 
         internal void AbortTcb(TcpTcb tcb, bool sendRst)
@@ -968,6 +1336,8 @@ namespace NetPulse.Bypass
 
             uint seq = 0, ack = 0;
             bool shouldSend = false;
+            Action rxCb = null;
+            Action txCb = null;
             lock (tcb.Lock)
             {
                 if (!tcb.Aborted)
@@ -977,8 +1347,8 @@ namespace NetPulse.Bypass
                     seq = tcb.SndNxt;
                     ack = tcb.RcvNxt;
                     shouldSend = sendRst;
-                    tcb.RxReady.Set();
-                    tcb.TxReady.Set();
+                    SignalRxReadyLocked(tcb, ref rxCb);
+                    SignalTxReadyLocked(tcb, ref txCb);
                 }
             }
             if (shouldSend)
@@ -986,12 +1356,14 @@ namespace NetPulse.Bypass
                 SendControlPacket(key.ServerIp, key.ServerPort, key.ClientIp, key.ClientPort,
                     seq, ack, (byte)(PacketDesyncCodec.TcpFlagRst | PacketDesyncCodec.TcpFlagAck), 0);
             }
+            if (rxCb != null) ScheduleCallback(rxCb);
+            if (txCb != null) ScheduleCallback(txCb);
             tcb.ReleaseStackRef();
         }
 
         internal void ExpireSynReceivedForTest()
         {
-            long staleTicks = DateTime.UtcNow.AddSeconds(-10).Ticks;
+            long staleTicks = NowUtcTicks() - TimeSpan.FromSeconds(10).Ticks;
             foreach (var kv in _flows)
             {
                 lock (kv.Value.Lock)
@@ -1014,9 +1386,14 @@ namespace NetPulse.Bypass
             if (Interlocked.CompareExchange(ref _sweepInFlight, 1, 0) != 0) return;
             try
             {
+                int localEpoch = _tlsSweepAntiThrottleEpochPlusOne - 1;
+                NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref localEpoch);
+                _tlsSweepAntiThrottleEpochPlusOne = localEpoch + 1;
+
                 if (_flows.IsEmpty)
                 {
                     TrimIdleRxRingPool(4);
+                    TrimSegmentSlabPool(64);
                     if (Interlocked.CompareExchange(ref _sweepTimerArmed, 0, 1) == 1)
                     {
                         try { _sweepTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
@@ -1026,8 +1403,11 @@ namespace NetPulse.Bypass
                 }
                 long nowTicks = NowUtcTicks();
                 long timeWaitCutoff = TimeSpan.FromSeconds(2).Ticks;
+                long halfClosedFinCutoff = TimeSpan.FromSeconds(HalfClosedFinTimeoutSeconds).Ticks;
+                long closeWaitCutoff = TimeSpan.FromSeconds(CloseWaitTimeoutSeconds).Ticks;
                 long idleCutoff = TimeSpan.FromMinutes(IdleTimeoutMinutes).Ticks;
                 long zeroWndCutoff = TimeSpan.FromMilliseconds(500).Ticks;
+                long zeroWndZombieCutoff = TimeSpan.FromSeconds(ZeroWindowZombieTimeoutSeconds).Ticks;
 
                 foreach (var kv in _flows)
                 {
@@ -1038,7 +1418,10 @@ namespace NetPulse.Bypass
                     bool sendZeroWndAck = false;
                     uint ackSeq = 0, ackAck = 0, abortSeq = 0, abortAck = 0;
                     ushort ackWnd = 0;
-                    List<byte[]> retransmits = null;
+                    PooledPacket zeroWndDataProbe = default(PooledPacket);
+                    List<PooledPacket> retransmits = null;
+                    Action rxCb = null;
+                    Action txCb = null;
 
                     lock (tcb.Lock)
                     {
@@ -1059,8 +1442,8 @@ namespace NetPulse.Bypass
                                 {
                                     tcb.Aborted = true;
                                     tcb.State = TcpTcbState.Closed;
-                                    SafeSetEvent(tcb.RxReady);
-                                    SafeSetEvent(tcb.TxReady);
+                                    SignalRxReadyLocked(tcb, ref rxCb);
+                                    SignalTxReadyLocked(tcb, ref txCb);
                                     remove = true;
                                 }
                                 else
@@ -1070,34 +1453,88 @@ namespace NetPulse.Bypass
                                 }
                             }
                         }
+                        else if ((tcb.State == TcpTcbState.FinWait1 ||
+                                  tcb.State == TcpTcbState.FinWait2 ||
+                                  tcb.State == TcpTcbState.LastAck) &&
+                                 (nowTicks - tcb.LastActivityTicks) >= halfClosedFinCutoff)
+                        {
+                            tcb.Aborted = true;
+                            tcb.State = TcpTcbState.Closed;
+                            abortSeq = tcb.SndNxt;
+                            abortAck = tcb.RcvNxt;
+                            SignalRxReadyLocked(tcb, ref rxCb);
+                            SignalTxReadyLocked(tcb, ref txCb);
+                            remove = true;
+                            abortWithRst = true;
+                            Interlocked.Increment(ref _halfClosedReapedCount);
+                        }
+                        else if (tcb.State == TcpTcbState.CloseWait &&
+                                 (nowTicks - tcb.LastActivityTicks) >= closeWaitCutoff)
+                        {
+                            tcb.Aborted = true;
+                            tcb.State = TcpTcbState.Closed;
+                            abortSeq = tcb.SndNxt;
+                            abortAck = tcb.RcvNxt;
+                            SignalRxReadyLocked(tcb, ref rxCb);
+                            SignalTxReadyLocked(tcb, ref txCb);
+                            remove = true;
+                            abortWithRst = true;
+                            Interlocked.Increment(ref _halfClosedReapedCount);
+                        }
                         else if ((nowTicks - tcb.LastActivityTicks) >= idleCutoff)
                         {
                             tcb.Aborted = true;
                             tcb.State = TcpTcbState.Closed;
                             abortSeq = tcb.SndNxt;
                             abortAck = tcb.RcvNxt;
-                            SafeSetEvent(tcb.RxReady);
-                            SafeSetEvent(tcb.TxReady);
+                            SignalRxReadyLocked(tcb, ref rxCb);
+                            SignalTxReadyLocked(tcb, ref txCb);
                             remove = true;
                             abortWithRst = true;
                         }
                         else if (tcb.ClientWnd == 0)
                         {
-                            // RFC 793 §3.7 Zero-Window Persist (MUST run BEFORE UnackedTx RTO!):
-                            // When YouTube MSE buffer fills and Chrome advertises ClientWnd == 0 while unacked
-                            // segments exist, NEVER increment RetransmitCount or RST the video flow — send a
-                            // persist probe every 500ms so playback resumes instantly without F5 when window reopens!
+                            // RFC 9293 §3.8.6.1 Zero-Window Persist (MUST run BEFORE UnackedTx RTO!):
+                            // Emit a 1-byte probe at SndUna (head.Payload[0]) when unacked data exists so lost-segment +
+                            // win=0 deadlocks recover immediately, plus a SndUna-1 window probe. Do NOT bump LastActivityTicks
+                            // on persist probes; reap stuck win=0 zombies after 60s without ACK advance.
+                            if (tcb.ZeroWindowStartTicks == 0)
+                            {
+                                tcb.ZeroWindowStartTicks = nowTicks;
+                            }
                             if (tcb.ZeroWndSinceTicks == 0)
                             {
                                 tcb.ZeroWndSinceTicks = nowTicks;
                             }
+                            else if ((nowTicks - tcb.ZeroWindowStartTicks) >= zeroWndZombieCutoff)
+                            {
+                                tcb.Aborted = true;
+                                tcb.State = TcpTcbState.Closed;
+                                abortSeq = tcb.SndNxt;
+                                abortAck = tcb.RcvNxt;
+                                SignalRxReadyLocked(tcb, ref rxCb);
+                                SignalTxReadyLocked(tcb, ref txCb);
+                                remove = true;
+                                abortWithRst = true;
+                            }
                             else if ((nowTicks - tcb.ZeroWndSinceTicks) >= zeroWndCutoff)
                             {
                                 tcb.ZeroWndSinceTicks = nowTicks;
-                                tcb.LastActivityTicks = nowTicks;
+                                if (tcb.UnackedTx.Count > 0)
+                                {
+                                    UnackedSegment head = tcb.UnackedTx.First.Value;
+                                    if (!head.IsFin && head.Payload != null && head.PayloadLength > 0)
+                                    {
+                                        zeroWndDataProbe = BuildZeroWindowProbePacket(tcb, head.Seq, head.Payload[head.PayloadOffset]);
+                                        Interlocked.Increment(ref _zeroWindowPersistRetransmits);
+                                    }
+                                    ackSeq = unchecked(tcb.SndUna - 1u);
+                                }
+                                else
+                                {
+                                    ackSeq = unchecked(tcb.SndNxt - 1u);
+                                }
                                 sendZeroWndAck = true;
-                                // SndUna - 1 matches peer RCV.NXT - 1 even when unacked data exists
-                                ackSeq = unchecked((tcb.UnackedTx.Count > 0 ? tcb.SndUna : tcb.SndNxt) - 1u);
                                 ackAck = tcb.RcvNxt;
                                 ackWnd = ComputeAdvertisedWindowLocked(tcb);
                             }
@@ -1114,21 +1551,22 @@ namespace NetPulse.Bypass
                                     tcb.State = TcpTcbState.Closed;
                                     abortSeq = tcb.SndNxt;
                                     abortAck = tcb.RcvNxt;
-                                    SafeSetEvent(tcb.RxReady);
-                                    SafeSetEvent(tcb.TxReady);
+                                    SignalRxReadyLocked(tcb, ref rxCb);
+                                    SignalTxReadyLocked(tcb, ref txCb);
                                     remove = true;
                                     abortWithRst = true;
                                 }
                                 else
                                 {
-                                    retransmits = new List<byte[]>(Math.Min(8, tcb.UnackedTx.Count));
+                                    tcb.InFastRecovery = false;
+                                    retransmits = new List<PooledPacket>(Math.Min(8, tcb.UnackedTx.Count));
                                     int maxResend = 8;
                                     foreach (var seg in tcb.UnackedTx)
                                     {
                                         if (maxResend-- <= 0) break;
                                         seg.SentTicks = nowTicks;
                                         seg.RetransmitCount++;
-                                        retransmits.Add(BuildDataPacketBytes(tcb, seg, false));
+                                        retransmits.Add(BuildDataPacket(tcb, seg, false));
                                     }
                                 }
                             }
@@ -1144,6 +1582,8 @@ namespace NetPulse.Bypass
                             SendControlPacket(kv.Key.ServerIp, kv.Key.ServerPort, kv.Key.ClientIp, kv.Key.ClientPort,
                                 abortSeq, abortAck, (byte)(PacketDesyncCodec.TcpFlagRst | PacketDesyncCodec.TcpFlagAck), 0);
                         }
+                        if (rxCb != null) ScheduleCallback(rxCb);
+                        if (txCb != null) ScheduleCallback(txCb);
                         tcb.ReleaseStackRef();
                         continue;
                     }
@@ -1156,8 +1596,12 @@ namespace NetPulse.Bypass
                     {
                         for (int i = 0; i < retransmits.Count; i++)
                         {
-                            WriteSafe(retransmits[i], retransmits[i].Length);
+                            SendAndReleasePacket(retransmits[i]);
                         }
+                    }
+                    if (zeroWndDataProbe.Buffer != null)
+                    {
+                        SendAndReleasePacket(zeroWndDataProbe);
                     }
                     if (sendZeroWndAck)
                     {
@@ -1178,26 +1622,31 @@ namespace NetPulse.Bypass
             while (tcb.UnackedTx.Count > 0)
             {
                 UnackedSegment head = tcb.UnackedTx.First.Value;
-                uint segLen = head.IsFin ? 1u : (uint)(head.Payload != null ? head.Payload.Length : 0);
+                uint segLen = head.IsFin ? 1u : (uint)head.PayloadLength;
                 uint segEnd = unchecked(head.Seq + segLen);
                 if (SeqLessOrEqual(segEnd, ack))
                 {
                     tcb.UnackedTx.RemoveFirst();
-                    if (!head.IsFin && head.Payload != null)
+                    if (!head.IsFin && head.PayloadLength > 0)
                     {
-                        tcb.UnackedBytes = Math.Max(0, tcb.UnackedBytes - head.Payload.Length);
+                        tcb.UnackedBytes = Math.Max(0, tcb.UnackedBytes - head.PayloadLength);
+                    }
+                    if (head.PayloadPooled && head.Payload != null)
+                    {
+                        ReturnSegmentSlab(head.Payload);
+                        head.Payload = null;
+                        head.PayloadPooled = false;
                     }
                 }
-                else if (!head.IsFin && head.Payload != null && SeqLessThan(head.Seq, ack) && SeqLessThan(ack, segEnd))
+                else if (!head.IsFin && head.Payload != null && head.PayloadLength > 0 && SeqLessThan(head.Seq, ack) && SeqLessThan(ack, segEnd))
                 {
-                    // Partial ACK inside head segment: trim acknowledged prefix so UnackedBytes & retransmits stay exact!
+                    // Partial ACK inside head segment: zero-allocation offset advance so UnackedBytes & retransmits stay exact!
                     int ackedPrefix = unchecked((int)(ack - head.Seq));
-                    int remaining = head.Payload.Length - ackedPrefix;
+                    int remaining = head.PayloadLength - ackedPrefix;
                     if (ackedPrefix > 0 && remaining > 0)
                     {
-                        byte[] tail = new byte[remaining];
-                        Buffer.BlockCopy(head.Payload, ackedPrefix, tail, 0, remaining);
-                        head.Payload = tail;
+                        head.PayloadOffset += ackedPrefix;
+                        head.PayloadLength = remaining;
                         head.Seq = ack;
                         head.RetransmitCount = 0;
                         tcb.UnackedBytes = Math.Max(0, tcb.UnackedBytes - ackedPrefix);
@@ -1218,9 +1667,9 @@ namespace NetPulse.Bypass
         private static ushort ComputeAdvertisedWindowLocked(TcpTcb tcb)
         {
             int free = Math.Max(0, RxRingCapacity - tcb.RxCount);
-            tcb.LastAdvertisedFree = free;
             int scaled = free >> tcb.OurWsShift;
             if (scaled > 65535) scaled = 65535;
+            tcb.LastAdvertisedFree = scaled << tcb.OurWsShift;
             return (ushort)scaled;
         }
 
@@ -1236,9 +1685,9 @@ namespace NetPulse.Bypass
                 seq = tcb.ServerIsn;
                 ack = tcb.RcvNxt;
                 int free = Math.Max(0, RxRingCapacity - tcb.RxCount);
-                tcb.LastAdvertisedFree = free;
                 // RFC 7323 §2.2: Window field in SYN-ACK itself is NEVER scaled
                 wnd = (ushort)Math.Min(65535, free);
+                tcb.LastAdvertisedFree = wnd;
             }
 
             int optLen = includeWs ? 8 : 4;
@@ -1306,11 +1755,12 @@ namespace NetPulse.Bypass
             }
         }
 
-        private byte[] BuildDataPacketBytes(TcpTcb tcb, UnackedSegment seg, bool psh = false)
+        private PooledPacket BuildDataPacket(TcpTcb tcb, UnackedSegment seg, bool psh = false)
         {
-            int payloadLen = seg.Payload != null ? seg.Payload.Length : 0;
+            int payloadLen = (!seg.IsFin && seg.Payload != null) ? seg.PayloadLength : 0;
             int totalLen = 40 + payloadLen;
-            byte[] pkt = new byte[totalLen];
+            byte[] pkt = RentSegmentSlab(totalLen);
+            Array.Clear(pkt, 0, 40);
             pkt[0] = 0x45;
             PacketDesyncCodec.WriteUInt16Be(pkt, 2, (ushort)totalLen);
             PacketDesyncCodec.WriteUInt16Be(pkt, 4, (ushort)((seg.Seq ^ tcb.Key.ClientPort) & 0xFFFF));
@@ -1333,10 +1783,53 @@ namespace NetPulse.Bypass
 
             if (payloadLen > 0)
             {
-                Buffer.BlockCopy(seg.Payload, 0, pkt, 40, payloadLen);
+                Buffer.BlockCopy(seg.Payload, seg.PayloadOffset, pkt, 40, payloadLen);
             }
             PacketDesyncCodec.UpdateChecksums(pkt, totalLen);
-            return pkt;
+            return new PooledPacket { Buffer = pkt, Length = totalLen, Pooled = (pkt.Length == SegmentSlabSize) };
+        }
+
+        private PooledPacket BuildZeroWindowProbePacket(TcpTcb tcb, uint seq, byte probeByte)
+        {
+            const int totalLen = 41;
+            byte[] pkt = RentSegmentSlab(totalLen);
+            Array.Clear(pkt, 0, 40);
+            pkt[0] = 0x45;
+            PacketDesyncCodec.WriteUInt16Be(pkt, 2, totalLen);
+            PacketDesyncCodec.WriteUInt16Be(pkt, 4, (ushort)((seq ^ tcb.Key.ClientPort) & 0xFFFF));
+            pkt[6] = 0x40;
+            pkt[8] = 64;
+            pkt[9] = 6;
+            PacketDesyncCodec.WriteUInt32Be(pkt, 12, tcb.Key.ServerIp);
+            PacketDesyncCodec.WriteUInt32Be(pkt, 16, tcb.Key.ClientIp);
+
+            PacketDesyncCodec.WriteUInt16Be(pkt, 20, tcb.Key.ServerPort);
+            PacketDesyncCodec.WriteUInt16Be(pkt, 22, tcb.Key.ClientPort);
+            PacketDesyncCodec.WriteUInt32Be(pkt, 24, seq);
+            PacketDesyncCodec.WriteUInt32Be(pkt, 28, tcb.RcvNxt);
+            pkt[32] = 0x50;
+            pkt[33] = PacketDesyncCodec.TcpFlagAck;
+            PacketDesyncCodec.WriteUInt16Be(pkt, 34, ComputeAdvertisedWindowLocked(tcb));
+            pkt[40] = probeByte;
+
+            PacketDesyncCodec.UpdateChecksums(pkt, totalLen);
+            return new PooledPacket { Buffer = pkt, Length = totalLen, Pooled = (pkt.Length == SegmentSlabSize) };
+        }
+
+        private void SendAndReleasePacket(PooledPacket pkt)
+        {
+            if (pkt.Buffer == null || pkt.Length <= 0) return;
+            try
+            {
+                WriteSafe(pkt.Buffer, pkt.Length);
+            }
+            finally
+            {
+                if (pkt.Pooled)
+                {
+                    ReturnSegmentSlab(pkt.Buffer);
+                }
+            }
         }
 
         private void WriteSafe(byte[] pkt, int len)
@@ -1399,17 +1892,22 @@ namespace NetPulse.Bypass
             foreach (var kv in _flows)
             {
                 TcpTcb tcb = kv.Value;
+                Action rxCb = null;
+                Action txCb = null;
                 lock (tcb.Lock)
                 {
                     tcb.Aborted = true;
                     tcb.State = TcpTcbState.Closed;
-                    SafeSetEvent(tcb.RxReady);
-                    SafeSetEvent(tcb.TxReady);
+                    SignalRxReadyLocked(tcb, ref rxCb);
+                    SignalTxReadyLocked(tcb, ref txCb);
                 }
+                if (rxCb != null) ScheduleCallback(rxCb);
+                if (txCb != null) ScheduleCallback(txCb);
                 tcb.ReleaseStackRef();
             }
             _flows.Clear();
             TrimIdleRxRingPool(4);
+            TrimSegmentSlabPool(64);
         }
     }
 }

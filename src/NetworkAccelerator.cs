@@ -131,6 +131,7 @@ namespace NetPulse.Bypass
         private static Timer _trayReassertLongTimer;
         private static int _trayEnsureHighPriorityFlag;
         private static int _lastDetectedMtu = 1500;
+        private static long _lastMtuDetectedUtcTicks;
         private static string _lastSummary = "Готов к ускорению";
 
         public static int LastDetectedMtu => Volatile.Read(ref _lastDetectedMtu);
@@ -1253,7 +1254,20 @@ namespace NetPulse.Bypass
 
             if (minMtu == int.MaxValue) minMtu = 1500;
             Volatile.Write(ref _lastDetectedMtu, minMtu);
+            Interlocked.Exchange(ref _lastMtuDetectedUtcTicks, DateTime.UtcNow.Ticks);
             return minMtu;
+        }
+
+        public static int GetCachedOrRefreshActiveMtu(int maxAgeMs = 5000)
+        {
+            long lastTicks = Interlocked.Read(ref _lastMtuDetectedUtcTicks);
+            int cached = Volatile.Read(ref _lastDetectedMtu);
+            if (lastTicks > 0 && cached >= 576 && cached <= 9000 &&
+                (DateTime.UtcNow.Ticks - lastTicks) <= (long)Math.Max(0, maxAgeMs) * TimeSpan.TicksPerMillisecond)
+            {
+                return cached;
+            }
+            return RefreshActiveMtu();
         }
 
         public static int RefreshActiveMtu()
