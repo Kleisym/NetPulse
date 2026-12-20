@@ -5531,7 +5531,7 @@ namespace NetPulse.Bypass
                         byte[] gHello = BuildSampleTlsClientHello(gh);
                         byte[] gIp = new byte[] { 52, 58, 20, (byte)(10 + i) };
                         byte[] rawG = BuildSyntheticIpv4TcpPacket(
-                            new byte[] { 192, 168, 1, 10 }, gIp, (ushort)(59100 + i), 443,
+                            new byte[] { 192, 168, 1, 10 }, gIp, (ushort)(29100 + i), 443,
                             0x40000000u + (uint)i * 0x10000u, 0x50000000u,
                             (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, gHello);
                         ParsedPacket pG;
@@ -5558,7 +5558,7 @@ namespace NetPulse.Bypass
                     byte[] dbdHello = BuildSampleTlsClientHello("deadbydaylight.com");
                     byte[] dbdIp = new byte[] { 52, 58, 21, 99 };
                     byte[] rawDbd1 = BuildSyntheticIpv4TcpPacket(
-                        new byte[] { 192, 168, 1, 10 }, dbdIp, 59201, 443,
+                        new byte[] { 192, 168, 1, 10 }, dbdIp, 29201, 443,
                         0x45000000u, 0x55000000u,
                         (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, dbdHello);
                     ParsedPacket pDbd1;
@@ -5571,7 +5571,7 @@ namespace NetPulse.Bypass
                         throw new Exception("v6.5 deadbydaylight.com packet #1 should start at RFC-safe 0-fake split (tier=" + tBefore + ", fakes=" + fakes + ", segs=" + segs + ")");
 
                     byte[] rawDbdRst = BuildSyntheticIpv4TcpPacket(
-                        dbdIp, new byte[] { 192, 168, 1, 10 }, 443, 59201,
+                        dbdIp, new byte[] { 192, 168, 1, 10 }, 443, 29201,
                         0x55000000u, 0x45000000u + (uint)dbdHello.Length,
                         PacketDesyncCodec.TcpFlagRst, 55, new byte[0]);
                     ParsedPacket pDbdRst;
@@ -5579,7 +5579,7 @@ namespace NetPulse.Bypass
                     rstWde.ObserveInboundTcpRstForTest(pDbdRst, DateTime.UtcNow.Ticks + TimeSpan.FromMilliseconds(40).Ticks);
 
                     byte[] rawDbd2 = BuildSyntheticIpv4TcpPacket(
-                        new byte[] { 192, 168, 1, 10 }, dbdIp, 59202, 443,
+                        new byte[] { 192, 168, 1, 10 }, dbdIp, 29202, 443,
                         0x46000000u, 0x56000000u,
                         (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, dbdHello);
                     ParsedPacket pDbd2;
@@ -5599,7 +5599,7 @@ namespace NetPulse.Bypass
                         string gh = gameTlsHosts[i];
                         byte[] gHello = BuildSampleTlsClientHello(gh);
                         byte[] rawG = BuildSyntheticIpv4TcpPacket(
-                            new byte[] { 192, 168, 1, 10 }, new byte[] { 52, 58, 22, (byte)(30 + i) }, (ushort)(59300 + i), 443,
+                            new byte[] { 192, 168, 1, 10 }, new byte[] { 52, 58, 22, (byte)(30 + i) }, (ushort)(29300 + i), 443,
                             0x48000000u + (uint)i * 0x10000u, 0x58000000u,
                             (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, gHello);
                         ParsedPacket pG;
@@ -5616,7 +5616,7 @@ namespace NetPulse.Bypass
                 // 2D. Verify valid-checksum AutoTTL fake (ttl == hops-2 < hops) + split segments for prod.bhvrdbd.com
                 byte[] bhvrHello = BuildSampleTlsClientHello("prod.bhvrdbd.com");
                 byte[] rawBhvr = BuildSyntheticIpv4TcpPacket(
-                    new byte[] { 192, 168, 1, 10 }, new byte[] { 52, 58, 10, 20 }, 59400, 443,
+                    new byte[] { 192, 168, 1, 10 }, new byte[] { 52, 58, 10, 20 }, 29400, 443,
                     0x4A000000u, 0x5A000000u,
                     (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, bhvrHello);
                 ParsedPacket pBhvr;
