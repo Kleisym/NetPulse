@@ -31,9 +31,9 @@ namespace NetPulse.Bypass
 
         private static bool IsStaleSelfTestProxySentinel(string autoConfigUrl, string proxyOverride)
         {
-            if (IsSelfTestRegistryOverrideActive) return false;
-            return string.Equals(autoConfigUrl, "http://127.0.0.1:7890/clash.pac", StringComparison.OrdinalIgnoreCase) &&
-                   string.Equals(proxyOverride, "*.corp.internal;<local>", StringComparison.OrdinalIgnoreCase);
+            // Never clear real user Clash/PAC configurations (e.g. http://127.0.0.1:7890/clash.pac);
+            // self-tests use isolated registry overrides and clean up their own test keys.
+            return false;
         }
 
         private const int INTERNET_OPTION_REFRESH = 37;

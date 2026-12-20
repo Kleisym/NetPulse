@@ -6644,6 +6644,74 @@ namespace NetPulse.Bypass
             }
         }
 
+        /// <summary>
+        /// Safe v7.0.0 startup cleanup: removes orphaned NetPulse-owned WinDivert/WinDivert1.4 services
+        /// left by v6.x ONLY when stopped or unreferenced (zero impact on third-party WinDivert users).
+        /// </summary>
+        internal static void CleanupStaleNetPulseWinDivertDrivers()
+        {
+            CleanupSingleStaleNetPulseWinDivertService("WinDivert");
+            CleanupSingleStaleNetPulseWinDivertService("WinDivert1.4");
+        }
+
+        private static void CleanupSingleStaleNetPulseWinDivertService(string serviceName)
+        {
+            try
+            {
+                string regPath = @"SYSTEM\CurrentControlSet\Services\" + serviceName;
+                string imagePath = "";
+                int startVal = -1;
+                int deleteFlag = 0;
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(regPath, false))
+                {
+                    if (key == null) return;
+                    imagePath = Convert.ToString(key.GetValue("ImagePath", "")) ?? "";
+                    object sObj = key.GetValue("Start");
+                    if (sObj != null) startVal = Convert.ToInt32(sObj);
+                    object dObj = key.GetValue("DeleteFlag");
+                    if (dObj != null) deleteFlag = Convert.ToInt32(dObj);
+                }
+
+                string fsPath = imagePath.StartsWith(@"\??\", StringComparison.Ordinal)
+                    ? imagePath.Substring(4)
+                    : imagePath;
+                fsPath = fsPath.Trim().Trim('"');
+
+                bool isNetPulseOwned =
+                    fsPath.IndexOf(@"\NetPulse\drivers\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    fsPath.IndexOf(@"\NetPulseBypass\native\", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (!isNetPulseOwned)
+                    return;
+
+                bool running = IsServiceRunning(serviceName);
+                bool missingSys = string.IsNullOrEmpty(fsPath) || !File.Exists(fsPath);
+
+                // Only remove NetPulse-owned driver when stopped, missing its .sys, or marked DeleteFlag=1 with no active NetPulse WinDivert instance.
+                if (running && (IsAnyInstanceRunning || (!missingSys && deleteFlag != 1)))
+                    return;
+
+                if (!running && deleteFlag == 1 && !missingSys)
+                {
+                    for (int w = 0; w < 6; w++)
+                    {
+                        Thread.Sleep(50);
+                        using (RegistryKey check = Registry.LocalMachine.OpenSubKey(regPath, false))
+                        {
+                            if (check == null) return;
+                        }
+                    }
+                }
+
+                Program.AppendStartupLog("v7.0 startup cleanup of stale NetPulse " + serviceName +
+                    " (ImagePath=" + imagePath + ", Running=" + running + ", Start=" + startVal + ", DeleteFlag=" + deleteFlag + ")");
+                TryStopDeleteAndWaitService(serviceName);
+            }
+            catch (Exception ex)
+            {
+                Program.AppendStartupLog("CleanupSingleStaleNetPulseWinDivertService(" + serviceName + ") error: " + ex.Message);
+            }
+        }
+
         private void TryRepairStaleWinDivertService(string activeDir)
         {
             TryRepairSingleWinDivertService("WinDivert", activeDir);

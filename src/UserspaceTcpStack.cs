@@ -187,9 +187,10 @@ namespace NetPulse.Bypass
         private const int MaxOooSegments = 256;
         private const int DefaultMss = 1460;
         public const int ServerWindowShift = 8;                       // Advertises up to 16 MB window (65535 << 8)
-        private const int IdleTimeoutMinutes = 45;
+        private const int IdleTimeoutMinutes = 120;
         private const int HalfClosedFinTimeoutSeconds = 20;
-        private const int CloseWaitTimeoutSeconds = 60;
+        private const int FinWait2TimeoutSeconds = 120;
+        private const int CloseWaitTimeoutSeconds = 180;
         public const int MaxConsecutiveUnansweredZeroWndProbes = 15;  // Reap dead local peer only after 15 unanswered persist probes
         public const int ZeroWindowZombieCapSeconds = 600;            // 10 min hard cap on continuous Win=0 without ACK advance
         public const int ZeroWindowZombieTimeoutSeconds = ZeroWindowZombieCapSeconds;
@@ -442,6 +443,7 @@ namespace NetPulse.Bypass
         private readonly Action<string> _log;
         private int _maxMtu = 1500;
         private readonly ConcurrentDictionary<TcpFlowKey, TcpTcb> _flows = new ConcurrentDictionary<TcpFlowKey, TcpTcb>();
+        private readonly object _sweepTimerLock = new object();
         private readonly Timer _sweepTimer;
         private int _sweepTimerArmed;
         private int _sweepInFlight;
@@ -554,6 +556,59 @@ namespace NetPulse.Bypass
         }
 
         public int ActiveFlowCount => _flows.Count;
+
+        internal HashSet<uint> SnapshotActiveServerIps()
+        {
+            var set = new HashSet<uint>();
+            if (_flows.IsEmpty) return set;
+            foreach (var kv in _flows)
+            {
+                TcpTcb tcb = kv.Value;
+                if (tcb != null && !tcb.Aborted && tcb.State != TcpTcbState.Closed)
+                {
+                    set.Add(kv.Key.ServerIp);
+                }
+            }
+            return set;
+        }
+
+        private bool TryRemoveFlowIfMatch(TcpFlowKey key, TcpTcb expectedTcb)
+        {
+            if (expectedTcb == null) return false;
+            var coll = (ICollection<KeyValuePair<TcpFlowKey, TcpTcb>>)_flows;
+            return coll.Remove(new KeyValuePair<TcpFlowKey, TcpTcb>(key, expectedTcb));
+        }
+
+        private void ReapExpiredAndTimeWaitFlowsForCapacity()
+        {
+            SweepFlows();
+            if (_flows.Count < MaxFlows) return;
+            foreach (var kv in _flows)
+            {
+                TcpTcb tcb = kv.Value;
+                if (tcb == null) continue;
+                bool reap = false;
+                Action rxCb = null;
+                Action txCb = null;
+                lock (tcb.Lock)
+                {
+                    if (tcb.State == TcpTcbState.Closed || tcb.State == TcpTcbState.TimeWait)
+                    {
+                        tcb.State = TcpTcbState.Closed;
+                        SignalRxReadyLocked(tcb, ref rxCb);
+                        SignalTxReadyLocked(tcb, ref txCb);
+                        reap = true;
+                    }
+                }
+                if (reap)
+                {
+                    bool removed = TryRemoveFlowIfMatch(kv.Key, tcb);
+                    if (rxCb != null) ScheduleCallback(rxCb);
+                    if (txCb != null) ScheduleCallback(txCb);
+                    if (removed) tcb.ReleaseStackRef();
+                }
+            }
+        }
         internal bool IsSweepTimerArmedForTest => Volatile.Read(ref _sweepTimerArmed) != 0;
         internal Func<long> UtcNowTicksOverrideForTest { get; set; }
 
@@ -593,15 +648,21 @@ namespace NetPulse.Bypass
 
         private void EnsureSweepTimerArmed()
         {
-            if (Volatile.Read(ref _disposed) != 0) return;
-            if (Interlocked.CompareExchange(ref _sweepTimerArmed, 1, 0) == 0)
+            lock (_sweepTimerLock)
             {
+                if (Volatile.Read(ref _disposed) != 0) return;
+                if (_sweepTimerArmed != 0) return;
+                Timer t = _sweepTimer;
+                if (t == null) return;
                 try
                 {
-                    Timer t = _sweepTimer;
-                    if (t != null) t.Change(150, 150);
+                    t.Change(150, 150);
+                    Volatile.Write(ref _sweepTimerArmed, 1);
                 }
-                catch { Interlocked.Exchange(ref _sweepTimerArmed, 0); }
+                catch
+                {
+                    Volatile.Write(ref _sweepTimerArmed, 0);
+                }
             }
         }
 
@@ -680,6 +741,10 @@ namespace NetPulse.Bypass
                     RemoveAndAbortFlow(key, oldTcb, false);
                 }
 
+                if (_flows.Count >= MaxFlows)
+                {
+                    ReapExpiredAndTimeWaitFlowsForCapacity();
+                }
                 if (_flows.Count >= MaxFlows)
                 {
                     SendControlPacket(pkt.IPv4DstAddr, pkt.DstPort, pkt.IPv4SrcAddr, pkt.SrcPort,
@@ -966,10 +1031,9 @@ namespace NetPulse.Bypass
 
             if (removeFlowNow)
             {
-                TcpTcb removed;
-                if (_flows.TryRemove(key, out removed) && removed != null)
+                if (TryRemoveFlowIfMatch(key, existing))
                 {
-                    removed.ReleaseStackRef();
+                    existing.ReleaseStackRef();
                 }
             }
             if (fastRetransmitPkt.Buffer != null)
@@ -1630,8 +1694,7 @@ namespace NetPulse.Bypass
 
         private void RemoveAndAbortFlow(TcpFlowKey key, TcpTcb tcb, bool sendRst)
         {
-            TcpTcb removed;
-            _flows.TryRemove(key, out removed);
+            TryRemoveFlowIfMatch(key, tcb);
 
             uint seq = 0, unaSeq = 0, ack = 0;
             bool shouldSend = false;
@@ -1704,16 +1767,25 @@ namespace NetPulse.Bypass
                 {
                     TrimIdleRxRingPool(4);
                     TrimSegmentSlabPool(64);
-                    if (Interlocked.CompareExchange(ref _sweepTimerArmed, 0, 1) == 1)
+                    lock (_sweepTimerLock)
                     {
-                        try { _sweepTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
-                        if (!_flows.IsEmpty) EnsureSweepTimerArmed();
+                        if (Volatile.Read(ref _disposed) == 0 && _flows.IsEmpty && _sweepTimerArmed != 0)
+                        {
+                            try
+                            {
+                                Timer t = _sweepTimer;
+                                if (t != null) t.Change(Timeout.Infinite, Timeout.Infinite);
+                                Volatile.Write(ref _sweepTimerArmed, 0);
+                            }
+                            catch { }
+                        }
                     }
                     return;
                 }
                 long nowTicks = NowUtcTicks();
                 long timeWaitCutoff = TimeSpan.FromSeconds(2).Ticks;
                 long halfClosedFinCutoff = TimeSpan.FromSeconds(HalfClosedFinTimeoutSeconds).Ticks;
+                long finWait2Cutoff = TimeSpan.FromSeconds(FinWait2TimeoutSeconds).Ticks;
                 long closeWaitCutoff = TimeSpan.FromSeconds(CloseWaitTimeoutSeconds).Ticks;
                 long idleCutoff = TimeSpan.FromMinutes(IdleTimeoutMinutes).Ticks;
                 long zeroWndCutoff = TimeSpan.FromMilliseconds(500).Ticks;
@@ -1765,9 +1837,21 @@ namespace NetPulse.Bypass
                             }
                         }
                         else if ((tcb.State == TcpTcbState.FinWait1 ||
-                                  tcb.State == TcpTcbState.FinWait2 ||
                                   tcb.State == TcpTcbState.LastAck) &&
                                  (nowTicks - tcb.LastActivityTicks) >= halfClosedFinCutoff)
+                        {
+                            tcb.Aborted = true;
+                            tcb.State = TcpTcbState.Closed;
+                            abortSeq = tcb.SndNxt;
+                            abortAck = tcb.RcvNxt;
+                            SignalRxReadyLocked(tcb, ref rxCb);
+                            SignalTxReadyLocked(tcb, ref txCb);
+                            remove = true;
+                            abortWithRst = true;
+                            Interlocked.Increment(ref _halfClosedReapedCount);
+                        }
+                        else if (tcb.State == TcpTcbState.FinWait2 &&
+                                 (nowTicks - tcb.LastActivityTicks) >= finWait2Cutoff)
                         {
                             tcb.Aborted = true;
                             tcb.State = TcpTcbState.Closed;
@@ -1933,8 +2017,7 @@ namespace NetPulse.Bypass
 
                     if (remove)
                     {
-                        TcpTcb ignored;
-                        _flows.TryRemove(kv.Key, out ignored);
+                        bool removedFromMap = TryRemoveFlowIfMatch(kv.Key, tcb);
                         if (abortWithRst)
                         {
                             SendControlPacket(kv.Key.ServerIp, kv.Key.ServerPort, kv.Key.ClientIp, kv.Key.ClientPort,
@@ -1942,7 +2025,7 @@ namespace NetPulse.Bypass
                         }
                         if (rxCb != null) ScheduleCallback(rxCb);
                         if (txCb != null) ScheduleCallback(txCb);
-                        tcb.ReleaseStackRef();
+                        if (removedFromMap) tcb.ReleaseStackRef();
                         continue;
                     }
 
@@ -2307,7 +2390,11 @@ namespace NetPulse.Bypass
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            try { _sweepTimer?.Dispose(); } catch { }
+            lock (_sweepTimerLock)
+            {
+                Volatile.Write(ref _sweepTimerArmed, 0);
+                try { if (_sweepTimer != null) _sweepTimer.Dispose(); } catch { }
+            }
             foreach (var kv in _flows)
             {
                 TcpTcb tcb = kv.Value;

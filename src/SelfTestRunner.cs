@@ -1222,6 +1222,18 @@ namespace NetPulse.Bypass
                 failed++;
             }
 
+            // 63. NetPulse 7.0 Regression Fixes (DC5 MASQUE, Host-Keyed CDN Blackhole, 0.0.0.0 Sinkhole, Smart PAC, Surgical Foreign Gate, AC Coverage)
+            try
+            {
+                RunTest63_V700RegressionFixes(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 63. v7.0.0 Regression Fixes (DC5, Host-Keyed CDN, Sinkhole, PAC, MASQUE Gate, AC): " + ex.Message);
+                failed++;
+            }
+
             log.WriteLine("==================================================================");
             log.WriteLine(" Summary: " + passed + " PASSED, " + failed + " FAILED");
             log.WriteLine("==================================================================");
@@ -3810,17 +3822,21 @@ namespace NetPulse.Bypass
             }
 
             // 2. DohResolver Parallel Race + Stale-While-Revalidate (>=60% TTL non-blocking return)
-            bool hasComss = false, hasAdGuard = false, hasGoogle = false, hasCloudflare = false, hasYandex = false;
+            bool hasComss = false, hasFilteringAdGuard = false, hasAdGuard = false, hasGoogle = false, hasCloudflare = false, hasYandex = false;
             foreach (var ep in DohResolver.Endpoints)
             {
                 if (ep.Ip == "141.133.184.24") hasComss = true;
-                else if (ep.Ip == "94.140.14.14") hasAdGuard = true;
+                else if (ep.Ip == "94.140.14.14") hasFilteringAdGuard = true;
+                else if (ep.Ip == "94.140.14.140") hasAdGuard = true;
                 else if (ep.Ip == "8.8.8.8") hasGoogle = true;
                 else if (ep.Ip == "1.1.1.1") hasCloudflare = true;
+                else if (ep.Ip == "77.88.88.88") hasYandex = true;
                 else if (ep.Ip == "77.88.8.8") hasYandex = true;
             }
-            if (!hasComss || !hasAdGuard || !hasGoogle || !hasCloudflare || !hasYandex)
-                throw new Exception("DohResolver.Endpoints missing diverse providers (Comss/AdGuard/Google/Cloudflare/Yandex)");
+            if (hasComss || hasFilteringAdGuard)
+                throw new Exception("DohResolver.Endpoints still contains removed Comss (141.133.184.24) or filtering AdGuard (94.140.14.14)");
+            if (!hasAdGuard || !hasGoogle || !hasCloudflare || !hasYandex)
+                throw new Exception("DohResolver.Endpoints missing diverse providers (AdGuard 94.140.14.140/Google/Cloudflare/Yandex)");
             if (DohResolver.NeedsDohOverride("fortnite.com") || DohResolver.NeedsDohOverride("api.amazonaws.com") || DohResolver.NeedsDohOverride("d111.cloudfront.net"))
                 throw new Exception("DohResolver.NeedsDohOverride regression on game/CDN passthrough domains");
 
@@ -8337,16 +8353,18 @@ namespace NetPulse.Bypass
                 WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.DnsCaptureFilter, pktMcastDns, (uint)pktMcastDns.Length, ref outAddr))
                 throw new Exception("v6.4 DnsCaptureFilter captured loopback or multicast DNS!");
 
-            // 3. DNS qtype 65/64 Strip for Foreign vs Untouched Domestic/Anti-Cheat + Sinkhole Rescue + Zero Fake SERVFAIL
-            if (WinDivertEngine.ClassifyOutboundDnsQuery("arbitrary-foreign-v64.org", 65, true, false, false) != WinDivertEngine.DnsQueryAction.StripEmptyNoError ||
-                WinDivertEngine.ClassifyOutboundDnsQuery("arbitrary-foreign-v64.org", 64, true, false, false) != WinDivertEngine.DnsQueryAction.StripEmptyNoError ||
-                WinDivertEngine.ClassifyOutboundDnsQuery("arbitrary-foreign-v64.org", 28, false, false, false) != WinDivertEngine.DnsQueryAction.StripEmptyNoError ||
+            // 3. DNS qtype 65/64 Strip strictly for TSPU/override domains vs untouched non-TSPU foreign/domestic/anti-cheat + Sinkhole Rescue + Zero Fake SERVFAIL
+            if (WinDivertEngine.ClassifyOutboundDnsQuery("www.youtube.com", 65, true, false, false) != WinDivertEngine.DnsQueryAction.StripEmptyNoError ||
+                WinDivertEngine.ClassifyOutboundDnsQuery("www.youtube.com", 64, true, false, false) != WinDivertEngine.DnsQueryAction.StripEmptyNoError ||
+                WinDivertEngine.ClassifyOutboundDnsQuery("www.youtube.com", 28, false, false, false) != WinDivertEngine.DnsQueryAction.StripEmptyNoError ||
+                WinDivertEngine.ClassifyOutboundDnsQuery("arbitrary-foreign-v64.org", 65, true, false, false) != WinDivertEngine.DnsQueryAction.Passthrough ||
+                WinDivertEngine.ClassifyOutboundDnsQuery("arbitrary-foreign-v64.org", 64, true, false, false) != WinDivertEngine.DnsQueryAction.Passthrough ||
                 WinDivertEngine.ClassifyOutboundDnsQuery("gosuslugi.ru", 65, true, false, false) != WinDivertEngine.DnsQueryAction.Passthrough ||
                 WinDivertEngine.ClassifyOutboundDnsQuery("vk.com", 65, true, false, false) != WinDivertEngine.DnsQueryAction.Passthrough ||
                 WinDivertEngine.ClassifyOutboundDnsQuery("api.easyanticheat.net", 65, true, false, false) != WinDivertEngine.DnsQueryAction.Passthrough ||
                 WinDivertEngine.ClassifyOutboundDnsQuery("router.local", 65, true, false, false) != WinDivertEngine.DnsQueryAction.Passthrough)
             {
-                throw new Exception("v6.4 ClassifyOutboundDnsQuery foreign qtype 65/64/28 strip or domestic/anti-cheat passthrough failed");
+                throw new Exception("v6.4 ClassifyOutboundDnsQuery TSPU qtype 65/64/28 strip or non-TSPU/domestic/anti-cheat passthrough failed");
             }
 
             byte[] qYtA = DohResolver.BuildDnsQueryWire("www.youtube.com", 1);
@@ -9034,17 +9052,25 @@ namespace NetPulse.Bypass
             if (foreignEventHost != "prod.bhvrdbd.com" || foreignEventIps == null || foreignEventIps.Length == 0 || domesticEventFired)
                 throw new Exception("DohResolver.OnForeignIpsResolved contract failed (host=" + foreignEventHost + ", domestic=" + domesticEventFired + ")");
 
-            // 6. Full-Parity Wintun CIDRs + Dynamic /32 LRU Route Injection + Zero Forbidden Routes + QUIC VN + YouTube Shorts OOB
+            // 6. Narrowed High-Precision Wintun CIDRs (no blanket shared CDN/VPS) + Dynamic /32 LRU Route Injection + Zero Forbidden Routes + QUIC VN + YouTube Shorts OOB
             uint[] mustCoverStatic =
             {
                 (142u << 24) | (250u << 16) | (74u << 8) | 46u,  // Google/YouTube/Shorts
-                (162u << 24) | (159u << 16) | (135u << 8) | 232u,// Discord TCP
+                (162u << 24) | (159u << 16) | (135u << 8) | 232u,// Discord TCP (162.159.128.0/20)
                 (66u << 24)  | (22u << 16)  | (192u << 8) | 10u, // Discord Voice
                 (149u << 24) | (154u << 16) | (167u << 8) | 51u, // Telegram DC
-                (104u << 24) | (21u << 16)  | (50u << 8) | 60u,  // Cloudflare
                 (157u << 24) | (240u << 16) | (20u << 8) | 35u,  // Meta/Instagram
                 (3u << 24)   | (120u << 16) | (10u << 8) | 50u,  // AWS EU GameLift/DBD
-                (52u << 24)  | (58u << 16)  | (10u << 8) | 20u,  // AWS EU DBD
+                (52u << 24)  | (58u << 16)  | (10u << 8) | 20u   // AWS EU DBD
+            };
+            foreach (uint ip in mustCoverStatic)
+            {
+                if (!WintunHybridEngine.IsCoveredByStaticSplitRoute(ip))
+                    throw new Exception("WintunHybridEngine.StaticSplitRoutesV4 missing required narrowed CIDR covering " + PacketDesyncCodec.FormatIPv4(ip));
+            }
+            uint[] mustNotCoverBlanketStatic =
+            {
+                (104u << 24) | (21u << 16)  | (50u << 8) | 60u,  // Shared Cloudflare
                 (128u << 24) | (116u << 16) | (45u << 8) | 10u,  // Roblox
                 (95u << 24)  | (216u << 16) | (10u << 8) | 10u,  // Hetzner
                 (134u << 24) | (209u << 16) | (10u << 8) | 10u,  // DigitalOcean
@@ -9052,10 +9078,10 @@ namespace NetPulse.Bypass
                 (151u << 24) | (101u << 16) | (1u << 8)  | 69u,  // Fastly
                 (23u << 24)  | (40u << 16)  | (10u << 8) | 10u   // Akamai
             };
-            foreach (uint ip in mustCoverStatic)
+            foreach (uint ip in mustNotCoverBlanketStatic)
             {
-                if (!WintunHybridEngine.IsCoveredByStaticSplitRoute(ip))
-                    throw new Exception("WintunHybridEngine.StaticSplitRoutesV4 missing full-parity CIDR covering " + PacketDesyncCodec.FormatIPv4(ip));
+                if (WintunHybridEngine.IsCoveredByStaticSplitRoute(ip))
+                    throw new Exception("WintunHybridEngine.StaticSplitRoutesV4 unexpectedly contains blanket CDN/VPS route covering " + PacketDesyncCodec.FormatIPv4(ip));
             }
             uint[] mustNeverCoverOrRoute =
             {
@@ -9617,7 +9643,7 @@ namespace NetPulse.Bypass
                     throw new Exception("Single-URL failures tore down shared DoH HttpClient while healthy resolvers remained!");
 
                 // Only when ALL 4 KnownDohUrls degrade does pool swap occur (without CancelPendingRequests)
-                string[] allUrls = { "https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "https://94.140.14.14/dns-query", "https://9.9.9.9/dns-query" };
+                string[] allUrls = { "https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "https://94.140.14.140/dns-query", "https://9.9.9.9/dns-query" };
                 foreach (string u in allUrls)
                 {
                     for (int f = 0; f < 3; f++) DohResolver.RecordEndpointFailure(u);
@@ -10694,7 +10720,7 @@ namespace NetPulse.Bypass
                     !ReferenceEquals(clientBefore, DohResolver.SharedDohHttpClientForTest))
                     throw new Exception("Caller-cancelled DoH query must NOT penalize endpoint or recycle HttpClient");
 
-                string[] allUrls = { "https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "https://94.140.14.14/dns-query", "https://9.9.9.9/dns-query" };
+                string[] allUrls = { "https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "https://94.140.14.140/dns-query", "https://9.9.9.9/dns-query" };
                 foreach (string u in allUrls)
                 {
                     for (int i = 0; i < 3; i++)
@@ -12608,18 +12634,22 @@ namespace NetPulse.Bypass
 
         private static void RunUniversalPacTelegramReliabilityAnd10AcCoverageTest(TextWriter log)
         {
-            // 1. Universal Exclude-List PAC: arbitrary unlisted foreign site -> PROXY; .ru / msftconnecttest.com / bhvrdbd.com -> DIRECT
+            // 1. Smart Selective PAC returns DIRECT for unblocked sites; catch-all PAC (smartSelective=false) returns proxy chain
             string pac = BypassProxyEngine.BuildPacScript(10809, 10808, true);
             if (!pac.Contains("msftconnecttest.com") ||
                 !pac.Contains("msftncsi.com") ||
                 !pac.Contains("bhvrdbd.com") ||
                 !pac.Contains("*.ru") ||
                 !pac.Contains("var proxy = 'PROXY 127.0.0.1:10809; SOCKS5 127.0.0.1:10808; DIRECT';"))
-                throw new Exception("Universal Exclude-List PAC missing required exclusions or proxy chain!");
+                throw new Exception("Smart Selective PAC missing required exclusions or proxy chain!");
             string trimmedPac = pac.TrimEnd();
             int lastReturnIdx = trimmedPac.LastIndexOf("return ", StringComparison.Ordinal);
-            if (lastReturnIdx < 0 || !trimmedPac.Substring(lastReturnIdx).StartsWith("return proxy;", StringComparison.Ordinal))
-                throw new Exception("Universal Exclude-List PAC final fallback must be 'return proxy;' (not 'return DIRECT;')!");
+            if (lastReturnIdx < 0 || !trimmedPac.Substring(lastReturnIdx).StartsWith("return 'DIRECT';", StringComparison.Ordinal))
+                throw new Exception("Smart Selective PAC final fallback must be \"return 'DIRECT';\" for unblocked sites!");
+            string catchAllPac = BypassProxyEngine.BuildPacScript(10809, 10808, false).TrimEnd();
+            int catchAllReturnIdx = catchAllPac.LastIndexOf("return ", StringComparison.Ordinal);
+            if (catchAllReturnIdx < 0 || !catchAllPac.Substring(catchAllReturnIdx).StartsWith("return 'PROXY 127.0.0.1:10809; SOCKS5 127.0.0.1:10808; DIRECT';", StringComparison.Ordinal))
+                throw new Exception("Catch-all PAC (smartSelective=false) final fallback must return proxy chain!");
 
             if (BypassProxyEngine.IsDomesticOrDirectHost("blocked-site-xyz.org") ||
                 !BypassProxyEngine.IsDomesticOrDirectHost("gosuslugi.ru") ||
@@ -12644,10 +12674,10 @@ namespace NetPulse.Bypass
                 TelegramWssFront.PrewarmedWsPool.IdleMaintenanceIntervalMs >= TelegramWssFront.PrewarmedWsPool.MaxAgeMs)
                 throw new Exception("Telegram deep-idle hot floor (>= 1 for DC2/DC4 chat, refresh < MaxAgeMs) check failed!");
 
-            // 3. Production (allowClientWsPing == false) 3.5s chat / 6s media silent-write dead-peer fast-RST recovery
-            if (TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs != 3500 ||
-                TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs != 6000)
-                throw new Exception("ActiveBridgeSilentWriteDeadPeerMs / Media expected 3500/6000ms, got " +
+            // 3. Production (allowClientWsPing == false) 8s chat / 15s media silent-write dead-peer recovery
+            if (TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs != 8000 ||
+                TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs != 15000)
+                throw new Exception("ActiveBridgeSilentWriteDeadPeerMs / Media expected 8000/15000ms, got " +
                     TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs + "/" + TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs);
 
             using (var testCert = CreateEphemeralLoopbackCert())
@@ -12840,20 +12870,24 @@ namespace NetPulse.Bypass
                 throw new Exception("BypassProxyEngine.ShouldUsePreHeaderOob retry non-lockout or domestic/AC exclusion check failed!");
 
             if (WintunHybridEngine.GgcParallelRaceBudgetMs != 1200 ||
-                WintunHybridEngine.Dead443GgcFailureThreshold != 1 ||
+                WintunHybridEngine.Dead443GgcFailureThreshold != 2 ||
                 WintunHybridEngine.Dead443GgcTtlSeconds != 600 ||
                 WintunHybridEngine.Dead443GgcProbeIntervalSeconds != 180)
-                throw new Exception("WintunHybridEngine GGC parallel race budget / 1-strike / 600s TTL / 180s probe constants mismatch!");
+                throw new Exception("WintunHybridEngine GGC parallel race budget / 2-strike / 600s TTL / 180s probe constants mismatch!");
 
             using (var wtGgc = new WintunHybridEngine())
             {
                 long ggcFakeNow = DateTime.UtcNow.Ticks;
                 wtGgc.UtcNowTicksOverrideForTest = delegate() { return ggcFakeNow; };
                 uint deadStockholmIp60 = (74u << 24) | (125u << 16) | (110u << 8) | 138u;
-                if (!wtGgc.RecordGgcRaceFailure(deadStockholmIp60) || !wtGgc.IsDead443GgcIpForTest(deadStockholmIp60))
-                    throw new Exception("Full 3-leg GGC race failure (1-strike threshold) did not immediately mark dead-443 fast-fail!");
+                if (wtGgc.RecordGgcRaceFailure(deadStockholmIp60) || wtGgc.IsDead443GgcIpForTest(deadStockholmIp60))
+                    throw new Exception("Single GGC race failure (below 2-strike threshold) prematurely marked dead-443 fast-fail!");
                 if (wtGgc.GetGgcRaceFailureStreakForTest(deadStockholmIp60) != 1)
                     throw new Exception("Expected GGC failure streak == 1 after single full-race miss");
+                if (!wtGgc.RecordGgcRaceFailure(deadStockholmIp60) || !wtGgc.IsDead443GgcIpForTest(deadStockholmIp60))
+                    throw new Exception("Second consecutive GGC race failure (2-strike threshold) did not mark dead-443 fast-fail!");
+                if (wtGgc.GetGgcRaceFailureStreakForTest(deadStockholmIp60) != 2)
+                    throw new Exception("Expected GGC failure streak == 2 after second consecutive full-race miss");
                 ggcFakeNow += TimeSpan.FromSeconds(179).Ticks;
                 if (!wtGgc.ShouldFastFailDead443Ggc(deadStockholmIp60))
                     throw new Exception("Wintun dead-443 GGC entry prematurely allowed probe at 179s (< 180s interval)!");
@@ -14203,15 +14237,15 @@ namespace NetPulse.Bypass
                 }
                 sendCliPkt62(ggcIpBytes62, portBatch, 0x62100001u, 0u, 0, PacketDesyncCodec.TcpFlagRst, null);
 
-                // 2. WintunHybridEngine + IspStrategyCore: 600s dead-443 TTL, 180s probe, 1-strike full-race fast-fail,
-                //    180ms global GGC warm hedge, 750ms/300ms non-GGC parallel race & >=2.5s Post-TLS silent stall promotion!
+                // 2. WintunHybridEngine + IspStrategyCore: 600s dead-443 TTL, 180s probe, 2-strike full-race fast-fail,
+                //    180ms global GGC warm hedge, 1500ms/900ms non-GGC parallel race & >=2.5s Post-TLS silent stall promotion!
                 if (WintunHybridEngine.Dead443GgcTtlSeconds != 600 ||
                     WintunHybridEngine.Dead443GgcProbeIntervalSeconds != 180 ||
-                    WintunHybridEngine.Dead443GgcFailureThreshold != 1 ||
+                    WintunHybridEngine.Dead443GgcFailureThreshold != 2 ||
                     WintunHybridEngine.CachedStrategyFastProbeTimeoutMs != 350 ||
                     WintunHybridEngine.GlobalGgcWarmMasqueHedgeDelayMs != 180 ||
-                    WintunHybridEngine.NonGgcParallelRaceBudgetMs != 750 ||
-                    WintunHybridEngine.NonGgcWarmMasqueHedgeDelayMs != 300 ||
+                    WintunHybridEngine.NonGgcParallelRaceBudgetMs != 1500 ||
+                    WintunHybridEngine.NonGgcWarmMasqueHedgeDelayMs != 900 ||
                     WintunHybridEngine.PostTlsStallThresholdMs != 2500 ||
                     WintunHybridEngine.PostTlsStallMaxRxBytes != 131072 ||
                     IspStrategyCore.BlackholedTcp443TtlSeconds != 600)
@@ -14366,9 +14400,9 @@ namespace NetPulse.Bypass
                 NetworkAccelerator.RestoreProcessAntiThrottle();
             }
 
-            // 5. TelegramWssFront: 3.5s chat / 6s media dead-peer watchdogs, IsDeadDc135Candidate & SurgicalMasqueDeadDcOpener hook
-            if (TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs != 3500 ||
-                TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs != 6000)
+            // 5. TelegramWssFront: 8s chat / 15s media dead-peer watchdogs, IsDeadDc135Candidate & SurgicalMasqueDeadDcOpener hook
+            if (TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs != 8000 ||
+                TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs != 15000)
                 throw new Exception("TelegramWssFront dead-peer thresholds mismatch (chat=" +
                     TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs + ", media=" + TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs + ")");
 
@@ -14429,7 +14463,111 @@ namespace NetPulse.Bypass
                 WarpMasqueH2Client.ShouldRouteViaSurgicalMasque("rr3---sn-xapbiu-ov1e.googlevideo.com", localGgcIpU32, true, true))
                 throw new Exception("4-arg ShouldRouteViaSurgicalMasque violated strict DC2/DC4/local-GGC/opt-in exclusion gate!");
 
-            log.WriteLine("[PASS] 62. NetPulse 7.0 Turbo Tray Zero-Degradation (Immediate FIN, Batched TX, 600s/180s/1-Strike Dead-443, 2.5s Post-TLS Stall Watchdog, <1ms Serve-Stale DNS, Interactive GC, TG 3.5s/6s + DC1/3/5 Hook & 4-Carrier Striped MASQUE) verified");
+            log.WriteLine("[PASS] 62. NetPulse 7.0 Turbo Tray Zero-Degradation (Immediate FIN, Batched TX, 600s/180s/2-Strike Dead-443, 2.5s Post-TLS Stall Watchdog, <1ms Serve-Stale DNS, Interactive GC, TG 8s/15s + DC1/3/5 Hook & 4-Carrier Striped MASQUE) verified");
+        }
+
+        private static void RunTest63_V700RegressionFixes(TextWriter log)
+        {
+            // 1. DC5 subnets (149.154.170.0/23, 91.108.16.0/22) included in IsTelegramDeadDc135Ipv4; DC2/DC4 excluded
+            uint[] deadDc5Ips =
+            {
+                (149u << 24) | (154u << 16) | (170u << 8) | 100u,
+                (149u << 24) | (154u << 16) | (171u << 8) | 5u,
+                (91u << 24)  | (108u << 16) | (16u << 8)  | 1u
+            };
+            foreach (uint ip in deadDc5Ips)
+            {
+                if (!WarpMasqueH2Client.IsTelegramDeadDc135Ipv4(ip))
+                    throw new Exception("IsTelegramDeadDc135Ipv4 missed DC5 IP " + PacketDesyncCodec.FormatIPv4(ip));
+            }
+            uint[] healthyDc24Ips =
+            {
+                (149u << 24) | (154u << 16) | (167u << 8) | 51u,
+                (149u << 24) | (154u << 16) | (164u << 8) | 10u,
+                (91u << 24)  | (108u << 16) | (4u << 8)   | 5u,
+                (91u << 24)  | (108u << 16) | (20u << 8)  | 5u
+            };
+            foreach (uint ip in healthyDc24Ips)
+            {
+                if (WarpMasqueH2Client.IsTelegramDeadDc135Ipv4(ip))
+                    throw new Exception("IsTelegramDeadDc135Ipv4 falsely matched non-DC1/3/5 IP " + PacketDesyncCodec.FormatIPv4(ip));
+            }
+
+            // 2. Host-keyed _blackholedTcp443Ips does NOT poison bare shared CDN IP across unrelated tenants
+            IspStrategyCore.ResetForTest();
+            try
+            {
+                uint cfSharedIp = (104u << 24) | (21u << 16) | (50u << 8) | 60u;
+                IspStrategyCore.RecordBlackholedTcp443Ip(cfSharedIp, null, true);
+                if (IspStrategyCore.IsBlackholedTcp443Ip(cfSharedIp) ||
+                    IspStrategyCore.IsBlackholedTcp443Ip(cfSharedIp, "unrelated-tenant.example", false))
+                    throw new Exception("Bare RecordBlackholedTcp443Ip poisoned a shared Cloudflare anycast CDN IP!");
+
+                IspStrategyCore.RecordBlackholedTcp443Ip(cfSharedIp, "blocked-tenant.example", true);
+                if (!IspStrategyCore.IsBlackholedTcp443Ip(cfSharedIp, "blocked-tenant.example", false))
+                    throw new Exception("Host-keyed RecordBlackholedTcp443Ip failed to mark exact (ip, host) pair!");
+                if (IspStrategyCore.IsBlackholedTcp443Ip(cfSharedIp, "innocent-tenant.example", false) ||
+                    IspStrategyCore.IsBlackholedTcp443Ip(cfSharedIp))
+                    throw new Exception("Host-keyed blackhole on shared CDN IP leaked to unrelated tenant or hostless query!");
+            }
+            finally
+            {
+                IspStrategyCore.ResetForTest();
+            }
+
+            // 3. IsAcceptableDnsWireReply rejects 0.0.0.0 sinkhole answers for qtype==1 and accepts public unicast A
+            const string sinkholeTestHost = "sinkhole-zero-test63.example";
+            byte[] zeroSinkholeWire = BuildSyntheticDnsAResponseForTest(sinkholeTestHost, new byte[][] { new byte[] { 0, 0, 0, 0 } });
+            byte[] validPublicWire = BuildSyntheticDnsAResponseForTest(sinkholeTestHost, new byte[][] { new byte[] { 93, 184, 216, 34 } });
+            if (DohResolver.IsAcceptableDnsWireReplyForTest(zeroSinkholeWire, sinkholeTestHost, 1))
+                throw new Exception("IsAcceptableDnsWireReply accepted 0.0.0.0 sinkhole answer for qtype==1!");
+            if (!DohResolver.IsAcceptableDnsWireReplyForTest(validPublicWire, sinkholeTestHost, 1))
+                throw new Exception("IsAcceptableDnsWireReply rejected valid public unicast A reply for qtype==1!");
+
+            // 4. BuildPacScript(smartSelective: true) returns 'DIRECT' for unblocked sites and keeps bare yandex.net/yandex.com
+            string smartPac = BypassProxyEngine.BuildPacScript(10809, 10808, true);
+            string smartTrimmed = smartPac.TrimEnd();
+            int smartLastRet = smartTrimmed.LastIndexOf("return ", StringComparison.Ordinal);
+            if (smartLastRet < 0 || !smartTrimmed.Substring(smartLastRet).StartsWith("return 'DIRECT';", StringComparison.Ordinal))
+                throw new Exception("BuildPacScript(smartSelective: true) must return 'DIRECT' for unblocked sites!");
+            if (!smartPac.Contains("h === 'yandex.net'") || !smartPac.Contains("h === 'yandex.com'"))
+                throw new Exception("BuildPacScript missing bare yandex.net / yandex.com direct exclusions!");
+
+            // 5. ShouldRouteViaSurgicalMasque returns false for generic non-blocked foreign bank/WAF host without direct-failure opt-in
+            uint genericForeignIp = (93u << 24) | (184u << 16) | (216u << 8) | 34u;
+            if (WarpMasqueH2Client.ShouldRouteViaSurgicalMasque("secure.example-bank.com", genericForeignIp, true) ||
+                WarpMasqueH2Client.ShouldRouteViaSurgicalMasque("waf-portal.foreign-corp.org", genericForeignIp, true, true, false))
+                throw new Exception("ShouldRouteViaSurgicalMasque unexpectedly routed generic foreign bank/WAF host without direct-failure opt-in!");
+            if (!WarpMasqueH2Client.ShouldRouteViaSurgicalMasque("secure.example-bank.com", genericForeignIp, true, false, true))
+                throw new Exception("ShouldRouteViaSurgicalMasque refused generic foreign host even with allowGenericAfterDirectFailure=true!");
+
+            // 6. IsAntiCheatDomain covers Byfron/Hyperion, GameGuard, XIGNCODE, Ricochet, PunkBuster, EQU8, Denuvo
+            string[] newAcHosts =
+            {
+                "api.byfron.com",
+                "hyperion.roblox.com",
+                "update.nprotect.com",
+                "auth.nprotect.net",
+                "cdn.inca.co.kr",
+                "api.wellbia.com",
+                "xigncode.com",
+                "ricochet.callofduty.com",
+                "pb.evenbalance.com",
+                "update.punkbuster.com",
+                "api.equ8.com",
+                "srv.denuvo.com",
+                "api.codefusion.technology",
+                "licensing.irdeto.com"
+            };
+            foreach (string acHost in newAcHosts)
+            {
+                if (!PacketDesyncCodec.IsAntiCheatDomain(acHost))
+                    throw new Exception("PacketDesyncCodec.IsAntiCheatDomain missed " + acHost);
+            }
+            if (PacketDesyncCodec.IsAntiCheatDomain("example.com") || PacketDesyncCodec.IsAntiCheatDomain("prod.bhvrdbd.com"))
+                throw new Exception("PacketDesyncCodec.IsAntiCheatDomain falsely matched non-AC host!");
+
+            log.WriteLine("[PASS] 63. NetPulse 7.0.0 Regression Fixes (DC5 MASQUE, Host-Keyed Shared CDN Blackhole, 0.0.0.0 Sinkhole Reject, Smart PAC DIRECT, Surgical Foreign Gate & 8 AC Vendors) verified");
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)

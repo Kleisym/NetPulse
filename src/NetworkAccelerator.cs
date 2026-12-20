@@ -296,6 +296,13 @@ namespace NetPulse.Bypass
             }
         }
 
+        private static volatile bool _forceVpnPollActive;
+
+        public static void SetVpnPollActive(bool active)
+        {
+            _forceVpnPollActive = active;
+        }
+
         public static void RestoreProcessAntiThrottle()
         {
             lock (SyncLock)
@@ -306,6 +313,25 @@ namespace NetPulse.Bypass
                 _memoryPriorityLocked = false;
                 RestoreGcLatencyModeLocked();
             }
+            if (!WinDivertEngine.IsAnyInstanceRunning && !WintunHybridEngine.IsAnyInstanceRunning)
+            {
+                RestoreProcessPriorityNormalSafe();
+            }
+        }
+
+        public static void RestoreProcessPriorityNormalSafe()
+        {
+            try
+            {
+                using (var proc = Process.GetCurrentProcess())
+                {
+                    if (proc.PriorityClass == ProcessPriorityClass.High || proc.PriorityClass == ProcessPriorityClass.AboveNormal)
+                    {
+                        proc.PriorityClass = ProcessPriorityClass.Normal;
+                    }
+                }
+            }
+            catch { }
         }
 
         private static void EnsureHighProcessPrioritySafe()
@@ -412,6 +438,13 @@ namespace NetPulse.Bypass
         {
             try
             {
+                // Never run a blocking Gen2 compacting GC while bypass engines are actively forwarding traffic
+                if (WinDivertEngine.IsAnyInstanceRunning || WintunHybridEngine.IsAnyInstanceRunning)
+                {
+                    Volatile.Write(ref _consecutiveIdleGuardTicks, 0);
+                    return;
+                }
+
                 long nowTicks = DateTime.UtcNow.Ticks;
                 long lastTraffic = Interlocked.Read(ref _lastTrafficActivityUtcTicks);
                 long lastTg = TelegramWssFront.LastTelegramProxyActivityTicks;
@@ -467,8 +500,7 @@ namespace NetPulse.Bypass
                 {
                     try
                     {
-                        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-                        GC.Collect(2, GCCollectionMode.Optimized, true, true);
+                        GC.Collect(2, GCCollectionMode.Optimized, false, false);
                         Interlocked.Increment(ref _idleLohCompactionCount);
                     }
                     catch { }
@@ -978,6 +1010,7 @@ namespace NetPulse.Bypass
             if (Volatile.Read(ref _testOverrideSnapshot) != null)
                 return;
             if (fromTimer && Volatile.Read(ref _vpnHasRefreshedOnce) != 0 &&
+                !_forceVpnPollActive &&
                 !WinDivertEngine.IsAnyInstanceRunning && !WintunHybridEngine.IsAnyInstanceRunning)
                 return;
             if (Interlocked.CompareExchange(ref _vpnRefreshInFlight, 1, 0) != 0)
@@ -1336,12 +1369,13 @@ namespace NetPulse.Bypass
         public static string BuildCanonicalNetworkFingerprint()
         {
             string baseFp = null;
-            long nowTicks = Environment.TickCount & 0x7FFFFFFFL;
+            long nowTicks = Stopwatch.GetTimestamp();
             lock (_canonicalFpCacheLock)
             {
                 if (!string.IsNullOrEmpty(_cachedCanonicalNicBaseFp) &&
                     _cachedCanonicalNicBaseTicks != 0 &&
-                    unchecked(nowTicks - _cachedCanonicalNicBaseTicks) < 2000)
+                    (nowTicks - _cachedCanonicalNicBaseTicks) >= 0 &&
+                    (nowTicks - _cachedCanonicalNicBaseTicks) < (2L * Stopwatch.Frequency))
                 {
                     baseFp = _cachedCanonicalNicBaseFp;
                 }
@@ -1416,7 +1450,7 @@ namespace NetPulse.Bypass
                     lock (_canonicalFpCacheLock)
                     {
                         _cachedCanonicalNicBaseFp = baseFp;
-                        _cachedCanonicalNicBaseTicks = Environment.TickCount & 0x7FFFFFFFL;
+                        _cachedCanonicalNicBaseTicks = Stopwatch.GetTimestamp();
                     }
                 }
                 catch
@@ -1585,6 +1619,61 @@ namespace NetPulse.Bypass
                 _memoryPriorityLocked = false;
                 RestoreGcLatencyModeLocked();
             }
+            if (!WinDivertEngine.IsAnyInstanceRunning && !WintunHybridEngine.IsAnyInstanceRunning)
+            {
+                RestoreProcessPriorityNormalSafe();
+            }
+        }
+
+        /// <summary>
+        /// Startup crash recovery: if a previous NetPulse run died while HKLM MMCSS/AFD/NIC tweaks
+        /// were backed up under HKCU\Software\NetPulse\NetAccelBackup, restore original values now.
+        /// Call only after acquiring the single-instance mutex.
+        /// </summary>
+        public static bool RecoverOrphanedSystemTweaksIfAny()
+        {
+            if (!WinDivertNative.IsAdministrator()) return false;
+            bool recovered = false;
+            lock (SyncLock)
+            {
+                string[] backupPaths = new string[] { BackupRootPath, LegacyBackupRootPath };
+                for (int i = 0; i < backupPaths.Length; i++)
+                {
+                    string bp = backupPaths[i];
+                    try
+                    {
+                        bool exists = false;
+                        using (RegistryKey backup = Registry.CurrentUser.OpenSubKey(bp, false))
+                        {
+                            if (backup != null)
+                            {
+                                exists = true;
+                                using (RegistryKey mmcss = Registry.LocalMachine.OpenSubKey(MmcssKeyPath, true))
+                                using (RegistryKey afd = Registry.LocalMachine.OpenSubKey(AfdParametersKeyPath, true))
+                                {
+                                    RestoreFromBackupKeys(
+                                        mmcss,
+                                        afd,
+                                        nicId => Registry.LocalMachine.OpenSubKey(TcpInterfacesKeyPath + "\\" + nicId, true),
+                                        backup);
+                                }
+                            }
+                        }
+                        if (exists)
+                        {
+                            try { Registry.CurrentUser.DeleteSubKeyTree(bp, false); } catch { }
+                            Program.AppendStartupLog("Recovered orphaned NetAccelBackup from " + bp);
+                            recovered = true;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Program.AppendStartupLog("RecoverOrphanedSystemTweaksIfAny(" + bp + ") error: " + ex.Message);
+                    }
+                }
+                _kernelTweaksApplied = false;
+            }
+            return recovered;
         }
 
         /// <summary>
@@ -1604,30 +1693,35 @@ namespace NetPulse.Bypass
                 if (!WinDivertNative.IsAdministrator())
                 {
                     _kernelTweaksApplied = false;
-                    return;
                 }
-
-                try
+                else
                 {
-                    using (RegistryKey backup = Registry.CurrentUser.OpenSubKey(BackupRootPath, false))
+                    try
                     {
-                        if (backup != null)
+                        using (RegistryKey backup = Registry.CurrentUser.OpenSubKey(BackupRootPath, false))
                         {
-                            using (RegistryKey mmcss = Registry.LocalMachine.OpenSubKey(MmcssKeyPath, true))
-                            using (RegistryKey afd = Registry.LocalMachine.OpenSubKey(AfdParametersKeyPath, true))
+                            if (backup != null)
                             {
-                                RestoreFromBackupKeys(
-                                    mmcss,
-                                    afd,
-                                    nicId => Registry.LocalMachine.OpenSubKey(TcpInterfacesKeyPath + "\\" + nicId, true),
-                                    backup);
+                                using (RegistryKey mmcss = Registry.LocalMachine.OpenSubKey(MmcssKeyPath, true))
+                                using (RegistryKey afd = Registry.LocalMachine.OpenSubKey(AfdParametersKeyPath, true))
+                                {
+                                    RestoreFromBackupKeys(
+                                        mmcss,
+                                        afd,
+                                        nicId => Registry.LocalMachine.OpenSubKey(TcpInterfacesKeyPath + "\\" + nicId, true),
+                                        backup);
+                                }
                             }
                         }
+                        try { Registry.CurrentUser.DeleteSubKeyTree(BackupRootPath, false); } catch { }
                     }
-                    try { Registry.CurrentUser.DeleteSubKeyTree(BackupRootPath, false); } catch { }
+                    catch { }
+                    _kernelTweaksApplied = false;
                 }
-                catch { }
-                _kernelTweaksApplied = false;
+            }
+            if (!WinDivertEngine.IsAnyInstanceRunning && !WintunHybridEngine.IsAnyInstanceRunning)
+            {
+                RestoreProcessPriorityNormalSafe();
             }
         }
 
@@ -2071,79 +2165,86 @@ namespace NetPulse.Bypass
         private static bool TryHasScheduledTaskCom(string taskName)
         {
             if (string.IsNullOrEmpty(taskName)) return false;
+            object svc = null;
+            object root = null;
+            object task = null;
             try
             {
                 Type schedType = Type.GetTypeFromProgID("Schedule.Service");
                 if (schedType == null) return false;
-                object svc = Activator.CreateInstance(schedType);
-                try
-                {
-                    schedType.InvokeMember("Connect", System.Reflection.BindingFlags.InvokeMethod, null, svc, null);
-                    object root = schedType.InvokeMember("GetFolder", System.Reflection.BindingFlags.InvokeMethod, null, svc, new object[] { "\\" });
-                    if (root == null) return false;
-                    object task = root.GetType().InvokeMember("GetTask", System.Reflection.BindingFlags.InvokeMethod, null, root, new object[] { taskName });
-                    return task != null;
-                }
-                finally
-                {
-                    try { Marshal.FinalReleaseComObject(svc); } catch { }
-                }
+                svc = Activator.CreateInstance(schedType);
+                schedType.InvokeMember("Connect", System.Reflection.BindingFlags.InvokeMethod, null, svc, null);
+                root = schedType.InvokeMember("GetFolder", System.Reflection.BindingFlags.InvokeMethod, null, svc, new object[] { "\\" });
+                if (root == null) return false;
+                task = root.GetType().InvokeMember("GetTask", System.Reflection.BindingFlags.InvokeMethod, null, root, new object[] { taskName });
+                return task != null;
             }
             catch
             {
                 return false;
+            }
+            finally
+            {
+                if (task != null) { try { Marshal.FinalReleaseComObject(task); } catch { } }
+                if (root != null) { try { Marshal.FinalReleaseComObject(root); } catch { } }
+                if (svc != null) { try { Marshal.FinalReleaseComObject(svc); } catch { } }
             }
         }
 
         private static bool TryRegisterScheduledTaskCom(string taskName, string xml)
         {
             if (string.IsNullOrEmpty(taskName) || string.IsNullOrEmpty(xml)) return false;
+            object svc = null;
+            object root = null;
+            object task = null;
             try
             {
                 Type schedType = Type.GetTypeFromProgID("Schedule.Service");
                 if (schedType == null) return false;
-                object svc = Activator.CreateInstance(schedType);
-                try
-                {
-                    schedType.InvokeMember("Connect", System.Reflection.BindingFlags.InvokeMethod, null, svc, null);
-                    object root = schedType.InvokeMember("GetFolder", System.Reflection.BindingFlags.InvokeMethod, null, svc, new object[] { "\\" });
-                    if (root == null) return false;
-                    // TASK_CREATE_OR_UPDATE = 6, TASK_LOGON_INTERACTIVE_TOKEN = 3
-                    root.GetType().InvokeMember("RegisterTask", System.Reflection.BindingFlags.InvokeMethod, null, root,
-                        new object[] { taskName, xml, 6, null, null, 3, null });
-                    return true;
-                }
-                finally
-                {
-                    try { Marshal.FinalReleaseComObject(svc); } catch { }
-                }
+                svc = Activator.CreateInstance(schedType);
+                schedType.InvokeMember("Connect", System.Reflection.BindingFlags.InvokeMethod, null, svc, null);
+                root = schedType.InvokeMember("GetFolder", System.Reflection.BindingFlags.InvokeMethod, null, svc, new object[] { "\\" });
+                if (root == null) return false;
+                // TASK_CREATE_OR_UPDATE = 6, TASK_LOGON_INTERACTIVE_TOKEN = 3
+                task = root.GetType().InvokeMember("RegisterTask", System.Reflection.BindingFlags.InvokeMethod, null, root,
+                    new object[] { taskName, xml, 6, null, null, 3, null });
+                return true;
             }
             catch
             {
                 return false;
+            }
+            finally
+            {
+                if (task != null) { try { Marshal.FinalReleaseComObject(task); } catch { } }
+                if (root != null) { try { Marshal.FinalReleaseComObject(root); } catch { } }
+                if (svc != null) { try { Marshal.FinalReleaseComObject(svc); } catch { } }
             }
         }
 
         private static void TryDeleteScheduledTaskCom(string taskName)
         {
             if (string.IsNullOrEmpty(taskName)) return;
+            object svc = null;
+            object root = null;
             try
             {
                 Type schedType = Type.GetTypeFromProgID("Schedule.Service");
                 if (schedType == null) return;
-                object svc = Activator.CreateInstance(schedType);
-                try
+                svc = Activator.CreateInstance(schedType);
+                schedType.InvokeMember("Connect", System.Reflection.BindingFlags.InvokeMethod, null, svc, null);
+                root = schedType.InvokeMember("GetFolder", System.Reflection.BindingFlags.InvokeMethod, null, svc, new object[] { "\\" });
+                if (root != null)
                 {
-                    schedType.InvokeMember("Connect", System.Reflection.BindingFlags.InvokeMethod, null, svc, null);
-                    object root = schedType.InvokeMember("GetFolder", System.Reflection.BindingFlags.InvokeMethod, null, svc, new object[] { "\\" });
-                    root?.GetType().InvokeMember("DeleteTask", System.Reflection.BindingFlags.InvokeMethod, null, root, new object[] { taskName, 0 });
-                }
-                finally
-                {
-                    try { Marshal.FinalReleaseComObject(svc); } catch { }
+                    root.GetType().InvokeMember("DeleteTask", System.Reflection.BindingFlags.InvokeMethod, null, root, new object[] { taskName, 0 });
                 }
             }
             catch { }
+            finally
+            {
+                if (root != null) { try { Marshal.FinalReleaseComObject(root); } catch { } }
+                if (svc != null) { try { Marshal.FinalReleaseComObject(svc); } catch { } }
+            }
         }
     }
 

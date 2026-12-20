@@ -635,6 +635,8 @@ namespace NetPulse.Bypass
                 SystemProxyManager.RecoverIfCrashed(BypassProxyEngine.DefaultHttpPort);
                 if (WinDivertNative.IsAdministrator())
                 {
+                    try { WinDivertEngine.CleanupStaleNetPulseWinDivertDrivers(); } catch { }
+                    try { NetworkAccelerator.RecoverOrphanedSystemTweaksIfAny(); } catch { }
                     try { WintunHybridEngine.CleanupStaleAdapterIfPresent(); } catch { }
                 }
 
@@ -788,6 +790,7 @@ namespace NetPulse.Bypass
             try { wintun?.Stop(); } catch { }
             try { SystemProxyManager.DisableSystemProxy(); } catch { }
             try { engine?.Stop(); } catch { }
+            try { NetworkAccelerator.SetVpnPollActive(false); } catch { }
             try { NetworkAccelerator.RestoreSystemTweaks(); } catch { }
         }
 

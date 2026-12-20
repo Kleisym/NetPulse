@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Security;
@@ -107,8 +108,8 @@ namespace NetPulse.Bypass
         internal const int NonEuDcEdgeCooldownRepeatSec = 60;
         internal const int NonEuDcDeadCooldownSec = 30;
         internal const int DeepIdleHotFloorPerPrimaryDc = 1;
-        public const int ActiveBridgeSilentWriteDeadPeerMs = 3500;
-        public const int ActiveMediaBridgeSilentWriteDeadPeerMs = 6000;
+        public const int ActiveBridgeSilentWriteDeadPeerMs = 8000;
+        public const int ActiveMediaBridgeSilentWriteDeadPeerMs = 15000;
 
         public static bool IsDeadDc135Candidate(int dcId)
         {
@@ -606,9 +607,15 @@ namespace NetPulse.Bypass
             if ((errors & ~SslPolicyErrors.RemoteCertificateNameMismatch) != SslPolicyErrors.None)
                 return false;
 
+            X509Certificate2 ownedCert2 = null;
             try
             {
-                var cert2 = cert as X509Certificate2 ?? new X509Certificate2(cert);
+                X509Certificate2 cert2 = cert as X509Certificate2;
+                if (cert2 == null)
+                {
+                    ownedCert2 = new X509Certificate2(cert);
+                    cert2 = ownedCert2;
+                }
                 string subject = (cert2.Subject ?? "").ToLowerInvariant();
                 if (IsOfficialTelegramName(subject))
                     return true;
@@ -631,15 +638,56 @@ namespace NetPulse.Bypass
                 }
             }
             catch { }
+            finally
+            {
+                if (ownedCert2 != null)
+                {
+                    try { ownedCert2.Dispose(); } catch { }
+                }
+            }
             return false;
+        }
+
+        private static bool MatchesOfficialTelegramHostExactOrSuffix(string candidate)
+        {
+            if (string.IsNullOrEmpty(candidate)) return false;
+            string h = candidate.Trim().TrimEnd('.').ToLowerInvariant();
+            if (h.StartsWith("*.", StringComparison.Ordinal))
+            {
+                h = h.Substring(2);
+            }
+            if (h.Length == 0 || h.IndexOf('*') >= 0) return false;
+            return h == "web.telegram.org" || h.EndsWith(".web.telegram.org", StringComparison.Ordinal) ||
+                   h == "telegram.org" || h.EndsWith(".telegram.org", StringComparison.Ordinal) ||
+                   h == "telesco.pe" || h.EndsWith(".telesco.pe", StringComparison.Ordinal);
         }
 
         public static bool IsOfficialTelegramName(string text)
         {
             if (string.IsNullOrEmpty(text)) return false;
-            return text.Contains("web.telegram.org")
-                || text.Contains("telegram.org")
-                || text.Contains("telesco.pe");
+            int len = text.Length;
+            int i = 0;
+            while (i < len)
+            {
+                while (i < len && !IsHostnameTokenChar(text[i])) i++;
+                int start = i;
+                while (i < len && IsHostnameTokenChar(text[i])) i++;
+                if (i > start)
+                {
+                    string token = text.Substring(start, i - start);
+                    if (MatchesOfficialTelegramHostExactOrSuffix(token))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsHostnameTokenChar(char c)
+        {
+            return (c >= 'a' && c <= 'z') ||
+                   (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') ||
+                   c == '-' || c == '.' || c == '*';
         }
 
         /// <summary>
@@ -1318,7 +1366,9 @@ namespace NetPulse.Bypass
                                 ClearDcWssDead(dcId);
                                 lock (lockObj)
                                 {
-                                    if (winnerSsl == null && !ct.IsCancellationRequested)
+                                    bool sockAlive = false;
+                                    try { sockAlive = sock != null && sock.Connected; } catch { sockAlive = false; }
+                                    if (winnerSsl == null && !raceToken.IsCancellationRequested && sockAlive)
                                     {
                                         winnerSsl = ssl;
                                         winnerSock = sock;
@@ -1521,6 +1571,8 @@ namespace NetPulse.Bypass
             private static readonly ConcurrentDictionary<int, long> OnDemandTargets = new ConcurrentDictionary<int, long>();
             private static readonly HashSet<int> InFlightReplenishKeys = new HashSet<int>();
             private static readonly HashSet<int> DirtyReplenishKeys = new HashSet<int>();
+            private static readonly Dictionary<int, int> ReplenishFailStreaks = new Dictionary<int, int>();
+            private static readonly Dictionary<int, long> ReplenishBackoffUntilTicks = new Dictionary<int, long>();
             private static readonly ConcurrentDictionary<ushort, Socket> InFlightSockets = new ConcurrentDictionary<ushort, Socket>();
 
             private sealed class RefCountedCts
@@ -1940,70 +1992,57 @@ namespace NetPulse.Bypass
                 }
 
                 PooledWsEntry winner = null;
-                List<PooledWsEntry> candidates = null;
                 List<PooledWsEntry> discarded = null;
                 bool shouldReplenish = false;
 
-                lock (PoolLock)
+                // Pop ONE newest candidate at a time under PoolLock and poll its liveness OUTSIDE PoolLock
+                // so concurrent checkouts never see an artificially drained bucket and LIFO order is preserved.
+                while (winner == null)
                 {
-                    shouldReplenish = _active;
-                    long nowTicks = NowUtcTicks();
-                    if (_active)
+                    PooledWsEntry cand = null;
+                    lock (PoolLock)
                     {
-                        Interlocked.Exchange(ref _lastStartOrRefreshTicks, nowTicks);
-                        if (Volatile.Read(ref _currentMaintenanceIntervalMs) != ActiveMaintenanceIntervalMs)
+                        shouldReplenish = _active;
+                        long nowTicks = NowUtcTicks();
+                        if (_active)
                         {
-                            ScheduleMaintenanceLocked(ActiveMaintenanceIntervalMs);
+                            Interlocked.Exchange(ref _lastStartOrRefreshTicks, nowTicks);
+                            ReplenishBackoffUntilTicks.Remove(key);
+                            if (Volatile.Read(ref _currentMaintenanceIntervalMs) != ActiveMaintenanceIntervalMs)
+                            {
+                                ScheduleMaintenanceLocked(ActiveMaintenanceIntervalMs);
+                            }
+                        }
+                        LinkedList<PooledWsEntry> bucket;
+                        if (Buckets.TryGetValue(key, out bucket))
+                        {
+                            while (bucket.Count > 0)
+                            {
+                                PooledWsEntry top = bucket.Last.Value;
+                                bucket.RemoveLast();
+                                _totalCount = Math.Max(0, _totalCount - 1);
+                                if (IsEntryEpochAndAgeValid(top, nowTicks, _epoch))
+                                {
+                                    cand = top;
+                                    break;
+                                }
+                                if (discarded == null) discarded = new List<PooledWsEntry>(2);
+                                discarded.Add(top);
+                            }
+                            if (bucket.Count == 0) Buckets.Remove(key);
                         }
                     }
-                    LinkedList<PooledWsEntry> bucket;
-                    if (Buckets.TryGetValue(key, out bucket))
-                    {
-                        while (bucket.Count > 0)
-                        {
-                            // Pop newest first under lock WITHOUT calling Socket.Poll() inside lock!
-                            PooledWsEntry cand = bucket.Last.Value;
-                            bucket.RemoveLast();
-                            _totalCount = Math.Max(0, _totalCount - 1);
 
-                            if (IsEntryEpochAndAgeValid(cand, nowTicks, _epoch))
-                            {
-                                if (candidates == null) candidates = new List<PooledWsEntry>(2);
-                                candidates.Add(cand);
-                            }
-                            else
-                            {
-                                if (discarded == null) discarded = new List<PooledWsEntry>(2);
-                                discarded.Add(cand);
-                            }
-                        }
-                        if (bucket.Count == 0) Buckets.Remove(key);
+                    if (cand == null) break;
+
+                    if (IsSocketAliveNoLock(cand.Socket))
+                    {
+                        winner = cand;
                     }
-                }
-
-                // Poll socket liveness COMPLETELY OUTSIDE PoolLock and return unused valid extras
-                if (candidates != null)
-                {
-                    for (int i = 0; i < candidates.Count; i++)
+                    else
                     {
-                        PooledWsEntry cand = candidates[i];
-                        if (winner == null && IsSocketAliveNoLock(cand.Socket))
-                        {
-                            winner = cand;
-                        }
-                        else if (winner != null && cand.Epoch == Volatile.Read(ref _epoch))
-                        {
-                            if (!TryStoreEntry(key, cand, false, false))
-                            {
-                                if (discarded == null) discarded = new List<PooledWsEntry>(2);
-                                discarded.Add(cand);
-                            }
-                        }
-                        else
-                        {
-                            if (discarded == null) discarded = new List<PooledWsEntry>(2);
-                            discarded.Add(cand);
-                        }
+                        if (discarded == null) discarded = new List<PooledWsEntry>(2);
+                        discarded.Add(cand);
                     }
                 }
 
@@ -2118,6 +2157,12 @@ namespace NetPulse.Bypass
                         return;
                     }
                     epoch = _epoch;
+                    long backoffUntil;
+                    if (ReplenishBackoffUntilTicks.TryGetValue(key, out backoffUntil) && NowUtcTicks() < backoffUntil)
+                    {
+                        ctsRef.Release();
+                        return;
+                    }
                     if (!InFlightReplenishKeys.Add(key))
                     {
                         DirtyReplenishKeys.Add(key);
@@ -2188,9 +2233,23 @@ namespace NetPulse.Bypass
                             {
                                 InFlightReplenishKeys.Remove(key);
                                 bool dirty = DirtyReplenishKeys.Remove(key);
-                                if (_active)
+                                long nowTicks = NowUtcTicks();
+                                if (storedSuccess)
                                 {
-                                    long nowTicks = NowUtcTicks();
+                                    ReplenishFailStreaks.Remove(key);
+                                    ReplenishBackoffUntilTicks.Remove(key);
+                                }
+                                else
+                                {
+                                    int failStreak;
+                                    ReplenishFailStreaks.TryGetValue(key, out failStreak);
+                                    failStreak = Math.Min(6, failStreak + 1);
+                                    ReplenishFailStreaks[key] = failStreak;
+                                    int backoffSec = Math.Min(30, 2 << Math.Min(4, failStreak - 1));
+                                    ReplenishBackoffUntilTicks[key] = nowTicks + TimeSpan.FromSeconds(backoffSec).Ticks;
+                                }
+                                if (_active && storedSuccess)
+                                {
                                     if (!IsDeepIdle(nowTicks))
                                     {
                                         LinkedList<PooledWsEntry> list;
@@ -2199,7 +2258,7 @@ namespace NetPulse.Bypass
                                         bool tgRecentlyActive = lastTgTicks != 0 &&
                                             (nowTicks - lastTgTicks) < TimeSpan.FromMilliseconds(IdleBackoffThresholdMs).Ticks;
                                         int floor = DesiredBucketFloor(dc, isMedia, tgRecentlyActive);
-                                        if ((dirty || (storedSuccess && curCount < floor)) &&
+                                        if ((dirty || curCount < floor) &&
                                             curCount < MaxPerBucket && _totalCount < MaxTotalEntries)
                                         {
                                             kickAgain = true;
@@ -2337,7 +2396,7 @@ namespace NetPulse.Bypass
                         {
                             TrimIdleWsBufferPools(8);
                         }
-                        long deepIdleRefreshTicks = TimeSpan.FromMilliseconds(Math.Min(RefreshBeforeExpiryMs, 22000)).Ticks;
+                        long deepIdleRefreshTicks = TimeSpan.FromMilliseconds(Math.Min(RefreshBeforeExpiryMs, 18000)).Ticks;
                         int[] primaryDcs = new int[] { 2, 4 };
                         for (int i = 0; i < primaryDcs.Length; i++)
                         {
@@ -2625,6 +2684,13 @@ namespace NetPulse.Bypass
                 out edgeSocket, out usedSni, out trackedLocalPort, timeoutMs, false, allowMasqueWssFailover);
         }
 
+        private static int RemainingDeadlineMs(long deadlineTicks)
+        {
+            long rem = deadlineTicks - Stopwatch.GetTimestamp();
+            if (rem <= 0) return 0;
+            return (int)((rem * 1000.0) / Stopwatch.Frequency);
+        }
+
         internal static SslStream OpenFreshWssSession(int dcId, bool isMedia, BypassProfile profile,
             CancellationToken ct, Action<ushort, Socket> onTrackSocket, Action<ushort> onUntrackSocket,
             out Socket edgeSocket, out string usedSni, out ushort trackedLocalPort, int timeoutMs = 2600,
@@ -2634,12 +2700,15 @@ namespace NetPulse.Bypass
             usedSni = null;
             trackedLocalPort = 0;
             if (ct.IsCancellationRequested) return null;
+            int totalBudgetMs = Math.Max(800, timeoutMs);
+            long deadlineTicks = Stopwatch.GetTimestamp() + (long)((totalBudgetMs / 1000.0) * Stopwatch.Frequency);
+
             if (IsDcWssDead(dcId))
             {
                 if (!singleAttemptForBackground && allowMasqueWssFailover &&
                     IsDeadDc135Candidate(dcId) && SurgicalMasqueDeadDcOpener != null)
                 {
-                    return TryOpenDeadDcWssOverSurgicalMasque(dcId, isMedia, Math.Min(timeoutMs, 2600), ct, out usedSni);
+                    return TryOpenDeadDcWssOverSurgicalMasque(dcId, isMedia, Math.Min(totalBudgetMs, 2600), ct, out usedSni);
                 }
                 return null;
             }
@@ -2665,15 +2734,19 @@ namespace NetPulse.Bypass
             bool refreshedDohThisCall = false;
             if (orderedIps.Count == 0 && fastFailDc && !singleAttemptForBackground && !ct.IsCancellationRequested)
             {
-                RefreshDohWssEdgesForDcNow(dcId, Math.Min(timeoutMs, 500));
-                refreshedDohThisCall = true;
-                string[] refreshedEdges = VerifiedWssEdgeIpsForDc(dcId);
-                for (int ri = 0; ri < refreshedEdges.Length; ri++)
+                int remDoh = RemainingDeadlineMs(deadlineTicks);
+                if (remDoh >= 300)
                 {
-                    string rip = refreshedEdges[ri];
-                    if (!orderedIps.Contains(rip) && !IsEdgeOnCooldown(rip))
+                    RefreshDohWssEdgesForDcNow(dcId, Math.Min(remDoh, 500));
+                    refreshedDohThisCall = true;
+                    string[] refreshedEdges = VerifiedWssEdgeIpsForDc(dcId);
+                    for (int ri = 0; ri < refreshedEdges.Length; ri++)
                     {
-                        orderedIps.Add(rip);
+                        string rip = refreshedEdges[ri];
+                        if (!orderedIps.Contains(rip) && !IsEdgeOnCooldown(rip))
+                        {
+                            orderedIps.Add(rip);
+                        }
                     }
                 }
             }
@@ -2682,10 +2755,11 @@ namespace NetPulse.Bypass
                 if (fastFailDc)
                 {
                     MarkDcWssDead(dcId, NonEuDcDeadCooldownSec);
+                    int remMasque = RemainingDeadlineMs(deadlineTicks);
                     if (!singleAttemptForBackground && allowMasqueWssFailover &&
-                        IsDeadDc135Candidate(dcId) && SurgicalMasqueDeadDcOpener != null)
+                        IsDeadDc135Candidate(dcId) && SurgicalMasqueDeadDcOpener != null && remMasque >= 400)
                     {
-                        return TryOpenDeadDcWssOverSurgicalMasque(dcId, isMedia, Math.Min(timeoutMs, 2600), ct, out usedSni);
+                        return TryOpenDeadDcWssOverSurgicalMasque(dcId, isMedia, Math.Min(remMasque, 2600), ct, out usedSni);
                     }
                     return null;
                 }
@@ -2695,28 +2769,36 @@ namespace NetPulse.Bypass
             bool anyTcpConnected = false;
             if (!singleAttemptForBackground && orderedIps.Count >= 1)
             {
-                string primary = orderedIps[0];
-                string secondary = orderedIps.Count >= 2 ? orderedIps[1] : primary;
-                SslStream hedged = OpenHedgedPrimaryWss(dcId, primary, secondary, candidateHosts, timeoutMs,
-                    ct, onTrackSocket, onUntrackSocket, out edgeSocket, out usedSni, out trackedLocalPort, out anyTcpConnected);
-                if (hedged != null)
+                int remHedge = RemainingDeadlineMs(deadlineTicks);
+                if (remHedge >= 300)
                 {
-                    ClearDcWssDead(dcId);
-                    return hedged;
+                    string primary = orderedIps[0];
+                    string secondary = orderedIps.Count >= 2 ? orderedIps[1] : primary;
+                    SslStream hedged = OpenHedgedPrimaryWss(dcId, primary, secondary, candidateHosts, remHedge,
+                        ct, onTrackSocket, onUntrackSocket, out edgeSocket, out usedSni, out trackedLocalPort, out anyTcpConnected);
+                    if (hedged != null)
+                    {
+                        ClearDcWssDead(dcId);
+                        return hedged;
+                    }
                 }
             }
 
             // Include freshly discovered DoH edges for DC1/3/5 before failing or cooling down the whole DC
             if (fastFailDc && !singleAttemptForBackground && !refreshedDohThisCall && !ct.IsCancellationRequested)
             {
-                RefreshDohWssEdgesForDcNow(dcId, Math.Min(timeoutMs, 500));
-                string[] refreshedEdges = VerifiedWssEdgeIpsForDc(dcId);
-                for (int ri = 0; ri < refreshedEdges.Length; ri++)
+                int remDoh2 = RemainingDeadlineMs(deadlineTicks);
+                if (remDoh2 >= 350)
                 {
-                    string rip = refreshedEdges[ri];
-                    if (!orderedIps.Contains(rip) && !IsEdgeOnCooldown(rip))
+                    RefreshDohWssEdgesForDcNow(dcId, Math.Min(remDoh2, 500));
+                    string[] refreshedEdges = VerifiedWssEdgeIpsForDc(dcId);
+                    for (int ri = 0; ri < refreshedEdges.Length; ri++)
                     {
-                        orderedIps.Add(rip);
+                        string rip = refreshedEdges[ri];
+                        if (!orderedIps.Contains(rip) && !IsEdgeOnCooldown(rip))
+                        {
+                            orderedIps.Add(rip);
+                        }
                     }
                 }
             }
@@ -2730,10 +2812,6 @@ namespace NetPulse.Bypass
                 }
             }
 
-            int synBudgetMs = fastFailDc
-                ? Math.Min(timeoutMs, NonEuDcSynTimeoutMs)
-                : (singleAttemptForBackground ? Math.Min(timeoutMs, 1200) : Math.Min(timeoutMs, 950));
-            int tlsBudgetMs = fastFailDc ? Math.Min(timeoutMs, NonEuDcTlsTimeoutMs) : Math.Min(timeoutMs, 1100);
             int secondSynStaggerMs = fastFailDc ? NonEuDcSynStaggerMs : 0;
             // For 2-IP DCs (DC2/4), fall back through orderedIps[0..] if the hedged wave hit a transient TLS/HTTP reset;
             // for fastFailDc (DC1/3/5), try remaining edges >= 2 (including newly discovered DoH edges).
@@ -2744,6 +2822,13 @@ namespace NetPulse.Bypass
             {
                 for (int i = startIdx; i < maxIdx && !ct.IsCancellationRequested; i++)
                 {
+                    int remLoop = RemainingDeadlineMs(deadlineTicks);
+                    if (remLoop < 250) break;
+                    int synBudgetMs = fastFailDc
+                        ? Math.Min(remLoop, NonEuDcSynTimeoutMs)
+                        : (singleAttemptForBackground ? Math.Min(remLoop, 1200) : Math.Min(remLoop, 950));
+                    int tlsBudgetMs = fastFailDc ? Math.Min(remLoop, NonEuDcTlsTimeoutMs) : Math.Min(remLoop, 1100);
+
                     string ip = orderedIps[i];
                     // Background PrewarmedWsPool replenishes MUST use synAttempts = 1 (single clean SYN, ZERO parallel SYNs/aborts!).
                     int synRetryCount = singleAttemptForBackground
@@ -2768,11 +2853,16 @@ namespace NetPulse.Bypass
 
                     if (ssl == null && httpStatus != 0 && httpStatus != 101 && candidateHosts.Length > 1 && !ct.IsCancellationRequested)
                     {
-                        wssHost = candidateHosts[1];
-                        spoofSni = NextWhitelistSni();
-                        ssl = TrySingleWssHandshake(ip, wssHost, spoofSni,
-                            synBudgetMs, synRetryCount, tlsBudgetMs, ct, onTrackSocket, onUntrackSocket,
-                            out sock, out localPort, out httpStatus, out tcpOk, secondSynStaggerMs);
+                        int remRetry = RemainingDeadlineMs(deadlineTicks);
+                        if (remRetry >= 300)
+                        {
+                            wssHost = candidateHosts[1];
+                            spoofSni = NextWhitelistSni();
+                            ssl = TrySingleWssHandshake(ip, wssHost, spoofSni,
+                                Math.Min(remRetry, synBudgetMs), synRetryCount, Math.Min(remRetry, tlsBudgetMs),
+                                ct, onTrackSocket, onUntrackSocket,
+                                out sock, out localPort, out httpStatus, out tcpOk, secondSynStaggerMs);
+                        }
                     }
 
                     if (ssl != null)
@@ -2786,6 +2876,7 @@ namespace NetPulse.Bypass
                     }
                     DemoteBrokenPreferredEdge(dcId, ip);
                 }
+                if (RemainingDeadlineMs(deadlineTicks) < 250) break;
             }
 
             if (!singleAttemptForBackground && !anyTcpConnected && fastFailDc)
@@ -2795,7 +2886,11 @@ namespace NetPulse.Bypass
             if (!singleAttemptForBackground && allowMasqueWssFailover &&
                 IsDeadDc135Candidate(dcId) && SurgicalMasqueDeadDcOpener != null)
             {
-                return TryOpenDeadDcWssOverSurgicalMasque(dcId, isMedia, Math.Min(timeoutMs, 2600), ct, out usedSni);
+                int remMasqueEnd = RemainingDeadlineMs(deadlineTicks);
+                if (remMasqueEnd >= 400)
+                {
+                    return TryOpenDeadDcWssOverSurgicalMasque(dcId, isMedia, Math.Min(remMasqueEnd, 2600), ct, out usedSni);
+                }
             }
             return null;
         }
@@ -2849,14 +2944,17 @@ namespace NetPulse.Bypass
             }
 
             int maxAttempts = Math.Min(2, candidates.Count);
-            int perTryBudget = Math.Max(800, Math.Min(timeoutMs, 2600));
+            int totalMasqueBudget = Math.Max(800, Math.Min(timeoutMs, 2600));
+            long masqueDeadline = Stopwatch.GetTimestamp() + (long)((totalMasqueBudget / 1000.0) * Stopwatch.Frequency);
             for (int i = 0; i < maxAttempts && !ct.IsCancellationRequested; i++)
             {
+                int remTry = RemainingDeadlineMs(masqueDeadline);
+                if (remTry < 300) break;
                 uint dstIpHostOrder;
                 if (!TryParseIpv4HostOrder(candidates[i], out dstIpHostOrder)) continue;
                 try
                 {
-                    Stream s = opener(dstIpHostOrder, port, perTryBudget, ct);
+                    Stream s = opener(dstIpHostOrder, port, remTry, ct);
                     if (s != null)
                     {
                         Interlocked.Increment(ref _surgicalMasqueDeadDcConnections);
@@ -2884,11 +2982,14 @@ namespace NetPulse.Bypass
             if (normalizedDc > 10000) normalizedDc %= 10000;
             string[] candidateHosts = CandidateWssHostsForDc(normalizedDc, isMedia);
             string[] edgeIps = VerifiedWssEdgeIpsForDc(normalizedDc);
-            int budgetMs = Math.Max(1000, Math.Min(timeoutMs, 2600));
+            int budgetMs = Math.Max(800, Math.Min(timeoutMs, 2600));
+            long masqueWssDeadline = Stopwatch.GetTimestamp() + (long)((budgetMs / 1000.0) * Stopwatch.Frequency);
 
             int maxEdges = Math.Min(2, edgeIps.Length);
             for (int i = 0; i < maxEdges && !ct.IsCancellationRequested; i++)
             {
+                int remEdge = RemainingDeadlineMs(masqueWssDeadline);
+                if (remEdge < 350) break;
                 string ip = edgeIps[i];
                 if (IsPrimaryHealthyWssEdge(ip)) continue;
                 uint edgeIpHostOrder;
@@ -2898,11 +2999,12 @@ namespace NetPulse.Bypass
                 SslStream ssl = null;
                 try
                 {
-                    inner = opener(edgeIpHostOrder, 443, budgetMs, ct);
+                    inner = opener(edgeIpHostOrder, 443, remEdge, ct);
                     if (inner == null) continue;
+                    int remTls = Math.Max(300, RemainingDeadlineMs(masqueWssDeadline));
                     if (inner.CanTimeout)
                     {
-                        try { inner.ReadTimeout = budgetMs; inner.WriteTimeout = budgetMs; } catch { }
+                        try { inner.ReadTimeout = remTls; inner.WriteTimeout = remTls; } catch { }
                     }
 
                     string wssHost = candidateHosts[0];
@@ -2969,6 +3071,12 @@ namespace NetPulse.Bypass
         private static void AttachPendingLeftover(Stream wsStream, WsReadState state)
         {
             if (wsStream == null || state == null) return;
+            state.PendingInput = null;
+            state.PendingOffset = 0;
+            state.PendingCount = 0;
+            state.InFragmentedMessage = false;
+            state.FragmentedOpcode = 0;
+
             byte[] extra;
             if (_postUpgradeLeftovers.TryGetValue(wsStream, out extra))
             {
@@ -3219,6 +3327,10 @@ namespace NetPulse.Bypass
                 }
             };
 
+            long lastBridgeActivityUtcTicks = DateTime.UtcNow.Ticks;
+            long lastClientWriteUtcTicks = initialLen > 0 ? lastBridgeActivityUtcTicks : 0L;
+            long firstUnansweredClientWriteUtcTicks = initialLen > 0 ? lastBridgeActivityUtcTicks : 0L;
+
             Func<SslStream, bool> tryFailoverWss = (failedWss) =>
             {
                 lock (failoverLock)
@@ -3261,11 +3373,31 @@ namespace NetPulse.Bypass
                         return false;
                     }
 
+                    // Re-check teardown after potentially slow OpenFreshWssSession so we never leak newWss/newSock/newPort
+                    if (Volatile.Read(ref teardownStarted) != 0 || clientReadEndedOrErrored)
+                    {
+                        try { newWss.Dispose(); } catch { }
+                        try { if (newSock != null) newSock.Close(); } catch { }
+                        if (newPort != 0) ReleaseTrackedLocalPort(newPort);
+                        disposeReplay();
+                        return false;
+                    }
+
                     AttachPendingLeftover(newWss, readState);
                     bool swapped = false;
+                    bool hasExtra = false;
                     writeLock.Wait();
                     try
                     {
+                        if (Volatile.Read(ref teardownStarted) != 0 || clientReadEndedOrErrored)
+                        {
+                            try { newWss.Dispose(); } catch { }
+                            try { if (newSock != null) newSock.Close(); } catch { }
+                            if (newPort != 0) ReleaseTrackedLocalPort(newPort);
+                            disposeReplay();
+                            return false;
+                        }
+
                         byte[] extraReplay = null;
                         lock (replayLock)
                         {
@@ -3275,7 +3407,7 @@ namespace NetPulse.Bypass
                             }
                             var msOld = preServerReplay;
                             preServerReplay = null;
-                            try { msOld?.Dispose(); } catch { }
+                            try { if (msOld != null) msOld.Dispose(); } catch { }
                         }
 
                         SslStream oldWss = activeWss;
@@ -3285,11 +3417,11 @@ namespace NetPulse.Bypass
                         Volatile.Write(ref activeWssSock, newSock);
                         activeTrackedPort = newPort;
 
-                        try { oldWss?.Dispose(); } catch { }
-                        try { oldSock?.Close(); } catch { }
+                        try { if (oldWss != null) oldWss.Dispose(); } catch { }
+                        try { if (oldSock != null) oldSock.Close(); } catch { }
                         if (oldPort != 0) ReleaseTrackedLocalPort(oldPort);
 
-                        bool hasExtra = extraReplay != null && extraReplay.Length > 0;
+                        hasExtra = extraReplay != null && extraReplay.Length > 0;
                         if (initialLen >= 64)
                         {
                             WriteMaskedWsFrameZeroAllocUnlocked(newWss, 0x02, initialPayload, 0, 64, true,
@@ -3323,6 +3455,12 @@ namespace NetPulse.Bypass
 
                     if (swapped)
                     {
+                        long swapNow = DateTime.UtcNow.Ticks;
+                        Interlocked.Exchange(ref lastBridgeActivityUtcTicks, swapNow);
+                        Interlocked.Exchange(ref readState.LastServerActivityTicks, swapNow);
+                        Interlocked.Exchange(ref readState.PendingPingSentTicks, 0L);
+                        Interlocked.Exchange(ref lastClientWriteUtcTicks, (initialLen > 0 || hasExtra) ? swapNow : 0L);
+                        Interlocked.Exchange(ref firstUnansweredClientWriteUtcTicks, (initialLen > 0 || hasExtra) ? swapNow : 0L);
                         Interlocked.Increment(ref _transparentRetryCount);
                         return true;
                     }
@@ -3373,7 +3511,16 @@ namespace NetPulse.Bypass
                 byte[] retEarly = Interlocked.Exchange(ref txFrameBuf, null);
                 ReturnWsFrameBuffer(retEarly);
 
-                AbortSocketQuietly(clientSocket, true);
+                if (clientSocket != null)
+                {
+                    AbortSocketQuietly(clientSocket, true);
+                }
+                else
+                {
+                    IAbortableStream abEarly = clientStream as IAbortableStream;
+                    if (abEarly != null) { try { abEarly.Abort(); } catch { } }
+                    else { try { clientStream.Close(); } catch { } }
+                }
                 if (ownsUpstreamLifetime)
                 {
                     try { Volatile.Read(ref activeWss)?.Dispose(); } catch { }
@@ -3390,13 +3537,11 @@ namespace NetPulse.Bypass
 
             var clientUploadDone = new ManualResetEventSlim(false);
             int sharedResourceRefs = 2; // 1 for upload worker + 1 for main read loop
-            long lastBridgeActivityUtcTicks = DateTime.UtcNow.Ticks;
-            long lastClientWriteUtcTicks = initialLen > 0 ? lastBridgeActivityUtcTicks : 0L;
-            long firstUnansweredClientWriteUtcTicks = initialLen > 0 ? lastBridgeActivityUtcTicks : 0L;
             long bridgeId = Interlocked.Increment(ref _nextBridgeId);
             _activeBridgeTeardowns[bridgeId] = () => triggerTeardown(true);
 
-            int defaultSilentWriteDeadPeerMs = isMedia
+            bool useExtendedDeadPeerMs = isMedia || IsDeadDc135Candidate(dcId) || Volatile.Read(ref activeWssSock) == null;
+            int defaultSilentWriteDeadPeerMs = useExtendedDeadPeerMs
                 ? ActiveMediaBridgeSilentWriteDeadPeerMs
                 : ActiveBridgeSilentWriteDeadPeerMs;
             int silentWriteDeadPeerMs = ActiveBridgeSilentWriteDeadPeerMsForTest > 0
@@ -3591,6 +3736,8 @@ namespace NetPulse.Bypass
                                             }
                                             else
                                             {
+                                                // Dropping replay buffer makes one-shot failover unsafe (would corrupt MTProto AES-CTR stream)
+                                                canFailover = false;
                                                 var dropReplay = preServerReplay;
                                                 preServerReplay = null;
                                                 try { dropReplay.Dispose(); } catch { }
@@ -4786,13 +4933,19 @@ namespace NetPulse.Bypass
                     };
 
                     List<string> edgeCandidates = ResolveHttpsEdgeCandidates(detectedSni, origDstIp);
+                    var failedEdgesInLoop = new HashSet<string>(StringComparer.Ordinal);
                     byte[] peekResp = new byte[512];
                     for (int attempt = 0; attempt < strats.Length && edgeCandidates.Count > 0; attempt++)
                     {
                         string edgeIp = null;
                         for (int c = 0; c < edgeCandidates.Count; c++)
                         {
-                            if (!IsEdgeOnCooldown(edgeCandidates[c])) { edgeIp = edgeCandidates[c]; break; }
+                            string candIp = edgeCandidates[(attempt + c) % edgeCandidates.Count];
+                            if (!failedEdgesInLoop.Contains(candIp) && !IsEdgeOnCooldown(candIp))
+                            {
+                                edgeIp = candIp;
+                                break;
+                            }
                         }
                         if (edgeIp == null) edgeIp = edgeCandidates[attempt % edgeCandidates.Count];
 
@@ -4800,6 +4953,7 @@ namespace NetPulse.Bypass
                         Socket edgeSock = DialTrackedEdgeWithRetry(edgeIp, 443, 1200, SynStaggerDeltasMs.Length, out edgePort);
                         if (edgeSock == null)
                         {
+                            failedEdgesInLoop.Add(edgeIp);
                             MarkEdgeCooldown(edgeIp, 60);
                             continue;
                         }
@@ -4825,8 +4979,18 @@ namespace NetPulse.Bypass
                                     clientSocket);
                                 return;
                             }
+                            if (edgeCandidates.Count > 1)
+                            {
+                                failedEdgesInLoop.Add(edgeIp);
+                            }
                         }
-                        catch { }
+                        catch
+                        {
+                            if (edgeCandidates.Count > 1)
+                            {
+                                failedEdgesInLoop.Add(edgeIp);
+                            }
+                        }
                         finally
                         {
                             try { edgeSock.Close(); } catch { }
@@ -5108,7 +5272,7 @@ namespace NetPulse.Bypass
             long lastActivityTicks = nowInit;
             long lastSrvTicks = nowInit;
             long firstUnansweredCliTicks = nowInit;
-            int silentLimitMs = isMedia ? ActiveMediaBridgeSilentWriteDeadPeerMs : ActiveBridgeSilentWriteDeadPeerMs;
+            int silentLimitMs = ActiveMediaBridgeSilentWriteDeadPeerMs;
             long silentLimitTicks = TimeSpan.FromMilliseconds(silentLimitMs).Ticks;
             long idleCapTicks = TimeSpan.FromMinutes(30).Ticks;
             long bridgeId = Interlocked.Increment(ref _nextBridgeId);

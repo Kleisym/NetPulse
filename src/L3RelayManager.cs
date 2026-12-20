@@ -73,9 +73,59 @@ namespace NetPulse.Bypass
             return (r.IsSocks5 ? "s|" : "h|") + r.Host + ":" + r.Port;
         }
 
+        private const int MaxRelayHealthEntries = 256;
+
         private static RelayHealthState GetOrCreateHealth(L3RelayEndpoint r)
         {
-            return _relayHealth.GetOrAdd(RelayKey(r), _ => new RelayHealthState { EmaLatencyMs = r.LatencyMs });
+            string key = RelayKey(r);
+            RelayHealthState existing;
+            if (_relayHealth.TryGetValue(key, out existing))
+                return existing;
+
+            if (_relayHealth.Count >= MaxRelayHealthEntries)
+            {
+                PruneRelayHealth();
+            }
+            return _relayHealth.GetOrAdd(key, _ => new RelayHealthState { EmaLatencyMs = r.LatencyMs });
+        }
+
+        private static void PruneRelayHealth()
+        {
+            try
+            {
+                long nowTicks = DateTime.UtcNow.Ticks;
+                var protectedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                lock (LockObj)
+                {
+                    if (_customRelay != null) protectedKeys.Add(RelayKey(_customRelay));
+                    for (int i = 0; i < _verifiedRelays.Count; i++)
+                        protectedKeys.Add(RelayKey(_verifiedRelays[i]));
+                }
+
+                foreach (var kv in _relayHealth)
+                {
+                    if (protectedKeys.Contains(kv.Key)) continue;
+                    if (Interlocked.Read(ref kv.Value.CooldownUntilTicks) <= nowTicks)
+                    {
+                        RelayHealthState removed;
+                        _relayHealth.TryRemove(kv.Key, out removed);
+                    }
+                }
+
+                if (_relayHealth.Count >= MaxRelayHealthEntries)
+                {
+                    int toRemove = _relayHealth.Count - (MaxRelayHealthEntries / 2);
+                    foreach (var kv in _relayHealth)
+                    {
+                        if (toRemove <= 0) break;
+                        if (protectedKeys.Contains(kv.Key)) continue;
+                        RelayHealthState removed;
+                        if (_relayHealth.TryRemove(kv.Key, out removed))
+                            toRemove--;
+                    }
+                }
+            }
+            catch { }
         }
 
         private static bool IsRelayOnCooldown(L3RelayEndpoint r, long nowTicks)
@@ -283,9 +333,9 @@ namespace NetPulse.Bypass
                 output.Write(data, off, step);
                 output.Flush();
                 off += step;
-                if (!isMemory && off < data.Length)
+                if (!isMemory && off < data.Length && gapMs > 0)
                 {
-                    TlsDpiSplitter.WaitMicroFlush(gapMs > 0 ? gapMs * 1000 : 400);
+                    TlsDpiSplitter.WaitMicroFlush(gapMs * 1000);
                 }
             }
         }
@@ -456,9 +506,9 @@ namespace NetPulse.Bypass
                     stream.Write(bytes, pos, end - pos);
                     stream.Flush();
                     pos = end;
-                    if (!isMemory && pos < bytes.Length)
+                    if (!isMemory && pos < bytes.Length && gapMs > 0)
                     {
-                        TlsDpiSplitter.WaitMicroFlush(gapMs > 0 ? gapMs * 1000 : 400);
+                        TlsDpiSplitter.WaitMicroFlush(gapMs * 1000);
                     }
                 }
             }
@@ -490,8 +540,10 @@ namespace NetPulse.Bypass
             int totalPeeked = 0;
             int headerEndOffset = -1;
 
-            // Peek in larger chunks so we parse the whole header block cleanly without swallowing post-header payload bytes
-            for (int iter = 0; iter < 8; iter++)
+            // Peek in larger chunks with a generous total header deadline (avoid aborting on >50ms proxy jitter)
+            var sw = Stopwatch.StartNew();
+            const int maxHeaderWaitMs = 1800;
+            for (int iter = 0; iter < 32; iter++)
             {
                 totalPeeked = socket.Receive(peekBuf, 0, peekBuf.Length, SocketFlags.Peek);
                 if (totalPeeked <= 0) return false;
@@ -518,7 +570,10 @@ namespace NetPulse.Bypass
                 if (headerEndOffset > 0) break;
 
                 if (totalPeeked == peekBuf.Length) return false;
-                if (!socket.Poll(50000, SelectMode.SelectRead)) break;
+                int remMs = maxHeaderWaitMs - (int)sw.ElapsedMilliseconds;
+                if (remMs <= 0) break;
+                int pollUs = Math.Min(remMs, 250) * 1000;
+                socket.Poll(pollUs, SelectMode.SelectRead);
             }
 
             if (headerEndOffset <= 0) return false;
@@ -544,15 +599,21 @@ namespace NetPulse.Bypass
         /// </summary>
         public static Socket ConnectThroughRelay(L3RelayEndpoint relay, string targetHost, int targetPort, int timeoutMs = 3500)
         {
-            if (relay == null) return null;
+            return ConnectThroughRelayInternal(relay, targetHost, targetPort, timeoutMs, CancellationToken.None);
+        }
+
+        private static Socket ConnectThroughRelayInternal(L3RelayEndpoint relay, string targetHost, int targetPort, int timeoutMs, CancellationToken ct)
+        {
+            if (relay == null || ct.IsCancellationRequested) return null;
             var sw = Stopwatch.StartNew();
             Socket sock = null;
+            CancellationTokenRegistration cancelReg = default(CancellationTokenRegistration);
             try
             {
                 IPAddress relayIp = DohResolver.ResolvePreferredIPv4(relay.Host, timeoutMs);
-                if (relayIp == null)
+                if (relayIp == null || ct.IsCancellationRequested)
                 {
-                    RecordRelayFailure(relay);
+                    if (!ct.IsCancellationRequested) RecordRelayFailure(relay);
                     return null;
                 }
 
@@ -562,27 +623,40 @@ namespace NetPulse.Bypass
                 sock.SendTimeout = timeoutMs;
                 PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, relayIp);
 
+                if (ct.CanBeCanceled)
+                {
+                    Socket capturedSock = sock;
+                    cancelReg = ct.Register(() => { try { capturedSock.Close(); } catch { } });
+                }
+
                 IAsyncResult ar = sock.BeginConnect(relayIp, relay.Port, null, null);
                 using (WaitHandle wh = ar.AsyncWaitHandle)
                 {
-                    if (!wh.WaitOne(timeoutMs))
+                    WaitHandle[] waits = ct.CanBeCanceled ? new WaitHandle[] { wh, ct.WaitHandle } : new WaitHandle[] { wh };
+                    int signaled = WaitHandle.WaitAny(waits, timeoutMs);
+                    if (signaled != 0 || ct.IsCancellationRequested)
                     {
                         try { sock.Close(); } catch { }
-                        RecordRelayFailure(relay);
+                        if (!ct.IsCancellationRequested) RecordRelayFailure(relay);
                         return null;
                     }
                 }
                 sock.EndConnect(ar);
+                if (ct.IsCancellationRequested)
+                {
+                    try { sock.Close(); } catch { }
+                    return null;
+                }
 
                 var ns = new NetworkStream(sock, false);
                 bool ok = relay.IsSocks5
                     ? PerformSegmentedSocks5Connect(sock, ns, targetHost, targetPort, relay.Username, relay.Password)
                     : PerformSegmentedHttpConnect(sock, ns, targetHost, targetPort, relay.Username, relay.Password);
 
-                if (!ok)
+                if (!ok || ct.IsCancellationRequested)
                 {
                     try { sock.Close(); } catch { }
-                    RecordRelayFailure(relay);
+                    if (!ct.IsCancellationRequested) RecordRelayFailure(relay);
                     return null;
                 }
 
@@ -599,8 +673,12 @@ namespace NetPulse.Bypass
                 {
                     try { sock.Close(); } catch { }
                 }
-                RecordRelayFailure(relay);
+                if (!ct.IsCancellationRequested) RecordRelayFailure(relay);
                 return null;
+            }
+            finally
+            {
+                try { cancelReg.Dispose(); } catch { }
             }
         }
 
@@ -644,7 +722,7 @@ namespace NetPulse.Bypass
                     {
                         if (!cts.IsCancellationRequested && !winEvent.IsSet)
                         {
-                            s = ConnectThroughRelay(relay, targetHost, targetPort, timeoutMs);
+                            s = ConnectThroughRelayInternal(relay, targetHost, targetPort, timeoutMs, cts.Token);
                             if (s != null)
                             {
                                 lock (lockObj)

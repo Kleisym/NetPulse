@@ -37,32 +37,33 @@ namespace NetPulse.Bypass
             bool isAdmin = WinDivertNative.IsAdministrator();
             bool externalBypassMutexHeld = IsAnotherInstanceRunning();
             bool externalWinDivertRunning = externalBypassMutexHeld && WinDivertEngine.IsServiceRunning("WinDivert");
-            if (externalWinDivertRunning)
-            {
-                TelegramWssFront.OnDialSocketCreatedForTest = s => { try { if (s != null && s.AddressFamily == AddressFamily.InterNetwork) s.Ttl = 117; } catch { } };
-            }
 
-            // Start 35s passive Telegram WSS idle survival probe in background immediately so wall-time stays short
+            // Start 35s passive Telegram WSS idle survival probe inside try so hook/socket/port cleanup always runs
             Socket idleTgSock = null;
             SslStream idleTgSsl = null;
             ushort idleTgPort = 0;
             long idleTgStartMs = 0;
             bool idleTgOpened = false;
-            try
-            {
-                string idleSni;
-                idleTgSsl = TelegramWssFront.OpenSpoofedWssSession(2, false, BypassProfile.SmartMultiSplit,
-                    out idleTgSock, out idleSni, out idleTgPort, 2500);
-                if (idleTgSsl != null && idleTgSock != null && idleTgSock.Connected)
-                {
-                    idleTgOpened = true;
-                    idleTgStartMs = totalSw.ElapsedMilliseconds;
-                }
-            }
-            catch { }
 
             try
             {
+                if (externalWinDivertRunning)
+                {
+                    TelegramWssFront.OnDialSocketCreatedForTest = s => { try { if (s != null && s.AddressFamily == AddressFamily.InterNetwork) s.Ttl = 117; } catch { } };
+                }
+
+                try
+                {
+                    string idleSni;
+                    idleTgSsl = TelegramWssFront.OpenSpoofedWssSession(2, false, BypassProfile.SmartMultiSplit,
+                        out idleTgSock, out idleSni, out idleTgPort, 2500);
+                    if (idleTgSsl != null && idleTgSock != null && idleTgSock.Connected)
+                    {
+                        idleTgOpened = true;
+                        idleTgStartMs = totalSw.ElapsedMilliseconds;
+                    }
+                }
+                catch { }
                 // 1. ISP Topology & Strategy Telemetry
                 string netFp = IspFingerprinter.GetCurrentNetworkFingerprint();
                 IspStrategyCore.LoadCacheForNetwork(netFp);
@@ -107,18 +108,18 @@ namespace NetPulse.Bypass
                     outLog.WriteLine("Engine Mode: Non-admin token — testing embedded v6.3 Proxy engine only");
                 }
 
-                // Start embedded BypassProxyEngine on free ports so we never clash with a running GUI on 10808/10809
-                int socksPort = FindFreeLoopbackTcpPort(18808);
-                int httpPort = FindFreeLoopbackTcpPort(socksPort + 1);
+                // Start embedded BypassProxyEngine on ephemeral OS-assigned ports (no TOCTOU race or GUI clash)
                 engine = new BypassProxyEngine();
                 engine.SmartPacMode = true;
-                engine.Start(socksPort, httpPort);
+                engine.Start(0, 0);
+                int socksPort = engine.SocksPort;
+                int httpPort = engine.HttpPort;
                 outLog.WriteLine("Benchmark Proxy: SOCKS5=" + socksPort + ", HTTP=" + httpPort);
 
                 // 2. Multi-MB Throughput Check (Cloudflare 2MB + YouTube multi-MB payload + GGC 125Mbps probe)
                 outLog.WriteLine("[2/8] Multi-MB Throughput (Zero 16KB TSPU cap check):");
                 long cfBytes, cfMs;
-                bool cfOk = DownloadViaHttpProxy(httpPort, "speed.cloudflare.com", 443, "/__down?bytes=2097152", 262144, 15000, out cfBytes, out cfMs);
+                bool cfOk = DownloadViaHttpProxy(httpPort, "speed.cloudflare.com", 443, "/__down?bytes=2097152", 2097152, 15000, out cfBytes, out cfMs);
                 double cfMbps = cfMs > 0 ? ((cfBytes * 8.0) / 1000000.0) / (cfMs / 1000.0) : 0;
                 outLog.WriteLine(string.Format("  Cloudflare 2MB : {0} | bytes={1} | time={2}ms | {3:F2} Mbps",
                     cfOk ? "PASS" : "FAIL", cfBytes, cfMs, cfMbps));
@@ -366,7 +367,12 @@ namespace NetPulse.Bypass
                     while (total < rx.Length && (n = sock.Receive(rx, total, rx.Length - total, SocketFlags.None)) > 0)
                         total += n;
                     string body = Encoding.UTF8.GetString(rx, 0, total);
-                    return body.IndexOf("\"version\":\"6.3.", StringComparison.Ordinal) >= 0;
+                    Match vm = Regex.Match(body, "\"version\"\\s*:\\s*\"(\\d+)\\.(\\d+)");
+                    if (!vm.Success) return false;
+                    int maj, min;
+                    if (!int.TryParse(vm.Groups[1].Value, out maj) || !int.TryParse(vm.Groups[2].Value, out min))
+                        return false;
+                    return maj > 6 || (maj == 6 && min >= 3);
                 }
             }
             catch
@@ -448,7 +454,7 @@ namespace NetPulse.Bypass
                         if (!L3RelayManager.PerformSegmentedHttpConnect(sock, ns, host, port, "", "", 0))
                             return false;
 
-                        using (var ssl = new SslStream(ns, false, (s, c, ch, err) => true))
+                        using (var ssl = new SslStream(ns, false, (s, c, ch, err) => err == SslPolicyErrors.None))
                         {
                             ssl.AuthenticateAsClient(host, null, DohResolver.SafeClientSslProtocols, false);
                             string req =
@@ -463,6 +469,7 @@ namespace NetPulse.Bypass
 
                             byte[] buf = new byte[32768];
                             bool headersDone = false;
+                            long expectedContentLen = -1;
                             var headerAccum = new MemoryStream();
                             while (true)
                             {
@@ -477,18 +484,28 @@ namespace NetPulse.Bypass
                                     {
                                         headersDone = true;
                                         string hdrText = Encoding.ASCII.GetString(cur, 0, idx);
-                                        if (!hdrText.StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase))
+                                        if (!IsHttp200Or206Status(hdrText))
                                             return false;
+                                        expectedContentLen = ParseHttpContentLength(hdrText);
                                         totalBodyBytes += cur.Length - idx;
+                                    }
+                                    else if (cur.Length > 16384)
+                                    {
+                                        return false;
                                     }
                                 }
                                 else
                                 {
                                     totalBodyBytes += n;
                                 }
-                                if (sw.ElapsedMilliseconds > timeoutMs && totalBodyBytes >= minExpectedBytes)
+                                if (expectedContentLen >= 0 && totalBodyBytes >= expectedContentLen)
+                                    break;
+                                if (sw.ElapsedMilliseconds > timeoutMs)
                                     break;
                             }
+                            if (!headersDone) return false;
+                            if (expectedContentLen >= 0 && totalBodyBytes < expectedContentLen)
+                                return false;
                         }
                     }
                 }
@@ -547,7 +564,7 @@ namespace NetPulse.Bypass
                         if (!L3RelayManager.PerformSegmentedHttpConnect(sock, ns, "redirector.googlevideo.com", 443, "", "", 0))
                             return false;
 
-                        using (var ssl = new SslStream(ns, false, (s, c, ch, err) => true))
+                        using (var ssl = new SslStream(ns, false, (s, c, ch, err) => err == SslPolicyErrors.None))
                         {
                             ssl.AuthenticateAsClient("redirector.googlevideo.com", null, DohResolver.SafeClientSslProtocols, false);
                             string req =
@@ -562,11 +579,17 @@ namespace NetPulse.Bypass
                             byte[] rx = new byte[4096];
                             int total = 0;
                             int n;
-                            while ((n = ssl.Read(rx, 0, rx.Length)) > 0) total += n;
+                            var hdrMs = new MemoryStream(512);
+                            while ((n = ssl.Read(rx, 0, rx.Length)) > 0)
+                            {
+                                total += n;
+                                if (hdrMs.Length < 4096) hdrMs.Write(rx, 0, Math.Min(n, 4096 - (int)hdrMs.Length));
+                            }
                             sw.Stop();
                             elapsedMs = sw.ElapsedMilliseconds;
                             bytesDownloaded = total;
-                            return total > 0 && Encoding.ASCII.GetString(rx, 0, Math.Min(total, 64)).StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase);
+                            string respHdr = Encoding.ASCII.GetString(hdrMs.ToArray());
+                            return total > 0 && Regex.IsMatch(FirstLine(respHdr), @"^HTTP/1\.\d\s+(200|204|206)(\s|$)");
                         }
                     }
                 }
@@ -733,7 +756,7 @@ namespace NetPulse.Bypass
                         if (!L3RelayManager.PerformSegmentedHttpConnect(sock, ns, host, port, "", "", 0))
                             return null;
 
-                        using (var ssl = new SslStream(ns, false, (s, c, ch, err) => true))
+                        using (var ssl = new SslStream(ns, false, (s, c, ch, err) => err == SslPolicyErrors.None))
                         {
                             ssl.AuthenticateAsClient(host, null, DohResolver.SafeClientSslProtocols, false);
                             string req =
@@ -797,7 +820,7 @@ namespace NetPulse.Bypass
                             return false;
                         }
 
-                        using (var ssl = new SslStream(ns, false, (s, c, ch, err) => true))
+                        using (var ssl = new SslStream(ns, false, (s, c, ch, err) => err == SslPolicyErrors.None))
                         {
                             ssl.AuthenticateAsClient(wsHost, null, DohResolver.SafeClientSslProtocols, false);
                             byte[] keyBytes = new byte[16];
@@ -808,13 +831,24 @@ namespace NetPulse.Bypass
                             ssl.Write(reqBytes, 0, reqBytes.Length);
                             ssl.Flush();
 
+                            var hdrAccum = new MemoryStream(1024);
                             byte[] rx = new byte[1024];
-                            int n = ssl.Read(rx, 0, rx.Length);
+                            int hdrEnd = -1;
+                            while (hdrAccum.Length < 8192)
+                            {
+                                int n = ssl.Read(rx, 0, rx.Length);
+                                if (n <= 0) break;
+                                hdrAccum.Write(rx, 0, n);
+                                byte[] cur = hdrAccum.ToArray();
+                                hdrEnd = FindHeaderEnd(cur, cur.Length);
+                                if (hdrEnd > 0) break;
+                            }
                             sw.Stop();
-                            string resp = n > 0 ? Encoding.ASCII.GetString(rx, 0, n) : "";
-                            bool ok = resp.IndexOf("101", StringComparison.Ordinal) >= 0;
+                            string resp = hdrAccum.Length > 0 ? Encoding.ASCII.GetString(hdrAccum.ToArray()) : "";
+                            string statusLine = FirstLine(resp);
+                            bool ok = hdrEnd > 0 && statusLine.StartsWith("HTTP/1.1 101", StringComparison.OrdinalIgnoreCase);
                             log.WriteLine(string.Format("  {0,-8} ({1}): {2} ({3}ms)",
-                                label, wsHost, ok ? "PASS (HTTP 101)" : "FAIL (" + FirstLine(resp) + ")", sw.ElapsedMilliseconds));
+                                label, wsHost, ok ? "PASS (HTTP 101)" : "FAIL (" + statusLine + ")", sw.ElapsedMilliseconds));
                             return ok;
                         }
                     }
@@ -833,6 +867,7 @@ namespace NetPulse.Bypass
             var sw = Stopwatch.StartNew();
             int ok = 0;
             var latch = new CountdownEvent(5);
+            int latchRefs = 6;
             for (int i = 0; i < 5; i++)
             {
                 int dc = (i % 2 == 0) ? 2 : 4;
@@ -857,11 +892,19 @@ namespace NetPulse.Bypass
                     {
                         try { sock?.Close(); } catch { }
                         if (port != 0) TelegramWssFront.ReleaseTrackedLocalPort(port);
-                        latch.Signal();
+                        try { latch.Signal(); } catch { }
+                        if (Interlocked.Decrement(ref latchRefs) == 0)
+                        {
+                            try { latch.Dispose(); } catch { }
+                        }
                     }
                 });
             }
             latch.Wait(5000);
+            if (Interlocked.Decrement(ref latchRefs) == 0)
+            {
+                try { latch.Dispose(); } catch { }
+            }
             sw.Stop();
             bool pass = ok == 5;
             log.WriteLine(string.Format("  TG-Media-Burst5: {0}/5 OK in {1}ms ({2})",
@@ -940,8 +983,8 @@ namespace NetPulse.Bypass
                     bool fast = sw.ElapsedMilliseconds < 100;
                     log.WriteLine(string.Format("  QUIC {0,-16} ({1}): {2} in {3}ms ({4})",
                         host, targetIp, isVn ? "VersionNegotiation" : ("UDP reply " + n + "B"),
-                        sw.ElapsedMilliseconds, fast ? "PASS" : "SLOW"));
-                    return fast && n > 0;
+                        sw.ElapsedMilliseconds, (fast && isVn) ? "PASS" : "FAIL"));
+                    return fast && isVn;
                 }
             }
             catch (SocketException se)
@@ -1188,6 +1231,21 @@ namespace NetPulse.Bypass
                 off += r;
             }
             return true;
+        }
+
+        private static bool IsHttp200Or206Status(string hdrText)
+        {
+            string line = FirstLine(hdrText);
+            return Regex.IsMatch(line, @"^HTTP/1\.\d\s+(200|206)(\s|$)");
+        }
+
+        private static long ParseHttpContentLength(string hdrText)
+        {
+            if (string.IsNullOrEmpty(hdrText)) return -1;
+            Match m = Regex.Match(hdrText, @"(?im)^Content-Length\s*:\s*(\d+)\s*$");
+            if (!m.Success) return -1;
+            long len;
+            return long.TryParse(m.Groups[1].Value, out len) && len >= 0 ? len : -1;
         }
 
         private static string FirstLine(string s)

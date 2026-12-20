@@ -460,6 +460,7 @@ namespace NetPulse.Bypass
                    h.EndsWith(".localdomain", StringComparison.Ordinal) ||
                    h.EndsWith(".corp", StringComparison.Ordinal) ||
                    h.EndsWith(".intranet", StringComparison.Ordinal) ||
+                   h.EndsWith(".ts.net", StringComparison.Ordinal) ||
                    h == "wpad" || h.StartsWith("wpad.", StringComparison.Ordinal) ||
                    h == "isatap" || h.StartsWith("isatap.", StringComparison.Ordinal);
         }
@@ -497,21 +498,38 @@ namespace NetPulse.Bypass
                    h.EndsWith(".su", StringComparison.Ordinal) ||
                    h.EndsWith(".by", StringComparison.Ordinal) ||
                    h.EndsWith(".kz", StringComparison.Ordinal) ||
+                   h.EndsWith(".localhost", StringComparison.Ordinal) ||
                    h.EndsWith(".local", StringComparison.Ordinal) ||
                    h.EndsWith(".lan", StringComparison.Ordinal) ||
                    h.EndsWith(".home", StringComparison.Ordinal) ||
+                   h.EndsWith(".home.arpa", StringComparison.Ordinal) ||
                    h.EndsWith(".internal", StringComparison.Ordinal) ||
                    h.EndsWith(".mshome.net", StringComparison.Ordinal) ||
                    h.EndsWith(".localdomain", StringComparison.Ordinal) ||
+                   h.EndsWith(".corp", StringComparison.Ordinal) ||
+                   h.EndsWith(".intranet", StringComparison.Ordinal) ||
+                   h.EndsWith(".ts.net", StringComparison.Ordinal) ||
                    h.EndsWith(".arpa", StringComparison.Ordinal) ||
                    h == "vk.com" || h.EndsWith(".vk.com", StringComparison.Ordinal) ||
                    h == "vk.me" || h.EndsWith(".vk.me", StringComparison.Ordinal) ||
+                   h == "vk.cc" || h.EndsWith(".vk.cc", StringComparison.Ordinal) ||
                    h == "vk-cdn.net" || h.EndsWith(".vk-cdn.net", StringComparison.Ordinal) ||
+                   h == "vk-portal.net" || h.EndsWith(".vk-portal.net", StringComparison.Ordinal) ||
                    h == "userapi.com" || h.EndsWith(".userapi.com", StringComparison.Ordinal) ||
                    h == "vkuseraudio.net" || h.EndsWith(".vkuseraudio.net", StringComparison.Ordinal) ||
                    h == "vkuservideo.net" || h.EndsWith(".vkuservideo.net", StringComparison.Ordinal) ||
+                   h == "vkuserphoto.net" || h.EndsWith(".vkuserphoto.net", StringComparison.Ordinal) ||
+                   h == "vkuserlive.net" || h.EndsWith(".vkuserlive.net", StringComparison.Ordinal) ||
                    h == "yandex.net" || h.EndsWith(".yandex.net", StringComparison.Ordinal) ||
                    h == "yandex.com" || h.EndsWith(".yandex.com", StringComparison.Ordinal) ||
+                   h == "yandex.st" || h.EndsWith(".yandex.st", StringComparison.Ordinal) ||
+                   h == "yastatic.net" || h.EndsWith(".yastatic.net", StringComparison.Ordinal) ||
+                   h == "avito.st" || h.EndsWith(".avito.st", StringComparison.Ordinal) ||
+                   h == "mycdn.me" || h.EndsWith(".mycdn.me", StringComparison.Ordinal) ||
+                   h == "ozonusercontent.com" || h.EndsWith(".ozonusercontent.com", StringComparison.Ordinal) ||
+                   h == "wbstatic.net" || h.EndsWith(".wbstatic.net", StringComparison.Ordinal) ||
+                   h == "sber.me" || h.EndsWith(".sber.me", StringComparison.Ordinal) ||
+                   h == "sberdevices.net" || h.EndsWith(".sberdevices.net", StringComparison.Ordinal) ||
                    h == "max.ru" || h.EndsWith(".max.ru", StringComparison.Ordinal) ||
                    h == "gosuslugi.ru" || h.EndsWith(".gosuslugi.ru", StringComparison.Ordinal) ||
                    h == "sberbank.ru" || h.EndsWith(".sberbank.ru", StringComparison.Ordinal) ||
@@ -530,7 +548,7 @@ namespace NetPulse.Bypass
         {
             if (string.IsNullOrWhiteSpace(host)) return false;
             string h = host.Trim().TrimEnd('.').ToLowerInvariant();
-            if (BypassProxyEngine.IsDomesticOrDirectHost(h)) return true;
+            if (IsPureDomesticDomain(h) || BypassProxyEngine.IsDomesticOrDirectHost(h)) return true;
 
             return h == "max.ru" || h.EndsWith(".max.ru", StringComparison.Ordinal) ||
                    h == "gosuslugi.ru" || h.EndsWith(".gosuslugi.ru", StringComparison.Ordinal) ||
@@ -647,6 +665,16 @@ namespace NetPulse.Bypass
             "leagueoflegends.com",
             "apexlegends.com",
             "xboxlive.com",
+            "xbox.com",
+            "gamepass.com",
+            "login.live.com",
+            "microsoft.com",
+            "msftauth.net",
+            "msauth.net",
+            "delivery.mp.microsoft.com",
+            "windowsupdate.com",
+            "epicgames-download1.akamaized.net",
+            "steamstatic-a.akamaihd.net",
             "playstation.net",
             "nintendo.net",
             "rockstargames.com",
@@ -702,7 +730,35 @@ namespace NetPulse.Bypass
                    MatchesDomainSuffix(h, "vgc.riotgames.com") ||
                    MatchesDomainSuffix(h, "vanguard") ||
                    MatchesDomainSuffix(h, "eaanticheat.com") ||
-                   MatchesDomainSuffix(h, "anticheatexpert.com");
+                   MatchesDomainSuffix(h, "anticheatexpert.com") ||
+                   MatchesDomainSuffix(h, "byfron.com") ||
+                   MatchesDomainSuffix(h, "hyperion.roblox.com") ||
+                   MatchesDomainSuffix(h, "nprotect.com") ||
+                   MatchesDomainSuffix(h, "nprotect.net") ||
+                   MatchesDomainSuffix(h, "inca.co.kr") ||
+                   MatchesDomainSuffix(h, "wellbia.com") ||
+                   MatchesDomainSuffix(h, "xigncode.com") ||
+                   MatchesDomainSuffix(h, "ricochet.callofduty.com") ||
+                   MatchesDomainSuffix(h, "evenbalance.com") ||
+                   MatchesDomainSuffix(h, "punkbuster.com") ||
+                   MatchesDomainSuffix(h, "equ8.com") ||
+                   MatchesDomainSuffix(h, "denuvo.com") ||
+                   MatchesDomainSuffix(h, "codefusion.technology") ||
+                   MatchesDomainSuffix(h, "irdeto.com");
+        }
+
+        public static bool IsPkiOrStrictHttpHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (h.Length == 0) return false;
+            return h.StartsWith("ocsp.", StringComparison.Ordinal) ||
+                   h.StartsWith("ocsp2.", StringComparison.Ordinal) ||
+                   h.StartsWith("crl.", StringComparison.Ordinal) ||
+                   h.StartsWith("crl3.", StringComparison.Ordinal) ||
+                   h.StartsWith("crl4.", StringComparison.Ordinal) ||
+                   h.IndexOf(".ocsp.", StringComparison.Ordinal) >= 0 ||
+                   h.IndexOf(".crl.", StringComparison.Ordinal) >= 0;
         }
 
         /// <summary>
@@ -733,7 +789,6 @@ namespace NetPulse.Bypass
                    MatchesDomainSuffix(h, "soundcloud.com") ||
                    MatchesDomainSuffix(h, "sndcdn.com") ||
                    MatchesDomainSuffix(h, "canva.com") ||
-                   MatchesDomainSuffix(h, "cloudfront.net") ||
                    MatchesDomainSuffix(h, "discord.com") ||
                    MatchesDomainSuffix(h, "discordapp.com") ||
                    MatchesDomainSuffix(h, "discordapp.net") ||

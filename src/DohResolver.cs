@@ -49,20 +49,18 @@ namespace NetPulse.Bypass
             }
         }
 
-        // Primary diverse wave ordered by lowest live RTT (Cloudflare 1.1.1.1 + Google 8.8.8.8 ECS + AdGuard + Comss + Yandex DoT[4]) + backups
+        // Primary diverse wave ordered by lowest live RTT (Cloudflare 1.1.1.1 + Google 8.8.8.8 ECS + AdGuard Non-Filtering + Quad9 + Yandex DoT[4]) + backups
         public static readonly Endpoint[] Endpoints = new Endpoint[]
         {
             new Endpoint("Cloudflare DoH", "1.1.1.1", 443, "cloudflare-dns.com", "cloudflare-dns.com", false, true),
             new Endpoint("Google DoH", "8.8.8.8", 443, "dns.google", "dns.google", false, true),
-            new Endpoint("AdGuard DoH", "94.140.14.14", 443, "dns.adguard-dns.com", "adguard-dns.com", false, false),
-            new Endpoint("Comss DoH", "141.133.184.24", 443, "dns.comss.one", "dns.comss.one", false, true),
+            new Endpoint("AdGuard Non-Filtering DoH", "94.140.14.140", 443, "unfiltered.adguard-dns.com", "adguard-dns.com", false, false),
+            new Endpoint("Quad9 DoH", "9.9.9.9", 443, "dns.quad9.net", "quad9.net", false, false),
             new Endpoint("Yandex DoT", "77.88.8.8", 853, "common.dot.dns.yandex.net", "dot.dns.yandex.net", true, true),
             new Endpoint("Cloudflare Backup", "1.0.0.1", 443, "cloudflare-dns.com", "cloudflare-dns.com", false, true),
             new Endpoint("Google Backup", "8.8.4.4", 443, "dns.google", "dns.google", false, true),
-            new Endpoint("AdGuard DoH Backup", "94.140.15.15", 443, "dns.adguard-dns.com", "adguard-dns.com", false, false),
-            new Endpoint("Comss DoH Backup", "141.133.183.77", 443, "dns.comss.one", "dns.comss.one", false, true),
-            new Endpoint("Yandex DoT Backup", "77.88.8.1", 853, "common.dot.dns.yandex.net", "dot.dns.yandex.net", true, true),
-            new Endpoint("Quad9 DoH", "9.9.9.9", 443, "dns.quad9.net", "quad9.net", false, false)
+            new Endpoint("AdGuard Non-Filtering Backup", "94.140.15.141", 443, "unfiltered.adguard-dns.com", "adguard-dns.com", false, false),
+            new Endpoint("Yandex DoT Backup", "77.88.8.1", 853, "common.dot.dns.yandex.net", "dot.dns.yandex.net", true, true)
         };
 
         // Top domains pre-warmed on engine startup for 0ms instant lookups (incl. YouTube Shorts, ytimg shards, GGC manifest, Discord & TG media)
@@ -175,7 +173,7 @@ namespace NetPulse.Bypass
         {
             "https://1.1.1.1/dns-query",
             "https://8.8.8.8/dns-query",
-            "https://94.140.14.14/dns-query",
+            "https://94.140.14.140/dns-query",
             "https://9.9.9.9/dns-query"
         };
 
@@ -188,7 +186,7 @@ namespace NetPulse.Bypass
         private static readonly string[] FallbackDohUrls = new string[]
         {
             "https://1.1.1.1/dns-query",
-            "https://94.140.14.14/dns-query",
+            "https://94.140.14.140/dns-query",
             "https://9.9.9.9/dns-query"
         };
 
@@ -292,7 +290,7 @@ namespace NetPulse.Bypass
                 try { RawSocket?.Close(); } catch { }
                 if (TrackedLocalPort != 0)
                 {
-                    PolymorphicStealthCodec.ReleaseBypassOwnedPort(TrackedLocalPort);
+                    PolymorphicStealthCodec.ReleaseBypassOwnedPortMs(TrackedLocalPort, 800, 0u, 0);
                     TrackedLocalPort = 0;
                 }
             }
@@ -346,7 +344,8 @@ namespace NetPulse.Bypass
             public long ExpiresAtUtcTicks;
         }
 
-        private static readonly SemaphoreSlim OutboundQueryGate = new SemaphoreSlim(32, 32);
+        private static readonly SemaphoreSlim DnsQueryGate = new SemaphoreSlim(32, 32);
+        private static readonly SemaphoreSlim PopProbeGate = new SemaphoreSlim(16, 16);
 
         private static readonly ConcurrentDictionary<string, CacheEntry> Cache =
             new ConcurrentDictionary<string, CacheEntry>(StringComparer.OrdinalIgnoreCase);
@@ -574,7 +573,9 @@ namespace NetPulse.Bypass
 
             var client = new HttpClient(handler, true)
             {
-                Timeout = TimeSpan.FromMilliseconds(1800)
+                // Keep below raceBudgetMs (1300-1400ms) so hung/zombie endpoints hit HttpClient.Timeout
+                // (!ct.IsCancellationRequested) and get marked unhealthy before the race CTS fires.
+                Timeout = TimeSpan.FromMilliseconds(1150)
             };
             client.DefaultRequestHeaders.Accept.Clear();
             client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/dns-message"));
@@ -773,7 +774,7 @@ namespace NetPulse.Bypass
                     {
                         if (Interlocked.Read(ref _networkEpoch) != epoch) break;
                         string domain = dueDomains[i];
-                        string dedupKey = FastNormalizeHost(domain) + "|1";
+                        string dedupKey = epoch + "|" + FastNormalizeHost(domain) + "|1";
                         if (!InFlightBackgroundWireRefreshes.TryAdd(dedupKey, 1)) continue;
 
                         tasks.Add(Task.Run(async () =>
@@ -860,15 +861,13 @@ namespace NetPulse.Bypass
                     try
                     {
                         byte[] probeQ = BuildDnsQueryWire("www.youtube.com", 1);
-                        using (var primeCts = new CancellationTokenSource(1200))
-                        {
-                            Task.WaitAll(new Task[]
-                            {
-                                QuerySingleDohRawWireAsync("https://1.1.1.1/dns-query", probeQ, primeCts.Token),
-                                QuerySingleDohRawWireAsync("https://8.8.8.8/dns-query", probeQ, primeCts.Token),
-                                QuerySingleDohRawWireAsync("https://8.8.4.4/dns-query", probeQ, primeCts.Token)
-                            }, 1000);
-                        }
+                        var primeCts = new CancellationTokenSource(1200);
+                        Task p1 = QuerySingleDohRawWireAsync("https://1.1.1.1/dns-query", probeQ, primeCts.Token, "www.youtube.com", 1);
+                        Task p2 = QuerySingleDohRawWireAsync("https://8.8.8.8/dns-query", probeQ, primeCts.Token, "www.youtube.com", 1);
+                        Task p3 = QuerySingleDohRawWireAsync("https://8.8.4.4/dns-query", probeQ, primeCts.Token, "www.youtube.com", 1);
+                        Task[] primeTasks = new Task[] { p1, p2, p3 };
+                        Task.WhenAll(primeTasks).ContinueWith(_ => { try { primeCts.Dispose(); } catch { } });
+                        Task.WaitAll(primeTasks, 1000);
                     }
                     catch { }
 
@@ -1091,9 +1090,12 @@ namespace NetPulse.Bypass
             if (h.StartsWith("[") && h.EndsWith("]") && h.Length > 2)
                 h = h.Substring(1, h.Length - 2);
             if (h.Length == 0) return false;
-            return !PacketDesyncCodec.IsPureDomesticDomain(h) &&
-                   !PacketDesyncCodec.IsAntiCheatDomain(h) &&
-                   !PacketDesyncCodec.IsPassthroughGameDomain(h);
+            if (PacketDesyncCodec.IsPureDomesticDomain(h) ||
+                PacketDesyncCodec.IsAntiCheatDomain(h) ||
+                PacketDesyncCodec.IsPassthroughGameDomain(h))
+                return false;
+            // Narrow HTTPS(65)/SVCB(64) stripping strictly to TSPU-throttled/blocked/poisoned domains
+            return NeedsDohOverride(h) || IsKnownPoisonedDomain(h) || IsDynamicPoisonedOrBlockedDomain(h);
         }
 
         internal static void TrackBypassTargetIps(string host, IPAddress[] ips)
@@ -1559,6 +1561,8 @@ namespace NetPulse.Bypass
             return list.ToArray();
         }
 
+        private static readonly long DynamicPoisonedDomainTtlTicks = TimeSpan.FromMinutes(30).Ticks;
+
         public static bool IsDynamicPoisonedOrBlockedDomain(string host)
         {
             if (string.IsNullOrWhiteSpace(host) || DynamicPoisonedDomains.IsEmpty) return false;
@@ -1570,14 +1574,26 @@ namespace NetPulse.Bypass
                 PacketDesyncCodec.IsNcsiOrConnectivityDomain(h))
                 return false;
 
-            if (DynamicPoisonedDomains.ContainsKey(h)) return true;
+            long nowTicks = NowUtcTicks();
+            long expTicks;
+            if (DynamicPoisonedDomains.TryGetValue(h, out expTicks))
+            {
+                if (expTicks > nowTicks) return true;
+                long ignored;
+                DynamicPoisonedDomains.TryRemove(h, out ignored);
+            }
 
             int dot = h.IndexOf('.');
             while (dot > 0 && dot + 1 < h.Length)
             {
                 string parent = h.Substring(dot + 1);
                 if (parent.IndexOf('.') < 0) break;
-                if (DynamicPoisonedDomains.ContainsKey(parent)) return true;
+                if (DynamicPoisonedDomains.TryGetValue(parent, out expTicks))
+                {
+                    if (expTicks > nowTicks) return true;
+                    long ignored;
+                    DynamicPoisonedDomains.TryRemove(parent, out ignored);
+                }
                 dot = h.IndexOf('.', dot + 1);
             }
             return false;
@@ -1598,7 +1614,7 @@ namespace NetPulse.Bypass
             {
                 EvictHalfEntries(DynamicPoisonedDomains);
             }
-            DynamicPoisonedDomains[h] = NowUtcTicks();
+            DynamicPoisonedDomains[h] = NowUtcTicks() + DynamicPoisonedDomainTtlTicks;
 
             // Evict any cached negative entry so the next query immediately resolves via encrypted DoH
             CacheEntry existing;
@@ -1829,6 +1845,11 @@ namespace NetPulse.Bypass
             };
         }
 
+        internal static bool IsAcceptableDnsWireReplyForTest(byte[] body, string qname = null, ushort qtype = 0)
+        {
+            return IsAcceptableDnsWireReply(body, qname, qtype);
+        }
+
         internal static string FastNormalizeHost(string host)
         {
             if (string.IsNullOrEmpty(host)) return string.Empty;
@@ -1963,12 +1984,6 @@ namespace NetPulse.Bypass
                 return false;
             }
 
-            IPAddress[] addrIps;
-            if (AddressCache.TryGetValue(clean, out addrIps) && addrIps != null && addrIps.Length > 0)
-            {
-                ips = addrIps;
-                return true;
-            }
             return false;
         }
 
@@ -2080,10 +2095,29 @@ namespace NetPulse.Bypass
             // Never negative-cache transient timeouts/failures (only authoritative RCODE==3 NXDOMAIN is negative-cached).
             if (staleFallback != null && staleFallback.Length > 0)
             {
-                StoreInCache(clean, staleFallback, _lastActiveProvider, (int)sw.ElapsedMilliseconds, 15, reqEpoch);
+                StoreStaleFallbackInCache(clean, staleFallback, _lastActiveProvider, 15, reqEpoch);
                 return staleFallback;
             }
             return new IPAddress[0];
+        }
+
+        private static void StoreStaleFallbackInCache(string cleanHost, IPAddress[] addresses, string provider, int ttlSeconds, long expectedEpoch)
+        {
+            if (expectedEpoch >= 0 && Interlocked.Read(ref _networkEpoch) != expectedEpoch)
+                return;
+            if (string.IsNullOrEmpty(cleanHost) || addresses == null || addresses.Length == 0)
+                return;
+            long nowTicks = DateTime.UtcNow.Ticks;
+            int boundedTtl = Math.Max(10, Math.Min(15, ttlSeconds));
+            Cache[cleanHost] = new CacheEntry
+            {
+                Addresses = addresses,
+                CreatedAtTicks = nowTicks,
+                ExpiresAtTicks = nowTicks + TimeSpan.FromSeconds(boundedTtl).Ticks,
+                Provider = provider ?? _lastActiveProvider,
+                IsNegative = false,
+                RefreshStarted = 0
+            };
         }
 
         private static async Task<byte[]> QuerySinglePublicUdpDnsAsync(string srv, ushort txId, byte[] normalizedQuery, int timeoutMs, CancellationToken ct)
@@ -2093,7 +2127,7 @@ namespace NetPulse.Bypass
             ushort trackedUdpPort = 0;
             try
             {
-                await OutboundQueryGate.WaitAsync(ct).ConfigureAwait(false);
+                await DnsQueryGate.WaitAsync(ct).ConfigureAwait(false);
             }
             catch
             {
@@ -2148,7 +2182,7 @@ namespace NetPulse.Bypass
             catch { }
             finally
             {
-                OutboundQueryGate.Release();
+                DnsQueryGate.Release();
                 try { s?.Close(); } catch { }
                 if (trackedUdpPort != 0)
                 {
@@ -2158,59 +2192,79 @@ namespace NetPulse.Bypass
             return null;
         }
 
+        private static ushort NextRandomDnsTxId()
+        {
+            byte[] b = new byte[2];
+            PolymorphicStealthCodec.FillRandomBytes(b, 0, 2);
+            return (ushort)((b[0] << 8) | b[1]);
+        }
+
+        private static void DisposeCtsWhenDone(CancellationTokenSource cts, Task[] tasks)
+        {
+            if (cts == null) return;
+            if (tasks == null || tasks.Length == 0)
+            {
+                try { cts.Dispose(); } catch { }
+                return;
+            }
+            Task.WhenAll(tasks).ContinueWith(_ => { try { cts.Dispose(); } catch { } });
+        }
+
         private static async Task<byte[]> QueryPublicUdpDnsWireAsync(byte[] normalizedQuery, int timeoutMs, CancellationToken outerCt, bool preferGoogleEcs = false)
         {
             if (normalizedQuery == null || normalizedQuery.Length < 17 || outerCt.IsCancellationRequested) return null;
             string[] servers = preferGoogleEcs
                 ? new string[] { "8.8.8.8", "1.1.1.1" }
                 : new string[] { "1.1.1.1", "8.8.8.8" };
-            using (var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt))
-            {
-                cts.CancelAfter(timeoutMs);
-                Task<byte[]> tPrimary = QuerySinglePublicUdpDnsAsync(servers[0], 0x4E50, normalizedQuery, timeoutMs, cts.Token);
-                Task<byte[]> tSecondary = QuerySinglePublicUdpDnsAsync(servers[1], 0x4E51, normalizedQuery, timeoutMs, cts.Token);
-                var tasks = new List<Task>(2) { tPrimary, tSecondary };
-                byte[] nonEcsFallback = null;
-                Task ecsGrace = null;
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
+            cts.CancelAfter(timeoutMs);
+            ushort tx1 = NextRandomDnsTxId();
+            ushort tx2 = NextRandomDnsTxId();
+            if (tx2 == tx1) tx2 = (ushort)(tx1 ^ 0x5A3C);
+            Task<byte[]> tPrimary = QuerySinglePublicUdpDnsAsync(servers[0], tx1, normalizedQuery, timeoutMs, cts.Token);
+            Task<byte[]> tSecondary = QuerySinglePublicUdpDnsAsync(servers[1], tx2, normalizedQuery, timeoutMs, cts.Token);
+            DisposeCtsWhenDone(cts, new Task[] { tPrimary, tSecondary });
+            var tasks = new List<Task>(2) { tPrimary, tSecondary };
+            byte[] nonEcsFallback = null;
+            Task ecsGrace = null;
 
-                while (tasks.Count > 0)
+            while (tasks.Count > 0)
+            {
+                var waitList = new List<Task>(tasks.Count + 1);
+                waitList.AddRange(tasks);
+                if (ecsGrace != null) waitList.Add(ecsGrace);
+                Task done = await Task.WhenAny(waitList).ConfigureAwait(false);
+                if (ecsGrace != null && done == ecsGrace)
                 {
-                    var waitList = new List<Task>(tasks.Count + 1);
-                    waitList.AddRange(tasks);
-                    if (ecsGrace != null) waitList.Add(ecsGrace);
-                    Task done = await Task.WhenAny(waitList).ConfigureAwait(false);
-                    if (ecsGrace != null && done == ecsGrace)
+                    try { cts.Cancel(); } catch { }
+                    return nonEcsFallback;
+                }
+                tasks.Remove(done);
+                try
+                {
+                    byte[] res = await ((Task<byte[]>)done).ConfigureAwait(false);
+                    if (res != null && res.Length >= 12)
+                    {
+                        if (!preferGoogleEcs || done == tPrimary || !tasks.Contains(tPrimary))
+                        {
+                            try { cts.Cancel(); } catch { }
+                            return res;
+                        }
+                        if (nonEcsFallback == null)
+                        {
+                            nonEcsFallback = res;
+                            ecsGrace = Task.Delay(Math.Min(75, Math.Max(30, timeoutMs / 5)), cts.Token);
+                        }
+                    }
+                    else if (nonEcsFallback != null && done == tPrimary)
                     {
                         try { cts.Cancel(); } catch { }
                         return nonEcsFallback;
                     }
-                    tasks.Remove(done);
-                    try
-                    {
-                        byte[] res = await ((Task<byte[]>)done).ConfigureAwait(false);
-                        if (res != null && res.Length >= 12)
-                        {
-                            if (!preferGoogleEcs || done == tPrimary || !tasks.Contains(tPrimary))
-                            {
-                                try { cts.Cancel(); } catch { }
-                                return res;
-                            }
-                            if (nonEcsFallback == null)
-                            {
-                                nonEcsFallback = res;
-                                ecsGrace = Task.Delay(Math.Min(75, Math.Max(30, timeoutMs / 5)), cts.Token);
-                            }
-                        }
-                        else if (nonEcsFallback != null && done == tPrimary)
-                        {
-                            try { cts.Cancel(); } catch { }
-                            return nonEcsFallback;
-                        }
-                    }
-                    catch { }
                 }
-                return nonEcsFallback;
+                catch { }
             }
+            return nonEcsFallback;
         }
 
         private static async Task<DohResolveOutcome> ResolveHostUncachedAsync(string clean, int timeoutMs, bool allowFastUdp)
@@ -2267,143 +2321,158 @@ namespace NetPulse.Bypass
             DohResolveOutcome deferredPlaintextIps = null;
             int raceBudgetMs = Math.Min(timeoutMs, 1400);
 
-            using (var raceTimeout = new CancellationTokenSource(raceBudgetMs))
+            var raceTimeout = new CancellationTokenSource(raceBudgetMs);
+            CancellationToken ct = raceTimeout.Token;
+            Task<DohResolveOutcome> dohPoolTask = QueryPersistentDohPoolDetailedAsync(clean, raceBudgetMs, ct);
+
+            bool preferEcsHost = ShouldPreferGoogleEcs(clean) && !IsClusterPinnedGgcHost(clean);
+            int hedgeDelayMs = preferEcsHost ? Math.Max(75, ComputeDohHedgeDelayMs()) : ComputeDohHedgeDelayMs();
+            Task<DohResolveOutcome> wave1Task = Task.Run(async () =>
             {
-                CancellationToken ct = raceTimeout.Token;
-                Task<DohResolveOutcome> dohPoolTask = QueryPersistentDohPoolDetailedAsync(clean, raceBudgetMs, ct);
-
-                bool preferEcsHost = ShouldPreferGoogleEcs(clean) && !IsClusterPinnedGgcHost(clean);
-                int hedgeDelayMs = preferEcsHost ? Math.Max(75, ComputeDohHedgeDelayMs()) : ComputeDohHedgeDelayMs();
-                Task<DohResolveOutcome> wave1Task = Task.Run(async () =>
+                if (hedgeDelayMs > 0)
                 {
-                    if (hedgeDelayMs > 0)
-                    {
-                        try { await Task.Delay(hedgeDelayMs, ct).ConfigureAwait(false); }
-                        catch { return null; }
-                    }
-                    if (ct.IsCancellationRequested) return null;
-                    Endpoint[] waveCandidates = preferEcsHost
-                        ? new Endpoint[] { Endpoints[1], Endpoints[6], Endpoints[4], Endpoints[2], Endpoints[0] }
-                        : new Endpoint[] { Endpoints[0], Endpoints[1], Endpoints[2], Endpoints[3], Endpoints[4] };
-                    Endpoint[] primaryTop = SelectRankedEndpoints(waveCandidates, 3);
-                    return await RaceEncryptedEndpointsAsync(clean,
-                        primaryTop,
-                        Math.Max(500, raceBudgetMs - hedgeDelayMs), ct).ConfigureAwait(false);
-                });
-
-                Task<DohResolveOutcome> publicUdpFallbackTask = Task.Run(async () =>
-                {
-                    try { await Task.Delay(180, ct).ConfigureAwait(false); }
+                    try { await Task.Delay(hedgeDelayMs, ct).ConfigureAwait(false); }
                     catch { return null; }
-                    if (ct.IsCancellationRequested) return null;
-                    byte[] wireQ = BuildDnsQueryWire(clean, 1);
-                    byte[] rawReply = await QueryPublicUdpDnsWireAsync(wireQ, Math.Max(400, raceBudgetMs - 180), ct, preferEcsHost).ConfigureAwait(false);
-                    if (rawReply == null || rawReply.Length < 12) return null;
-                    if (PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(rawReply, 0, rawReply.Length, clean))
-                    {
-                        MarkDynamicPoisonedDomain(clean);
-                        return null;
-                    }
-                    IPAddress[] rawIps;
-                    int rcode;
-                    int ttl;
-                    TryParseDnsResponseWire(rawReply, out rawIps, out rcode, out ttl);
-                    if (rcode == 3)
-                    {
-                        return new DohResolveOutcome { Addresses = new IPAddress[0], Rcode = 3, TtlSeconds = ttl > 0 ? ttl : 15, Provider = "Public DNS (1.1.1.1:53)" };
-                    }
-                    if (rcode == 0)
-                    {
-                        IPAddress[] valid = FilterPublicUnicastIps(rawIps);
-                        if (valid.Length > 0)
-                        {
-                            return new DohResolveOutcome { Addresses = valid, Rcode = 0, TtlSeconds = ttl, Provider = "Public DNS (1.1.1.1:53)" };
-                        }
-                    }
-                    return null;
-                });
+                }
+                if (ct.IsCancellationRequested) return null;
+                Endpoint[] waveCandidates = preferEcsHost
+                    ? new Endpoint[] { Endpoints[1], Endpoints[6], Endpoints[4], Endpoints[2], Endpoints[0] }
+                    : new Endpoint[] { Endpoints[0], Endpoints[1], Endpoints[2], Endpoints[3], Endpoints[4] };
+                Endpoint[] primaryTop = SelectRankedEndpoints(waveCandidates, 3);
+                return await RaceEncryptedEndpointsAsync(clean,
+                    primaryTop,
+                    Math.Max(500, raceBudgetMs - hedgeDelayMs), ct).ConfigureAwait(false);
+            });
 
-                var pending = new List<Task>(4) { dohPoolTask, wave1Task, publicUdpFallbackTask };
-                if (udpTask != null) pending.Add(udpTask);
-                Task delayTask = Task.Delay(raceBudgetMs, ct);
-
-                try
+            Task<DohResolveOutcome> publicUdpFallbackTask = Task.Run(async () =>
+            {
+                try { await Task.Delay(180, ct).ConfigureAwait(false); }
+                catch { return null; }
+                if (ct.IsCancellationRequested) return null;
+                byte[] wireQ = BuildDnsQueryWire(clean, 1);
+                byte[] rawReply = await QueryPublicUdpDnsWireAsync(wireQ, Math.Max(400, raceBudgetMs - 180), ct, preferEcsHost).ConfigureAwait(false);
+                if (rawReply == null || rawReply.Length < 12) return null;
+                if (PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(rawReply, 0, rawReply.Length, clean))
                 {
-                    while (pending.Count > 0)
+                    MarkDynamicPoisonedDomain(clean);
+                    return null;
+                }
+                IPAddress[] rawIps;
+                int rcode;
+                int ttl;
+                TryParseDnsResponseWire(rawReply, out rawIps, out rcode, out ttl);
+                if (rcode == 3)
+                {
+                    return new DohResolveOutcome { Addresses = new IPAddress[0], Rcode = 3, TtlSeconds = ttl > 0 ? ttl : 15, Provider = "Public DNS (1.1.1.1:53)" };
+                }
+                if (rcode == 0)
+                {
+                    IPAddress[] valid = FilterPublicUnicastIps(rawIps);
+                    if (valid.Length > 0)
                     {
-                        var waitList = new List<Task>(pending.Count + 1);
-                        waitList.AddRange(pending);
-                        waitList.Add(delayTask);
-                        Task winner = await Task.WhenAny(waitList).ConfigureAwait(false);
-                        if (winner == delayTask) break;
-                        pending.Remove(winner);
+                        return new DohResolveOutcome { Addresses = valid, Rcode = 0, TtlSeconds = ttl, Provider = "Public DNS (1.1.1.1:53)" };
+                    }
+                }
+                return null;
+            });
 
-                        if (winner == publicUdpFallbackTask)
+            var pending = new List<Task>(4) { dohPoolTask, wave1Task, publicUdpFallbackTask };
+            if (udpTask != null) pending.Add(udpTask);
+            var raceAllTasks = pending.ToArray();
+            DisposeCtsWhenDone(raceTimeout, raceAllTasks);
+            Task delayTask = Task.Delay(raceBudgetMs, ct);
+            DohResolveOutcome deferredEncryptedNx = null;
+
+            try
+            {
+                while (pending.Count > 0)
+                {
+                    var waitList = new List<Task>(pending.Count + 1);
+                    waitList.AddRange(pending);
+                    waitList.Add(delayTask);
+                    Task winner = await Task.WhenAny(waitList).ConfigureAwait(false);
+                    if (winner == delayTask) break;
+                    pending.Remove(winner);
+
+                    if (winner == publicUdpFallbackTask)
+                    {
+                        var tPlain = (Task<DohResolveOutcome>)winner;
+                        DohResolveOutcome plainOutcome = tPlain.IsFaulted ? null : await tPlain.ConfigureAwait(false);
+                        if (plainOutcome == null) continue;
+                        bool encryptedStillPending = pending.Contains(dohPoolTask) || pending.Contains(wave1Task);
+                        if (plainOutcome.Rcode == 3)
                         {
-                            var tPlain = (Task<DohResolveOutcome>)winner;
-                            DohResolveOutcome plainOutcome = tPlain.IsFaulted ? null : await tPlain.ConfigureAwait(false);
-                            if (plainOutcome == null) continue;
-                            bool encryptedStillPending = pending.Contains(dohPoolTask) || pending.Contains(wave1Task);
-                            if (plainOutcome.Rcode == 3)
-                            {
-                                // Plaintext UDP:53 NXDOMAIN MUST NEVER cancel in-flight encrypted DoH!
-                                deferredPlaintextNx = plainOutcome;
-                                continue;
-                            }
-                            if (plainOutcome.Addresses != null && plainOutcome.Addresses.Length > 0)
-                            {
-                                if (ShouldAcceptPlaintextUdpOutcome(0, plainOutcome.Addresses, encryptedStillPending, isPoisonProne))
-                                {
-                                    resolved = plainOutcome.Addresses;
-                                    resolvedTtl = plainOutcome.TtlSeconds;
-                                    winnerProvider = plainOutcome.Provider ?? _lastActiveProvider;
-                                    _lastActiveProvider = winnerProvider;
-                                    raceTimeout.Cancel();
-                                    break;
-                                }
-                                deferredPlaintextIps = plainOutcome;
-                            }
+                            // Plaintext UDP:53 NXDOMAIN MUST NEVER cancel in-flight encrypted DoH!
+                            deferredPlaintextNx = plainOutcome;
+                            continue;
                         }
-                        else if (winner == dohPoolTask || winner == wave1Task)
+                        if (plainOutcome.Addresses != null && plainOutcome.Addresses.Length > 0)
                         {
-                            var tOutcome = (Task<DohResolveOutcome>)winner;
-                            DohResolveOutcome outcome = tOutcome.IsFaulted ? null : await tOutcome.ConfigureAwait(false);
-                            if (outcome != null && outcome.Rcode == 3)
+                            if (ShouldAcceptPlaintextUdpOutcome(0, plainOutcome.Addresses, encryptedStillPending, isPoisonProne))
                             {
-                                authoritativeNxDomain = true;
-                                resolvedTtl = outcome.TtlSeconds > 0 ? outcome.TtlSeconds : 15;
-                                winnerProvider = outcome.Provider;
+                                resolved = plainOutcome.Addresses;
+                                resolvedTtl = plainOutcome.TtlSeconds;
+                                winnerProvider = plainOutcome.Provider ?? _lastActiveProvider;
+                                _lastActiveProvider = winnerProvider;
                                 raceTimeout.Cancel();
                                 break;
                             }
-                            if (outcome != null && outcome.Addresses != null && outcome.Addresses.Length > 0)
+                            deferredPlaintextIps = plainOutcome;
+                        }
+                    }
+                    else if (winner == dohPoolTask || winner == wave1Task)
+                    {
+                        var tOutcome = (Task<DohResolveOutcome>)winner;
+                        DohResolveOutcome outcome = tOutcome.IsFaulted ? null : await tOutcome.ConfigureAwait(false);
+                        if (outcome != null && outcome.Rcode == 3)
+                        {
+                            bool otherEncryptedPending = pending.Contains(dohPoolTask) || pending.Contains(wave1Task);
+                            if (otherEncryptedPending && !IsPrimaryUnfilteredDohUrl(outcome.Provider))
                             {
-                                resolved = outcome.Addresses;
-                                resolvedTtl = outcome.TtlSeconds;
-                                winnerProvider = outcome.Provider ?? _lastActiveProvider;
+                                deferredEncryptedNx = outcome;
+                                continue;
+                            }
+                            authoritativeNxDomain = true;
+                            resolvedTtl = outcome.TtlSeconds > 0 ? outcome.TtlSeconds : 15;
+                            winnerProvider = outcome.Provider;
+                            raceTimeout.Cancel();
+                            break;
+                        }
+                        if (outcome != null && outcome.Addresses != null && outcome.Addresses.Length > 0)
+                        {
+                            resolved = outcome.Addresses;
+                            resolvedTtl = outcome.TtlSeconds;
+                            winnerProvider = outcome.Provider ?? _lastActiveProvider;
+                            _lastActiveProvider = winnerProvider;
+                            raceTimeout.Cancel();
+                            break;
+                        }
+                    }
+                    else if (winner == udpTask)
+                    {
+                        if (!udpTask.IsFaulted)
+                        {
+                            IPAddress[] fastAddrs = await udpTask.ConfigureAwait(false);
+                            if (fastAddrs != null && fastAddrs.Length > 0)
+                            {
+                                resolved = fastAddrs;
+                                winnerProvider = "Fast UDP / OS Cache";
                                 _lastActiveProvider = winnerProvider;
                                 raceTimeout.Cancel();
                                 break;
                             }
                         }
-                        else if (winner == udpTask)
-                        {
-                            if (!udpTask.IsFaulted)
-                            {
-                                IPAddress[] fastAddrs = await udpTask.ConfigureAwait(false);
-                                if (fastAddrs != null && fastAddrs.Length > 0)
-                                {
-                                    resolved = fastAddrs;
-                                    winnerProvider = "Fast UDP / OS Cache";
-                                    _lastActiveProvider = winnerProvider;
-                                    raceTimeout.Cancel();
-                                    break;
-                                }
-                            }
-                        }
                     }
                 }
-                catch { }
+            }
+            catch { }
+            try { raceTimeout.Cancel(); } catch { }
+
+            if ((resolved == null || resolved.Length == 0) && !authoritativeNxDomain && deferredEncryptedNx != null)
+            {
+                authoritativeNxDomain = true;
+                resolvedTtl = deferredEncryptedNx.TtlSeconds > 0 ? deferredEncryptedNx.TtlSeconds : 15;
+                winnerProvider = deferredEncryptedNx.Provider;
             }
 
             if (authoritativeNxDomain)
@@ -2422,7 +2491,7 @@ namespace NetPulse.Bypass
             {
                 int remainingMs = Math.Max(500, timeoutMs - (int)sw.ElapsedMilliseconds);
                 Endpoint[] backupTop = SelectRankedEndpoints(
-                    new Endpoint[] { Endpoints[5], Endpoints[6], Endpoints[7], Endpoints[8], Endpoints[9], Endpoints[10] }, 3);
+                    new Endpoint[] { Endpoints[5], Endpoints[6], Endpoints[7], Endpoints[8] }, 3);
                 DohResolveOutcome wave2Outcome = await RaceEncryptedEndpointsAsync(clean,
                     backupTop, remainingMs, CancellationToken.None).ConfigureAwait(false);
                 if (wave2Outcome != null)
@@ -2903,6 +2972,7 @@ namespace NetPulse.Bypass
                 MetaEnrichInFlight.IsEmpty && EndpointHealth.IsEmpty &&
                 StrictTspuIpv4s.IsEmpty && StrictTspuIpv6s.IsEmpty &&
                 BypassTargetIpv4s.IsEmpty && BypassTargetIpv6s.IsEmpty &&
+                DynamicPoisonedDomains.IsEmpty && PreWarmedGgcClusters.IsEmpty &&
                 WireCache.IsEmpty && InFlightWireQueries.IsEmpty)
             {
                 return;
@@ -3040,6 +3110,8 @@ namespace NetPulse.Bypass
                 PruneExpiredTicksMap(StrictTspuIpv6s, wallNowTicks, MaxBypassTargetIps);
                 PruneExpiredTicksMap(BypassTargetIpv4s, wallNowTicks, MaxBypassTargetIps);
                 PruneExpiredTicksMap(BypassTargetIpv6s, wallNowTicks, MaxBypassTargetIps);
+                PruneExpiredTicksMap(DynamicPoisonedDomains, nowTicks, MaxDynamicPoisonedDomains);
+                PruneExpiredTicksMap(PreWarmedGgcClusters, nowTicks, MaxPreWarmedGgcClusters);
 
                 if (Cache.Count > MaxAddressCacheEntries)
                 {
@@ -3706,11 +3778,13 @@ namespace NetPulse.Bypass
                 return;
             }
 
+            long probeEpoch = Interlocked.Read(ref _networkEpoch);
             Task.Run(async () =>
             {
                 try
                 {
                     await ProbeTcpReachableIpsAsync(snapshot, 443, 300, waitForAll: true).ConfigureAwait(false);
+                    if (Interlocked.Read(ref _networkEpoch) != probeEpoch) return;
                     CacheEntry ce;
                     if (Cache.TryGetValue(cleanHost, out ce) && ce != null && ce.Addresses != null && ce.Addresses.Length > 1)
                     {
@@ -3743,11 +3817,13 @@ namespace NetPulse.Bypass
             {
                 var snapshot = new List<IPAddress>(immediate);
                 int boundedBudgetMs = Math.Min(Math.Max(150, timeoutMs), 300);
+                long probeEpoch = Interlocked.Read(ref _networkEpoch);
                 Task.Run(async () =>
                 {
                     try
                     {
                         await ProbeTcpReachableIpsAsync(snapshot, port, boundedBudgetMs, waitForAll: true).ConfigureAwait(false);
+                        if (Interlocked.Read(ref _networkEpoch) != probeEpoch) return;
                         CacheEntry ce;
                         if (Cache.TryGetValue(hostKey, out ce) && ce != null && ce.Addresses != null && ce.Addresses.Length > 1)
                         {
@@ -3778,28 +3854,27 @@ namespace NetPulse.Bypass
             if (TcpReachableRttV4.Count >= MaxTcpReachableEntries) EvictHalfEntries(TcpReachableRttV4);
 
             int checkCount = Math.Min(candidates.Count, 8);
-            using (var cts = new CancellationTokenSource(timeoutMs))
+            var cts = new CancellationTokenSource(timeoutMs);
+            var tasks = new List<Task<bool>>(checkCount);
+            for (int i = 0; i < checkCount; i++)
             {
-                var tasks = new List<Task<bool>>(checkCount);
-                for (int i = 0; i < checkCount; i++)
+                IPAddress ip = candidates[i];
+                tasks.Add(ProbeSingleTcpIpAsync(ip, port, timeoutMs, cts.Token));
+            }
+            DisposeCtsWhenDone(cts, tasks.ToArray());
+            while (tasks.Count > 0)
+            {
+                Task<bool> done = await Task.WhenAny(tasks).ConfigureAwait(false);
+                tasks.Remove(done);
+                try
                 {
-                    IPAddress ip = candidates[i];
-                    tasks.Add(ProbeSingleTcpIpAsync(ip, port, timeoutMs, cts.Token));
-                }
-                while (tasks.Count > 0)
-                {
-                    Task<bool> done = await Task.WhenAny(tasks).ConfigureAwait(false);
-                    tasks.Remove(done);
-                    try
+                    if (await done.ConfigureAwait(false) && !waitForAll)
                     {
-                        if (await done.ConfigureAwait(false) && !waitForAll)
-                        {
-                            cts.Cancel();
-                            break;
-                        }
+                        try { cts.Cancel(); } catch { }
+                        break;
                     }
-                    catch { }
                 }
+                catch { }
             }
         }
 
@@ -3811,7 +3886,7 @@ namespace NetPulse.Bypass
             try
             {
                 if (ct.IsCancellationRequested) return false;
-                await OutboundQueryGate.WaitAsync(ct).ConfigureAwait(false);
+                await PopProbeGate.WaitAsync(ct).ConfigureAwait(false);
             }
             catch
             {
@@ -3846,12 +3921,7 @@ namespace NetPulse.Bypass
                     }
                     else if (!ct.IsCancellationRequested && ip.AddressFamily == AddressFamily.InterNetwork)
                     {
-                        long now = NowUtcTicks();
-                        TcpReachableRttV4.TryAdd(ReadBigEndianIpv4(ip.GetAddressBytes()), new RttCacheEntry
-                        {
-                            RttMs = -1,
-                            ExpiresAtUtcTicks = now + TcpReachableNegativeTtlTicks
-                        });
+                        RecordPopHealthFeedback(ReadBigEndianIpv4(ip.GetAddressBytes()), -1, true);
                     }
                 }
             }
@@ -3859,17 +3929,12 @@ namespace NetPulse.Bypass
             {
                 if (!ct.IsCancellationRequested && ip.AddressFamily == AddressFamily.InterNetwork)
                 {
-                    long now = NowUtcTicks();
-                    TcpReachableRttV4.TryAdd(ReadBigEndianIpv4(ip.GetAddressBytes()), new RttCacheEntry
-                    {
-                        RttMs = -1,
-                        ExpiresAtUtcTicks = now + TcpReachableNegativeTtlTicks
-                    });
+                    RecordPopHealthFeedback(ReadBigEndianIpv4(ip.GetAddressBytes()), -1, true);
                 }
             }
             finally
             {
-                OutboundQueryGate.Release();
+                PopProbeGate.Release();
                 try { s?.Close(); } catch { }
                 if (trackedPort != 0)
                 {
@@ -3884,6 +3949,7 @@ namespace NetPulse.Bypass
         {
             if (u.Contains("8.8.4.4")) return "Google DoH ECS (8.8.4.4)";
             if (u.Contains("8.8.8.8")) return "Google DoH ECS (8.8.8.8)";
+            if (u.Contains("94.140.14.140")) return "AdGuard DoH Pool (94.140.14.140)";
             if (u.Contains("94.140.14.14")) return "AdGuard DoH Pool (94.140.14.14)";
             if (u.Contains("9.9.9.9")) return "Quad9 DoH Pool (9.9.9.9)";
             return "Cloudflare DoH Pool (1.1.1.1)";
@@ -4244,10 +4310,12 @@ namespace NetPulse.Bypass
                     ShouldTriggerSwr(entry.CreatedAtTicks, entry.ExpiresAtTicks, nowTicks) &&
                     Interlocked.CompareExchange(ref entry.RefreshStarted, 1, 0) == 0)
                 {
-                    if (InFlightBackgroundWireRefreshes.TryAdd(key, 1))
+                    long curEpoch = Interlocked.Read(ref _networkEpoch);
+                    string dedupKey = curEpoch + "|" + key;
+                    if (InFlightBackgroundWireRefreshes.TryAdd(dedupKey, 1))
                     {
                         byte[] templateQ = BuildDnsQueryWire(clean, qtype);
-                        TriggerBackgroundWireRefresh(clean, qtype, templateQ, Interlocked.Read(ref _networkEpoch), key);
+                        TriggerBackgroundWireRefresh(clean, qtype, templateQ, curEpoch, dedupKey);
                     }
                 }
                 return true;
@@ -4286,10 +4354,12 @@ namespace NetPulse.Bypass
                 if ((prevAttempt == 0 || (nowTicks - prevAttempt) >= TimeSpan.FromSeconds(10).Ticks) &&
                     Interlocked.CompareExchange(ref entry.LastStaleRefreshAttemptTicks, nowTicks, prevAttempt) == prevAttempt)
                 {
-                    if (InFlightBackgroundWireRefreshes.TryAdd(key, 1))
+                    long curEpoch = Interlocked.Read(ref _networkEpoch);
+                    string dedupKey = curEpoch + "|" + key;
+                    if (InFlightBackgroundWireRefreshes.TryAdd(dedupKey, 1))
                     {
                         byte[] templateQ = BuildDnsQueryWire(clean, qtype);
-                        TriggerBackgroundWireRefresh(clean, qtype, templateQ, Interlocked.Read(ref _networkEpoch), key);
+                        TriggerBackgroundWireRefresh(clean, qtype, templateQ, curEpoch, dedupKey);
                     }
                 }
                 return true;
@@ -4393,15 +4463,27 @@ namespace NetPulse.Bypass
             if (TryGetCachedDnsWire(qname, qtype, out cached))
                 return cached;
 
-            // Prevent IPv6 AAAA stalls on IPv4-only networks AND suppress HTTPS (QTYPE 65) & SVCB (QTYPE 64)
-            // for ALL non-domestic external domains so browsers never get alpn="h3" (QUIC) or ECH hints that stall on TSPU
-            if ((qtype == 28 && !HasGlobalIpv6Connectivity()) ||
-                ((qtype == 65 || qtype == 64) && ShouldStripSvcbHttpsRecord(qname)))
+            // Prevent IPv6 AAAA stalls on IPv4-only networks (ONLY after probe confirms IPv6 == 0, never during cold-start -1!)
+            // AND suppress HTTPS (QTYPE 65) & SVCB (QTYPE 64) strictly for TSPU-throttled/blocked domains.
+            if (qtype == 28)
+            {
+                bool hasV6 = HasGlobalIpv6Connectivity();
+                if (!hasV6 && Volatile.Read(ref _ipv6ConnectivityState) == 0)
+                {
+                    byte[] emptyNoErr = PacketDesyncCodec.BuildEmptyNoErrorDnsWire(queryWire, 0, queryWire.Length);
+                    if (emptyNoErr != null)
+                    {
+                        StoreWireCache(qname, qtype, emptyNoErr, 60, reqEpoch);
+                        return emptyNoErr;
+                    }
+                }
+            }
+            else if ((qtype == 65 || qtype == 64) && ShouldStripSvcbHttpsRecord(qname))
             {
                 byte[] emptyNoErr = PacketDesyncCodec.BuildEmptyNoErrorDnsWire(queryWire, 0, queryWire.Length);
                 if (emptyNoErr != null)
                 {
-                    StoreWireCache(qname, qtype, emptyNoErr, (qtype == 65 || qtype == 64) ? 180 : 60, reqEpoch);
+                    StoreWireCache(qname, qtype, emptyNoErr, 180, reqEpoch);
                     return emptyNoErr;
                 }
             }
@@ -4543,90 +4625,95 @@ namespace NetPulse.Bypass
             byte[] deferredPlaintextWireOk = null;
             byte[] deferredPlaintextWireNx = null;
 
-            using (var raceCts = new CancellationTokenSource(raceBudgetMs))
+            var raceCts = new CancellationTokenSource(raceBudgetMs);
+            CancellationToken ct = raceCts.Token;
+            bool ecsSensitive = preferGoogleEcs && !clusterPinnedGgc;
+            Task<byte[]> poolTask = QueryRawWireDohPoolAsync(normalizedQuery, qname, qtype, preferGoogleEcs, clusterPinnedGgc, raceBudgetMs, ct);
+            int hedgeDelayMs = ecsSensitive ? Math.Max(75, ComputeDohHedgeDelayMs()) : ComputeDohHedgeDelayMs();
+            Task<byte[]> wave1Task = Task.Run(async () =>
             {
-                CancellationToken ct = raceCts.Token;
-                bool ecsSensitive = preferGoogleEcs && !clusterPinnedGgc;
-                Task<byte[]> poolTask = QueryRawWireDohPoolAsync(normalizedQuery, preferGoogleEcs, clusterPinnedGgc, raceBudgetMs, ct);
-                int hedgeDelayMs = ecsSensitive ? Math.Max(75, ComputeDohHedgeDelayMs()) : ComputeDohHedgeDelayMs();
-                Task<byte[]> wave1Task = Task.Run(async () =>
+                if (hedgeDelayMs > 0)
                 {
-                    if (hedgeDelayMs > 0)
-                    {
-                        try { await Task.Delay(hedgeDelayMs, ct).ConfigureAwait(false); }
-                        catch { return null; }
-                    }
-                    if (ct.IsCancellationRequested) return null;
-                    Endpoint[] waveCandidates = ecsSensitive
-                        ? new Endpoint[] { Endpoints[1], Endpoints[6], Endpoints[4], Endpoints[2], Endpoints[0] }
-                        : new Endpoint[] { Endpoints[0], Endpoints[1], Endpoints[2], Endpoints[3], Endpoints[4] };
-                    Endpoint[] primaryTop = SelectRankedEndpoints(waveCandidates, 3);
-                    return await RaceEncryptedWireEndpointsAsync(normalizedQuery, qname,
-                        primaryTop,
-                        Math.Max(450, raceBudgetMs - hedgeDelayMs), ct).ConfigureAwait(false);
-                });
-
-                Task<byte[]> publicUdpTask = Task.Run(async () =>
-                {
-                    try { await Task.Delay(180, ct).ConfigureAwait(false); }
+                    try { await Task.Delay(hedgeDelayMs, ct).ConfigureAwait(false); }
                     catch { return null; }
-                    if (ct.IsCancellationRequested) return null;
-                    return await QueryPublicUdpDnsWireAsync(normalizedQuery, Math.Max(400, raceBudgetMs - 180), ct, ecsSensitive).ConfigureAwait(false);
-                });
-
-                var tasks = new List<Task<byte[]>>(3) { poolTask, wave1Task, publicUdpTask };
-                while (tasks.Count > 0)
-                {
-                    Task<byte[]> done = await Task.WhenAny(tasks).ConfigureAwait(false);
-                    tasks.Remove(done);
-                    try
-                    {
-                        byte[] candidate = await done.ConfigureAwait(false);
-                        if (!IsAcceptableDnsWireReply(candidate)) continue;
-
-                        if (done == publicUdpTask)
-                        {
-                            // Reject ISP sinkhole / bogon / blockpage answers from plaintext UDP:53
-                            if (PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(candidate, 0, candidate.Length, qname))
-                            {
-                                MarkDynamicPoisonedDomain(qname);
-                                continue;
-                            }
-                            int candRcode = candidate[3] & 0x0F;
-                            bool encryptedStillPending = tasks.Contains(poolTask) || tasks.Contains(wave1Task);
-                            if (candRcode == 3)
-                            {
-                                // NEVER let plaintext UDP:53 NXDOMAIN cancel in-flight encrypted DoH!
-                                deferredPlaintextWireNx = candidate;
-                                continue;
-                            }
-                            if (encryptedStillPending && isWirePoisonProne)
-                            {
-                                deferredPlaintextWireOk = candidate;
-                                continue;
-                            }
-                        }
-
-                        rawReply = candidate;
-                        raceCts.Cancel();
-                        break;
-                    }
-                    catch { }
                 }
+                if (ct.IsCancellationRequested) return null;
+                Endpoint[] waveCandidates = ecsSensitive
+                    ? new Endpoint[] { Endpoints[1], Endpoints[6], Endpoints[4], Endpoints[2], Endpoints[0] }
+                    : new Endpoint[] { Endpoints[0], Endpoints[1], Endpoints[2], Endpoints[3], Endpoints[4] };
+                Endpoint[] primaryTop = SelectRankedEndpoints(waveCandidates, 3);
+                return await RaceEncryptedWireEndpointsAsync(normalizedQuery, qname, qtype,
+                    primaryTop,
+                    Math.Max(450, raceBudgetMs - hedgeDelayMs), ct).ConfigureAwait(false);
+            });
+
+            Task<byte[]> publicUdpTask = Task.Run(async () =>
+            {
+                try { await Task.Delay(180, ct).ConfigureAwait(false); }
+                catch { return null; }
+                if (ct.IsCancellationRequested) return null;
+                return await QueryPublicUdpDnsWireAsync(normalizedQuery, Math.Max(400, raceBudgetMs - 180), ct, ecsSensitive).ConfigureAwait(false);
+            });
+
+            var tasks = new List<Task<byte[]>>(3) { poolTask, wave1Task, publicUdpTask };
+            DisposeCtsWhenDone(raceCts, tasks.ToArray());
+            byte[] deferredEncryptedWireNx = null;
+            while (tasks.Count > 0)
+            {
+                Task<byte[]> done = await Task.WhenAny(tasks).ConfigureAwait(false);
+                tasks.Remove(done);
+                try
+                {
+                    byte[] candidate = await done.ConfigureAwait(false);
+                    if (!IsAcceptableDnsWireReply(candidate, qname, qtype)) continue;
+
+                    int candRcode = candidate[3] & 0x0F;
+                    bool encryptedStillPending = tasks.Contains(poolTask) || tasks.Contains(wave1Task);
+                    if (done == publicUdpTask)
+                    {
+                        if (candRcode == 3)
+                        {
+                            // NEVER let plaintext UDP:53 NXDOMAIN cancel in-flight encrypted DoH!
+                            deferredPlaintextWireNx = candidate;
+                            continue;
+                        }
+                        if (encryptedStillPending && isWirePoisonProne)
+                        {
+                            deferredPlaintextWireOk = candidate;
+                            continue;
+                        }
+                    }
+                    else if (candRcode == 3 && encryptedStillPending)
+                    {
+                        // Defer NXDOMAIN behind clean 1.1.1.1 / 8.8.8.8 answers still in flight
+                        deferredEncryptedWireNx = candidate;
+                        continue;
+                    }
+
+                    rawReply = candidate;
+                    try { raceCts.Cancel(); } catch { }
+                    break;
+                }
+                catch { }
             }
+            try { raceCts.Cancel(); } catch { }
 
             if (rawReply == null || rawReply.Length < 12)
             {
                 int remMs = Math.Max(450, timeoutMs - (int)sw.ElapsedMilliseconds);
                 Endpoint[] backupTop = SelectRankedEndpoints(
-                    new Endpoint[] { Endpoints[5], Endpoints[6], Endpoints[7], Endpoints[8], Endpoints[9], Endpoints[10] }, 3);
-                rawReply = await RaceEncryptedWireEndpointsAsync(normalizedQuery, qname,
+                    new Endpoint[] { Endpoints[5], Endpoints[6], Endpoints[7], Endpoints[8] }, 3);
+                rawReply = await RaceEncryptedWireEndpointsAsync(normalizedQuery, qname, qtype,
                     backupTop, remMs, CancellationToken.None).ConfigureAwait(false);
             }
 
             if ((rawReply == null || rawReply.Length < 12) && deferredPlaintextWireOk != null)
             {
                 rawReply = deferredPlaintextWireOk;
+            }
+            else if ((rawReply == null || rawReply.Length < 12) && deferredEncryptedWireNx != null)
+            {
+                rawReply = deferredEncryptedWireNx;
             }
             else if ((rawReply == null || rawReply.Length < 12) && deferredPlaintextWireNx != null)
             {
@@ -4635,6 +4722,9 @@ namespace NetPulse.Bypass
 
             if (rawReply != null && rawReply.Length >= 12)
             {
+                if (!IsAcceptableDnsWireReply(rawReply, qname, qtype))
+                    return null;
+
                 IPAddress[] wireIps;
                 int rcode;
                 int recordTtl;
@@ -4647,6 +4737,10 @@ namespace NetPulse.Bypass
                         rawReply = ReorderDnsWireARecordsByRtt(rawReply);
                     }
                     IPAddress[] parsed = FilterPublicUnicastIps(wireIps);
+                    if (qtype == 1 && parsed.Length == 0)
+                    {
+                        return null;
+                    }
                     if (parsed.Length > 0)
                     {
                         string cleanNorm = FastNormalizeHost(qname);
@@ -4674,34 +4768,66 @@ namespace NetPulse.Bypass
             return null;
         }
 
-        private static bool IsAcceptableDnsWireReply(byte[] body)
+        private static bool IsAcceptableDnsWireReply(byte[] body, string qname = null, ushort qtype = 0)
         {
             if (body == null || body.Length < 12) return false;
             int rcode = body[3] & 0x0F;
-            return rcode == 0 || rcode == 3; // NOERROR (0) or authoritative NXDOMAIN (3)
+            if (rcode != 0 && rcode != 3) return false;
+            if (rcode == 0 && !string.IsNullOrEmpty(qname))
+            {
+                if (PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(body, 0, body.Length, qname))
+                {
+                    MarkDynamicPoisonedDomain(qname);
+                    return false;
+                }
+                if (qtype == 1)
+                {
+                    IPAddress[] ips;
+                    int parsedRcode;
+                    int ttl;
+                    TryParseDnsResponseWire(body, out ips, out parsedRcode, out ttl);
+                    if (parsedRcode != 0) return false;
+                    IPAddress[] valid = FilterPublicUnicastIps(ips);
+                    if (valid.Length == 0) return false;
+                }
+            }
+            return true;
         }
 
-        private static async Task<byte[]> QueryRawWireDohPoolAsync(byte[] normalizedQuery, bool preferGoogleEcs, bool clusterPinnedGgc, int timeoutMs, CancellationToken outerCt)
+        private static bool IsPrimaryUnfilteredDohUrl(string url)
+        {
+            return !string.IsNullOrEmpty(url) &&
+                   (url.IndexOf("1.1.1.1", StringComparison.Ordinal) >= 0 ||
+                    url.IndexOf("8.8.8.8", StringComparison.Ordinal) >= 0 ||
+                    url.IndexOf("8.8.4.4", StringComparison.Ordinal) >= 0 ||
+                    url.IndexOf("1.0.0.1", StringComparison.Ordinal) >= 0);
+        }
+
+        private static async Task<byte[]> QueryRawWireDohPoolAsync(byte[] normalizedQuery, string qname, ushort qtype, bool preferGoogleEcs, bool clusterPinnedGgc, int timeoutMs, CancellationToken outerCt)
         {
             try
             {
-                using (var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt))
+                var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
+                cts.CancelAfter(timeoutMs);
+                var allSpawned = new List<Task>(4);
+                try
                 {
-                    cts.CancelAfter(timeoutMs);
                     if (preferGoogleEcs)
                     {
                         string[] gRanked = SelectRankedUrls(GoogleEcsDohUrls, 2);
                         string[] fRanked = SelectRankedUrls(FallbackDohUrls, 1);
-                        Task<byte[]> g1 = QuerySingleDohRawWireAsync(gRanked[0], normalizedQuery, cts.Token);
-                        Task<byte[]> f1 = fRanked.Length > 0 ? QuerySingleDohRawWireAsync(fRanked[0], normalizedQuery, cts.Token) : null;
+                        Task<byte[]> g1 = QuerySingleDohRawWireAsync(gRanked[0], normalizedQuery, cts.Token, qname, qtype);
+                        Task<byte[]> f1 = fRanked.Length > 0 ? QuerySingleDohRawWireAsync(fRanked[0], normalizedQuery, cts.Token, qname, qtype) : null;
 
                         var googleTasks = new HashSet<Task<byte[]>> { g1 };
                         var pending = new List<Task>(4) { g1 };
-                        if (f1 != null) pending.Add(f1);
+                        allSpawned.Add(g1);
+                        if (f1 != null) { pending.Add(f1); allSpawned.Add(f1); }
                         string hedgedGoogle = gRanked.Length > 1 ? gRanked[1] : null;
                         bool hedgeLaunched = hedgedGoogle == null;
                         Task hedgeDeadline = !hedgeLaunched ? Task.Delay(FastDohHedgeDelayMs, cts.Token) : null;
                         byte[] fallbackReply = null;
+                        byte[] deferredNx = null;
                         Task graceDeadline = null;
 
                         while (pending.Count > 0)
@@ -4718,16 +4844,17 @@ namespace NetPulse.Bypass
                                 if (!hedgeLaunched)
                                 {
                                     hedgeLaunched = true;
-                                    Task<byte[]> g2 = QuerySingleDohRawWireAsync(hedgedGoogle, normalizedQuery, cts.Token);
+                                    Task<byte[]> g2 = QuerySingleDohRawWireAsync(hedgedGoogle, normalizedQuery, cts.Token, qname, qtype);
                                     googleTasks.Add(g2);
                                     pending.Add(g2);
+                                    allSpawned.Add(g2);
                                 }
                                 continue;
                             }
                             if (graceDeadline != null && done == graceDeadline)
                             {
-                                cts.Cancel();
-                                return fallbackReply;
+                                try { cts.Cancel(); } catch { }
+                                return fallbackReply ?? deferredNx;
                             }
 
                             pending.Remove(done);
@@ -4736,11 +4863,22 @@ namespace NetPulse.Bypass
                             byte[] body = null;
                             try { body = await wireTask.ConfigureAwait(false); } catch { }
 
-                            if (IsAcceptableDnsWireReply(body))
+                            if (IsAcceptableDnsWireReply(body, qname, qtype))
                             {
+                                int bRcode = body[3] & 0x0F;
+                                if (bRcode == 3 && !isGoogle && (googleTasks.Count > 0 || !hedgeLaunched))
+                                {
+                                    deferredNx = body;
+                                    continue;
+                                }
                                 if (isGoogle || clusterPinnedGgc || googleTasks.Count == 0)
                                 {
-                                    cts.Cancel();
+                                    if (bRcode == 3 && !isGoogle && pending.Count > 0)
+                                    {
+                                        deferredNx = body;
+                                        continue;
+                                    }
+                                    try { cts.Cancel(); } catch { }
                                     return body;
                                 }
                                 if (fallbackReply == null)
@@ -4752,21 +4890,26 @@ namespace NetPulse.Bypass
                             }
                             else if (fallbackReply != null && googleTasks.Count == 0 && hedgeLaunched)
                             {
-                                cts.Cancel();
+                                try { cts.Cancel(); } catch { }
                                 return fallbackReply;
                             }
                         }
-                        return fallbackReply;
+                        return fallbackReply ?? deferredNx;
                     }
 
                     string[] ranked = SelectRankedUrls(KnownDohUrls, 3);
                     if (ranked.Length == 0) return null;
                     var tasks = new List<Task>(3);
+                    var urlByTask = new Dictionary<Task, string>(3);
                     for (int i = 0; i < Math.Min(2, ranked.Length); i++)
                     {
-                        tasks.Add(QuerySingleDohRawWireAsync(ranked[i], normalizedQuery, cts.Token));
+                        Task<byte[]> t = QuerySingleDohRawWireAsync(ranked[i], normalizedQuery, cts.Token, qname, qtype);
+                        tasks.Add(t);
+                        allSpawned.Add(t);
+                        urlByTask[t] = ranked[i];
                     }
                     Task backupHedge = ranked.Length > 2 ? Task.Delay(FastDohHedgeDelayMs, cts.Token) : null;
+                    byte[] deferredPoolNx = null;
 
                     while (tasks.Count > 0)
                     {
@@ -4777,20 +4920,43 @@ namespace NetPulse.Bypass
                         if (backupHedge != null && done == backupHedge)
                         {
                             backupHedge = null;
-                            tasks.Add(QuerySingleDohRawWireAsync(ranked[2], normalizedQuery, cts.Token));
+                            Task<byte[]> t3 = QuerySingleDohRawWireAsync(ranked[2], normalizedQuery, cts.Token, qname, qtype);
+                            tasks.Add(t3);
+                            allSpawned.Add(t3);
+                            urlByTask[t3] = ranked[2];
                             continue;
                         }
                         tasks.Remove(done);
+                        string doneUrl;
+                        urlByTask.TryGetValue(done, out doneUrl);
                         try
                         {
                             byte[] body = await ((Task<byte[]>)done).ConfigureAwait(false);
-                            if (IsAcceptableDnsWireReply(body))
+                            if (IsAcceptableDnsWireReply(body, qname, qtype))
                             {
-                                cts.Cancel();
+                                int bRcode = body[3] & 0x0F;
+                                if (bRcode == 3 && !IsPrimaryUnfilteredDohUrl(doneUrl) && tasks.Count > 0)
+                                {
+                                    deferredPoolNx = body;
+                                    continue;
+                                }
+                                try { cts.Cancel(); } catch { }
                                 return body;
                             }
                         }
                         catch { }
+                    }
+                    return deferredPoolNx;
+                }
+                finally
+                {
+                    if (allSpawned.Count > 0)
+                    {
+                        DisposeCtsWhenDone(cts, allSpawned.ToArray());
+                    }
+                    else
+                    {
+                        try { cts.Dispose(); } catch { }
                     }
                 }
             }
@@ -4807,7 +4973,7 @@ namespace NetPulse.Bypass
             return false;
         }
 
-        private static async Task<byte[]> QuerySingleDohRawWireAsync(string url, byte[] wireQuery, CancellationToken ct)
+        private static async Task<byte[]> QuerySingleDohRawWireAsync(string url, byte[] wireQuery, CancellationToken ct, string qname = null, ushort qtype = 0)
         {
             if (!IsEndpointHealthy(url) && HasAnyHealthyDohUrl())
             {
@@ -4831,6 +4997,11 @@ namespace NetPulse.Bypass
                         }
                         byte[] body = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
                         sw.Stop();
+                        if (!IsAcceptableDnsWireReply(body, qname, qtype))
+                        {
+                            RecordEndpointFailure(url);
+                            return null;
+                        }
                         RecordEndpointSuccess(url, (int)sw.ElapsedMilliseconds);
                         RecordHttpPoolSuccess();
                         return body;
@@ -4839,11 +5010,10 @@ namespace NetPulse.Bypass
             }
             catch (OperationCanceledException)
             {
-                // In .NET Framework HttpClient, HttpClient.Timeout (1800ms) throws TaskCanceledException (OperationCanceledException)
-                // with caller ct.IsCancellationRequested == false. Distinguish real zombie-socket timeouts from OnNetworkChanged() swaps!
+                // HttpClient.Timeout (1150ms < raceBudgetMs 1300-1400ms) throws TaskCanceledException with caller ct.IsCancellationRequested == false.
                 if (!ct.IsCancellationRequested &&
                     ReferenceEquals(client, _sharedDohHttpClient) &&
-                    sw.ElapsedMilliseconds >= 1000)
+                    sw.ElapsedMilliseconds >= 900)
                 {
                     RecordEndpointFailure(url);
                     RecordHttpPoolFailure(url);
@@ -4852,8 +5022,11 @@ namespace NetPulse.Bypass
             }
             catch
             {
-                RecordEndpointFailure(url);
-                RecordHttpPoolFailure(url);
+                if (!ct.IsCancellationRequested && ReferenceEquals(client, _sharedDohHttpClient))
+                {
+                    RecordEndpointFailure(url);
+                    RecordHttpPoolFailure(url);
+                }
                 return null;
             }
         }
@@ -4934,14 +5107,14 @@ namespace NetPulse.Bypass
                         }
                         byte[] body = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
                         sw.Stop();
-                        RecordEndpointSuccess(url, (int)sw.ElapsedMilliseconds);
-                        RecordHttpPoolSuccess();
                         IPAddress[] rawIps;
                         int rcode;
                         int ttlSec;
                         TryParseDnsResponseWire(body, out rawIps, out rcode, out ttlSec);
                         if (rcode == 3)
                         {
+                            RecordEndpointSuccess(url, (int)sw.ElapsedMilliseconds);
+                            RecordHttpPoolSuccess();
                             return new DohResolveOutcome
                             {
                                 Addresses = new IPAddress[0],
@@ -4950,13 +5123,21 @@ namespace NetPulse.Bypass
                                 Provider = providerLabel
                             };
                         }
-                        if (rcode != 0) return null;
+                        if (rcode != 0)
+                        {
+                            RecordEndpointFailure(url);
+                            return null;
+                        }
 
                         IPAddress[] parsed = FilterPublicUnicastIps(rawIps);
-                        if (parsed.Length > 0)
+                        if (parsed.Length == 0)
                         {
-                            _lastActiveProvider = providerLabel;
+                            RecordEndpointFailure(url);
+                            return null;
                         }
+                        RecordEndpointSuccess(url, (int)sw.ElapsedMilliseconds);
+                        RecordHttpPoolSuccess();
+                        _lastActiveProvider = providerLabel;
                         return new DohResolveOutcome
                         {
                             Addresses = parsed,
@@ -4969,11 +5150,10 @@ namespace NetPulse.Bypass
             }
             catch (OperationCanceledException)
             {
-                // In .NET Framework HttpClient, HttpClient.Timeout (1800ms) throws TaskCanceledException (OperationCanceledException)
-                // with caller ct.IsCancellationRequested == false. Distinguish real zombie-socket timeouts from OnNetworkChanged() swaps!
+                // HttpClient.Timeout (1150ms < raceBudgetMs 1300-1400ms) throws TaskCanceledException with caller ct.IsCancellationRequested == false.
                 if (!ct.IsCancellationRequested &&
                     ReferenceEquals(client, _sharedDohHttpClient) &&
-                    sw.ElapsedMilliseconds >= 1000)
+                    sw.ElapsedMilliseconds >= 900)
                 {
                     RecordEndpointFailure(url);
                     RecordHttpPoolFailure(url);
@@ -4982,8 +5162,11 @@ namespace NetPulse.Bypass
             }
             catch
             {
-                RecordEndpointFailure(url);
-                RecordHttpPoolFailure(url);
+                if (!ct.IsCancellationRequested && ReferenceEquals(client, _sharedDohHttpClient))
+                {
+                    RecordEndpointFailure(url);
+                    RecordHttpPoolFailure(url);
+                }
                 return null;
             }
         }
@@ -5094,7 +5277,7 @@ namespace NetPulse.Bypass
             if (ct.IsCancellationRequested) return null;
             try
             {
-                await OutboundQueryGate.WaitAsync(ct).ConfigureAwait(false);
+                await DnsQueryGate.WaitAsync(ct).ConfigureAwait(false);
             }
             catch
             {
@@ -5107,53 +5290,62 @@ namespace NetPulse.Bypass
             catch { return null; }
             finally
             {
-                OutboundQueryGate.Release();
+                DnsQueryGate.Release();
             }
         }
 
         private static async Task<byte[]> RaceEncryptedWireEndpointsAsync(
-            byte[] normalizedQuery, string domain, Endpoint[] wave, int timeoutMs, CancellationToken outerCt)
+            byte[] normalizedQuery, string domain, ushort qtype, Endpoint[] wave, int timeoutMs, CancellationToken outerCt)
         {
             if (outerCt.IsCancellationRequested || wave == null || wave.Length == 0) return null;
-            using (var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt))
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
+            cts.CancelAfter(timeoutMs);
+            int primaryCount = Math.Min(2, wave.Length);
+            var tasks = new List<Task<Tuple<Endpoint, byte[]>>>(wave.Length * 2);
+
+            for (int i = 0; i < wave.Length; i++)
             {
-                cts.CancelAfter(timeoutMs);
-                int primaryCount = Math.Min(2, wave.Length);
-                var tasks = new List<Task<Tuple<Endpoint, byte[]>>>(wave.Length * 2);
+                Endpoint ep = wave[i];
+                bool delayAsBackup = i >= primaryCount;
+                int realSniCap = ep.SupportsSpoofedSni ? Math.Min(timeoutMs, 650) : timeoutMs;
+                int d1 = delayAsBackup ? 35 : 0;
+                tasks.Add(RunWireCandidateAsync(ep, domain, normalizedQuery, false, realSniCap, d1, cts.Token));
 
-                for (int i = 0; i < wave.Length; i++)
+                if (ep.SupportsSpoofedSni)
                 {
-                    Endpoint ep = wave[i];
-                    bool delayAsBackup = i >= primaryCount;
-                    int realSniCap = ep.SupportsSpoofedSni ? Math.Min(timeoutMs, 650) : timeoutMs;
-                    int d1 = delayAsBackup ? 35 : 0;
-                    tasks.Add(RunWireCandidateAsync(ep, domain, normalizedQuery, false, realSniCap, d1, cts.Token));
-
-                    if (ep.SupportsSpoofedSni)
-                    {
-                        int d2 = delayAsBackup ? 90 : 35;
-                        tasks.Add(RunWireCandidateAsync(ep, domain, normalizedQuery, true, timeoutMs, d2, cts.Token));
-                    }
-                }
-
-                while (tasks.Count > 0)
-                {
-                    Task<Tuple<Endpoint, byte[]>> done = await Task.WhenAny(tasks).ConfigureAwait(false);
-                    tasks.Remove(done);
-                    try
-                    {
-                        var pair = await done.ConfigureAwait(false);
-                        if (pair != null && IsAcceptableDnsWireReply(pair.Item2))
-                        {
-                            _lastActiveProvider = pair.Item1.Name + " (" + pair.Item1.Ip + ")";
-                            try { cts.Cancel(); } catch { }
-                            return pair.Item2;
-                        }
-                    }
-                    catch { }
+                    int d2 = delayAsBackup ? 90 : 35;
+                    tasks.Add(RunWireCandidateAsync(ep, domain, normalizedQuery, true, timeoutMs, d2, cts.Token));
                 }
             }
-            return null;
+            DisposeCtsWhenDone(cts, tasks.ToArray());
+            byte[] deferredNx = null;
+
+            while (tasks.Count > 0)
+            {
+                Task<Tuple<Endpoint, byte[]>> done = await Task.WhenAny(tasks).ConfigureAwait(false);
+                tasks.Remove(done);
+                try
+                {
+                    var pair = await done.ConfigureAwait(false);
+                    if (pair != null && IsAcceptableDnsWireReply(pair.Item2, domain, qtype))
+                    {
+                        int rcode = pair.Item2[3] & 0x0F;
+                        if (rcode == 3 && tasks.Count > 0 &&
+                            pair.Item1.Ip != "1.1.1.1" && pair.Item1.Ip != "8.8.8.8" &&
+                            pair.Item1.Ip != "1.0.0.1" && pair.Item1.Ip != "8.8.4.4")
+                        {
+                            deferredNx = pair.Item2;
+                            continue;
+                        }
+                        _lastActiveProvider = pair.Item1.Name + " (" + pair.Item1.Ip + ")";
+                        try { cts.Cancel(); } catch { }
+                        return pair.Item2;
+                    }
+                }
+                catch { }
+            }
+            try { cts.Cancel(); } catch { }
+            return deferredNx;
         }
 
         private static async Task<Tuple<Endpoint, byte[]>> RunWireCandidateAsync(
@@ -5169,74 +5361,83 @@ namespace NetPulse.Bypass
             if (outerCt.IsCancellationRequested || wave == null || wave.Length == 0) return null;
             byte[] wireQuery = BuildDnsQueryWire(domain, 1);
 
-            using (var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt))
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
+            cts.CancelAfter(timeoutMs);
+            int primaryCount = Math.Min(2, wave.Length);
+            var tasks = new List<Task<Tuple<Endpoint, byte[]>>>(wave.Length * 2);
+
+            for (int i = 0; i < wave.Length; i++)
             {
-                cts.CancelAfter(timeoutMs);
-                int primaryCount = Math.Min(2, wave.Length);
-                var tasks = new List<Task<Tuple<Endpoint, byte[]>>>(wave.Length * 2);
+                Endpoint ep = wave[i];
+                bool delayAsBackup = i >= primaryCount;
+                int realSniCap = ep.SupportsSpoofedSni ? Math.Min(timeoutMs, 650) : timeoutMs;
+                int d1 = delayAsBackup ? 35 : 0;
+                tasks.Add(RunWireCandidateAsync(ep, domain, wireQuery, false, realSniCap, d1, cts.Token));
 
-                for (int i = 0; i < wave.Length; i++)
+                if (ep.SupportsSpoofedSni)
                 {
-                    Endpoint ep = wave[i];
-                    bool delayAsBackup = i >= primaryCount;
-                    int realSniCap = ep.SupportsSpoofedSni ? Math.Min(timeoutMs, 650) : timeoutMs;
-                    int d1 = delayAsBackup ? 35 : 0;
-                    tasks.Add(RunWireCandidateAsync(ep, domain, wireQuery, false, realSniCap, d1, cts.Token));
-
-                    if (ep.SupportsSpoofedSni)
-                    {
-                        int d2 = delayAsBackup ? 90 : 35;
-                        tasks.Add(RunWireCandidateAsync(ep, domain, wireQuery, true, timeoutMs, d2, cts.Token));
-                    }
+                    int d2 = delayAsBackup ? 90 : 35;
+                    tasks.Add(RunWireCandidateAsync(ep, domain, wireQuery, true, timeoutMs, d2, cts.Token));
                 }
+            }
+            DisposeCtsWhenDone(cts, tasks.ToArray());
+            DohResolveOutcome deferredNx = null;
 
-                while (tasks.Count > 0)
+            while (tasks.Count > 0)
+            {
+                Task<Tuple<Endpoint, byte[]>> done = await Task.WhenAny(tasks).ConfigureAwait(false);
+                tasks.Remove(done);
+                try
                 {
-                    Task<Tuple<Endpoint, byte[]>> done = await Task.WhenAny(tasks).ConfigureAwait(false);
-                    tasks.Remove(done);
-                    try
+                    var pair = await done.ConfigureAwait(false);
+                    if (pair == null || pair.Item2 == null || pair.Item2.Length < 12) continue;
+                    if (!IsAcceptableDnsWireReply(pair.Item2, domain, 1)) continue;
+                    IPAddress[] rawIps;
+                    int rcode;
+                    int ttl;
+                    TryParseDnsResponseWire(pair.Item2, out rawIps, out rcode, out ttl);
+                    if (rcode == 3)
                     {
-                        var pair = await done.ConfigureAwait(false);
-                        if (pair == null || pair.Item2 == null || pair.Item2.Length < 12) continue;
-                        IPAddress[] rawIps;
-                        int rcode;
-                        int ttl;
-                        TryParseDnsResponseWire(pair.Item2, out rawIps, out rcode, out ttl);
-                        if (rcode == 3)
+                        var nxOutcome = new DohResolveOutcome
+                        {
+                            Addresses = new IPAddress[0],
+                            Rcode = 3,
+                            TtlSeconds = ttl > 0 ? ttl : 15,
+                            Provider = pair.Item1.Name + " (" + pair.Item1.Ip + ")"
+                        };
+                        if (tasks.Count > 0 &&
+                            pair.Item1.Ip != "1.1.1.1" && pair.Item1.Ip != "8.8.8.8" &&
+                            pair.Item1.Ip != "1.0.0.1" && pair.Item1.Ip != "8.8.4.4")
+                        {
+                            deferredNx = nxOutcome;
+                            continue;
+                        }
+                        _lastActiveProvider = nxOutcome.Provider;
+                        try { cts.Cancel(); } catch { }
+                        return nxOutcome;
+                    }
+                    if (rcode == 0)
+                    {
+                        IPAddress[] valid = FilterPublicUnicastIps(rawIps);
+                        if (valid.Length > 0)
                         {
                             string prov = pair.Item1.Name + " (" + pair.Item1.Ip + ")";
                             _lastActiveProvider = prov;
                             try { cts.Cancel(); } catch { }
                             return new DohResolveOutcome
                             {
-                                Addresses = new IPAddress[0],
-                                Rcode = 3,
-                                TtlSeconds = ttl > 0 ? ttl : 15,
+                                Addresses = valid,
+                                Rcode = 0,
+                                TtlSeconds = ttl,
                                 Provider = prov
                             };
                         }
-                        if (rcode == 0)
-                        {
-                            IPAddress[] valid = FilterPublicUnicastIps(rawIps);
-                            if (valid.Length > 0)
-                            {
-                                string prov = pair.Item1.Name + " (" + pair.Item1.Ip + ")";
-                                _lastActiveProvider = prov;
-                                try { cts.Cancel(); } catch { }
-                                return new DohResolveOutcome
-                                {
-                                    Addresses = valid,
-                                    Rcode = 0,
-                                    TtlSeconds = ttl,
-                                    Provider = prov
-                                };
-                            }
-                        }
                     }
-                    catch { }
                 }
+                catch { }
             }
-            return null;
+            try { cts.Cancel(); } catch { }
+            return deferredNx;
         }
 
         public static IPAddress[] QueryEndpoint(Endpoint ep, string domain, bool spoofSni, int timeoutMs = 2500)
@@ -5360,6 +5561,10 @@ namespace NetPulse.Bypass
             }
             catch
             {
+                if (!ct.IsCancellationRequested)
+                {
+                    RecordEndpointFailure("ep:" + ep.Ip);
+                }
                 try { ssl?.Dispose(); } catch { }
                 try { socket?.Close(); } catch { }
                 return null;
@@ -5368,7 +5573,7 @@ namespace NetPulse.Bypass
             {
                 if (!ownedByConn && trackedPort != 0)
                 {
-                    PolymorphicStealthCodec.ReleaseBypassOwnedPort(trackedPort);
+                    PolymorphicStealthCodec.ReleaseBypassOwnedPortMs(trackedPort, 800, 0u, 0);
                 }
             }
         }
@@ -5427,32 +5632,109 @@ namespace NetPulse.Bypass
             if ((errors & ~SslPolicyErrors.RemoteCertificateNameMismatch) != SslPolicyErrors.None)
                 return false;
 
+            bool ownsCert2 = !(cert is X509Certificate2);
+            X509Certificate2 cert2 = null;
             try
             {
-                var cert2 = cert as X509Certificate2 ?? new X509Certificate2(cert);
-                string subject = (cert2.Subject ?? "").ToLowerInvariant();
-                if (subject.Contains(expectedDomainSuffix.ToLowerInvariant()))
-                    return true;
+                string exp = (expectedDomainSuffix ?? "").Trim().TrimEnd('.').ToLowerInvariant();
+                if (exp.Length == 0) return false;
 
-                string dnsName = cert2.GetNameInfo(X509NameType.DnsName, false) ?? "";
-                if (dnsName.IndexOf(expectedDomainSuffix, StringComparison.OrdinalIgnoreCase) >= 0)
-                    return true;
-
+                cert2 = cert as X509Certificate2 ?? new X509Certificate2(cert);
+                bool hasSanExt = false;
                 foreach (X509Extension ext in cert2.Extensions)
                 {
                     if (ext.Oid != null && ext.Oid.Value == "2.5.29.17") // Subject Alternative Name
                     {
-                        string text = ext.Format(false) ?? "";
-                        if (text.IndexOf(expectedDomainSuffix, StringComparison.OrdinalIgnoreCase) >= 0)
-                            return true;
-                        string rawAscii = Encoding.ASCII.GetString(ext.RawData);
-                        if (rawAscii.IndexOf(expectedDomainSuffix, StringComparison.OrdinalIgnoreCase) >= 0)
-                            return true;
+                        hasSanExt = true;
+                        byte[] raw = ext.RawData;
+                        if (raw != null && raw.Length >= 2)
+                        {
+                            List<string> sanNames = ParseAsn1SanDnsNames(raw);
+                            for (int i = 0; i < sanNames.Count; i++)
+                            {
+                                if (MatchesDnsSuffixExactOrLabel(sanNames[i], exp))
+                                    return true;
+                            }
+                        }
                     }
+                }
+
+                if (!hasSanExt)
+                {
+                    string dnsName = cert2.GetNameInfo(X509NameType.DnsName, false) ?? "";
+                    if (MatchesDnsSuffixExactOrLabel(dnsName, exp))
+                        return true;
                 }
             }
             catch { }
+            finally
+            {
+                if (ownsCert2 && cert2 != null)
+                {
+                    try { cert2.Dispose(); } catch { }
+                }
+            }
             return false;
+        }
+
+        private static bool MatchesDnsSuffixExactOrLabel(string certDnsName, string expectedDomainSuffix)
+        {
+            if (string.IsNullOrWhiteSpace(certDnsName) || string.IsNullOrWhiteSpace(expectedDomainSuffix))
+                return false;
+            string name = certDnsName.Trim().TrimEnd('.').ToLowerInvariant();
+            if (name.StartsWith("*.", StringComparison.Ordinal))
+                name = name.Substring(2);
+            if (name.Length == 0) return false;
+            return string.Equals(name, expectedDomainSuffix, StringComparison.Ordinal) ||
+                   name.EndsWith("." + expectedDomainSuffix, StringComparison.Ordinal);
+        }
+
+        private static List<string> ParseAsn1SanDnsNames(byte[] der)
+        {
+            var names = new List<string>(4);
+            try
+            {
+                int pos = 0;
+                if (pos >= der.Length || der[pos++] != 0x30) return names; // SEQUENCE
+                int seqLen;
+                if (!TryReadAsn1Length(der, ref pos, out seqLen)) return names;
+                int end = Math.Min(der.Length, pos + seqLen);
+                while (pos < end)
+                {
+                    byte tag = der[pos++];
+                    int itemLen;
+                    if (!TryReadAsn1Length(der, ref pos, out itemLen)) break;
+                    if (itemLen < 0 || pos + itemLen > end) break;
+                    if (tag == 0x82 && itemLen > 0) // context-specific [2] dNSName
+                    {
+                        names.Add(Encoding.ASCII.GetString(der, pos, itemLen));
+                    }
+                    pos += itemLen;
+                }
+            }
+            catch { }
+            return names;
+        }
+
+        private static bool TryReadAsn1Length(byte[] buf, ref int pos, out int len)
+        {
+            len = 0;
+            if (pos >= buf.Length) return false;
+            byte b = buf[pos++];
+            if ((b & 0x80) == 0)
+            {
+                len = b;
+                return true;
+            }
+            int numBytes = b & 0x7F;
+            if (numBytes <= 0 || numBytes > 4 || pos + numBytes > buf.Length) return false;
+            int val = 0;
+            for (int i = 0; i < numBytes; i++)
+            {
+                val = (val << 8) | buf[pos++];
+            }
+            len = val;
+            return true;
         }
 
         private sealed class BufferedHttpReader
@@ -5569,10 +5851,18 @@ namespace NetPulse.Bypass
         {
             serverClose = true;
             string statusLine = reader.ReadLine();
-            if (string.IsNullOrEmpty(statusLine) || !statusLine.Contains(" 200"))
+            if (string.IsNullOrEmpty(statusLine))
+                return null;
+            int sp1 = statusLine.IndexOf(' ');
+            if (sp1 < 0 || sp1 + 4 > statusLine.Length)
+                return null;
+            string codeStr = statusLine.Substring(sp1 + 1, 3);
+            bool codeOk = string.Equals(codeStr, "200", StringComparison.Ordinal) &&
+                          (sp1 + 4 == statusLine.Length || statusLine[sp1 + 4] == ' ');
+            if (!codeOk)
                 return null;
 
-            bool isHttp11 = statusLine.Contains("HTTP/1.1");
+            bool isHttp11 = statusLine.StartsWith("HTTP/1.1", StringComparison.OrdinalIgnoreCase);
             int contentLength = -1;
             bool chunked = false;
             string connHdr = null;
@@ -5584,7 +5874,9 @@ namespace NetPulse.Bypass
 
                 if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
                 {
-                    int.TryParse(line.Substring(15).Trim(), out contentLength);
+                    int parsedCl;
+                    if (int.TryParse(line.Substring(15).Trim(), out parsedCl) && parsedCl >= 0)
+                        contentLength = parsedCl;
                 }
                 else if (line.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase) &&
                          line.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -5600,6 +5892,12 @@ namespace NetPulse.Bypass
             bool keepAlive = isHttp11
                 ? !string.Equals(connHdr, "close", StringComparison.OrdinalIgnoreCase)
                 : string.Equals(connHdr, "keep-alive", StringComparison.OrdinalIgnoreCase);
+
+            if (contentLength == 0)
+            {
+                serverClose = !keepAlive;
+                return new byte[0];
+            }
 
             if (contentLength > 0 && contentLength <= 65535)
             {
@@ -5618,7 +5916,12 @@ namespace NetPulse.Bypass
                         int semi = lenLine.IndexOf(';');
                         if (semi >= 0) lenLine = lenLine.Substring(0, semi);
                         int chunkLen = Convert.ToInt32(lenLine.Trim(), 16);
-                        if (chunkLen <= 0)
+                        if (chunkLen < 0 || chunkLen > 65535 || ms.Length + chunkLen > 65535)
+                        {
+                            serverClose = true;
+                            return null;
+                        }
+                        if (chunkLen == 0)
                         {
                             // Consume trailing CRLF after last-chunk 0\r\n so persistent keep-alive framing stays clean
                             while (true)

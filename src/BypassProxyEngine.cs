@@ -168,6 +168,7 @@ namespace NetPulse.Bypass
         private readonly ConcurrentDictionary<string, ConcurrentQueue<PooledOriginSocket>> _keepAliveOriginPool =
             new ConcurrentDictionary<string, ConcurrentQueue<PooledOriginSocket>>(StringComparer.OrdinalIgnoreCase);
 
+        private readonly object _originPoolLock = new object();
         private int _originPoolTotal;
 
         private static byte[] RentPumpBuffer()
@@ -288,28 +289,36 @@ namespace NetPulse.Bypass
             // Pre-warm DNS cache, 256 KB SAEA IOCP buffers, and Telegram Zero-RTT WSS pool
             PrewarmSaeaPool(16);
             TelegramWssFront.PrewarmedWsPool.AcquireOwner();
-            DohResolver.StartBackgroundPreWarm();
-
-            int boundSocks;
-            _socksListener = BindListenerWithFallback(
-                socksPort,
-                socksPort == DefaultSocksPort ? SocksPortFallbacks : null,
-                out boundSocks);
-            SocksPort = boundSocks;
-
+            bool listenersBound = false;
             try
             {
+                DohResolver.StartBackgroundPreWarm();
+
+                int boundSocks;
+                _socksListener = BindListenerWithFallback(
+                    socksPort,
+                    socksPort == DefaultSocksPort ? SocksPortFallbacks : null,
+                    out boundSocks);
+                SocksPort = boundSocks;
+
                 int boundHttp;
                 _httpListener = BindListenerWithFallback(
                     httpPort,
                     httpPort == DefaultHttpPort ? HttpPortFallbacks : null,
                     out boundHttp);
                 HttpPort = boundHttp;
+                listenersBound = true;
             }
             catch
             {
                 try { _socksListener?.Stop(); } catch { }
                 _socksListener = null;
+                try { _httpListener?.Stop(); } catch { }
+                _httpListener = null;
+                if (!listenersBound)
+                {
+                    TelegramWssFront.PrewarmedWsPool.ReleaseOwner();
+                }
                 throw;
             }
 
@@ -1041,36 +1050,46 @@ namespace NetPulse.Bypass
 
         private Socket TryTakePooledOriginSocket(string originKey)
         {
-            ConcurrentQueue<PooledOriginSocket> queue;
-            if (!_keepAliveOriginPool.TryGetValue(originKey, out queue)) return null;
             long minTicks = DateTime.UtcNow.AddSeconds(-20).Ticks;
-            PooledOriginSocket item;
-            while (queue.TryDequeue(out item))
+            var toClose = new List<Socket>();
+            Socket picked = null;
+            lock (_originPoolLock)
             {
-                Interlocked.Decrement(ref _originPoolTotal);
-                Socket s = item.Socket;
-                if (s != null && item.LastUsedTicks >= minTicks && IsSocketAlive(s))
+                ConcurrentQueue<PooledOriginSocket> queue;
+                if (!_keepAliveOriginPool.TryGetValue(originKey, out queue)) return null;
+                PooledOriginSocket item;
+                while (queue.TryDequeue(out item))
                 {
-                    try
+                    if (_originPoolTotal > 0) _originPoolTotal--;
+                    Socket s = item != null ? item.Socket : null;
+                    if (s != null && item.LastUsedTicks >= minTicks && IsSocketAlive(s))
                     {
-                        if (s.Available == 0 && !s.Poll(0, SelectMode.SelectError))
+                        try
                         {
-                            return s;
+                            if (s.Available == 0 && !s.Poll(0, SelectMode.SelectError))
+                            {
+                                picked = s;
+                                break;
+                            }
                         }
+                        catch { }
                     }
-                    catch { }
+                    if (s != null) toClose.Add(s);
                 }
-                SafeCloseOutboundSocket(s);
+                if (queue.IsEmpty)
+                {
+                    ConcurrentQueue<PooledOriginSocket> ignored;
+                    _keepAliveOriginPool.TryRemove(originKey, out ignored);
+                }
             }
-            return null;
+            for (int i = 0; i < toClose.Count; i++) SafeCloseOutboundSocket(toClose[i]);
+            return picked;
         }
 
         private void ReturnPooledOriginSocket(string originKey, Socket sock)
         {
             if (sock == null) return;
-            if (!_isRunning || string.IsNullOrEmpty(originKey) ||
-                Volatile.Read(ref _originPoolTotal) >= MaxOriginPoolTotal ||
-                !IsSocketAlive(sock))
+            if (!_isRunning || string.IsNullOrEmpty(originKey) || !IsSocketAlive(sock))
             {
                 SafeCloseOutboundSocket(sock);
                 return;
@@ -1089,19 +1108,30 @@ namespace NetPulse.Bypass
                 return;
             }
 
-            ConcurrentQueue<PooledOriginSocket> queue = _keepAliveOriginPool.GetOrAdd(
-                originKey, _ => new ConcurrentQueue<PooledOriginSocket>());
-            if (queue.Count >= MaxOriginPoolPerHost)
+            bool added = false;
+            lock (_originPoolLock)
+            {
+                if (_isRunning && _originPoolTotal < MaxOriginPoolTotal)
+                {
+                    ConcurrentQueue<PooledOriginSocket> queue = _keepAliveOriginPool.GetOrAdd(
+                        originKey, _ => new ConcurrentQueue<PooledOriginSocket>());
+                    if (queue.Count < MaxOriginPoolPerHost)
+                    {
+                        queue.Enqueue(new PooledOriginSocket
+                        {
+                            Socket = sock,
+                            LastUsedTicks = DateTime.UtcNow.Ticks
+                        });
+                        _originPoolTotal++;
+                        added = true;
+                    }
+                }
+            }
+            if (!added)
             {
                 SafeCloseOutboundSocket(sock);
                 return;
             }
-            queue.Enqueue(new PooledOriginSocket
-            {
-                Socket = sock,
-                LastUsedTicks = DateTime.UtcNow.Ticks
-            });
-            Interlocked.Increment(ref _originPoolTotal);
             EnsureReaperTimerArmed();
         }
 
@@ -1109,38 +1139,48 @@ namespace NetPulse.Bypass
         {
             if (_keepAliveOriginPool.IsEmpty) return;
             long cutoff = DateTime.UtcNow.AddSeconds(-30).Ticks;
-            foreach (var kv in _keepAliveOriginPool)
+            var toClose = new List<Socket>();
+            lock (_originPoolLock)
             {
-                var q = kv.Value;
-                int count = q.Count;
-                for (int i = 0; i < count; i++)
+                var keysToRemove = new List<string>();
+                foreach (var kv in _keepAliveOriginPool)
                 {
-                    PooledOriginSocket item;
-                    if (!q.TryDequeue(out item)) break;
-                    if (item != null && item.LastUsedTicks >= cutoff && IsSocketAlive(item.Socket))
+                    var q = kv.Value;
+                    int count = q.Count;
+                    for (int i = 0; i < count; i++)
                     {
-                        q.Enqueue(item);
+                        PooledOriginSocket item;
+                        if (!q.TryDequeue(out item)) break;
+                        if (item != null && item.LastUsedTicks >= cutoff && IsSocketAlive(item.Socket))
+                        {
+                            q.Enqueue(item);
+                        }
+                        else
+                        {
+                            if (_originPoolTotal > 0) _originPoolTotal--;
+                            if (item != null && item.Socket != null) toClose.Add(item.Socket);
+                        }
                     }
-                    else
+                    if (q.IsEmpty)
                     {
-                        Interlocked.Decrement(ref _originPoolTotal);
-                        if (item != null) SafeCloseOutboundSocket(item.Socket);
+                        keysToRemove.Add(kv.Key);
                     }
                 }
-                if (q.IsEmpty)
+                for (int i = 0; i < keysToRemove.Count; i++)
                 {
                     ConcurrentQueue<PooledOriginSocket> removed;
-                    if (_keepAliveOriginPool.TryRemove(kv.Key, out removed) && removed != null && !removed.IsEmpty)
+                    if (_keepAliveOriginPool.TryRemove(keysToRemove[i], out removed) && removed != null)
                     {
                         PooledOriginSocket orphan;
                         while (removed.TryDequeue(out orphan))
                         {
-                            Interlocked.Decrement(ref _originPoolTotal);
-                            if (orphan != null) SafeCloseOutboundSocket(orphan.Socket);
+                            if (_originPoolTotal > 0) _originPoolTotal--;
+                            if (orphan != null && orphan.Socket != null) toClose.Add(orphan.Socket);
                         }
                     }
                 }
             }
+            for (int i = 0; i < toClose.Count; i++) SafeCloseOutboundSocket(toClose[i]);
         }
 
         internal void SweepIdlePipesForTest() => SweepIdlePipes(false);
@@ -1149,15 +1189,16 @@ namespace NetPulse.Bypass
         {
             if (_activePipes.IsEmpty) return;
             long nowTicks = DateTime.UtcNow.Ticks;
-            int timeoutMs = IdlePipeTimeoutMsForTest > 0 ? IdlePipeTimeoutMsForTest : 300000;
-            long cutoffTicks = nowTicks - TimeSpan.FromMilliseconds(timeoutMs).Ticks;
+            bool hasTestTimeout = IdlePipeTimeoutMsForTest > 0;
+            int hardTimeoutMs = hasTestTimeout ? IdlePipeTimeoutMsForTest : 3600000; // >= 1h for healthy idle WS/push/keep-alive
+            long hardCutoffTicks = nowTicks - TimeSpan.FromMilliseconds(hardTimeoutMs).Ticks;
             long deadPeerCutoffTicks = forceCheckDead
                 ? nowTicks
-                : (nowTicks - TimeSpan.FromSeconds(60).Ticks);
+                : (nowTicks - TimeSpan.FromSeconds(300).Ticks);
             foreach (var kv in _activePipes)
             {
                 BidirectionalSaeaPipe pipe = kv.Value;
-                if (pipe != null && (pipe.IsIdleExpired(cutoffTicks) || pipe.IsHalfDeadIdle(deadPeerCutoffTicks)))
+                if (pipe != null && (pipe.IsIdleExpired(hardCutoffTicks) || pipe.IsHalfDeadIdle(deadPeerCutoffTicks)))
                 {
                     try { pipe.AbortBoth(); } catch { }
                 }
@@ -1166,17 +1207,21 @@ namespace NetPulse.Bypass
 
         private void ClearKeepAliveOriginPool()
         {
-            foreach (var kv in _keepAliveOriginPool)
+            var toClose = new List<Socket>();
+            lock (_originPoolLock)
             {
-                PooledOriginSocket item;
-                while (kv.Value.TryDequeue(out item))
+                foreach (var kv in _keepAliveOriginPool)
                 {
-                    Interlocked.Decrement(ref _originPoolTotal);
-                    SafeCloseOutboundSocket(item.Socket);
+                    PooledOriginSocket item;
+                    while (kv.Value.TryDequeue(out item))
+                    {
+                        if (item != null && item.Socket != null) toClose.Add(item.Socket);
+                    }
                 }
+                _keepAliveOriginPool.Clear();
+                _originPoolTotal = 0;
             }
-            _keepAliveOriginPool.Clear();
-            Volatile.Write(ref _originPoolTotal, 0);
+            for (int i = 0; i < toClose.Count; i++) SafeCloseOutboundSocket(toClose[i]);
         }
 
         private static void SafeCloseOutboundSocket(Socket sock, ushort fallbackPort = 0)
@@ -1236,7 +1281,7 @@ namespace NetPulse.Bypass
             }
         }
 
-        private const int HalfCloseDrainTimeoutMs = 5000;
+        private const int HalfCloseDrainTimeoutMs = 30000;
         private static readonly byte[] TcpKeepAliveValues = BuildTcpKeepAliveValues(1u, 30000u, 10000u);
 
         private static byte[] BuildTcpKeepAliveValues(uint onOff, uint keepAliveTimeMs, uint keepAliveIntervalMs)
@@ -1551,19 +1596,44 @@ namespace NetPulse.Bypass
         {
             int antiThrottleEpoch = -1;
             NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
+            int consecutiveErrors = 0;
 
             while (_isRunning)
             {
                 try
                 {
                     Socket client = _socksListener.AcceptSocket();
+                    consecutiveErrors = 0;
                     NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
                     ThreadPool.QueueUserWorkItem(_ => HandleSocks5Client(client));
                 }
-                catch
+                catch (Exception ex)
                 {
                     if (!_isRunning) break;
-                    try { Thread.Sleep(50); } catch { }
+                    consecutiveErrors++;
+                    if (consecutiveErrors == 1 || consecutiveErrors % 5 == 0)
+                    {
+                        LogEvent("SOCKS5 accept ошибка (#" + consecutiveErrors + "): " + ex.Message, true);
+                    }
+                    if (consecutiveErrors >= 5)
+                    {
+                        try
+                        {
+                            int bound;
+                            TcpListener oldL = _socksListener;
+                            TcpListener newL = BindListenerWithFallback(SocksPort, null, out bound);
+                            _socksListener = newL;
+                            SocksPort = bound;
+                            try { oldL?.Stop(); } catch { }
+                            consecutiveErrors = 0;
+                            LogEvent("SOCKS5 listener перепривязан на 127.0.0.1:" + bound, true);
+                        }
+                        catch (Exception rebindEx)
+                        {
+                            LogEvent("SOCKS5 rebind ошибка: " + rebindEx.Message, true);
+                        }
+                    }
+                    try { Thread.Sleep(Math.Min(1000, 100 * consecutiveErrors)); } catch { }
                 }
             }
         }
@@ -1572,19 +1642,44 @@ namespace NetPulse.Bypass
         {
             int antiThrottleEpoch = -1;
             NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
+            int consecutiveErrors = 0;
 
             while (_isRunning)
             {
                 try
                 {
                     Socket client = _httpListener.AcceptSocket();
+                    consecutiveErrors = 0;
                     NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
                     ThreadPool.QueueUserWorkItem(_ => HandleHttpClient(client));
                 }
-                catch
+                catch (Exception ex)
                 {
                     if (!_isRunning) break;
-                    try { Thread.Sleep(50); } catch { }
+                    consecutiveErrors++;
+                    if (consecutiveErrors == 1 || consecutiveErrors % 5 == 0)
+                    {
+                        LogEvent("HTTP accept ошибка (#" + consecutiveErrors + "): " + ex.Message, true);
+                    }
+                    if (consecutiveErrors >= 5)
+                    {
+                        try
+                        {
+                            int bound;
+                            TcpListener oldL = _httpListener;
+                            TcpListener newL = BindListenerWithFallback(HttpPort, null, out bound);
+                            _httpListener = newL;
+                            HttpPort = bound;
+                            try { oldL?.Stop(); } catch { }
+                            consecutiveErrors = 0;
+                            LogEvent("HTTP listener перепривязан на 127.0.0.1:" + bound, true);
+                        }
+                        catch (Exception rebindEx)
+                        {
+                            LogEvent("HTTP rebind ошибка: " + rebindEx.Message, true);
+                        }
+                    }
+                    try { Thread.Sleep(Math.Min(1000, 100 * consecutiveErrors)); } catch { }
                 }
             }
         }
@@ -2096,6 +2191,11 @@ namespace NetPulse.Bypass
                 }
             }
 
+            private int _localRecvErrors;
+            private int _remoteRecvErrors;
+            private readonly ConcurrentDictionary<string, byte> _dnsMissInFlight =
+                new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+
             private void BeginRecvLocal()
             {
                 if (Volatile.Read(ref _disposed) != 0) return;
@@ -2110,11 +2210,12 @@ namespace NetPulse.Bypass
                             if (Volatile.Read(ref _disposed) != 0) return;
                             EndPoint srcEp = new IPEndPoint(_udpLocal.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
                             int len = _udpLocal.EndReceiveFrom(ar, ref srcEp);
+                            Volatile.Write(ref _localRecvErrors, 0);
                             if (len > 4)
                             {
                                 var clientIpEp = srcEp as IPEndPoint;
                                 if (clientIpEp != null && IPAddress.IsLoopback(clientIpEp.Address) &&
-                                    (_expectedClientPort == 0 || clientIpEp.Port == _expectedClientPort || _clientUdpEp == null))
+                                    (_expectedClientPort == 0 || clientIpEp.Port == _expectedClientPort || _clientUdpEp == null || clientIpEp.Equals(_clientUdpEp)))
                                 {
                                     _clientUdpEp = clientIpEp;
                                     Volatile.Write(ref _lastActivityTick, Environment.TickCount);
@@ -2133,6 +2234,19 @@ namespace NetPulse.Bypass
                 catch
                 {
                     ReturnPumpBuffer(buf);
+                    if (Volatile.Read(ref _disposed) != 0) return;
+                    int errs = Interlocked.Increment(ref _localRecvErrors);
+                    if (errs <= 3)
+                    {
+                        Task.Delay(50 * errs).ContinueWith(_ =>
+                        {
+                            if (Volatile.Read(ref _disposed) == 0) BeginRecvLocal();
+                        });
+                    }
+                    else
+                    {
+                        Dispose();
+                    }
                 }
             }
 
@@ -2445,6 +2559,19 @@ namespace NetPulse.Bypass
                 catch
                 {
                     ReturnPumpBuffer(buf);
+                    if (Volatile.Read(ref _disposed) != 0) return;
+                    int errs = Interlocked.Increment(ref _remoteRecvErrors);
+                    if (errs <= 3)
+                    {
+                        Task.Delay(50 * errs).ContinueWith(_ =>
+                        {
+                            if (Volatile.Read(ref _disposed) == 0) BeginRecvRemote(udpOut, isV6);
+                        });
+                    }
+                    else
+                    {
+                        Dispose();
+                    }
                 }
             }
 
@@ -2551,35 +2678,68 @@ namespace NetPulse.Bypass
                 if (_dnsMicroCache.TryGetValue(host, out cached) && cached.Value > now)
                     return cached.Key;
 
-                IPAddress[] addrs = ResolveAddressesForTarget(host, 1500, _owner.IsBypassDirectHost(host));
-                IPAddress picked = null;
-                if (addrs != null)
+                IPAddress[] fastCached;
+                if (DohResolver.TryGetCachedAddresses(host, out fastCached) && fastCached != null && fastCached.Length > 0)
                 {
-                    for (int i = 0; i < addrs.Length; i++)
+                    IPAddress pickedFast = PickPreferredIpv4(fastCached);
+                    if (pickedFast != null)
                     {
-                        if (addrs[i].AddressFamily == AddressFamily.InterNetwork)
-                        {
-                            picked = addrs[i];
-                            break;
-                        }
+                        StoreUdpDnsMicroCache(host, pickedFast, now);
+                        return pickedFast;
                     }
-                    if (picked == null && addrs.Length > 0) picked = addrs[0];
                 }
-                if (picked != null)
+
+                // Never block the IOCP UDP receive callback for 1.5s — dispatch async miss resolution.
+                if (_dnsMissInFlight.TryAdd(host, 1))
                 {
-                    if (_dnsMicroCache.Count > 128)
+                    bool isDirect = _owner.IsBypassDirectHost(host);
+                    ThreadPool.QueueUserWorkItem(_ =>
                     {
-                        int removeTarget = Math.Max(1, _dnsMicroCache.Count / 2);
-                        foreach (var dk in _dnsMicroCache.Keys)
+                        try
                         {
-                            if (removeTarget-- <= 0) break;
-                            KeyValuePair<IPAddress, long> rem;
-                            _dnsMicroCache.TryRemove(dk, out rem);
+                            if (Volatile.Read(ref _disposed) != 0) return;
+                            IPAddress[] addrs = ResolveAddressesForTarget(host, 1500, isDirect);
+                            IPAddress picked = PickPreferredIpv4(addrs);
+                            if (picked != null)
+                            {
+                                StoreUdpDnsMicroCache(host, picked, DateTime.UtcNow.Ticks);
+                            }
                         }
-                    }
-                    _dnsMicroCache[host] = new KeyValuePair<IPAddress, long>(picked, now + TimeSpan.FromSeconds(60).Ticks);
+                        catch { }
+                        finally
+                        {
+                            byte ignored;
+                            _dnsMissInFlight.TryRemove(host, out ignored);
+                        }
+                    });
                 }
-                return picked;
+                return null;
+            }
+
+            private static IPAddress PickPreferredIpv4(IPAddress[] addrs)
+            {
+                if (addrs == null || addrs.Length == 0) return null;
+                for (int i = 0; i < addrs.Length; i++)
+                {
+                    if (addrs[i] != null && addrs[i].AddressFamily == AddressFamily.InterNetwork)
+                        return addrs[i];
+                }
+                return addrs[0];
+            }
+
+            private void StoreUdpDnsMicroCache(string host, IPAddress picked, long nowTicks)
+            {
+                if (_dnsMicroCache.Count > 128)
+                {
+                    int removeTarget = Math.Max(1, _dnsMicroCache.Count / 2);
+                    foreach (var dk in _dnsMicroCache.Keys)
+                    {
+                        if (removeTarget-- <= 0) break;
+                        KeyValuePair<IPAddress, long> rem;
+                        _dnsMicroCache.TryRemove(dk, out rem);
+                    }
+                }
+                _dnsMicroCache[host] = new KeyValuePair<IPAddress, long>(picked, nowTicks + TimeSpan.FromSeconds(60).Ticks);
             }
 
             public void Dispose()
@@ -2635,7 +2795,7 @@ namespace NetPulse.Bypass
                         string requestLine;
                         List<string> headerLines;
                         string hostHeader;
-                        int contentLength;
+                        long contentLength;
                         string connectionHeader;
                         bool isChunkedRequest;
                         ParseHttpRequestHeaderBlock(rawHeaders, out requestLine, out headerLines, out hostHeader, out contentLength, out connectionHeader, out isChunkedRequest);
@@ -2775,14 +2935,15 @@ namespace NetPulse.Bypass
                         byte[] requestBody = null;
                         if (contentLength > 0 && contentLength <= 65536)
                         {
-                            requestBody = new byte[contentLength];
-                            int copied = Math.Min(leftoverLen, contentLength);
+                            int reqBodyLen = (int)contentLength;
+                            requestBody = new byte[reqBodyLen];
+                            int copied = Math.Min(leftoverLen, reqBodyLen);
                             if (copied > 0)
                             {
                                 Buffer.BlockCopy(buf, bodyStart, requestBody, 0, copied);
                             }
                             ConsumeHandledPrefix(buf, ref bufferedLen, bodyStart + copied);
-                            int remBody = contentLength - copied;
+                            int remBody = reqBodyLen - copied;
                             int off = copied;
                             while (remBody > 0)
                             {
@@ -2828,6 +2989,7 @@ namespace NetPulse.Bypass
                             persistentOriginCanPool = false;
                         }
 
+                        bool usedPooledOrigin = false;
                         if (persistentOrigin == null)
                         {
                             persistentOrigin = TryTakePooledOriginSocket(originKey);
@@ -2835,6 +2997,7 @@ namespace NetPulse.Bypass
                             {
                                 persistentOriginKey = originKey;
                                 persistentOriginFirstSend = false;
+                                usedPooledOrigin = true;
                             }
                             else
                             {
@@ -2842,6 +3005,10 @@ namespace NetPulse.Bypass
                                 persistentOriginKey = originKey;
                                 persistentOriginFirstSend = true;
                             }
+                        }
+                        else
+                        {
+                            usedPooledOrigin = true;
                         }
 
                         if (persistentOrigin == null)
@@ -2852,19 +3019,51 @@ namespace NetPulse.Bypass
                         }
 
                         byte[] fwdReq = BuildForwardedHttpRequest(method, originPath, httpVersion, headerLines, requestBody, true);
-                        if (persistentOriginFirstSend && !isDomesticHost && TlsDpiSplitter.FindHttpHostSplit(fwdReq, fwdReq.Length) > 0)
-                        {
-                            TlsDpiSplitter.SendFirstPacketDesynced(persistentOrigin, null, fwdReq, fwdReq.Length, _profile, 0);
-                        }
-                        else
-                        {
-                            TlsDpiSplitter.SendAllSocket(persistentOrigin, fwdReq, 0, fwdReq.Length);
-                        }
-                        persistentOriginFirstSend = false;
+                        bool serverKeepAlive = false;
+                        bool upgradeTunnel = false;
+                        bool relayOk = false;
+                        bool sentAnyToClient = false;
 
-                        bool serverKeepAlive;
-                        bool upgradeTunnel;
-                        bool relayOk = RelaySingleHttpResponse(clientSocket, persistentOrigin, method == "HEAD", out serverKeepAlive, out upgradeTunnel);
+                        for (int attempt = 0; attempt < 2; attempt++)
+                        {
+                            try
+                            {
+                                if (persistentOriginFirstSend && !isDomesticHost && TlsDpiSplitter.FindHttpHostSplit(fwdReq, fwdReq.Length) > 0)
+                                {
+                                    TlsDpiSplitter.SendFirstPacketDesynced(persistentOrigin, null, fwdReq, fwdReq.Length, _profile, 0);
+                                }
+                                else
+                                {
+                                    TlsDpiSplitter.SendAllSocket(persistentOrigin, fwdReq, 0, fwdReq.Length);
+                                }
+                                persistentOriginFirstSend = false;
+
+                                relayOk = RelaySingleHttpResponse(clientSocket, persistentOrigin, method == "HEAD", out serverKeepAlive, out upgradeTunnel, out sentAnyToClient);
+                            }
+                            catch
+                            {
+                                relayOk = false;
+                            }
+
+                            // 1-shot fresh-socket retry if a stale pooled socket failed before any response bytes were sent (idempotent methods only)
+                            if (!relayOk && !sentAnyToClient && usedPooledOrigin && attempt == 0 && IsIdempotentHttpMethod(method))
+                            {
+                                SafeCloseOutboundSocket(persistentOrigin);
+                                persistentOrigin = EstablishOutboundSocket(plainHost, plainPort, isDomesticHost);
+                                persistentOriginKey = originKey;
+                                persistentOriginFirstSend = true;
+                                usedPooledOrigin = false;
+                                if (persistentOrigin == null)
+                                {
+                                    byte[] errResp = Encoding.ASCII.GetBytes("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                    clientStream.Write(errResp, 0, errResp.Length);
+                                    break;
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                        if (persistentOrigin == null) break;
 
                         if (upgradeTunnel)
                         {
@@ -2959,8 +3158,18 @@ namespace NetPulse.Bypass
             }
         }
 
+        private static bool IsIdempotentHttpMethod(string method)
+        {
+            return string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(method, "OPTIONS", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(method, "PUT", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(method, "DELETE", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(method, "TRACE", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static void ParseHttpRequestHeaderBlock(string rawHeaders, out string requestLine, out List<string> headerLines,
-            out string hostHeader, out int contentLength, out string connectionHeader, out bool isChunked)
+            out string hostHeader, out long contentLength, out string connectionHeader, out bool isChunked)
         {
             requestLine = null;
             headerLines = new List<string>(16);
@@ -2983,7 +3192,11 @@ namespace NetPulse.Bypass
                 if (line.StartsWith("Host:", StringComparison.OrdinalIgnoreCase))
                     hostHeader = line.Substring(5).Trim();
                 else if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
-                    int.TryParse(line.Substring(15).Trim(), out contentLength);
+                {
+                    long parsedCl;
+                    if (long.TryParse(line.Substring(15).Trim(), out parsedCl) && parsedCl >= 0)
+                        contentLength = parsedCl;
+                }
                 else if (line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(connectionHeader))
                     connectionHeader = line.Substring(17).Trim();
                 else if (line.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase))
@@ -3008,7 +3221,16 @@ namespace NetPulse.Bypass
                 if (h.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase))
                 {
                     sawConn = true;
-                    rebuilt.Append("Connection: ").Append(keepAlive ? "keep-alive" : "close").Append("\r\n");
+                    string connVal = h.Substring(11).Trim();
+                    // Preserve Connection: Upgrade (and compound values like "keep-alive, Upgrade") for plain ws://!
+                    if (connVal.IndexOf("upgrade", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        rebuilt.Append(h).Append("\r\n");
+                    }
+                    else
+                    {
+                        rebuilt.Append("Connection: ").Append(keepAlive ? "keep-alive" : "close").Append("\r\n");
+                    }
                     continue;
                 }
                 rebuilt.Append(h).Append("\r\n");
@@ -3030,41 +3252,66 @@ namespace NetPulse.Bypass
         }
 
         private static bool RelaySingleHttpResponse(Socket clientSocket, Socket remoteSocket, bool isHeadRequest,
-            out bool serverKeepAlive, out bool upgradeTunnel)
+            out bool serverKeepAlive, out bool upgradeTunnel, out bool sentAnyToClient)
         {
             serverKeepAlive = false;
             upgradeTunnel = false;
+            sentAnyToClient = false;
             byte[] rbuf = RentPumpBuffer();
             int len = 0;
             try
             {
                 remoteSocket.ReceiveTimeout = 15000;
-                int headerEnd;
-                if (!TryReadHttpHeaderBlock(remoteSocket, rbuf, ref len, out headerEnd))
-                    return false;
-
-                // Forward response headers verbatim
-                TlsDpiSplitter.SendAllSocket(clientSocket, rbuf, 0, headerEnd);
-
-                string respHeaders = Encoding.ASCII.GetString(rbuf, 0, headerEnd);
-                string[] lines = respHeaders.Split(new string[] { "\r\n", "\n" }, StringSplitOptions.None);
                 int statusCode = 200;
                 long contentLen = -1;
                 bool chunked = false;
                 string connHdr = "";
+                string[] lines = null;
+                int headerEnd = -1;
 
-                if (lines.Length > 0)
+                // Loop over interim 1xx responses (100 Continue, 102 Processing, 103 Early Hints) until final status or 101 Switching Protocols
+                for (int interim = 0; interim < 8; interim++)
                 {
-                    string[] sp = lines[0].Split(' ');
-                    if (sp.Length >= 2) int.TryParse(sp[1], out statusCode);
+                    if (!TryReadHttpHeaderBlock(remoteSocket, rbuf, ref len, out headerEnd))
+                        return false;
+
+                    TlsDpiSplitter.SendAllSocket(clientSocket, rbuf, 0, headerEnd);
+                    sentAnyToClient = true;
+
+                    string respHeaders = Encoding.ASCII.GetString(rbuf, 0, headerEnd);
+                    lines = respHeaders.Split(new string[] { "\r\n", "\n" }, StringSplitOptions.None);
+                    statusCode = 200;
+                    contentLen = -1;
+                    chunked = false;
+                    connHdr = "";
+
+                    if (lines.Length > 0)
+                    {
+                        string[] sp = lines[0].Split(' ');
+                        if (sp.Length >= 2) int.TryParse(sp[1], out statusCode);
+                    }
+
+                    if (statusCode >= 100 && statusCode < 200 && statusCode != 101)
+                    {
+                        ConsumeHandledPrefix(rbuf, ref len, headerEnd);
+                        continue;
+                    }
+                    break;
                 }
+
+                if (lines == null || (statusCode >= 100 && statusCode < 200 && statusCode != 101))
+                    return false;
 
                 for (int i = 1; i < lines.Length; i++)
                 {
                     string l = lines[i];
                     if (l.Length == 0) break;
                     if (l.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
-                        long.TryParse(l.Substring(15).Trim(), out contentLen);
+                    {
+                        long parsedCl;
+                        if (long.TryParse(l.Substring(15).Trim(), out parsedCl) && parsedCl >= 0)
+                            contentLen = parsedCl;
+                    }
                     else if (l.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase) &&
                              l.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0)
                         chunked = true;
@@ -3089,7 +3336,7 @@ namespace NetPulse.Bypass
                     return true;
                 }
 
-                if (isHeadRequest || statusCode == 204 || statusCode == 304 || (statusCode >= 100 && statusCode < 200))
+                if (isHeadRequest || statusCode == 204 || statusCode == 304)
                 {
                     return true;
                 }
@@ -3110,47 +3357,7 @@ namespace NetPulse.Bypass
 
                 if (chunked)
                 {
-                    // Check if already buffered bytes ended with terminal "0\r\n\r\n"
-                    bool done = EndsWithTerminalChunk(rbuf, headerEnd, len);
-                    byte[] tailWindow = new byte[7];
-                    int tailLen = 0;
-                    if (!done && extraLen > 0)
-                    {
-                        tailLen = Math.Min(tailWindow.Length, extraLen);
-                        Buffer.BlockCopy(rbuf, len - tailLen, tailWindow, 0, tailLen);
-                    }
-                    byte[] tailScratch = new byte[24];
-                    while (!done)
-                    {
-                        int r = remoteSocket.Receive(rbuf, 0, rbuf.Length, SocketFlags.None);
-                        if (r <= 0) return false;
-                        TlsDpiSplitter.SendAllSocket(clientSocket, rbuf, 0, r);
-
-                        if (r >= 7 && EndsWithTerminalChunk(rbuf, 0, r))
-                        {
-                            done = true;
-                            break;
-                        }
-                        if (r < 14)
-                        {
-                            int comboLen = tailLen + r;
-                            if (tailLen > 0) Buffer.BlockCopy(tailWindow, 0, tailScratch, 0, tailLen);
-                            Buffer.BlockCopy(rbuf, 0, tailScratch, tailLen, r);
-                            if (EndsWithTerminalChunk(tailScratch, 0, comboLen))
-                            {
-                                done = true;
-                                break;
-                            }
-                            tailLen = Math.Min(tailWindow.Length, comboLen);
-                            Buffer.BlockCopy(tailScratch, comboLen - tailLen, tailWindow, 0, tailLen);
-                        }
-                        else
-                        {
-                            tailLen = tailWindow.Length;
-                            Buffer.BlockCopy(rbuf, r - tailLen, tailWindow, 0, tailLen);
-                        }
-                    }
-                    return true;
+                    return RelayChunkedBody(clientSocket, remoteSocket, rbuf, headerEnd, extraLen);
                 }
 
                 // EOF-delimited body
@@ -3173,18 +3380,102 @@ namespace NetPulse.Bypass
             }
         }
 
-        private static bool EndsWithTerminalChunk(byte[] buf, int start, int end)
+        private static bool RelayChunkedBody(Socket clientSocket, Socket remoteSocket, byte[] rbuf, int initialOffset, int initialLen)
         {
-            int count = end - start;
-            if (count == 5 && buf[start] == '0' && buf[start + 1] == '\r' && buf[start + 2] == '\n' && buf[start + 3] == '\r' && buf[start + 4] == '\n')
-                return true;
-            if (count >= 7 &&
-                buf[end - 7] == '\r' && buf[end - 6] == '\n' &&
-                buf[end - 5] == '0' &&
-                buf[end - 4] == '\r' && buf[end - 3] == '\n' &&
-                buf[end - 2] == '\r' && buf[end - 1] == '\n')
-                return true;
-            return false;
+            // Properly parses chunk sizes, optional chunk extensions (;ext=val), chunk data + CRLF,
+            // and final 0-length chunk + optional trailer headers + terminating blank line.
+            int state = 0; // 0=sizeLine, 1=chunkData, 2=chunkDataTailCR, 3=chunkDataTailLF, 4=trailerLineStart, 5=trailerLineBody
+            long chunkRem = 0;
+            var lineBuf = new StringBuilder(32);
+            bool trailerLineEmpty = true;
+
+            int pos = initialOffset;
+            int end = initialOffset + initialLen;
+            while (true)
+            {
+                while (pos < end)
+                {
+                    byte b = rbuf[pos++];
+                    if (state == 0)
+                    {
+                        if (b == '\n')
+                        {
+                            string s = lineBuf.ToString().TrimEnd('\r');
+                            lineBuf.Length = 0;
+                            int semi = s.IndexOf(';');
+                            if (semi >= 0) s = s.Substring(0, semi);
+                            s = s.Trim();
+                            if (s.Length == 0) continue;
+                            if (!long.TryParse(s, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out chunkRem) || chunkRem < 0)
+                                return false;
+                            if (chunkRem == 0)
+                            {
+                                state = 4;
+                                trailerLineEmpty = true;
+                            }
+                            else
+                            {
+                                state = 1;
+                            }
+                        }
+                        else if (lineBuf.Length < 4096)
+                        {
+                            lineBuf.Append((char)b);
+                        }
+                        else
+                        {
+                            return false;
+                        }
+                    }
+                    else if (state == 1)
+                    {
+                        long avail = end - (pos - 1);
+                        long take = Math.Min(chunkRem, avail);
+                        pos = (pos - 1) + (int)take;
+                        chunkRem -= take;
+                        if (chunkRem == 0) state = 2;
+                    }
+                    else if (state == 2)
+                    {
+                        if (b == '\r') state = 3;
+                        else if (b == '\n') state = 0;
+                        else return false;
+                    }
+                    else if (state == 3)
+                    {
+                        if (b != '\n') return false;
+                        state = 0;
+                    }
+                    else if (state == 4)
+                    {
+                        if (b == '\r') continue;
+                        if (b == '\n')
+                        {
+                            if (trailerLineEmpty) return true;
+                            trailerLineEmpty = true;
+                        }
+                        else
+                        {
+                            trailerLineEmpty = false;
+                            state = 5;
+                        }
+                    }
+                    else if (state == 5)
+                    {
+                        if (b == '\n')
+                        {
+                            trailerLineEmpty = true;
+                            state = 4;
+                        }
+                    }
+                }
+
+                int r = remoteSocket.Receive(rbuf, 0, rbuf.Length, SocketFlags.None);
+                if (r <= 0) return false;
+                TlsDpiSplitter.SendAllSocket(clientSocket, rbuf, 0, r);
+                pos = 0;
+                end = r;
+            }
         }
 
         private void ServePacFile(Stream clientStream, bool keepAlive = false)
@@ -3229,7 +3520,8 @@ namespace NetPulse.Bypass
                 "        h === 'msftncsi.com' || shExpMatch(h, '*.msftncsi.com') ||\r\n" +
                 "        shExpMatch(h, '*.ru') || shExpMatch(h, '*.xn--p1ai') || shExpMatch(h, '*.su') ||\r\n" +
                 "        shExpMatch(h, '*.by') || shExpMatch(h, '*.kz') ||\r\n" +
-                "        shExpMatch(h, '*.yandex.*') || shExpMatch(h, '*.userapi.com') ||\r\n" +
+                "        shExpMatch(h, '*.yandex.*') || h === 'yandex.net' || shExpMatch(h, '*.yandex.net') ||\r\n" +
+                "        h === 'yandex.com' || shExpMatch(h, '*.yandex.com') || shExpMatch(h, '*.userapi.com') ||\r\n" +
                 "        h === 'vk.com' || shExpMatch(h, '*.vk.com') ||\r\n" +
                 "        shExpMatch(h, '*.vkuseraudio.net') || shExpMatch(h, '*.vkuservideo.net')) {\r\n" +
                 "        return 'DIRECT';\r\n" +
@@ -3272,7 +3564,7 @@ namespace NetPulse.Bypass
                 "            return proxy;\r\n" +
                 "        }\r\n" +
                 "    }\r\n" +
-                "    return proxy;\r\n" +
+                "    return 'DIRECT';\r\n" +
                 "}\r\n";
         }
 
@@ -3619,6 +3911,7 @@ namespace NetPulse.Bypass
             bool initialReplyValidated = false;
             byte[] ggcInitialReply = null;
             int ggcInitialReplyLen = 0;
+            bool isDomesticPipe = isDomestic;
 
             try
             {
@@ -3666,11 +3959,14 @@ namespace NetPulse.Bypass
                     string rfcGameHint = !string.IsNullOrEmpty(sni) ? sni : targetHost;
                     bool isPureDomestic = IsPureDomesticOrLocalHost(targetHost) ||
                         (!string.IsNullOrEmpty(sni) && IsPureDomesticOrLocalHost(sni));
-                    bool isAntiCheatTls = isTlsHello && !fullTunnelVpnActive &&
+                    isDomesticPipe = isDomestic || isPureDomestic;
+                    IspTopologyProfile curIspProfile = IspStrategyCore.ActiveProfile;
+                    bool cleanIsp = curIspProfile != null && curIspProfile.IsCleanIsp;
+                    bool isAntiCheatTls = isTlsHello && !fullTunnelVpnActive && !cleanIsp &&
                         (!targetIsIp || targetIsLoopback || !IsPrivateNonLoopbackIp(targetIp)) &&
                         !string.IsNullOrEmpty(rfcGameHint) &&
                         PacketDesyncCodec.IsAntiCheatDomain(rfcGameHint);
-                    bool isGameTls = isTlsHello && !fullTunnelVpnActive && !isAntiCheatTls &&
+                    bool isGameTls = isTlsHello && !fullTunnelVpnActive && !cleanIsp && !isAntiCheatTls &&
                         (!targetIsIp || targetIsLoopback || !IsPrivateNonLoopbackIp(targetIp)) &&
                         !string.IsNullOrEmpty(rfcGameHint) &&
                         PacketDesyncCodec.IsPassthroughGameDomain(rfcGameHint);
@@ -3833,7 +4129,7 @@ namespace NetPulse.Bypass
                 // Hand off ownership of both raw sockets to zero-thread IOCP SocketAsyncEventArgs pump!
                 StartBidirectionalPipeAsync(
                     clientSocket, remoteSocket, targetHost, targetPort,
-                    pipeHostHint, pipeStrategy, retryFirstHello, pipeUseUserspaceV4, pipeUsStrategy, initialReplyValidated);
+                    pipeHostHint, pipeStrategy, retryFirstHello, pipeUseUserspaceV4, pipeUsStrategy, initialReplyValidated, isDomesticPipe);
                 handedOffToPipe = true;
             }
             catch
@@ -4544,6 +4840,24 @@ namespace NetPulse.Bypass
                     return sock;
                 }
             }
+            catch (SocketException se)
+            {
+                if (!ct.IsCancellationRequested && ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip) &&
+                    (se.SocketErrorCode == SocketError.ConnectionReset ||
+                     se.SocketErrorCode == SocketError.ConnectionRefused ||
+                     se.SocketErrorCode == SocketError.TimedOut))
+                {
+                    byte[] b = ip.GetAddressBytes();
+                    uint v4 = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+                    DohResolver.RecordPopHealthFeedback(v4, -1, true);
+                    if (targetPort == 443 && se.SocketErrorCode == SocketError.ConnectionReset && !IsPrivateOrLocalIp(ip))
+                    {
+                        IspStrategyCore.RecordBlackholedTcp443Ip(v4, null);
+                    }
+                }
+                SafeCloseOutboundSocket(sock, trackedPort);
+                return null;
+            }
             catch
             {
                 SafeCloseOutboundSocket(sock, trackedPort);
@@ -4636,11 +4950,11 @@ namespace NetPulse.Bypass
             Socket clientSocket, Socket remoteSocket,
             string targetHost, int targetPort,
             string strategyHost, HostDesyncStrategy strategy, byte[] retryFirstHello,
-            bool useUserspaceV4, UserspaceDesyncStrategy usStrategy, bool initialReplyValidated = false)
+            bool useUserspaceV4, UserspaceDesyncStrategy usStrategy, bool initialReplyValidated = false, bool isDomestic = false)
         {
             var pipe = new BidirectionalSaeaPipe(
                 this, clientSocket, remoteSocket, targetHost, targetPort,
-                strategyHost, strategy, retryFirstHello, useUserspaceV4, usStrategy, initialReplyValidated);
+                strategyHost, strategy, retryFirstHello, useUserspaceV4, usStrategy, initialReplyValidated, isDomestic);
             pipe.Start();
         }
 
@@ -4760,7 +5074,7 @@ namespace NetPulse.Bypass
                         {
                             if (Saea.SocketError != SocketError.Success || Saea.BytesTransferred <= 0)
                             {
-                                if (IsRemoteToClient && Pipe.TryRetryOnFirstReplyFailure())
+                                if (IsRemoteToClient && Pipe.TryRetryOnFirstReplyFailure(Saea.SocketError == SocketError.ConnectionReset))
                                     return;
                                 if (IsRemoteToClient) Pipe.NotifyFirstReplyFailureIfPending();
                                 CompleteDirection(Saea.SocketError != SocketError.Success);
@@ -4898,6 +5212,8 @@ namespace NetPulse.Bypass
             private readonly bool _useUserspaceV4;
             private UserspaceDesyncStrategy _usStrategy;
             private byte[] _retryFirstHello;
+            private readonly bool _isDomestic;
+            private int _lastFirstReplyWasRst;
             private readonly int _maxRetries;
             private int _retryCount;
             private int _firstReplyValidated;
@@ -4922,7 +5238,7 @@ namespace NetPulse.Bypass
                 BypassProxyEngine owner, Socket clientSocket, Socket remoteSocket,
                 string targetHost, int targetPort, string strategyHost,
                 HostDesyncStrategy strategy, byte[] retryFirstHello,
-                bool useUserspaceV4, UserspaceDesyncStrategy usStrategy, bool initialReplyValidated = false)
+                bool useUserspaceV4, UserspaceDesyncStrategy usStrategy, bool initialReplyValidated = false, bool isDomestic = false)
             {
                 _owner = owner;
                 _clientSocket = clientSocket;
@@ -4934,6 +5250,7 @@ namespace NetPulse.Bypass
                 _useUserspaceV4 = useUserspaceV4;
                 _usStrategy = usStrategy;
                 _retryFirstHello = retryFirstHello;
+                _isDomestic = isDomestic;
                 _maxRetries = (_retryFirstHello != null) ? (_useUserspaceV4 ? 4 : 1) : 0;
                 _firstReplyValidated = initialReplyValidated ? 1 : 0;
                 _id = Interlocked.Increment(ref owner._nextPipeId);
@@ -4977,8 +5294,8 @@ namespace NetPulse.Bypass
             {
                 int r = Volatile.Read(ref _retryCount);
                 if (IsLoopbackTargetHost(_targetHost)) return 700;
-                if (IsGoogleVideoHost(_strategyHost)) return r == 0 ? 850 : 1050;
-                return r == 0 ? 700 : (r == 1 ? 950 : 1200);
+                if (IsGoogleVideoHost(_strategyHost)) return r == 0 ? 1500 : 1800;
+                return r == 0 ? 1500 : (r == 1 ? 1800 : 2200);
             }
 
             public void Start()
@@ -5172,11 +5489,12 @@ namespace NetPulse.Bypass
                 }
             }
 
-            private bool TryRetryOnFirstReplyFailure()
+            private bool TryRetryOnFirstReplyFailure(bool wasRst = false)
             {
                 if (Volatile.Read(ref _firstReplyValidated) != 0 || Volatile.Read(ref _aborted) != 0) return false;
                 byte[] hello = _retryFirstHello;
                 if (hello == null || string.IsNullOrEmpty(_targetHost)) return false;
+                if (wasRst) Volatile.Write(ref _lastFirstReplyWasRst, 1);
 
                 while (true)
                 {
@@ -5197,7 +5515,10 @@ namespace NetPulse.Bypass
                         oldRemote = _remoteSocket;
                         _remoteSocket = null;
                     }
-                    if (_targetPort == 443 && attempt >= 2 && oldRemote != null && !IsLoopbackTargetHost(_targetHost))
+                    bool prevWasRst = Interlocked.Exchange(ref _lastFirstReplyWasRst, 0) != 0;
+                    // Separate active TCP RST from slow handshake timeouts: only blackhole on RST (>=2) or repeated timeouts (>=3)
+                    if (_targetPort == 443 && oldRemote != null && !IsLoopbackTargetHost(_targetHost) &&
+                        ((prevWasRst && attempt >= 2) || attempt >= 3))
                     {
                         try
                         {
@@ -5235,7 +5556,7 @@ namespace NetPulse.Bypass
                     try
                     {
                         int ipShift = (attempt <= 1) ? 0 : (attempt - 1);
-                        newRemote = _owner.EstablishOutboundSocket(_targetHost, _targetPort, false, ipShift);
+                        newRemote = _owner.EstablishOutboundSocket(_targetHost, _targetPort, _isDomestic, ipShift);
                         if (newRemote == null)
                         {
                             continue;
@@ -5804,15 +6125,15 @@ namespace NetPulse.Bypass
             int tcpRttMs = -1;
             try
             {
-                // v6.7: Prefer zero-RTT RAM DoH cache first so cold OS DNS does not inflate reported HTTPS RTT.
+                // Prefer zero-RTT RAM DoH cache, then encrypted DoH before falling back to OS DNS (avoids ISP sinkholes).
                 IPAddress[] ips = null;
                 if (!DohResolver.TryGetCachedAddresses(host, out ips) || ips == null || ips.Length == 0)
                 {
-                    try { ips = Dns.GetHostAddresses(host); } catch { }
+                    ips = DohResolver.Resolve(host, timeoutMs);
                 }
                 if (ips == null || ips.Length == 0)
                 {
-                    ips = DohResolver.Resolve(host, timeoutMs);
+                    try { ips = Dns.GetHostAddresses(host); } catch { }
                 }
                 if (ips == null || ips.Length == 0)
                     throw new IOException("DNS не вернул IP-адрес");
@@ -5938,6 +6259,102 @@ namespace NetPulse.Bypass
             }
         }
 
+        private static bool VerifyProxyProbeCertificate(
+            System.Security.Cryptography.X509Certificates.X509Certificate cert,
+            SslPolicyErrors errors,
+            string expectedHost)
+        {
+            if (cert == null) return false;
+            if (errors == SslPolicyErrors.None) return true;
+            if ((errors & ~SslPolicyErrors.RemoteCertificateNameMismatch) != SslPolicyErrors.None)
+                return false;
+
+            string exp = (expectedHost ?? "").Trim().TrimEnd('.').ToLowerInvariant();
+            if (exp.Length == 0) return false;
+
+            bool ownsCert2 = !(cert is System.Security.Cryptography.X509Certificates.X509Certificate2);
+            System.Security.Cryptography.X509Certificates.X509Certificate2 cert2 = null;
+            try
+            {
+                cert2 = cert as System.Security.Cryptography.X509Certificates.X509Certificate2
+                    ?? new System.Security.Cryptography.X509Certificates.X509Certificate2(cert);
+                bool hasSan = false;
+                foreach (var ext in cert2.Extensions)
+                {
+                    if (ext.Oid != null && ext.Oid.Value == "2.5.29.17")
+                    {
+                        hasSan = true;
+                        byte[] der = ext.RawData;
+                        if (der != null && der.Length >= 2)
+                        {
+                            int pos = 0;
+                            if (der[pos++] != 0x30) continue;
+                            int seqLen;
+                            if (!TryReadDerLen(der, ref pos, out seqLen)) continue;
+                            int end = Math.Min(der.Length, pos + seqLen);
+                            while (pos < end)
+                            {
+                                byte tag = der[pos++];
+                                int itemLen;
+                                if (!TryReadDerLen(der, ref pos, out itemLen)) break;
+                                if (itemLen < 0 || pos + itemLen > end) break;
+                                if (tag == 0x82 && itemLen > 0)
+                                {
+                                    string san = Encoding.ASCII.GetString(der, pos, itemLen);
+                                    if (MatchesCertDnsHost(san, exp)) return true;
+                                }
+                                pos += itemLen;
+                            }
+                        }
+                    }
+                }
+                if (!hasSan)
+                {
+                    string cn = cert2.GetNameInfo(System.Security.Cryptography.X509Certificates.X509NameType.DnsName, false) ?? "";
+                    if (MatchesCertDnsHost(cn, exp)) return true;
+                }
+            }
+            catch { }
+            finally
+            {
+                if (ownsCert2 && cert2 != null)
+                {
+                    try { cert2.Dispose(); } catch { }
+                }
+            }
+            return false;
+        }
+
+        private static bool MatchesCertDnsHost(string pattern, string expectedHost)
+        {
+            if (string.IsNullOrWhiteSpace(pattern) || string.IsNullOrWhiteSpace(expectedHost))
+                return false;
+            string p = pattern.Trim().TrimEnd('.').ToLowerInvariant();
+            if (p.StartsWith("*.", StringComparison.Ordinal))
+            {
+                string suffix = p.Substring(2);
+                if (suffix.Length == 0 || suffix.IndexOf('.') < 0) return false;
+                if (!expectedHost.EndsWith("." + suffix, StringComparison.Ordinal)) return false;
+                int prefixLen = expectedHost.Length - suffix.Length - 1;
+                return prefixLen > 0 && expectedHost.IndexOf('.') == prefixLen;
+            }
+            return string.Equals(p, expectedHost, StringComparison.Ordinal);
+        }
+
+        private static bool TryReadDerLen(byte[] buf, ref int pos, out int len)
+        {
+            len = 0;
+            if (pos >= buf.Length) return false;
+            byte b = buf[pos++];
+            if ((b & 0x80) == 0) { len = b; return true; }
+            int count = b & 0x7F;
+            if (count <= 0 || count > 4 || pos + count > buf.Length) return false;
+            int val = 0;
+            for (int i = 0; i < count; i++) val = (val << 8) | buf[pos++];
+            len = val;
+            return true;
+        }
+
         public ServiceProbeResult ProbeSingleServiceThroughLocalProxy(string serviceName, string host, int port, bool viaSocks5,
             string tlsSni = null, string verifySan = null, int timeoutMs = 4500, string path = "/")
         {
@@ -5968,25 +6385,7 @@ namespace NetPulse.Bypass
                         }
 
                         using (var ssl = new SslStream(ns, false, (sender, cert, chain, errors) =>
-                        {
-                            if (cert == null) return false;
-                            if (errors == SslPolicyErrors.None) return true;
-                            if ((errors & ~SslPolicyErrors.RemoteCertificateNameMismatch) != SslPolicyErrors.None)
-                                return false;
-                            string subj = (cert.Subject ?? "").ToLowerInvariant();
-                            if (subj.Contains(sanToVerify.ToLowerInvariant())) return true;
-                            var cert2 = cert as System.Security.Cryptography.X509Certificates.X509Certificate2
-                                     ?? new System.Security.Cryptography.X509Certificates.X509Certificate2(cert);
-                            foreach (var ext in cert2.Extensions)
-                            {
-                                if (ext.Oid != null && ext.Oid.Value == "2.5.29.17")
-                                {
-                                    string raw = Encoding.ASCII.GetString(ext.RawData).ToLowerInvariant();
-                                    if (raw.Contains(sanToVerify.ToLowerInvariant())) return true;
-                                }
-                            }
-                            return false;
-                        }))
+                            VerifyProxyProbeCertificate(cert, errors, sanToVerify)))
                         {
                             ssl.AuthenticateAsClient(sniToUse, null, DohResolver.SafeClientSslProtocols, false);
                             string ua = PolymorphicStealthCodec.PickBrowserUserAgent();

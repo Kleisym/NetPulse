@@ -69,7 +69,7 @@ namespace NetPulse.Bypass
         private const int CarrierScaleTxQueueBytesThreshold = 32768;
         private const long CarrierScaleRxRateBytesThreshold = 524288L; // 512 KB/s (~4 Mbps) -> auto-scale next carrier
         private const int MaxPooledRxRings = 16;
-        private const int FlowIdleTimeoutMs = 90000;       // 90s idle flow reaper
+        private const int FlowIdleTimeoutMs = 600000;      // 10 min idle flow reaper (preserves quiet DC1/3/5 MTProto/WS/SSE)
         private const int FlowHalfClosedTimeoutMs = 20000; // 20s half-closed flow reaper
         private const int CarrierWriteStallTimeoutMs = 8000; // 8s TX write-stall watchdog
 
@@ -111,7 +111,7 @@ namespace NetPulse.Bypass
         private long _activeFlows;
         private long _bytesTransferred;
         private long _reapedIdleFlows;
-        private long _lastCarrierFailTicks;
+        private long _lastCarrierFailMs;
         private int _disposed;
 
         internal Func<long> MonotonicMsOverrideForTest { get; set; }
@@ -380,6 +380,16 @@ namespace NetPulse.Bypass
         public static bool ShouldRouteViaSurgicalMasque(
             string hostHint, uint dstIpHostOrder, bool directRaceFailedOrDead443, bool allowDeadTelegramDc135)
         {
+            return ShouldRouteViaSurgicalMasque(hostHint, dstIpHostOrder, directRaceFailedOrDead443, allowDeadTelegramDc135, false);
+        }
+
+        public static bool ShouldRouteViaSurgicalMasque(
+            string hostHint,
+            uint dstIpHostOrder,
+            bool directRaceFailedOrDead443,
+            bool allowDeadTelegramDc135,
+            bool allowGenericAfterDirectFailure)
+        {
             if (!directRaceFailedOrDead443) return false;
             if (dstIpHostOrder == 0u) return false;
 
@@ -392,7 +402,7 @@ namespace NetPulse.Bypass
             if (IsLocalIspGgcIpv4(dstIpHostOrder)) return false;
 
             // Telegram DC gate: ALWAYS false for DC2/DC4 (149.154.167.* / 149.154.164.* / etc.).
-            // ONLY allow DC1 (149.154.175.0/24), DC3 (149.154.174.0/24, 149.154.175.100), DC5 (91.108.56.0/22)
+            // ONLY allow DC1 (149.154.175.0/24), DC3 (149.154.174.0/24, 149.154.175.100), DC5 (91.108.56.0/22, 149.154.170.0/23, 91.108.16.0/22)
             // when allowDeadTelegramDc135 == true AND directRaceFailedOrDead443 == true!
             bool isTelegramIp = PacketDesyncCodec.IsTelegramDcIPv4(dstIpHostOrder);
             bool isAllowedDeadTgDc135 = allowDeadTelegramDc135 && IsTelegramDeadDc135Ipv4(dstIpHostOrder);
@@ -404,11 +414,13 @@ namespace NetPulse.Bypass
             if (b0 == 25u || b0 == 26u) return false; // Hamachi / Radmin VPN
             if (b0 == 198u && (b1 == 18u || b1 == 19u)) return false; // Fake-IP
 
+            string normalizedHost = null;
             if (!string.IsNullOrWhiteSpace(hostHint))
             {
                 string h = hostHint.Trim().TrimEnd('.').ToLowerInvariant();
                 if (h.Length > 0)
                 {
+                    normalizedHost = h;
                     if (PacketDesyncCodec.IsLocalOnlyHostname(h) ||
                         PacketDesyncCodec.IsNcsiOrConnectivityDomain(h) ||
                         WintunHybridEngine.IsNcsiOrConnectivityCheckDomain(h) ||
@@ -454,7 +466,19 @@ namespace NetPulse.Bypass
             if (IsAwsGameLiftIpv4(dstIpHostOrder))
                 return false;
 
-            return true;
+            // Explicit known TSPU-blackholed targets: dead Telegram DC1/3/5 or known blocked/throttled domains
+            if (isAllowedDeadTgDc135)
+                return true;
+
+            if (!string.IsNullOrEmpty(normalizedHost) && PacketDesyncCodec.IsStrictTspuTargetHost(normalizedHost))
+                return true;
+
+            // Never push arbitrary/unblocked/WAF/bank foreign sites or SNI-less IPs onto WARP exit IP
+            // unless direct TCP/TLS actually failed/timed out/RST'd and caller explicitly opted into fallback.
+            if (allowGenericAfterDirectFailure && !string.IsNullOrEmpty(normalizedHost))
+                return true;
+
+            return false;
         }
 
         internal static bool IsTelegramDeadDc135Ipv4(uint ipHostOrder)
@@ -464,9 +488,10 @@ namespace NetPulse.Bypass
             uint b2 = (ipHostOrder >> 8) & 0xFFu;
             // DC1: 149.154.175.0/24 (also contains DC3 149.154.175.100)
             // DC3: 149.154.174.0/24
-            if (b0 == 149u && b1 == 154u && (b2 == 175u || b2 == 174u)) return true;
-            // DC5: 91.108.56.0/22 (91.108.56.0 .. 91.108.59.255)
-            if (b0 == 91u && b1 == 108u && b2 >= 56u && b2 <= 59u) return true;
+            // DC5: 149.154.170.0/23 (149.154.170.0 .. 149.154.171.255)
+            if (b0 == 149u && b1 == 154u && (b2 == 175u || b2 == 174u || b2 == 170u || b2 == 171u)) return true;
+            // DC5: 91.108.56.0/22 (91.108.56.0 .. 91.108.59.255) & 91.108.16.0/22 (91.108.16.0 .. 91.108.19.255)
+            if (b0 == 91u && b1 == 108u && ((b2 >= 56u && b2 <= 59u) || (b2 >= 16u && b2 <= 19u))) return true;
             return false;
         }
 
@@ -560,7 +585,7 @@ namespace NetPulse.Bypass
 
                 if (!_flows.TryAdd(flow.FlowKey, flow))
                 {
-                    flow.ForceClose();
+                    flow.DisposeUnregistered();
                     continue;
                 }
                 Interlocked.Increment(ref _activeFlows);
@@ -615,7 +640,7 @@ namespace NetPulse.Bypass
                     CloseFlowsForCarrier(old[i]);
                 }
             }
-            Interlocked.Exchange(ref _lastCarrierFailTicks, 0L);
+            Interlocked.Exchange(ref _lastCarrierFailMs, 0L);
         }
 
         public void Dispose()
@@ -860,9 +885,8 @@ namespace NetPulse.Bypass
                     // 5. Auto-scale a new parallel carrier on next round-robin Cloudflare edge IP
                     if (freeSlot >= 0)
                     {
-                        long nowTicks = DateTime.UtcNow.Ticks;
-                        long lastFail = Interlocked.Read(ref _lastCarrierFailTicks);
-                        bool inCooldown = lastFail > 0 && (nowTicks - lastFail) < CarrierFailCooldownMs * TimeSpan.TicksPerMillisecond;
+                        long lastFail = Interlocked.Read(ref _lastCarrierFailMs);
+                        bool inCooldown = lastFail > 0L && (nowMs - lastFail) >= 0L && (nowMs - lastFail) < CarrierFailCooldownMs;
                         if (inCooldown)
                         {
                             if (best != null)
@@ -949,21 +973,30 @@ namespace NetPulse.Bypass
 
         private H2Carrier OpenCarrierForSlot(int slotIndex, int startEdgeIndex, int timeoutMs, CancellationToken ct)
         {
+            long deadlineTicks = Stopwatch.GetTimestamp() + (long)((Math.Max(1500, timeoutMs) / 1000.0) * Stopwatch.Frequency);
             try
             {
-                MasqueIdentity id = LoadOrEnrollIdentity(Math.Min(timeoutMs, 6500), ct);
+                int idBudget = Math.Min(RemainingMs(deadlineTicks), 6500);
+                if (idBudget <= 200)
+                {
+                    Interlocked.Exchange(ref _lastCarrierFailMs, Math.Max(1L, GetNowMs()));
+                    return null;
+                }
+                MasqueIdentity id = LoadOrEnrollIdentity(idBudget, ct);
                 if (id == null)
                 {
-                    Interlocked.Exchange(ref _lastCarrierFailTicks, DateTime.UtcNow.Ticks);
+                    Interlocked.Exchange(ref _lastCarrierFailMs, Math.Max(1L, GetNowMs()));
                     return null;
                 }
 
-                int perEdgeTimeout = Math.Max(2200, Math.Min(timeoutMs, 4500));
                 Exception lastErr = null;
                 int primaryCount = Math.Min(PrimaryMasqueEdgeCount, MasqueH2EdgeIps.Length);
                 for (int i = 0; i < MasqueH2EdgeIps.Length; i++)
                 {
                     if (Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested) return null;
+                    int remMs = RemainingMs(deadlineTicks);
+                    if (remMs <= 250) break;
+                    int perEdgeTimeout = Math.Min(remMs, 4000);
                     int edgeIdx = (i < primaryCount)
                         ? ((startEdgeIndex + i) % primaryCount)
                         : i;
@@ -971,7 +1004,7 @@ namespace NetPulse.Bypass
                     try
                     {
                         H2Carrier next = H2Carrier.Open(this, slotIndex, id, edgeIp, 443, perEdgeTimeout);
-                        Interlocked.Exchange(ref _lastCarrierFailTicks, 0L);
+                        Interlocked.Exchange(ref _lastCarrierFailMs, 0L);
                         EnsureMaintenanceTimerStarted();
                         Log("WARP MASQUE H2: туннель #" + (slotIndex + 1) + " поднят (" + edgeIp + ":443 · " + FormatIpv4Bytes(id.TunnelIpv4) + ")");
                         return next;
@@ -980,23 +1013,23 @@ namespace NetPulse.Bypass
                     {
                         lastErr = ex;
                         string msg = ex.Message ?? "";
-                        // If TLS already completed and failed SPKI/ALPN/CONNECT status, retrying HelloRecordSplit on the same IP is futile
+                        // If TLS already completed and failed SPKI/ALPN/CONNECT status on this edge, move to the next edge IP
                         if (msg.IndexOf("SPKI", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             msg.IndexOf("ALPN", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             msg.IndexOf("CONNECT status=", StringComparison.OrdinalIgnoreCase) >= 0)
                         {
-                            break;
+                            continue;
                         }
                     }
                 }
 
-                Interlocked.Exchange(ref _lastCarrierFailTicks, DateTime.UtcNow.Ticks);
+                Interlocked.Exchange(ref _lastCarrierFailMs, Math.Max(1L, GetNowMs()));
                 Log("WARP MASQUE H2: не удалось подключиться к шлюзу #" + (slotIndex + 1) + " (" + (lastErr != null ? lastErr.Message : "timeout") + ")");
                 return null;
             }
             catch (Exception ex)
             {
-                Interlocked.Exchange(ref _lastCarrierFailTicks, DateTime.UtcNow.Ticks);
+                Interlocked.Exchange(ref _lastCarrierFailMs, Math.Max(1L, GetNowMs()));
                 Log("WARP MASQUE H2: ошибка инициализации #" + (slotIndex + 1) + " (" + ex.Message + ")");
                 return null;
             }
@@ -1034,8 +1067,8 @@ namespace NetPulse.Bypass
         private void RemoveFlow(MasqueTcpTunnelStream flow)
         {
             if (flow == null) return;
-            MasqueTcpTunnelStream removed;
-            if (_flows.TryRemove(flow.FlowKey, out removed))
+            var coll = (ICollection<KeyValuePair<ulong, MasqueTcpTunnelStream>>)_flows;
+            if (coll.Remove(new KeyValuePair<ulong, MasqueTcpTunnelStream>(flow.FlowKey, flow)))
             {
                 Interlocked.Decrement(ref _activeFlows);
             }
@@ -1200,10 +1233,11 @@ namespace NetPulse.Bypass
         private ushort AllocEphemeralPort()
         {
             int p = Interlocked.Increment(ref _nextEphemeralPort);
-            if (p > 64500)
+            if (p > 64500 || p < 49152)
             {
-                Interlocked.CompareExchange(ref _nextEphemeralPort, 49152, p);
-                p = 49152 + ((p & 0x7FFFFFFF) % 15000);
+                int wrapped = 49152 + (((p - 49152) & 0x7FFFFFFF) % 15349);
+                Interlocked.CompareExchange(ref _nextEphemeralPort, wrapped, p);
+                p = wrapped;
             }
             return (ushort)p;
         }
@@ -1274,7 +1308,7 @@ namespace NetPulse.Bypass
                     long now = DateTime.UtcNow.Ticks;
                     if (_certContext != IntPtr.Zero && now < _certExpiresUtcTicks - TimeSpan.FromMinutes(5).Ticks)
                     {
-                        return _certContext;
+                        return NativeSchannel.CertDuplicateCertificateContext(_certContext);
                     }
 
                     byte[] der = MintSelfSignedCertDer(Key, PublicSpki);
@@ -1314,7 +1348,7 @@ namespace NetPulse.Bypass
                     }
                     _certContext = pCert;
                     _certExpiresUtcTicks = now + TimeSpan.FromHours(23).Ticks;
-                    return _certContext;
+                    return NativeSchannel.CertDuplicateCertificateContext(_certContext);
                 }
             }
 
@@ -1924,6 +1958,16 @@ namespace NetPulse.Bypass
             private bool _seenFramedCapsule;
             private byte[] _h2HdrScratch = new byte[9];
             private byte[] _h2PayloadScratch = new byte[16384];
+            private int _h2HdrGot;
+            private int _h2PayGot;
+            private int _h2FrameLen;
+            private byte _h2FrameType;
+            private byte _h2FrameFlags;
+            private int _h2FrameSid;
+            private bool _h2ReadingPayload;
+            private const int MaxH2FramePayloadBytes = 65536;
+            private const int MaxTlsRxBufBytes = 262144;
+            private const int MaxCapsuleBufBytes = 524288;
 
             // Decoupled bounded TX queue + coalescing H2 DATA frame buffer
             private readonly TxIpItem[] _txDataRing = new TxIpItem[TxDataQueueCapacity];
@@ -2210,6 +2254,10 @@ namespace NetPulse.Bypass
                             if (sock != null) { try { sock.Close(); } catch { } }
                         }
                     }
+                    if (pCert != IntPtr.Zero)
+                    {
+                        try { NativeSchannel.CertFreeCertificateContext(pCert); } catch { }
+                    }
                 }
             }
 
@@ -2253,7 +2301,8 @@ namespace NetPulse.Bypass
                 ref int rxLen,
                 string targetSni,
                 string alpnProto,
-                bool useOob)
+                bool useOob,
+                bool allowSplit = true)
             {
                 byte[] alpnBuf = BuildAlpnSecBuffer(alpnProto);
                 GCHandle alpnPin = GCHandle.Alloc(alpnBuf, GCHandleType.Pinned);
@@ -2375,13 +2424,14 @@ namespace NetPulse.Bypass
                                 byte[] token = new byte[outBufs[0].cbBuffer];
                                 Marshal.Copy(outBufs[0].pvBuffer, token, 0, token.Length);
                                 NativeSchannel.FreeContextBuffer(outBufs[0].pvBuffer);
-                                if (firstSend)
+                                if (firstSend && allowSplit)
                                 {
                                     firstSend = false;
                                     SendDesyncedClientHello(sock, token, 0, token.Length, targetSni, useOob);
                                 }
                                 else
                                 {
+                                    firstSend = false;
                                     SendAllRaw(sock, token, 0, token.Length);
                                 }
                             }
@@ -2893,14 +2943,19 @@ namespace NetPulse.Bypass
                                     int capLen = 1 + QuicVarIntSize((ulong)item.Length) + item.Length;
                                     if (packedPayload > 0 && packedPayload + capLen > budget)
                                         break;
-                                    if (packedPayload == 0 && capLen > hardMax)
+                                    if (packedPayload == 0 && capLen > peerFrameCap)
                                     {
-                                        // Drop invalid oversized IPv4 packet (> 16 KB) cleanly without stalling queue
+                                        // Drop invalid oversized IPv4 packet (> peerFrameCap) cleanly without stalling queue
                                         _txDataRing[_txDataHead] = default(TxIpItem);
                                         _txDataHead = (_txDataHead + 1) & (TxDataQueueCapacity - 1);
                                         _txDataCount--;
                                         _txQueuedBytes = Math.Max(0, _txQueuedBytes - item.Length);
                                         continue;
+                                    }
+                                    if (packedPayload == 0 && capLen > hardMax)
+                                    {
+                                        // H2 send window is temporarily smaller than next capsule; wait for WINDOW_UPDATE
+                                        break;
                                     }
 
                                     _txDataRing[_txDataHead] = default(TxIpItem);
@@ -3137,7 +3192,10 @@ namespace NetPulse.Bypass
 
                     if (_tlsRxLen >= _tlsRxBuf.Length)
                     {
-                        byte[] bigger = new byte[_tlsRxBuf.Length * 2];
+                        if (_tlsRxBuf.Length >= MaxTlsRxBufBytes)
+                            throw new IOException("TLS RX buffer exceeded cap (" + MaxTlsRxBufBytes + ")");
+                        int nextLen = Math.Min(MaxTlsRxBufBytes, _tlsRxBuf.Length * 2);
+                        byte[] bigger = new byte[nextLen];
                         Buffer.BlockCopy(_tlsRxBuf, 0, bigger, 0, _tlsRxLen);
                         if (_tlsRxBufPin.IsAllocated) _tlsRxBufPin.Free();
                         _tlsRxBuf = bigger;
@@ -3156,42 +3214,69 @@ namespace NetPulse.Bypass
                 bool hasCtx = true;
                 lock (_writeLock)
                 {
-                    RunSchannelClientHandshake(_sock, ref _hCred, ref _hCtx, ref hasCtx, _tlsRxBuf, ref _tlsRxLen, EdgeSni, "h2", false);
+                    RunSchannelClientHandshake(_sock, ref _hCred, ref _hCtx, ref hasCtx, _tlsRxBuf, ref _tlsRxLen, EdgeSni, "h2", false, false);
                 }
             }
 
-            private void ReadPlainExactly(byte[] dst, int off, int count)
+            private void ReadPlainProgress(byte[] dst, ref int got, int total)
             {
-                int rem = count;
-                int dstPos = off;
-                while (rem > 0)
+                while (got < total)
                 {
                     if (_plainLen == 0)
                     {
                         FillPlainBuffer();
                     }
-                    int take = Math.Min(rem, _plainLen);
-                    Buffer.BlockCopy(_plainBuf, _plainOff, dst, dstPos, take);
+                    int take = Math.Min(total - got, _plainLen);
+                    Buffer.BlockCopy(_plainBuf, _plainOff, dst, got, take);
                     _plainOff += take;
                     _plainLen -= take;
-                    dstPos += take;
-                    rem -= take;
+                    got += take;
                 }
             }
 
             private byte[] ReadH2Frame(out byte type, out byte flags, out int sid, out int len)
             {
-                ReadPlainExactly(_h2HdrScratch, 0, 9);
-                len = ((_h2HdrScratch[0] & 0xFF) << 16) | ((_h2HdrScratch[1] & 0xFF) << 8) | (_h2HdrScratch[2] & 0xFF);
-                type = _h2HdrScratch[3];
-                flags = _h2HdrScratch[4];
-                sid = ((_h2HdrScratch[5] & 0x7F) << 24) | ((_h2HdrScratch[6] & 0xFF) << 16) | ((_h2HdrScratch[7] & 0xFF) << 8) | (_h2HdrScratch[8] & 0xFF);
-                if (len <= 0) return EmptyBytes;
-                if (_h2PayloadScratch.Length < len)
+                if (!_h2ReadingPayload)
                 {
-                    _h2PayloadScratch = new byte[Math.Max(len, _h2PayloadScratch.Length * 2)];
+                    ReadPlainProgress(_h2HdrScratch, ref _h2HdrGot, 9);
+                    _h2FrameLen = ((_h2HdrScratch[0] & 0xFF) << 16) | ((_h2HdrScratch[1] & 0xFF) << 8) | (_h2HdrScratch[2] & 0xFF);
+                    _h2FrameType = _h2HdrScratch[3];
+                    _h2FrameFlags = _h2HdrScratch[4];
+                    _h2FrameSid = ((_h2HdrScratch[5] & 0x7F) << 24) | ((_h2HdrScratch[6] & 0xFF) << 16) | ((_h2HdrScratch[7] & 0xFF) << 8) | (_h2HdrScratch[8] & 0xFF);
+                    if (_h2FrameLen < 0 || _h2FrameLen > MaxH2FramePayloadBytes)
+                    {
+                        _h2HdrGot = 0;
+                        _h2PayGot = 0;
+                        _h2ReadingPayload = false;
+                        throw new IOException("H2 frame length exceeds cap: " + _h2FrameLen);
+                    }
+                    if (_h2FrameLen == 0)
+                    {
+                        type = _h2FrameType;
+                        flags = _h2FrameFlags;
+                        sid = _h2FrameSid;
+                        len = 0;
+                        _h2HdrGot = 0;
+                        _h2PayGot = 0;
+                        return EmptyBytes;
+                    }
+                    if (_h2PayloadScratch.Length < _h2FrameLen)
+                    {
+                        int nextCap = Math.Min(MaxH2FramePayloadBytes, Math.Max(_h2FrameLen, _h2PayloadScratch.Length * 2));
+                        _h2PayloadScratch = new byte[nextCap];
+                    }
+                    _h2PayGot = 0;
+                    _h2ReadingPayload = true;
                 }
-                ReadPlainExactly(_h2PayloadScratch, 0, len);
+
+                ReadPlainProgress(_h2PayloadScratch, ref _h2PayGot, _h2FrameLen);
+                type = _h2FrameType;
+                flags = _h2FrameFlags;
+                sid = _h2FrameSid;
+                len = _h2FrameLen;
+                _h2HdrGot = 0;
+                _h2PayGot = 0;
+                _h2ReadingPayload = false;
                 return _h2PayloadScratch;
             }
 
@@ -3318,7 +3403,9 @@ namespace NetPulse.Bypass
                     }
                     else
                     {
-                        int newCap = Math.Max(_capsuleBuf.Length * 2, _capsuleLen + len + 4096);
+                        if (_capsuleLen + len > MaxCapsuleBufBytes)
+                            throw new IOException("MASQUE capsule buffer exceeded cap (" + MaxCapsuleBufBytes + ")");
+                        int newCap = Math.Min(MaxCapsuleBufBytes, Math.Max(_capsuleBuf.Length * 2, _capsuleLen + len + 4096));
                         byte[] next = new byte[newCap];
                         if (_capsuleLen > 0)
                         {
@@ -3736,6 +3823,8 @@ namespace NetPulse.Bypass
                 int copied = 0;
                 byte[] windowAckPkt = null;
                 byte[] ringToReturn = null;
+                int prevAdvFree = 0;
+                int prevUnackedSegs = 0;
 
                 lock (_lock)
                 {
@@ -3774,6 +3863,11 @@ namespace NetPulse.Bypass
                         _rxCount -= copied;
                         Interlocked.Exchange(ref _lastActivityMs, _owner.GetNowMs());
 
+                        if (_rxOoo.Count > 0 && !_rxEof && !_closed && _rxRing != null)
+                        {
+                            DrainRxOooLocked();
+                        }
+
                         if (_rxCount == 0 && (_rxEof || _closed))
                         {
                             ringToReturn = DetachRxRingLocked();
@@ -3785,6 +3879,8 @@ namespace NetPulse.Bypass
                                 ((_lastAdvertisedFree < 131072 && freeNow >= 262144) ||
                                  (freeNow - _lastAdvertisedFree >= 262144)))
                             {
+                                prevAdvFree = _lastAdvertisedFree;
+                                prevUnackedSegs = _unackedRxSegs;
                                 _unackedRxSegs = 0;
                                 windowAckPkt = BuildSegmentLocked(_sndNxt, null, 0, 0, 0x10, false);
                             }
@@ -3799,7 +3895,17 @@ namespace NetPulse.Bypass
 
                 if (windowAckPkt != null && Carrier != null)
                 {
-                    Carrier.TryEnqueueIpPacketNonBlocking(windowAckPkt, 0, windowAckPkt.Length, false);
+                    if (!Carrier.TryEnqueueIpPacketNonBlocking(windowAckPkt, 0, windowAckPkt.Length, false))
+                    {
+                        lock (_lock)
+                        {
+                            if (!_closed)
+                            {
+                                if (_lastAdvertisedFree > prevAdvFree) _lastAdvertisedFree = prevAdvFree;
+                                _unackedRxSegs = Math.Max(_unackedRxSegs, prevUnackedSegs + 1);
+                            }
+                        }
+                    }
                 }
 
                 if (copied > 0)
@@ -3953,6 +4059,26 @@ namespace NetPulse.Bypass
                 _owner.RemoveFlow(this);
             }
 
+            public void DisposeUnregistered()
+            {
+                byte[] ringToReturn;
+                lock (_lock)
+                {
+                    _closed = true;
+                    _rxEof = true;
+                    _txUnacked.Clear();
+                    _rxOoo.Clear();
+                    _rxOooBytes = 0;
+                    ringToReturn = DetachRxRingLocked();
+                    Monitor.PulseAll(_lock);
+                }
+                if (ringToReturn != null)
+                {
+                    _owner.ReturnRxRing(ringToReturn);
+                }
+                ReleaseCarrierSlotOnce();
+            }
+
             public void ForceClose()
             {
                 byte[] ringToReturn;
@@ -4024,15 +4150,29 @@ namespace NetPulse.Bypass
             public void FlushPendingAck(bool deferSignal)
             {
                 byte[] ackPkt = null;
+                int prevAdvFree = 0;
+                int prevUnackedSegs = 0;
                 lock (_lock)
                 {
                     if (_closed || !_synAcked || _unackedRxSegs <= 0) return;
+                    prevAdvFree = _lastAdvertisedFree;
+                    prevUnackedSegs = _unackedRxSegs;
                     _unackedRxSegs = 0;
                     ackPkt = BuildSegmentLocked(_sndNxt, null, 0, 0, 0x10, false);
                 }
                 if (ackPkt != null && Carrier != null)
                 {
-                    Carrier.TryEnqueueIpPacketNonBlocking(ackPkt, 0, ackPkt.Length, deferSignal);
+                    if (!Carrier.TryEnqueueIpPacketNonBlocking(ackPkt, 0, ackPkt.Length, deferSignal))
+                    {
+                        lock (_lock)
+                        {
+                            if (!_closed)
+                            {
+                                if (_lastAdvertisedFree > prevAdvFree) _lastAdvertisedFree = prevAdvFree;
+                                _unackedRxSegs += prevUnackedSegs;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -4041,6 +4181,7 @@ namespace NetPulse.Bypass
                 byte[] rtxPkt = null;
                 byte[] ringToReturn = null;
                 bool removeFlow = false;
+                TxSeg retriedSeg = null;
 
                 lock (_lock)
                 {
@@ -4064,6 +4205,7 @@ namespace NetPulse.Bypass
                     {
                         head.Retries++;
                         head.LastSentMs = nowMs;
+                        retriedSeg = head;
                         int pLen = head.Payload != null ? head.Payload.Length : 0;
                         rtxPkt = BuildSegmentLocked(head.Seq, head.Payload, 0, pLen, head.Flags, false);
                     }
@@ -4085,7 +4227,13 @@ namespace NetPulse.Bypass
                         ForceClose();
                         return;
                     }
-                    Carrier.TryEnqueueIpPacketNonBlocking(rtxPkt, 0, rtxPkt.Length, false);
+                    if (!Carrier.TryEnqueueIpPacketNonBlocking(rtxPkt, 0, rtxPkt.Length, false) && retriedSeg != null)
+                    {
+                        lock (_lock)
+                        {
+                            if (retriedSeg.Retries > 0) retriedSeg.Retries--;
+                        }
+                    }
                 }
             }
 
@@ -4307,8 +4455,15 @@ namespace NetPulse.Bypass
                     }
                 }
 
+                DrainRxOooLocked();
+
+                return _rxCount > beforeCount;
+            }
+
+            private void DrainRxOooLocked()
+            {
                 bool progressed = true;
-                while (progressed && _rxOoo.Count > 0)
+                while (progressed && _rxOoo.Count > 0 && _rxRing != null)
                 {
                     progressed = false;
                     for (int i = 0; i < _rxOoo.Count; i++)
@@ -4348,8 +4503,6 @@ namespace NetPulse.Bypass
                     _rcvNxt = unchecked(_rcvNxt + 1u);
                     _rxEof = true;
                 }
-
-                return _rxCount > beforeCount;
             }
 
             private void AppendToRxRingLocked(byte[] src, int off, int count)
@@ -5098,6 +5251,9 @@ namespace NetPulse.Bypass
             [DllImport("crypt32.dll", SetLastError = true)]
             public static extern IntPtr CertCreateCertificateContext(
                 uint dwCertEncodingType, byte[] pbCertEncoded, int cbCertEncoded);
+
+            [DllImport("crypt32.dll", SetLastError = true)]
+            public static extern IntPtr CertDuplicateCertificateContext(IntPtr pCertContext);
 
             [DllImport("crypt32.dll", SetLastError = true)]
             public static extern bool CertFreeCertificateContext(IntPtr pCertContext);

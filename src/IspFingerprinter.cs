@@ -279,93 +279,100 @@ namespace NetPulse.Bypass
             byte[] payload = new byte[16];
             for (int i = 0; i < payload.Length; i++) payload[i] = (byte)(0x41 + i);
 
-            using (var countdown = new CountdownEvent(totalProbes))
+            var countdown = new CountdownEvent(totalProbes);
+            int countdownRefs = totalProbes + 1;
+            for (int targetIdx = 0; targetIdx < 2; targetIdx++)
             {
-                for (int targetIdx = 0; targetIdx < 2; targetIdx++)
+                uint dstU32 = (targetIdx == 0) ? cfAddrU32 : ggAddrU32;
+                for (int ttl = 1; ttl <= probesPerTarget; ttl++)
                 {
-                    uint dstU32 = (targetIdx == 0) ? cfAddrU32 : ggAddrU32;
-                    for (int ttl = 1; ttl <= probesPerTarget; ttl++)
+                    int capturedTarget = targetIdx;
+                    int capturedTtl = ttl;
+                    uint capturedDst = dstU32;
+
+                    ThreadPool.QueueUserWorkItem(_ =>
                     {
-                        int capturedTarget = targetIdx;
-                        int capturedTtl = ttl;
-                        uint capturedDst = dstU32;
-
-                        ThreadPool.QueueUserWorkItem(_ =>
+                        IntPtr hIcmp = IntPtr.Zero;
+                        try
                         {
-                            IntPtr hIcmp = IntPtr.Zero;
-                            try
+                            hIcmp = IcmpCreateFile();
+                            if (hIcmp != IntPtr.Zero && hIcmp != new IntPtr(-1))
                             {
-                                hIcmp = IcmpCreateFile();
-                                if (hIcmp != IntPtr.Zero && hIcmp != new IntPtr(-1))
+                                var opt = new IpOptionInformation
                                 {
-                                    var opt = new IpOptionInformation
-                                    {
-                                        Ttl = (byte)capturedTtl,
-                                        Tos = 0,
-                                        Flags = 0x02, // IP_FLAG_DF
-                                        OptionsSize = 0,
-                                        OptionsData = IntPtr.Zero
-                                    };
-                                    byte[] replyBuf = new byte[256];
-                                    uint count = IcmpSendEcho(
-                                        hIcmp,
-                                        capturedDst,
-                                        payload,
-                                        (short)payload.Length,
-                                        ref opt,
-                                        replyBuf,
-                                        replyBuf.Length,
-                                        SinglePingTimeoutMs);
+                                    Ttl = (byte)capturedTtl,
+                                    Tos = 0,
+                                    Flags = 0x02, // IP_FLAG_DF
+                                    OptionsSize = 0,
+                                    OptionsData = IntPtr.Zero
+                                };
+                                byte[] replyBuf = new byte[256];
+                                uint count = IcmpSendEcho(
+                                    hIcmp,
+                                    capturedDst,
+                                    payload,
+                                    (short)payload.Length,
+                                    ref opt,
+                                    replyBuf,
+                                    replyBuf.Length,
+                                    SinglePingTimeoutMs);
 
-                                    if (count > 0)
+                                if (count > 0)
+                                {
+                                    uint status = BitConverter.ToUInt32(replyBuf, 4);
+                                    var replyIp = new IPAddress(new[] { replyBuf[0], replyBuf[1], replyBuf[2], replyBuf[3] });
+                                    if (status == IpStatusTtlExpiredTransit && !IPAddress.Any.Equals(replyIp))
                                     {
-                                        uint status = BitConverter.ToUInt32(replyBuf, 4);
-                                        var replyIp = new IPAddress(new[] { replyBuf[0], replyBuf[1], replyBuf[2], replyBuf[3] });
-                                        if (status == IpStatusTtlExpiredTransit && !IPAddress.Any.Equals(replyIp))
+                                        if (capturedTarget == 0)
+                                            Volatile.Write(ref cfHops[capturedTtl], replyIp);
+                                        else
+                                            Volatile.Write(ref ggHops[capturedTtl], replyIp);
+                                    }
+                                    else if (status == IpStatusSuccess)
+                                    {
+                                        if (capturedTarget == 0)
                                         {
-                                            if (capturedTarget == 0)
-                                                Volatile.Write(ref cfHops[capturedTtl], replyIp);
-                                            else
-                                                Volatile.Write(ref ggHops[capturedTtl], replyIp);
-                                        }
-                                        else if (status == IpStatusSuccess)
-                                        {
-                                            if (capturedTarget == 0)
+                                            while (true)
                                             {
-                                                while (true)
-                                                {
-                                                    int cur = Volatile.Read(ref cfSuccessHop);
-                                                    if (capturedTtl >= cur) break;
-                                                    if (Interlocked.CompareExchange(ref cfSuccessHop, capturedTtl, cur) == cur) break;
-                                                }
+                                                int cur = Volatile.Read(ref cfSuccessHop);
+                                                if (capturedTtl >= cur) break;
+                                                if (Interlocked.CompareExchange(ref cfSuccessHop, capturedTtl, cur) == cur) break;
                                             }
-                                            else
+                                        }
+                                        else
+                                        {
+                                            while (true)
                                             {
-                                                while (true)
-                                                {
-                                                    int cur = Volatile.Read(ref ggSuccessHop);
-                                                    if (capturedTtl >= cur) break;
-                                                    if (Interlocked.CompareExchange(ref ggSuccessHop, capturedTtl, cur) == cur) break;
-                                                }
+                                                int cur = Volatile.Read(ref ggSuccessHop);
+                                                if (capturedTtl >= cur) break;
+                                                if (Interlocked.CompareExchange(ref ggSuccessHop, capturedTtl, cur) == cur) break;
                                             }
                                         }
                                     }
                                 }
                             }
-                            catch { }
-                            finally
+                        }
+                        catch { }
+                        finally
+                        {
+                            if (hIcmp != IntPtr.Zero && hIcmp != new IntPtr(-1))
                             {
-                                if (hIcmp != IntPtr.Zero && hIcmp != new IntPtr(-1))
-                                {
-                                    try { IcmpCloseHandle(hIcmp); } catch { }
-                                }
-                                try { countdown.Signal(); } catch { }
+                                try { IcmpCloseHandle(hIcmp); } catch { }
                             }
-                        });
-                    }
+                            try { countdown.Signal(); } catch { }
+                            if (Interlocked.Decrement(ref countdownRefs) == 0)
+                            {
+                                try { countdown.Dispose(); } catch { }
+                            }
+                        }
+                    });
                 }
+            }
 
-                try { countdown.Wait(DiscoveryWaitBudgetMs); } catch { }
+            try { countdown.Wait(DiscoveryWaitBudgetMs); } catch { }
+            if (Interlocked.Decrement(ref countdownRefs) == 0)
+            {
+                try { countdown.Dispose(); } catch { }
             }
 
             sw.Stop();
@@ -423,10 +430,10 @@ namespace NetPulse.Bypass
             if (string.Equals(currentFp, "none", StringComparison.Ordinal))
                 return;
 
-            long nowTicks = Environment.TickCount & 0x7FFFFFFFL;
+            long nowTicks = Stopwatch.GetTimestamp();
             long prevTicks = Volatile.Read(ref _lastProbeTicks);
             if (string.Equals(_lastProbedFingerprint, currentFp, StringComparison.Ordinal) &&
-                prevTicks != 0 && unchecked(nowTicks - prevTicks) < 30000)
+                prevTicks != 0 && (nowTicks - prevTicks) >= 0 && (nowTicks - prevTicks) < (30L * Stopwatch.Frequency))
             {
                 return;
             }
@@ -480,7 +487,7 @@ namespace NetPulse.Bypass
 
                     IspStrategyCore.UpdateTopologyProfile(profile, saveToDisk: true);
                     _lastProbedFingerprint = currentFp;
-                    Volatile.Write(ref _lastProbeTicks, Environment.TickCount & 0x7FFFFFFFL);
+                    Volatile.Write(ref _lastProbeTicks, Stopwatch.GetTimestamp());
 
                     if (log != null)
                     {
@@ -563,78 +570,85 @@ namespace NetPulse.Bypass
             for (int i = 0; i < count; i++) respSizes[i] = -1;
 
             int confirmedCounter = 0;
-            using (var countdown = new CountdownEvent(count))
+            var countdown = new CountdownEvent(count);
+            int countdownRefs = count + 1;
+            for (int idx = 0; idx < count; idx++)
             {
-                for (int idx = 0; idx < count; idx++)
+                int targetIdx = idx;
+                string host = QuicProbeTargets[targetIdx];
+                ThreadPool.QueueUserWorkItem(_ =>
                 {
-                    int targetIdx = idx;
-                    string host = QuicProbeTargets[targetIdx];
-                    ThreadPool.QueueUserWorkItem(_ =>
+                    ushort trackedPort = 0;
+                    try
                     {
-                        ushort trackedPort = 0;
-                        try
+                        IPAddress[] targets = DohResolver.ResolveForProxy(host, 1000);
+                        IPAddress targetIp = null;
+                        if (targets != null)
                         {
-                            IPAddress[] targets = DohResolver.ResolveForProxy(host, 1000);
-                            IPAddress targetIp = null;
-                            if (targets != null)
+                            foreach (IPAddress ip in targets)
                             {
-                                foreach (IPAddress ip in targets)
+                                if (ip != null && ip.AddressFamily == AddressFamily.InterNetwork &&
+                                    DohResolver.IsValidPublicUnicastIp(ip))
                                 {
-                                    if (ip != null && ip.AddressFamily == AddressFamily.InterNetwork &&
-                                        DohResolver.IsValidPublicUnicastIp(ip))
-                                    {
-                                        targetIp = ip;
-                                        break;
-                                    }
+                                    targetIp = ip;
+                                    break;
                                 }
                             }
-
-                            if (targetIp == null)
-                                return;
-
-                            byte[] quicInit = PolymorphicStealthCodec.BuildPolymorphicQuicInitial(host);
-                            using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
-                            {
-                                sock.ReceiveTimeout = timeoutMs;
-                                sock.SendTimeout = timeoutMs;
-                                if (WinDivertEngine.IsAnyInstanceRunning)
-                                {
-                                    PolymorphicStealthCodec.BindAndTrackBypassPort(sock, out trackedPort);
-                                }
-                                PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, targetIp);
-
-                                var ep = new IPEndPoint(targetIp, 443);
-                                sock.Connect(ep);
-                                sock.Send(quicInit);
-                                Interlocked.Increment(ref confirmedCounter);
-
-                                byte[] recv = new byte[1500];
-                                int n = sock.Receive(recv);
-                                respSizes[targetIdx] = n;
-                            }
                         }
-                        catch (SocketException se)
+
+                        if (targetIp == null)
+                            return;
+
+                        byte[] quicInit = PolymorphicStealthCodec.BuildPolymorphicQuicInitial(host);
+                        using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
                         {
-                            if (se.SocketErrorCode == SocketError.TimedOut || se.SocketErrorCode == SocketError.ConnectionReset)
+                            sock.ReceiveTimeout = timeoutMs;
+                            sock.SendTimeout = timeoutMs;
+                            if (WinDivertEngine.IsAnyInstanceRunning || WintunHybridEngine.IsAnyInstanceRunning)
                             {
-                                Interlocked.Increment(ref confirmedCounter);
-                                timedOut[targetIdx] = true;
-                                respSizes[targetIdx] = 0;
+                                PolymorphicStealthCodec.BindAndTrackBypassPort(sock, out trackedPort);
                             }
-                        }
-                        catch { }
-                        finally
-                        {
-                            if (trackedPort != 0)
-                            {
-                                PolymorphicStealthCodec.ReleaseBypassOwnedPort(trackedPort);
-                            }
-                            try { countdown.Signal(); } catch { }
-                        }
-                    });
-                }
+                            PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, targetIp);
 
-                try { countdown.Wait(Math.Max(1400, timeoutMs + 1000)); } catch { }
+                            var ep = new IPEndPoint(targetIp, 443);
+                            sock.Connect(ep);
+                            sock.Send(quicInit);
+                            Interlocked.Increment(ref confirmedCounter);
+
+                            byte[] recv = new byte[1500];
+                            int n = sock.Receive(recv);
+                            respSizes[targetIdx] = n;
+                        }
+                    }
+                    catch (SocketException se)
+                    {
+                        if (se.SocketErrorCode == SocketError.TimedOut || se.SocketErrorCode == SocketError.ConnectionReset)
+                        {
+                            Interlocked.Increment(ref confirmedCounter);
+                            timedOut[targetIdx] = true;
+                            respSizes[targetIdx] = 0;
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (trackedPort != 0)
+                        {
+                            PolymorphicStealthCodec.ReleaseBypassOwnedPort(trackedPort);
+                        }
+                        try { countdown.Signal(); } catch { }
+                        if (Interlocked.Decrement(ref countdownRefs) == 0)
+                        {
+                            try { countdown.Dispose(); } catch { }
+                        }
+                    }
+                });
+            }
+
+            try { countdown.Wait(Math.Max(1400, timeoutMs + 1000)); } catch { }
+            if (Interlocked.Decrement(ref countdownRefs) == 0)
+            {
+                try { countdown.Dispose(); } catch { }
             }
 
             networkConfirmed = Volatile.Read(ref confirmedCounter) > 0;
@@ -657,75 +671,82 @@ namespace NetPulse.Bypass
 
             try
             {
-                using (var countdown = new CountdownEvent(DnsPoisoningProbeDomains.Length))
+                var countdown = new CountdownEvent(DnsPoisoningProbeDomains.Length);
+                int countdownRefs = DnsPoisoningProbeDomains.Length + 1;
+                for (int idx = 0; idx < DnsPoisoningProbeDomains.Length; idx++)
                 {
-                    for (int idx = 0; idx < DnsPoisoningProbeDomains.Length; idx++)
+                    int domainIdx = idx;
+                    string domain = DnsPoisoningProbeDomains[domainIdx];
+                    ThreadPool.QueueUserWorkItem(_ =>
                     {
-                        int domainIdx = idx;
-                        string domain = DnsPoisoningProbeDomains[domainIdx];
-                        ThreadPool.QueueUserWorkItem(_ =>
+                        ushort trackedPort = 0;
+                        try
                         {
-                            ushort trackedPort = 0;
-                            try
+                            IPAddress[] dohIps = DohResolver.ResolveForProxy(domain, 1500);
+                            if (dohIps == null || dohIps.Length == 0)
+                                return; // Offline or DoH unreachable
+
+                            byte[] query = BuildMinimalDnsAQuery(domain, (ushort)(0x4A51 + domainIdx));
+                            byte[] response = null;
+                            bool timedOut = false;
+
+                            using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
                             {
-                                IPAddress[] dohIps = DohResolver.ResolveForProxy(domain, 1500);
-                                if (dohIps == null || dohIps.Length == 0)
-                                    return; // Offline or DoH unreachable
-
-                                byte[] query = BuildMinimalDnsAQuery(domain, (ushort)(0x4A51 + domainIdx));
-                                byte[] response = null;
-                                bool timedOut = false;
-
-                                using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
+                                sock.ReceiveTimeout = timeoutMs;
+                                sock.SendTimeout = timeoutMs;
+                                if (WinDivertEngine.IsAnyInstanceRunning || WintunHybridEngine.IsAnyInstanceRunning)
                                 {
-                                    sock.ReceiveTimeout = timeoutMs;
-                                    sock.SendTimeout = timeoutMs;
-                                    if (WinDivertEngine.IsAnyInstanceRunning)
-                                    {
-                                        PolymorphicStealthCodec.BindAndTrackBypassPort(sock, out trackedPort);
-                                    }
-                                    PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, dnsServer);
-                                    sock.Connect(new IPEndPoint(dnsServer, 53));
-                                    sock.Send(query);
+                                    PolymorphicStealthCodec.BindAndTrackBypassPort(sock, out trackedPort);
+                                }
+                                PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, dnsServer);
+                                sock.Connect(new IPEndPoint(dnsServer, 53));
+                                sock.Send(query);
 
-                                    try
+                                try
+                                {
+                                    byte[] buf = new byte[512];
+                                    int n = sock.Receive(buf);
+                                    if (n >= 12)
                                     {
-                                        byte[] buf = new byte[512];
-                                        int n = sock.Receive(buf);
-                                        if (n >= 12)
-                                        {
-                                            response = new byte[n];
-                                            Buffer.BlockCopy(buf, 0, response, 0, n);
-                                        }
-                                    }
-                                    catch (SocketException se)
-                                    {
-                                        if (se.SocketErrorCode == SocketError.TimedOut)
-                                            timedOut = true;
-                                        else
-                                            return;
+                                        response = new byte[n];
+                                        Buffer.BlockCopy(buf, 0, response, 0, n);
                                     }
                                 }
-
-                                Interlocked.Increment(ref confirmedCount);
-                                if (timedOut || IsSingleDnsResponsePoisoned(response))
+                                catch (SocketException se)
                                 {
-                                    Interlocked.Increment(ref poisonedCount);
+                                    if (se.SocketErrorCode == SocketError.TimedOut)
+                                        timedOut = true;
+                                    else
+                                        return;
                                 }
                             }
-                            catch { }
-                            finally
-                            {
-                                if (trackedPort != 0)
-                                {
-                                    PolymorphicStealthCodec.ReleaseBypassOwnedPort(trackedPort);
-                                }
-                                try { countdown.Signal(); } catch { }
-                            }
-                        });
-                    }
 
-                    try { countdown.Wait(Math.Max(1800, timeoutMs + 1600)); } catch { }
+                            Interlocked.Increment(ref confirmedCount);
+                            if (timedOut || IsSingleDnsResponsePoisoned(response))
+                            {
+                                Interlocked.Increment(ref poisonedCount);
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            if (trackedPort != 0)
+                            {
+                                PolymorphicStealthCodec.ReleaseBypassOwnedPort(trackedPort);
+                            }
+                            try { countdown.Signal(); } catch { }
+                            if (Interlocked.Decrement(ref countdownRefs) == 0)
+                            {
+                                try { countdown.Dispose(); } catch { }
+                            }
+                        }
+                    });
+                }
+
+                try { countdown.Wait(Math.Max(1800, timeoutMs + 1600)); } catch { }
+                if (Interlocked.Decrement(ref countdownRefs) == 0)
+                {
+                    try { countdown.Dispose(); } catch { }
                 }
             }
             catch { }
@@ -808,7 +829,7 @@ namespace NetPulse.Bypass
                     sock.NoDelay = true;
                     sock.ReceiveTimeout = timeoutMs;
                     sock.SendTimeout = timeoutMs;
-                    if (WinDivertEngine.IsAnyInstanceRunning)
+                    if (WinDivertEngine.IsAnyInstanceRunning || WintunHybridEngine.IsAnyInstanceRunning)
                     {
                         PolymorphicStealthCodec.BindAndTrackBypassPort(sock, out trackedPort);
                     }
