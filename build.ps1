@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $OutExe = Join-Path $DistDir "NetPulse.exe"
-$OutZip = Join-Path $DistDir "NetPulse-v2.1.2-Portable.zip"
+$OutZip = Join-Path $DistDir "NetPulse-v2.1.3-Portable.zip"
 $GuideTxt = Join-Path $DistDir "HOW_TO_USE_RU.txt"
 $Manifest = Join-Path $SrcDir "app.manifest"
 $AppIcon = Join-Path $SrcDir "netpulse.ico"
@@ -54,7 +54,7 @@ if (Test-Path $LegacyLockedDir) {
     }
 }
 
-foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip", "NetPulse-v6.6.0-Portable.zip", "NetPulse-v6.7.0-Portable.zip", "NetPulse-v7.0.0-Portable.zip", "NetPulse-v2.0.0-Portable.zip", "NetPulse-v2.1.0-Portable.zip", "NetPulse-v2.1.1-Portable.zip")) {
+foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip", "NetPulse-v6.6.0-Portable.zip", "NetPulse-v6.7.0-Portable.zip", "NetPulse-v7.0.0-Portable.zip", "NetPulse-v2.0.0-Portable.zip", "NetPulse-v2.1.0-Portable.zip", "NetPulse-v2.1.1-Portable.zip", "NetPulse-v2.1.2-Portable.zip")) {
     $p = Join-Path $DistDir $oldArtifact
     if (Test-Path $p) {
         try {
@@ -190,7 +190,7 @@ function Invoke-NetPulseCompile {
 $StageExe = Join-Path $DistDir "NetPulse.stage.exe"
 if (Test-Path $StageExe) { Remove-Item -Force $StageExe -ErrorAction SilentlyContinue }
 
-Write-Host "Compiling clean standalone single-file NetPulse.exe v2.1.2.0 (requireAdministrator, zero UPX/obfuscation)..."
+Write-Host "Compiling clean standalone single-file NetPulse.exe v2.1.3.0 (requireAdministrator, zero UPX/obfuscation)..."
 Invoke-NetPulseCompile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe"
 
 if (Test-Path $OutExe) {
@@ -224,42 +224,41 @@ $FileInfo = Get-Item $OutExe
 $Sha256 = Get-Sha256Hex $OutExe
 Write-Host "Successfully built: $($FileInfo.FullName) ($($FileInfo.Length) bytes, SHA256=$Sha256)"
 
-# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v2.1.2
+# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v2.1.3
 $GuideLines = @(
     "======================================================================",
-    "  NetPulse v2.1.2 — Быстрый SoundCloud/YouTube, RAM-диета и VPN Sync",
+    "  NetPulse v2.1.3 — Чистый нативный обход, универсальный роутинг и DoH",
     "  (1 файл .exe · YouTube · Shorts · SoundCloud · Discord · Telegram · Игры)",
     "======================================================================",
     "",
-    "NetPulse 2.1.2 (NetPulse.exe) — строгая лёгкая утилита в одном файле для",
-    "Windows с интерактивным вращающимся 3D-кубом, быстрым обходом YouTube,",
-    "Shorts, SoundCloud, голоса Discord, Telegram, полным симбиозом с VPN и",
-    "минимальным потреблением ОЗУ и CPU в фоне 24/7.",
+    "NetPulse 2.1.3 (NetPulse.exe) — строгая лёгкая утилита в одном файле для",
+    "Windows с интерактивным вращающимся 3D-кубом, 100% нативным обходом",
+    "зарубежных сайтов, YouTube, Shorts, SoundCloud, голоса Discord, Telegram,",
+    "полным симбиозом с VPN и минимальным потреблением ОЗУ и CPU в фоне 24/7.",
     "",
-    "Главное в NetPulse 2.1.2:",
-    "  • Мгновенный SoundCloud / CloudFront и youtubei.googleapis.com:",
-    "    - Добавлена стратегия Compact4Tcp16 (4 RFC-записи <=512B в 16B TCP-",
-    "      чанках, 0 OOB, 0 фейков) и параллельная гонка без 1.1с+1.1с задержек;",
-    "    - Локальные кэши GGC переключаются при сбое за 260–420 мс вместо 1.4с.",
-    "  • Глубокая RAM/CPU-диета для работы 24/7:",
-    "    - Адаптивный Rx-ринг UserspaceTcpStack стартует с 64 КБ (без LOH),",
-    "      разгоняется до 512 КБ / 2 МБ на скачивании и сжимается обратно в простое;",
-    "    - Пулы буферов Wintun переведены на 80 КБ SOH + общий пул Hello-буферов;",
-    "    - Пул WARP MASQUE освобождается до 0 МБ в простое, устранена утечка хендлов.",
-    "  • Тёплый 24/7 DoH без холодного старта после 10+ минут в трее:",
-    "    - Предпрогрев и фоновое обновление 48 доменов (SoundCloud, YouTube,",
-    "      Reddit, Twitch, Spotify, ChatGPT, Steam, GitHub) с лимитом <=4 сокетов.",
+    "Главное в NetPulse 2.1.3:",
+    "  • 100% чистый нативный обход по умолчанию (0 принудительного WARP):",
+    "    - WARP Резерв отключён по умолчанию («Отключён (чистый обход)»): 0",
+    "      фоновых подключений, 0 МБ ОЗУ и без 7с зависаний на мёртвых IP;",
+    "    - При необходимости включается вручную одной кнопкой на грани WARP.",
+    "  • Универсальная маршрутизация зарубежных сайтов (до 1024 маршрутов):",
+    "    - Вместо узкого белого списка действует политика исключений: все",
+    "      зарубежные домены обходятся автоматически, а .ru, vk.com, LAN,",
+    "      NCSI, античиты и DoH-серверы идут строго напрямую.",
+    "  • Чисто-нативная параллельная гонка (3–4 потока, Compact4Tcp16):",
+    "    - Стратегия по умолчанию — Compact4Tcp16 + Pre-Header OOB (кроме",
+    "      OOB-несовместимых CDN) + Micro4FullFlush + PlainIntact без 1.5с",
+    "      последовательной задержки и без отравления кэша стратегий.",
+    "  • Надёжный DoH без зомби-сокетов и стабильный UserspaceTcpStack:",
+    "    - Жёсткий лимит <=4 HTTP и <=2 TLS-сокетов на DoH-узел (120с idle,",
+    "      90с lease, DefaultConnectionLimit=64) и отложенный raw-TLS фолбэк;",
+    "    - Восстановлены таймауты 90м/60с/120с и авто-рост RX-ринга на OOO.",
+    "  • Точная телеметрия Wins и 2-ударное подтверждение 16KB-троттлинга:",
+    "    - Убраны ложные срабатывания Cap16K при таймауте сырого SNI;",
+    "    - Реальные победы обхода Wintun корректно учитываются в счётчике Wins.",
     "  • Полный симбиоз с любым VPN (WireGuard, AmneziaWG, sing-box, OpenVPN):",
-    "    - Нулевые ложные срабатывания на Wintun NetPulse (проверка по 10.254.254.2);",
-    "    - Мгновенная пауза при включении VPN и возврат без потери стратегий.",
-    "  • Discord Voice (104.29.128.0/19) и YouTube Shorts (900 мс SYN fast-fail):",
-    "    - Стабильный голос Discord (~70 мс) и быстрый отскок от мёртвых rr4/rr5.",
-    "  • Интерактивный 3D-куб блокировки (чистый GDI+, 0% CPU в простое):",
-    "    - 6 граней: Защита, Сервисы, Игры 0мс, WARP/Сеть, Настройки, Журнал;",
-    "    - Без лишних перерисовок в покое; таймер анимации остановлен в трее.",
-    "  • Игровой роутинг без задержек (0-sleep RFC-safe TCP split):",
-    "    - Ядерные античиты (EAC, BattlEye, Vanguard и др.) не модифицируются;",
-    "    - Игровой UDP остаётся прямым без декоев и джиттера.",
+    "    - Мгновенная пауза при включении VPN и возврат без потери стратегий;",
+    "    - Ядерные античиты (EAC, BattlEye, Vanguard и др.) не модифицируются.",
     "",
     "----------------------------------------------------------------------",
     "БЫСТРЫЙ СТАРТ (3 ШАГА)",
@@ -278,7 +277,7 @@ $GuideLines = @(
 [System.IO.File]::WriteAllText($GuideTxt, ($GuideLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Successfully generated guide: $GuideTxt"
 
-# Package NetPulse-v2.1.2-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
+# Package NetPulse-v2.1.3-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
 if (Test-Path $OutZip) {
     Remove-Item -Force $OutZip
 }

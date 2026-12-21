@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "2.1.2";
-        public const string Version = "2.1.2.0";
-        public const string SemVer = "2.1.2";
+        public const string ShortVersion = "2.1.3";
+        public const string Version = "2.1.3.0";
+        public const string SemVer = "2.1.3";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -83,7 +83,7 @@ namespace NetPulse.Bypass
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "2.1.2";
+        public const string CacheVersionString = "2.1.3";
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
 
@@ -333,6 +333,7 @@ namespace NetPulse.Bypass
 
         public static int MidStreamThrottlesDetected => System.Threading.Volatile.Read(ref _midStreamThrottlesDetected);
         public static int SldSharedHits => System.Threading.Volatile.Read(ref _sldSharedHits);
+        public static long TotalWins { get { lock (SyncLock) { return _totalLocks; } } }
 
         private static IspTopologyProfile CreateDefaultProfile(string fingerprint = "default")
         {
@@ -1265,7 +1266,7 @@ namespace NetPulse.Bypass
 
             lock (SyncLock)
             {
-                bool newlyLocked = false;
+                bool recordedWin = false;
                 if (!string.IsNullOrEmpty(normHost))
                 {
                     TargetStrategyEntry cur;
@@ -1291,7 +1292,7 @@ namespace NetPulse.Bypass
                             updated.ProvisionalWins = nextProv;
                             SyncHotSnapshotLocked("h:" + normHost, updated);
                         }
-                        if (shouldLock && !wasLocked) newlyLocked = true;
+                        recordedWin = true;
                     }
                 }
                 if (!string.IsNullOrEmpty(parentSld))
@@ -1319,7 +1320,7 @@ namespace NetPulse.Bypass
                             updated.ProvisionalWins = nextProv;
                             SyncHotSnapshotLocked("d:" + parentSld, updated);
                         }
-                        if (shouldLock && !wasLocked) newlyLocked = true;
+                        recordedWin = true;
                     }
                 }
                 if (!string.IsNullOrEmpty(normIp) && (string.IsNullOrEmpty(normHost) || ShouldPropagateIpCache(normHost)))
@@ -1351,9 +1352,10 @@ namespace NetPulse.Bypass
                             if (!string.IsNullOrEmpty(parentSld)) updated.OwnerSld = parentSld;
                             SyncHotSnapshotLocked("i:" + normIp, updated);
                         }
+                        recordedWin = true;
                     }
                 }
-                if (newlyLocked) _totalLocks++;
+                if (recordedWin) _totalLocks++;
             }
         }
 
@@ -1381,16 +1383,8 @@ namespace NetPulse.Bypass
 
             lock (SyncLock)
             {
-                IspTopologyProfile prof = _activeProfile;
-                if (prof != null && !prof.Has16KbThrottle)
-                {
-                    IspTopologyProfile clone = prof.Clone();
-                    clone.Has16KbThrottle = true;
-                    clone.UpdatedAtUtcTicks = now;
-                    _activeProfile = clone;
-                }
-
-                int combinedMask = 1 << curIdx;
+                int curBit = 1 << curIdx;
+                int combinedMask = curBit;
                 TargetStrategyEntry tmp;
                 if (!string.IsNullOrEmpty(normHost) && _targets.TryGetValue("h:" + normHost, out tmp))
                 {
@@ -1409,24 +1403,50 @@ namespace NetPulse.Bypass
                 }
 
                 if ((combinedMask & AllStrategiesMask) == AllStrategiesMask)
-                    combinedMask = 1 << curIdx;
+                    combinedMask = curBit;
 
                 KernelTlsStrategy next = PickNextUntriedStrategy(curIdx, combinedMask);
+                bool confirmedThrottle = false;
 
                 if (!string.IsNullOrEmpty(normHost))
                 {
                     var he = UpsertTargetLocked("h:" + normHost, next, false, false, true, now, -1, curIdx);
-                    if (he != null) he.ProvisionalWins = 0;
+                    if (he != null)
+                    {
+                        he.ProvisionalWins = 0;
+                        if ((he.ThrottledMask & curBit) != 0) confirmedThrottle = true;
+                    }
                 }
                 if (!string.IsNullOrEmpty(parentSld))
                 {
                     var de = UpsertTargetLocked("d:" + parentSld, next, false, false, true, now, -1, curIdx);
-                    if (de != null) de.ProvisionalWins = 0;
+                    if (de != null)
+                    {
+                        de.ProvisionalWins = 0;
+                        if ((de.ThrottledMask & curBit) != 0) confirmedThrottle = true;
+                    }
                 }
                 if (!string.IsNullOrEmpty(normIp) && (string.IsNullOrEmpty(normHost) || ShouldPropagateIpCache(normHost)))
                 {
                     var ie = UpsertTargetLocked("i:" + normIp, next, false, false, true, now, -1, curIdx);
-                    if (ie != null) ie.ProvisionalWins = 0;
+                    if (ie != null)
+                    {
+                        ie.ProvisionalWins = 0;
+                        if ((ie.ThrottledMask & curBit) != 0) confirmedThrottle = true;
+                    }
+                }
+
+                // Only flip global Has16KbThrottle after a confirmed 2-strike mid-stream stall (never 1 transient abort)
+                if (confirmedThrottle)
+                {
+                    IspTopologyProfile prof = _activeProfile;
+                    if (prof != null && !prof.Has16KbThrottle)
+                    {
+                        IspTopologyProfile clone = prof.Clone();
+                        clone.Has16KbThrottle = true;
+                        clone.UpdatedAtUtcTicks = now;
+                        _activeProfile = clone;
+                    }
                 }
 
                 _totalRotations++;

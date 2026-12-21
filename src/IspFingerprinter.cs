@@ -477,13 +477,14 @@ namespace NetPulse.Bypass
                     if (epoch != Volatile.Read(ref _probeEpoch)) return;
 
                     bool capConfirmed;
-                    bool throttle16K = Probe16KbThrottle(out capConfirmed, 2200);
+                    bool rawSniBlocked;
+                    bool throttle16K = Probe16KbThrottle(out capConfirmed, out rawSniBlocked, 2200);
                     if (epoch != Volatile.Read(ref _probeEpoch)) return;
 
                     profile.DirectQuicBlocked = quicConfirmed ? quicBlocked : profile.DirectQuicBlocked;
                     profile.HasDnsPoisoning = dnsConfirmed ? dnsPoisoned : profile.HasDnsPoisoning;
                     profile.Has16KbThrottle = capConfirmed ? throttle16K : profile.Has16KbThrottle;
-                    profile.IsCleanIsp = quicConfirmed && dnsConfirmed && capConfirmed &&
+                    profile.IsCleanIsp = quicConfirmed && dnsConfirmed && capConfirmed && !rawSniBlocked &&
                                          !profile.DirectQuicBlocked && !profile.HasDnsPoisoning && !profile.Has16KbThrottle;
                     profile.UpdatedAtUtcTicks = DateTime.UtcNow.Ticks;
 
@@ -781,29 +782,136 @@ namespace NetPulse.Bypass
             return false;
         }
 
+        internal enum HttpsThrottleProbeOutcome
+        {
+            UnreachableOrHandshakeFailed = 0,
+            Completed = 1,
+            StalledMidStream16Kb = 2,
+            TruncatedOutsideWindow = 3
+        }
+
+        internal const int MidStreamThrottleMinBytes = 10240; // 10 KB
+        internal const int MidStreamThrottleMaxBytes = 65536; // 64 KB
+
+        internal static HttpsThrottleProbeOutcome Classify16KbThrottleProbe(
+            bool tlsHandshakeSucceeded,
+            bool completedExpectedBytes,
+            bool sawStallOrReset,
+            int totalReceivedBytes)
+        {
+            if (!tlsHandshakeSucceeded)
+                return HttpsThrottleProbeOutcome.UnreachableOrHandshakeFailed;
+            if (completedExpectedBytes)
+                return HttpsThrottleProbeOutcome.Completed;
+            if (sawStallOrReset &&
+                totalReceivedBytes >= MidStreamThrottleMinBytes &&
+                totalReceivedBytes <= MidStreamThrottleMaxBytes)
+                return HttpsThrottleProbeOutcome.StalledMidStream16Kb;
+            return HttpsThrottleProbeOutcome.TruncatedOutsideWindow;
+        }
+
         internal static bool Probe16KbThrottle(out bool networkConfirmed, int timeoutMs = 2200)
         {
+            bool ignoredRawSniBlocked;
+            return Probe16KbThrottle(out networkConfirmed, out ignoredRawSniBlocked, timeoutMs);
+        }
+
+        internal static bool Probe16KbThrottle(out bool networkConfirmed, out bool rawSniBlocked, int timeoutMs = 2200)
+        {
             networkConfirmed = false;
+            rawSniBlocked = false;
             try
             {
-                // First ensure >= 32 KB HTTPS baseline works using Cloudflare before accusing TSPU
-                if (!ProbeRawHttpsQuick("speed.cloudflare.com", "/__down?bytes=49152", Math.Min(timeoutMs, 1800), 32768))
+                // Step 1: Ensure HTTPS baseline works (raw first, then Compact4Tcp16 if raw SNI is blocked).
+                int baseTimeout = Math.Min(timeoutMs, 2000);
+                HttpsThrottleProbeOutcome cfOutcome = ProbeHttpsThrottleQuick(
+                    "speed.cloudflare.com", "/__down?bytes=73728", baseTimeout, 49152, useCompact4Tcp16: false);
+                if (cfOutcome == HttpsThrottleProbeOutcome.UnreachableOrHandshakeFailed)
+                {
+                    cfOutcome = ProbeHttpsThrottleQuick(
+                        "speed.cloudflare.com", "/__down?bytes=73728", baseTimeout, 49152, useCompact4Tcp16: true);
+                }
+                if (cfOutcome == HttpsThrottleProbeOutcome.UnreachableOrHandshakeFailed)
                     return false;
 
                 networkConfirmed = true;
-
-                // Verify >= 32 KB payload transfer from YouTube directly (detects both SNI block and 16KB mid-stream throttle)
-                if (!ProbeRawHttpsQuick("www.youtube.com", "/", timeoutMs, 32768))
+                if (cfOutcome == HttpsThrottleProbeOutcome.StalledMidStream16Kb)
                     return true;
 
-                return false;
+                // Step 2: Probe YouTube payload transfer: try raw first; if raw byte-0 SNI handshake fails/times out,
+                // retry with pure-native Compact4Tcp16 so SNI blocking NEVER falsely triggers Has16KbThrottle!
+                // Has16KbThrottle is true ONLY when TLS handshake SUCCEEDS and download stalls/resets in [10 KB..64 KB].
+                HttpsThrottleProbeOutcome ytOutcome = ProbeHttpsThrottleQuick(
+                    "www.youtube.com", "/", timeoutMs, 32768, useCompact4Tcp16: false);
+                if (ytOutcome == HttpsThrottleProbeOutcome.UnreachableOrHandshakeFailed)
+                {
+                    rawSniBlocked = true;
+                    ytOutcome = ProbeHttpsThrottleQuick(
+                        "www.youtube.com", "/", timeoutMs, 32768, useCompact4Tcp16: true);
+                }
+
+                return ytOutcome == HttpsThrottleProbeOutcome.StalledMidStream16Kb;
             }
             catch { }
 
             return false;
         }
 
-        private static bool ProbeRawHttpsQuick(string host, string path, int timeoutMs, int minExpectedBodyBytes)
+        private sealed class Compact4Tcp16ClientHelloStream : Stream
+        {
+            private readonly Socket _socket;
+            private readonly Stream _inner;
+            private bool _firstWriteDone;
+
+            public Compact4Tcp16ClientHelloStream(Socket socket, Stream inner)
+            {
+                _socket = socket;
+                _inner = inner;
+            }
+
+            public override bool CanRead => _inner.CanRead;
+            public override bool CanSeek => false;
+            public override bool CanWrite => _inner.CanWrite;
+            public override long Length => throw new NotSupportedException();
+            public override long Position
+            {
+                get => throw new NotSupportedException();
+                set => throw new NotSupportedException();
+            }
+
+            public override void Flush() => _inner.Flush();
+            public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                if (!_firstWriteDone && count > 5)
+                {
+                    _firstWriteDone = true;
+                    byte[] slice;
+                    if (offset == 0 && count == buffer.Length)
+                    {
+                        slice = buffer;
+                    }
+                    else
+                    {
+                        slice = new byte[count];
+                        Buffer.BlockCopy(buffer, offset, slice, 0, count);
+                    }
+                    if (TlsDpiSplitter.LooksLikeClientHello(slice, slice.Length))
+                    {
+                        TlsDpiSplitter.SendCompact4Tcp16(_socket, slice, slice.Length);
+                        return;
+                    }
+                }
+                _inner.Write(buffer, offset, count);
+            }
+
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+        }
+
+        private static HttpsThrottleProbeOutcome ProbeHttpsThrottleQuick(
+            string host, string path, int timeoutMs, int minExpectedBodyBytes, bool useCompact4Tcp16)
         {
             IPAddress[] ips = DohResolver.ResolveForProxy(host, 1200);
             IPAddress targetIp = null;
@@ -821,9 +929,14 @@ namespace NetPulse.Bypass
             }
 
             if (targetIp == null)
-                return false;
+                return HttpsThrottleProbeOutcome.UnreachableOrHandshakeFailed;
 
             ushort trackedPort = 0;
+            bool tlsHandshakeSucceeded = false;
+            bool headersDone = false;
+            bool sawStallOrReset = false;
+            int totalBodyBytes = 0;
+            int totalHttpBytes = 0;
             try
             {
                 using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
@@ -843,15 +956,19 @@ namespace NetPulse.Bypass
                         if (!wh.WaitOne(timeoutMs))
                         {
                             try { sock.Close(); } catch { }
-                            return false;
+                            return HttpsThrottleProbeOutcome.UnreachableOrHandshakeFailed;
                         }
                     }
                     sock.EndConnect(ar);
 
                     using (var ns = new NetworkStream(sock, false))
-                    using (var ssl = new SslStream(ns, false, (s, c, ch, err) => true))
+                    using (var ssl = new SslStream(
+                        useCompact4Tcp16 ? (Stream)new Compact4Tcp16ClientHelloStream(sock, ns) : ns,
+                        true, (s, c, ch, err) => true))
                     {
                         ssl.AuthenticateAsClient(host, null, DohResolver.SafeClientSslProtocols, false);
+                        tlsHandshakeSucceeded = true;
+
                         string req =
                             "GET " + path + " HTTP/1.1\r\n" +
                             "Host: " + host + "\r\n" +
@@ -863,15 +980,37 @@ namespace NetPulse.Bypass
                         ssl.Flush();
 
                         byte[] rx = new byte[16384];
-                        int totalBodyBytes = 0;
-                        bool headersDone = false;
                         using (var hdrAccum = new MemoryStream(1024))
                         {
                             var sw = Stopwatch.StartNew();
-                            while (totalBodyBytes < minExpectedBodyBytes && sw.ElapsedMilliseconds < timeoutMs)
+                            while (totalBodyBytes < minExpectedBodyBytes)
                             {
-                                int n = ssl.Read(rx, 0, rx.Length);
+                                int remainingMs = timeoutMs - (int)sw.ElapsedMilliseconds;
+                                if (remainingMs <= 20)
+                                {
+                                    sawStallOrReset = true;
+                                    break;
+                                }
+                                try { sock.ReceiveTimeout = remainingMs; } catch { }
+
+                                int n;
+                                try
+                                {
+                                    n = ssl.Read(rx, 0, rx.Length);
+                                }
+                                catch (IOException)
+                                {
+                                    sawStallOrReset = true;
+                                    break;
+                                }
+                                catch (SocketException)
+                                {
+                                    sawStallOrReset = true;
+                                    break;
+                                }
+
                                 if (n <= 0) break;
+                                totalHttpBytes += n;
                                 if (!headersDone)
                                 {
                                     hdrAccum.Write(rx, 0, n);
@@ -893,7 +1032,7 @@ namespace NetPulse.Bypass
                                     }
                                     else if (curLen > 16384)
                                     {
-                                        return false;
+                                        break;
                                     }
                                 }
                                 else
@@ -902,8 +1041,14 @@ namespace NetPulse.Bypass
                                 }
                             }
                         }
-                        return headersDone && totalBodyBytes >= minExpectedBodyBytes;
                     }
+                }
+            }
+            catch
+            {
+                if (tlsHandshakeSucceeded)
+                {
+                    sawStallOrReset = true;
                 }
             }
             finally
@@ -913,6 +1058,12 @@ namespace NetPulse.Bypass
                     PolymorphicStealthCodec.ReleaseBypassOwnedPort(trackedPort);
                 }
             }
+
+            return Classify16KbThrottleProbe(
+                tlsHandshakeSucceeded,
+                headersDone && totalBodyBytes >= minExpectedBodyBytes,
+                sawStallOrReset,
+                totalHttpBytes);
         }
 
         private static IPAddress FindActiveSystemDnsV4()

@@ -117,17 +117,18 @@ namespace NetPulse.Bypass
         // RFC 9000 Section 16 max 62-bit varint
         private const ulong QuicVarIntMax = 4611686018427387903UL; // (1UL << 62) - 1
 
-        // Striped multi-carrier pool & LOH ring pool parameters (150-250+ Mbps aggregate, zero LOH churn)
+        // Striped multi-carrier pool & LOH ring pool parameters (non-stampeding scale-up, low kernel RAM)
         public const int MaxParallelCarriers = 4;
-        private const int CarrierScaleFlowThreshold = 2;
-        private const int CarrierScaleTxQueueBytesThreshold = 32768;
-        private const long CarrierScaleRxRateBytesThreshold = 524288L; // 512 KB/s (~4 Mbps) -> auto-scale next carrier
+        internal const int CarrierScaleFlowThreshold = 16;
+        private const int CarrierScaleHighLoadMinFlows = 4;
+        private const int CarrierScaleTxQueueBytesThreshold = 262144; // 256 KB TX queue backlog before scaling
+        private const long CarrierScaleRxRateBytesThreshold = 6291456L; // 6 MB/s (~48 Mbps) before scaling
         private const int MaxPooledRxRings = 4;            // Bounded 4 MB active cap; drained to 0 whenever WARP is idle!
         private const int FlowIdleTimeoutMs = 600000;      // 10 min idle flow reaper (preserves quiet DC1/3/5 MTProto/WS/SSE)
         private const int FlowHalfClosedTimeoutMs = 20000; // 20s half-closed flow reaper
         private const int CarrierWriteStallTimeoutMs = 8000; // 8s TX write-stall watchdog
 
-        // Flow / carrier tuning for 30-100+ Mbps single-flow & 150-250+ Mbps multi-carrier 4K60 streaming
+        // Flow / carrier tuning for 30-100+ Mbps single-flow & multi-carrier fallback with low kernel buffer RAM
         private const int FlowRxRingCapacity = 1048576; // 1 MB circular RX ring (pooled)
         private const int FlowWindowScaleShift = 7;     // 128x -> advertises up to 1 MB window
         private const int FlowAdvertiseMss = 1240;      // Exact WARP 1280B IPv4 MTU: 1280 - 40B IP/TCP = 1240 (1228 w/ TS)
@@ -137,11 +138,11 @@ namespace NetPulse.Bypass
         private const int FlowMaxOooBytes = 1048576;
         private const int H2InitialStreamWindow = 16777216; // 16 MB H2 RX window
         private const int H2WindowReplenishBatch = 262144;  // 256 KB batched WINDOW_UPDATE
-        private const int CarrierIdleCloseSeconds = 180;
+        internal const int CarrierIdleCloseSeconds = 180;
         private const int CarrierFailCooldownMs = 6000;
         private const int MaintenanceActiveIntervalMs = 100;
         private const int MaintenanceIdleCarrierIntervalMs = 2000;
-        private const int KernelSocketBufSize = 4194304;    // 4 MB kernel send/recv buffer
+        internal const int KernelSocketBufSize = 524288;    // 512 KB kernel send/recv buffer (1 MB/carrier vs 8 MB/carrier)
 
         private static readonly long ProcessOriginTicks = Stopwatch.GetTimestamp();
 
@@ -180,11 +181,30 @@ namespace NetPulse.Bypass
         private long _lastFailureLogMs;
         private int _suppressedFailureLogs;
         private string _lastConnectedEdgeIp = "";
+        private int _keepSlot0WarmWhenEnabled = 1;
         private int _disposed;
         private readonly Action<bool, string> _vpnSymbiosisChangedHandler;
 
         internal Func<long> MonotonicMsOverrideForTest { get; set; }
         internal int MaintenanceTimerPeriodMsForTest { get { return Volatile.Read(ref _maintenanceTimerPeriodMs); } }
+
+        /// <summary>
+        /// When explicit WARP Reserve is enabled and slot #0 is open, keep slot #0 warm with existing 18s H2 PINGs
+        /// instead of closing and flapping every 180s; extra carriers (slots 1+) still close after CarrierIdleCloseSeconds (180s).
+        /// When WARP Reserve is disabled (0 auto-dials), zero carriers open (0 MB).
+        /// </summary>
+        public bool KeepSlot0WarmWhenEnabled
+        {
+            get { return Volatile.Read(ref _keepSlot0WarmWhenEnabled) != 0; }
+            set { Volatile.Write(ref _keepSlot0WarmWhenEnabled, value ? 1 : 0); }
+        }
+
+        internal static bool ShouldIdleCloseCarrierSlot(int slotIndex, long idleMs, bool keepSlot0WarmWhenEnabled)
+        {
+            if (slotIndex == 0 && keepSlot0WarmWhenEnabled)
+                return false;
+            return idleMs >= CarrierIdleCloseSeconds * 1000L;
+        }
 
         public WarpMasqueH2Client()
             : this(null, null)
@@ -1299,7 +1319,7 @@ namespace NetPulse.Bypass
                         }
                     }
 
-                    // 1. Existing open carrier has spare headroom (< 2 flows and not saturated)
+                    // 1. Existing open carrier has spare headroom (< CarrierScaleFlowThreshold flows and not saturated)
                     if (best != null && anyUnloadedOpen)
                     {
                         best.IncrementFlowCount(nowMs);
@@ -1327,7 +1347,7 @@ namespace NetPulse.Bypass
                         continue;
                     }
 
-                    // 4. An additional carrier is already opening with pending capacity (< 2 flows) -> share it
+                    // 4. An additional carrier is already opening with pending capacity (< CarrierScaleFlowThreshold flows) -> share it
                     if (openCount > 0 && joinableOpeningSlot >= 0)
                     {
                         int remWait = RemainingMs(deadlineTicks);
@@ -1445,6 +1465,53 @@ namespace NetPulse.Bypass
             }
         }
 
+        internal static string[] BuildCandidateEdgeOrderForSlot(
+            int slotIndex, int startEdgeIndex, string cachedEdge, ICollection<string> activeEdgeIps)
+        {
+            List<string> preferred = new List<string>(MasqueH2EdgeIps.Length);
+            List<string> fallbackInUse = new List<string>(MasqueH2EdgeIps.Length);
+            int primaryCount = Math.Min(PrimaryMasqueEdgeCount, MasqueH2EdgeIps.Length);
+
+            // Pin last connected edge ONLY for slot 0; slots > 0 stripe across distinct Cloudflare edge IPs!
+            if (slotIndex == 0 && !string.IsNullOrEmpty(cachedEdge))
+            {
+                for (int k = 0; k < MasqueH2EdgeIps.Length; k++)
+                {
+                    if (string.Equals(MasqueH2EdgeIps[k], cachedEdge, StringComparison.Ordinal))
+                    {
+                        preferred.Add(cachedEdge);
+                        break;
+                    }
+                }
+            }
+
+            int safeStart = (startEdgeIndex & 0x7FFFFFFF) % Math.Max(1, primaryCount);
+            for (int i = 0; i < MasqueH2EdgeIps.Length; i++)
+            {
+                int edgeIdx = (i < primaryCount)
+                    ? ((safeStart + i) % primaryCount)
+                    : i;
+                string ip = MasqueH2EdgeIps[edgeIdx];
+                if (preferred.Contains(ip) || fallbackInUse.Contains(ip)) continue;
+
+                bool inUseByOtherSlot = slotIndex > 0 && activeEdgeIps != null && activeEdgeIps.Contains(ip);
+                if (inUseByOtherSlot)
+                {
+                    fallbackInUse.Add(ip);
+                }
+                else
+                {
+                    preferred.Add(ip);
+                }
+            }
+
+            for (int i = 0; i < fallbackInUse.Count; i++)
+            {
+                preferred.Add(fallbackInUse[i]);
+            }
+            return preferred.ToArray();
+        }
+
         private H2Carrier OpenCarrierForSlot(int slotIndex, int startEdgeIndex, int timeoutMs, CancellationToken ct)
         {
             long deadlineTicks = Stopwatch.GetTimestamp() + (long)((Math.Max(1500, timeoutMs) / 1000.0) * Stopwatch.Frequency);
@@ -1463,32 +1530,29 @@ namespace NetPulse.Bypass
                     return null;
                 }
 
-                // Order candidate MASQUE edges: cached healthy edge first (if any), then rotated primary verified edges (max 3 attempts, <=3.2s each)
-                List<string> edgeOrder = new List<string>(MasqueH2EdgeIps.Length);
-                string cachedEdge = Volatile.Read(ref _lastConnectedEdgeIp);
-                if (!string.IsNullOrEmpty(cachedEdge))
+                // Order candidate MASQUE edges: slot 0 prefers cached healthy edge; slots > 0 stripe across distinct unused edges first (max 3 attempts, <=3.2s each)
+                HashSet<string> activeOtherEdges = null;
+                if (slotIndex > 0)
                 {
-                    for (int k = 0; k < MasqueH2EdgeIps.Length; k++)
+                    lock (_carrierLock)
                     {
-                        if (string.Equals(MasqueH2EdgeIps[k], cachedEdge, StringComparison.Ordinal))
+                        for (int j = 0; j < MaxParallelCarriers; j++)
                         {
-                            edgeOrder.Add(cachedEdge);
-                            break;
+                            if (j == slotIndex) continue;
+                            H2Carrier other = _carriers[j];
+                            if (other != null && other.IsOpen && !string.IsNullOrEmpty(other.EdgeIp))
+                            {
+                                if (activeOtherEdges == null) activeOtherEdges = new HashSet<string>(StringComparer.Ordinal);
+                                activeOtherEdges.Add(other.EdgeIp);
+                            }
                         }
                     }
                 }
-                int primaryCount = Math.Min(PrimaryMasqueEdgeCount, MasqueH2EdgeIps.Length);
-                for (int i = 0; i < MasqueH2EdgeIps.Length; i++)
-                {
-                    int edgeIdx = (i < primaryCount)
-                        ? ((startEdgeIndex + i) % primaryCount)
-                        : i;
-                    string ip = MasqueH2EdgeIps[edgeIdx];
-                    if (!edgeOrder.Contains(ip)) edgeOrder.Add(ip);
-                }
+                string cachedEdge = Volatile.Read(ref _lastConnectedEdgeIp);
+                string[] edgeOrder = BuildCandidateEdgeOrderForSlot(slotIndex, startEdgeIndex, cachedEdge, activeOtherEdges);
 
                 Exception lastErr = null;
-                int maxEdgeAttempts = Math.Min(edgeOrder.Count, 3);
+                int maxEdgeAttempts = Math.Min(edgeOrder.Length, 3);
                 for (int i = 0; i < maxEdgeAttempts; i++)
                 {
                     if (Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested) return null;
@@ -1699,7 +1763,9 @@ namespace NetPulse.Bypass
                 }
             }
 
-            // 2. Per-carrier 8s write-stall watchdog & 180s idle close
+            // 2. Per-carrier 8s write-stall watchdog & 180s idle close (keeps slot #0 warm when KeepSlot0WarmWhenEnabled=true)
+            bool keepSlot0Warm = KeepSlot0WarmWhenEnabled;
+            bool anyRecentlyActiveCarrier = false;
             for (int i = 0; i < MaxParallelCarriers; i++)
             {
                 H2Carrier c = Volatile.Read(ref _carriers[i]);
@@ -1740,13 +1806,13 @@ namespace NetPulse.Bypass
                 if (c.FlowCount <= 0)
                 {
                     long idleMs = nowMs - c.LastActivityMs;
-                    if (idleMs >= CarrierIdleCloseSeconds * 1000L)
+                    if (ShouldIdleCloseCarrierSlot(i, idleMs, keepSlot0Warm))
                     {
                         bool closeIt = false;
                         lock (_carrierLock)
                         {
                             if (ReferenceEquals(_carriers[i], c) && c.FlowCount <= 0 &&
-                                (nowMs - c.LastActivityMs) >= CarrierIdleCloseSeconds * 1000L)
+                                ShouldIdleCloseCarrierSlot(i, nowMs - c.LastActivityMs, KeepSlot0WarmWhenEnabled))
                             {
                                 _carriers[i] = null;
                                 closeIt = true;
@@ -1756,15 +1822,24 @@ namespace NetPulse.Bypass
                         {
                             c.Close();
                             Log("WARP MASQUE H2: туннель #" + (c.SlotIndex + 1) + " закрыт после простоя " + CarrierIdleCloseSeconds + "с (" + c.EdgeIp + ")");
+                            continue;
                         }
                     }
+                    if (idleMs < 30000L)
+                    {
+                        anyRecentlyActiveCarrier = true;
+                    }
+                }
+                else
+                {
+                    anyRecentlyActiveCarrier = true;
                 }
             }
 
-            // 3. Reclaim 1 MB LOH RX rings promptly when WARP goes idle (0 pooled rings at 0 carriers!)
+            // 3. Reclaim 1 MB LOH RX rings promptly when WARP goes idle (0 pooled rings after 30s idle or at 0 carriers!)
             if (_flows.IsEmpty)
             {
-                TrimIdleRxRingPool(ActiveCarrierCount > 0 ? 1 : 0);
+                TrimIdleRxRingPool(anyRecentlyActiveCarrier ? 1 : 0);
             }
 
             UpdateMaintenanceTimerCadence(false);
@@ -2932,7 +3007,7 @@ namespace NetPulse.Bypass
 
             internal bool IsHighLoadForScaleUp(long nowMs)
             {
-                if (FlowCount <= 0) return false;
+                if (FlowCount < CarrierScaleHighLoadMinFlows) return false;
                 if (Volatile.Read(ref _txQueuedBytes) >= CarrierScaleTxQueueBytesThreshold)
                     return true;
                 long winStart = Interlocked.Read(ref _rxRateWindowStartMs);

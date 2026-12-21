@@ -286,6 +286,7 @@ namespace NetPulse.Bypass
 
         private sealed class PooledDohTlsConn : IDisposable
         {
+            public string EndpointIp;
             public string PoolKey;
             public Socket RawSocket;
             public ushort TrackedLocalPort;
@@ -341,7 +342,12 @@ namespace NetPulse.Bypass
         private const int PrunedWireCacheTarget = 1536;
         private const int MaxPooledTlsPerEndpoint = 2;
         public const int DohMaxConnectionsPerEndpoint = 4;
+        public const int DohServicePointLeaseTimeoutMs = 90000;
+        public const int DohServicePointMaxIdleTimeMs = 120000;
         public const int KeepWarmMaxConcurrency = 2;
+        internal const int RawTlsFallbackDelayMs = 110;
+        internal const int RawTlsEcsFallbackDelayMs = 135;
+        internal static int MaxPooledTlsPerEndpointForTest => MaxPooledTlsPerEndpoint;
         private const int MaxBypassTargetIps = 4096;
         private const int MaxMetaEnrichedEntries = 1024;
         private const int MaxTcpReachableEntries = 2048;
@@ -387,8 +393,20 @@ namespace NetPulse.Bypass
         private static readonly ConcurrentDictionary<string, byte> InFlightBackgroundWireRefreshes =
             new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
 
-        private static readonly ConcurrentDictionary<string, ConcurrentStack<PooledDohTlsConn>> DohTlsPool =
-            new ConcurrentDictionary<string, ConcurrentStack<PooledDohTlsConn>>(StringComparer.Ordinal);
+        private sealed class DohTlsIpBucket
+        {
+            public readonly object Sync = new object();
+            public readonly List<PooledDohTlsConn> Conns = new List<PooledDohTlsConn>(MaxPooledTlsPerEndpoint);
+        }
+
+        private static readonly ConcurrentDictionary<string, DohTlsIpBucket> DohTlsPool =
+            new ConcurrentDictionary<string, DohTlsIpBucket>(StringComparer.Ordinal);
+
+        private static readonly ConcurrentDictionary<string, Uri> DohEndpointUriCache =
+            new ConcurrentDictionary<string, Uri>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly ConcurrentDictionary<string, SemaphoreSlim> DohEndpointHttpGates =
+            new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.OrdinalIgnoreCase);
 
         private static readonly ConcurrentDictionary<uint, long> BypassTargetIpv4s =
             new ConcurrentDictionary<uint, long>();
@@ -530,17 +548,42 @@ namespace NetPulse.Bypass
 
         public static string LastActiveProvider => _lastActiveProvider;
 
-        private static void ConfigureDohServicePoint(string url)
+        private static Uri GetCachedDohUri(string url)
         {
+            return DohEndpointUriCache.GetOrAdd(url, u => new Uri(u));
+        }
+
+        private static SemaphoreSlim GetDohEndpointHttpGate(string url)
+        {
+            string key = url ?? "";
             try
             {
-                ServicePoint sp = ServicePointManager.FindServicePoint(new Uri(url));
-                sp.ConnectionLimit = DohMaxConnectionsPerEndpoint;
-                sp.ConnectionLeaseTimeout = 90000;
-                sp.MaxIdleTime = 30000;
-                sp.Expect100Continue = false;
-                sp.UseNagleAlgorithm = false;
-                sp.SetTcpKeepAlive(true, 15000, 3000);
+                if (!string.IsNullOrEmpty(url))
+                    key = GetCachedDohUri(url).GetLeftPart(UriPartial.Authority);
+            }
+            catch { }
+            return DohEndpointHttpGates.GetOrAdd(
+                key,
+                _ => new SemaphoreSlim(DohMaxConnectionsPerEndpoint, DohMaxConnectionsPerEndpoint));
+        }
+
+        private static void ConfigureDohServicePoint(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return;
+            try
+            {
+                ServicePoint sp = ServicePointManager.FindServicePoint(GetCachedDohUri(url));
+                if (sp.ConnectionLimit != DohMaxConnectionsPerEndpoint ||
+                    sp.ConnectionLeaseTimeout != DohServicePointLeaseTimeoutMs ||
+                    sp.MaxIdleTime != DohServicePointMaxIdleTimeMs)
+                {
+                    sp.ConnectionLimit = DohMaxConnectionsPerEndpoint;
+                    sp.ConnectionLeaseTimeout = DohServicePointLeaseTimeoutMs;
+                    sp.MaxIdleTime = DohServicePointMaxIdleTimeMs;
+                    sp.Expect100Continue = false;
+                    sp.UseNagleAlgorithm = false;
+                    sp.SetTcpKeepAlive(true, 15000, 3000);
+                }
             }
             catch { }
         }
@@ -549,9 +592,49 @@ namespace NetPulse.Bypass
         {
             try
             {
-                return ServicePointManager.FindServicePoint(new Uri(url)).ConnectionLimit;
+                return ServicePointManager.FindServicePoint(GetCachedDohUri(url)).ConnectionLimit;
             }
             catch { return -1; }
+        }
+
+        internal static int GetDohServicePointMaxIdleTimeForTest(string url)
+        {
+            try
+            {
+                return ServicePointManager.FindServicePoint(GetCachedDohUri(url)).MaxIdleTime;
+            }
+            catch { return -1; }
+        }
+
+        internal static int GetDohServicePointLeaseTimeoutForTest(string url)
+        {
+            try
+            {
+                return ServicePointManager.FindServicePoint(GetCachedDohUri(url)).ConnectionLeaseTimeout;
+            }
+            catch { return -1; }
+        }
+
+        internal static int GetDohEndpointGateCurrentCountForTest(string url)
+        {
+            try { return GetDohEndpointHttpGate(url).CurrentCount; }
+            catch { return -1; }
+        }
+
+        internal static void ReapplyDohServicePointForTest(string url)
+        {
+            ConfigureDohServicePoint(url);
+        }
+
+        internal static int GetPooledTlsCountForIpForTest(string endpointIp)
+        {
+            if (string.IsNullOrEmpty(endpointIp)) return 0;
+            DohTlsIpBucket bucket;
+            if (!DohTlsPool.TryGetValue(endpointIp, out bucket) || bucket == null) return 0;
+            lock (bucket.Sync)
+            {
+                return bucket.Conns.Count;
+            }
         }
 
         private static volatile int _windowsBuildCache = -1;
@@ -647,6 +730,8 @@ namespace NetPulse.Bypass
         internal static HttpClient SharedDohHttpClientForTest => _sharedDohHttpClient;
         internal static bool HasAnyHealthyDohUrlForTest() => HasAnyHealthyDohUrl();
         internal static int ComputeDohHedgeDelayMs() => !HasAnyHealthyDohUrl() ? 0 : FastDohHedgeDelayMs;
+        internal static int ComputeRawTlsFallbackDelayMs(bool ecsSensitive) =>
+            !HasAnyHealthyDohUrl() ? 0 : (ecsSensitive ? RawTlsEcsFallbackDelayMs : RawTlsFallbackDelayMs);
         internal static void ResetHttpRecycleCooldownForTest() => Interlocked.Exchange(ref _lastHttpRecycleTicks, 0);
         internal static void TriggerHttpPoolFailureForTest(string url) => RecordHttpPoolFailure(url);
         internal static void HandleDohCancellationForTest(string url, bool callerCancelled)
@@ -2433,22 +2518,36 @@ namespace NetPulse.Bypass
             Task<DohResolveOutcome> dohPoolTask = QueryPersistentDohPoolDetailedAsync(clean, raceBudgetMs, ct);
 
             bool preferEcsHost = ShouldPreferGoogleEcs(clean) && !IsClusterPinnedGgcHost(clean);
-            int hedgeDelayMs = preferEcsHost ? Math.Max(75, ComputeDohHedgeDelayMs()) : ComputeDohHedgeDelayMs();
+            int rawTlsDelayMs = ComputeRawTlsFallbackDelayMs(preferEcsHost);
             Task<DohResolveOutcome> wave1Task = Task.Run(async () =>
             {
-                if (hedgeDelayMs > 0)
+                if (rawTlsDelayMs > 0)
                 {
-                    try { await Task.Delay(hedgeDelayMs, ct).ConfigureAwait(false); }
+                    try
+                    {
+                        Task delay = Task.Delay(rawTlsDelayMs, ct);
+                        await Task.WhenAny(delay, dohPoolTask).ConfigureAwait(false);
+                    }
                     catch { return null; }
                 }
                 if (ct.IsCancellationRequested) return null;
+                if (dohPoolTask.IsCompleted && !dohPoolTask.IsFaulted && !dohPoolTask.IsCanceled)
+                {
+                    DohResolveOutcome po = dohPoolTask.Result;
+                    if (po != null &&
+                        ((po.Rcode == 0 && po.Addresses != null && po.Addresses.Length > 0) ||
+                         (po.Rcode == 3 && IsPrimaryUnfilteredDohUrl(po.Provider))))
+                    {
+                        return null;
+                    }
+                }
                 Endpoint[] waveCandidates = preferEcsHost
                     ? new Endpoint[] { Endpoints[1], Endpoints[6], Endpoints[4], Endpoints[2], Endpoints[0] }
                     : new Endpoint[] { Endpoints[0], Endpoints[1], Endpoints[2], Endpoints[3], Endpoints[4] };
                 Endpoint[] primaryTop = SelectRankedEndpoints(waveCandidates, 3);
                 return await RaceEncryptedEndpointsAsync(clean,
                     primaryTop,
-                    Math.Max(500, raceBudgetMs - hedgeDelayMs), ct).ConfigureAwait(false);
+                    Math.Max(500, raceBudgetMs - rawTlsDelayMs), ct).ConfigureAwait(false);
             });
 
             Task<DohResolveOutcome> publicUdpFallbackTask = Task.Run(async () =>
@@ -4748,22 +4847,34 @@ namespace NetPulse.Bypass
             CancellationToken ct = raceCts.Token;
             bool ecsSensitive = preferGoogleEcs && !clusterPinnedGgc;
             Task<byte[]> poolTask = QueryRawWireDohPoolAsync(normalizedQuery, qname, qtype, preferGoogleEcs, clusterPinnedGgc, raceBudgetMs, ct);
-            int hedgeDelayMs = ecsSensitive ? Math.Max(75, ComputeDohHedgeDelayMs()) : ComputeDohHedgeDelayMs();
+            int rawTlsDelayMs = ComputeRawTlsFallbackDelayMs(ecsSensitive);
             Task<byte[]> wave1Task = Task.Run(async () =>
             {
-                if (hedgeDelayMs > 0)
+                if (rawTlsDelayMs > 0)
                 {
-                    try { await Task.Delay(hedgeDelayMs, ct).ConfigureAwait(false); }
+                    try
+                    {
+                        Task delay = Task.Delay(rawTlsDelayMs, ct);
+                        await Task.WhenAny(delay, poolTask).ConfigureAwait(false);
+                    }
                     catch { return null; }
                 }
                 if (ct.IsCancellationRequested) return null;
+                if (poolTask.IsCompleted && !poolTask.IsFaulted && !poolTask.IsCanceled)
+                {
+                    byte[] pr = poolTask.Result;
+                    if (IsAcceptableDnsWireReply(pr, qname, qtype) && (pr[3] & 0x0F) == 0)
+                    {
+                        return null;
+                    }
+                }
                 Endpoint[] waveCandidates = ecsSensitive
                     ? new Endpoint[] { Endpoints[1], Endpoints[6], Endpoints[4], Endpoints[2], Endpoints[0] }
                     : new Endpoint[] { Endpoints[0], Endpoints[1], Endpoints[2], Endpoints[3], Endpoints[4] };
                 Endpoint[] primaryTop = SelectRankedEndpoints(waveCandidates, 3);
                 return await RaceEncryptedWireEndpointsAsync(normalizedQuery, qname, qtype,
                     primaryTop,
-                    Math.Max(450, raceBudgetMs - hedgeDelayMs), ct).ConfigureAwait(false);
+                    Math.Max(450, raceBudgetMs - rawTlsDelayMs), ct).ConfigureAwait(false);
             });
 
             Task<byte[]> publicUdpTask = Task.Run(async () =>
@@ -5094,14 +5205,21 @@ namespace NetPulse.Bypass
 
         private static async Task<byte[]> QuerySingleDohRawWireAsync(string url, byte[] wireQuery, CancellationToken ct, string qname = null, ushort qtype = 0)
         {
+            if (string.IsNullOrEmpty(url)) return null;
             if (!IsEndpointHealthy(url) && HasAnyHealthyDohUrl())
             {
                 return null;
             }
-            var sw = Stopwatch.StartNew();
+            ConfigureDohServicePoint(url);
+            SemaphoreSlim endpointGate = GetDohEndpointHttpGate(url);
+            bool gateEntered = false;
+            Stopwatch sw = null;
             HttpClient client = _sharedDohHttpClient;
             try
             {
+                await endpointGate.WaitAsync(ct).ConfigureAwait(false);
+                gateEntered = true;
+                sw = Stopwatch.StartNew();
                 using (var req = new HttpRequestMessage(HttpMethod.Post, url))
                 {
                     req.Content = new ByteArrayContent(wireQuery);
@@ -5132,7 +5250,7 @@ namespace NetPulse.Bypass
                 // HttpClient.Timeout (1150ms < raceBudgetMs 1300-1400ms) throws TaskCanceledException with caller ct.IsCancellationRequested == false.
                 if (!ct.IsCancellationRequested &&
                     ReferenceEquals(client, _sharedDohHttpClient) &&
-                    sw.ElapsedMilliseconds >= 900)
+                    sw != null && sw.ElapsedMilliseconds >= 900)
                 {
                     RecordEndpointFailure(url);
                     RecordHttpPoolFailure(url);
@@ -5147,6 +5265,13 @@ namespace NetPulse.Bypass
                     RecordHttpPoolFailure(url);
                 }
                 return null;
+            }
+            finally
+            {
+                if (gateEntered)
+                {
+                    try { endpointGate.Release(); } catch { }
+                }
             }
         }
 
@@ -5204,14 +5329,21 @@ namespace NetPulse.Bypass
 
         private static async Task<DohResolveOutcome> QuerySingleDohUrlDetailedAsync(string url, string providerLabel, byte[] wireQuery, CancellationToken ct)
         {
+            if (string.IsNullOrEmpty(url)) return null;
             if (!IsEndpointHealthy(url) && HasAnyHealthyDohUrl())
             {
                 return null;
             }
-            var sw = Stopwatch.StartNew();
+            ConfigureDohServicePoint(url);
+            SemaphoreSlim endpointGate = GetDohEndpointHttpGate(url);
+            bool gateEntered = false;
+            Stopwatch sw = null;
             HttpClient client = _sharedDohHttpClient;
             try
             {
+                await endpointGate.WaitAsync(ct).ConfigureAwait(false);
+                gateEntered = true;
+                sw = Stopwatch.StartNew();
                 using (var req = new HttpRequestMessage(HttpMethod.Post, url))
                 {
                     req.Content = new ByteArrayContent(wireQuery);
@@ -5272,7 +5404,7 @@ namespace NetPulse.Bypass
                 // HttpClient.Timeout (1150ms < raceBudgetMs 1300-1400ms) throws TaskCanceledException with caller ct.IsCancellationRequested == false.
                 if (!ct.IsCancellationRequested &&
                     ReferenceEquals(client, _sharedDohHttpClient) &&
-                    sw.ElapsedMilliseconds >= 900)
+                    sw != null && sw.ElapsedMilliseconds >= 900)
                 {
                     RecordEndpointFailure(url);
                     RecordHttpPoolFailure(url);
@@ -5287,6 +5419,13 @@ namespace NetPulse.Bypass
                     RecordHttpPoolFailure(url);
                 }
                 return null;
+            }
+            finally
+            {
+                if (gateEntered)
+                {
+                    try { endpointGate.Release(); } catch { }
+                }
             }
         }
 
@@ -5311,34 +5450,36 @@ namespace NetPulse.Bypass
             long epoch = Interlocked.Read(ref _networkEpoch);
             foreach (var kv in DohTlsPool)
             {
-                ConcurrentStack<PooledDohTlsConn> stack = kv.Value;
-                if (stack == null || stack.IsEmpty)
+                DohTlsIpBucket bucket = kv.Value;
+                if (bucket == null) continue;
+                List<PooledDohTlsConn> toDispose = null;
+                lock (bucket.Sync)
                 {
-                    ConcurrentStack<PooledDohTlsConn> removedEmpty;
-                    DohTlsPool.TryRemove(kv.Key, out removedEmpty);
-                    continue;
-                }
-                var kept = new List<PooledDohTlsConn>(MaxPooledTlsPerEndpoint);
-                PooledDohTlsConn conn;
-                while (stack.TryPop(out conn))
-                {
-                    if (conn != null && conn.IsUsable(nowTicks, epoch) && kept.Count < MaxPooledTlsPerEndpoint)
+                    int keptCount = 0;
+                    for (int i = bucket.Conns.Count - 1; i >= 0; i--)
                     {
-                        kept.Add(conn);
+                        PooledDohTlsConn conn = bucket.Conns[i];
+                        if (conn != null && conn.IsUsable(nowTicks, epoch) && keptCount < MaxPooledTlsPerEndpoint)
+                        {
+                            keptCount++;
+                        }
+                        else
+                        {
+                            bucket.Conns.RemoveAt(i);
+                            if (conn != null)
+                            {
+                                if (toDispose == null) toDispose = new List<PooledDohTlsConn>(2);
+                                toDispose.Add(conn);
+                            }
+                        }
                     }
-                    else
+                }
+                if (toDispose != null)
+                {
+                    for (int i = 0; i < toDispose.Count; i++)
                     {
-                        conn?.Dispose();
+                        try { toDispose[i].Dispose(); } catch { }
                     }
-                }
-                for (int i = kept.Count - 1; i >= 0; i--)
-                {
-                    stack.Push(kept[i]);
-                }
-                if (kept.Count == 0 && stack.IsEmpty)
-                {
-                    ConcurrentStack<PooledDohTlsConn> removedEmpty;
-                    DohTlsPool.TryRemove(kv.Key, out removedEmpty);
                 }
             }
         }
@@ -5347,32 +5488,71 @@ namespace NetPulse.Bypass
         {
             foreach (var kv in DohTlsPool)
             {
-                PooledDohTlsConn conn;
-                while (kv.Value.TryPop(out conn))
+                DohTlsIpBucket bucket = kv.Value;
+                if (bucket == null) continue;
+                PooledDohTlsConn[] toDispose = null;
+                lock (bucket.Sync)
                 {
-                    conn?.Dispose();
+                    if (bucket.Conns.Count > 0)
+                    {
+                        toDispose = bucket.Conns.ToArray();
+                        bucket.Conns.Clear();
+                    }
+                }
+                if (toDispose != null)
+                {
+                    for (int i = 0; i < toDispose.Length; i++)
+                    {
+                        try { toDispose[i]?.Dispose(); } catch { }
+                    }
                 }
             }
             DohTlsPool.Clear();
         }
 
-        private static PooledDohTlsConn TakePooledDohConn(string poolKey)
+        private static PooledDohTlsConn TakePooledDohConn(string endpointIp, string poolKey)
         {
-            ConcurrentStack<PooledDohTlsConn> stack;
-            if (!DohTlsPool.TryGetValue(poolKey, out stack)) return null;
+            if (string.IsNullOrEmpty(endpointIp)) return null;
+            DohTlsIpBucket bucket;
+            if (!DohTlsPool.TryGetValue(endpointIp, out bucket) || bucket == null) return null;
             long nowTicks = DateTime.UtcNow.Ticks;
             long epoch = Interlocked.Read(ref _networkEpoch);
-            PooledDohTlsConn conn;
-            while (stack.TryPop(out conn))
+            PooledDohTlsConn chosen = null;
+            List<PooledDohTlsConn> stale = null;
+            lock (bucket.Sync)
             {
-                if (conn.IsUsable(nowTicks, epoch))
+                for (int i = bucket.Conns.Count - 1; i >= 0; i--)
                 {
-                    Interlocked.Increment(ref _tlsPoolHits);
-                    return conn;
+                    PooledDohTlsConn conn = bucket.Conns[i];
+                    if (conn == null)
+                    {
+                        bucket.Conns.RemoveAt(i);
+                        continue;
+                    }
+                    if (!string.Equals(conn.PoolKey, poolKey, StringComparison.Ordinal))
+                        continue;
+                    bucket.Conns.RemoveAt(i);
+                    if (conn.IsUsable(nowTicks, epoch))
+                    {
+                        chosen = conn;
+                        break;
+                    }
+                    if (stale == null) stale = new List<PooledDohTlsConn>(2);
+                    stale.Add(conn);
                 }
-                conn.Dispose();
             }
-            return null;
+            if (stale != null)
+            {
+                for (int i = 0; i < stale.Count; i++)
+                {
+                    try { stale[i].Dispose(); } catch { }
+                }
+            }
+            if (chosen != null)
+            {
+                Interlocked.Increment(ref _tlsPoolHits);
+            }
+            return chosen;
         }
 
         private static void ReturnPooledDohConn(PooledDohTlsConn conn)
@@ -5386,13 +5566,43 @@ namespace NetPulse.Bypass
                 return;
             }
             conn.LastUsedTicks = nowTicks;
-            ConcurrentStack<PooledDohTlsConn> stack = DohTlsPool.GetOrAdd(conn.PoolKey, _ => new ConcurrentStack<PooledDohTlsConn>());
-            if (stack.Count >= MaxPooledTlsPerEndpoint)
+            string ipKey = !string.IsNullOrEmpty(conn.EndpointIp) ? conn.EndpointIp : conn.PoolKey;
+            DohTlsIpBucket bucket = DohTlsPool.GetOrAdd(ipKey, _ => new DohTlsIpBucket());
+            bool stored = false;
+            List<PooledDohTlsConn> stale = null;
+            lock (bucket.Sync)
+            {
+                for (int i = bucket.Conns.Count - 1; i >= 0; i--)
+                {
+                    PooledDohTlsConn existing = bucket.Conns[i];
+                    if (existing == null || !existing.IsUsable(nowTicks, epoch))
+                    {
+                        bucket.Conns.RemoveAt(i);
+                        if (existing != null)
+                        {
+                            if (stale == null) stale = new List<PooledDohTlsConn>(2);
+                            stale.Add(existing);
+                        }
+                    }
+                }
+                // Atomic shared per-IP cap (<= MaxPooledTlsPerEndpoint across both real & spoof SNI keys)
+                if (bucket.Conns.Count < MaxPooledTlsPerEndpoint)
+                {
+                    bucket.Conns.Add(conn);
+                    stored = true;
+                }
+            }
+            if (stale != null)
+            {
+                for (int i = 0; i < stale.Count; i++)
+                {
+                    try { stale[i].Dispose(); } catch { }
+                }
+            }
+            if (!stored)
             {
                 conn.Dispose();
-                return;
             }
-            stack.Push(conn);
         }
 
         private static async Task<byte[]> QueryEndpointWireGatedAsync(
@@ -5582,7 +5792,7 @@ namespace NetPulse.Bypass
             string poolKey = ep.Ip + ":" + ep.Port + ":" + (spoofSni ? "spoof" : "real");
 
             // Fast path: reuse persistent keep-alive TLS socket (0 TCP RTT + 0 TLS RTT, capped at 350ms so zombie NAT drops fail fast)
-            PooledDohTlsConn pooled = TakePooledDohConn(poolKey);
+            PooledDohTlsConn pooled = TakePooledDohConn(ep.Ip, poolKey);
             if (pooled != null)
             {
                 try
@@ -5659,6 +5869,7 @@ namespace NetPulse.Bypass
 
                     var conn = new PooledDohTlsConn
                     {
+                        EndpointIp = ep.Ip,
                         PoolKey = poolKey,
                         RawSocket = socket,
                         TrackedLocalPort = trackedPort,

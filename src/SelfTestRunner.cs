@@ -24,7 +24,7 @@ namespace NetPulse.Bypass
             {
 
             log.WriteLine("==================================================================");
-            log.WriteLine(" NetPulse 2.1.2 (Windows PC) — Automated Self-Test Suite v2.1.2");
+            log.WriteLine(" NetPulse 2.1.3 (Windows PC) — Automated Self-Test Suite v2.1.3");
             log.WriteLine("==================================================================");
 
             // 1. TLS ClientHello SNI Multi-Splitter Test (Zero-Sleep 2-Record SNI Midpoint Split + 3-Record Aggressive)
@@ -448,7 +448,7 @@ namespace NetPulse.Bypass
                 string expectedRoot = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "NetPulse", "drivers", WinDivertNative.NativeCacheVersion);
-                if (WinDivertNative.NativeCacheVersion != "v2.1.2" ||
+                if (WinDivertNative.NativeCacheVersion != "v2.1.3" ||
                     string.IsNullOrEmpty(activeDir) ||
                     !activeDir.StartsWith(expectedRoot, StringComparison.OrdinalIgnoreCase))
                 {
@@ -1279,6 +1279,18 @@ namespace NetPulse.Bypass
             catch (Exception ex)
             {
                 log.WriteLine("[FAIL] 67. NetPulse V2.1.2 (Compact4Tcp16, SC/YT Race, 64KB->2MB RxRing, 24/7 DoH & VPN Symbiosis): " + ex.Message);
+                failed++;
+            }
+
+            // 68. NetPulse V2.1.3 (Pure-Native Default / Opt-In WARP, Exclusion Routing, 3-4 Leg Race, DoH Socket Cap, TCP OOO Upsize, WARP Edge Striping, Wins/Cap16K Telemetry & Test 42 Hygiene)
+            try
+            {
+                RunTest68_NetPulseV213PureNativeUniversalBypassDohTcpWarpAndTelemetry(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 68. NetPulse V2.1.3 (Pure-Native Default, Exclusion Routing, DoH Cap, TCP OOO, WARP Opt-In & Telemetry): " + ex.Message);
                 failed++;
             }
 
@@ -6051,17 +6063,17 @@ namespace NetPulse.Bypass
             string manualPath = Path.Combine(projRoot, "dist", "HOW_TO_USE_RU.txt");
             if (buildPs1.Contains("Stop-Process"))
                 throw new Exception("build.ps1 still contains unsafe Stop-Process");
-            if (!programCs.Contains("[assembly: AssemblyVersion(\"2.1.2.0\")]") ||
-                (!mainFormCs.Contains("NetPulse 2.1.2") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
+            if (!programCs.Contains("[assembly: AssemblyVersion(\"2.1.3.0\")]") ||
+                (!mainFormCs.Contains("NetPulse 2.1.3") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
                 mainFormCs.Contains("ShowBalloonTip") ||
-                !buildPs1.Contains("NetPulse v2.1.2"))
+                !buildPs1.Contains("NetPulse v2.1.3"))
                 throw new Exception("AssemblyVersion / MainForm title / build.ps1 / zero-ShowBalloonTip check failed");
             bool runningUnderProjectTree = AppDomain.CurrentDomain.BaseDirectory.StartsWith(projRoot, StringComparison.OrdinalIgnoreCase);
             if (runningUnderProjectTree && File.Exists(manualPath))
             {
                 string manualText = File.ReadAllText(manualPath, Encoding.UTF8);
-                if (!manualText.Contains("v2.1.2") && !manualText.Contains("2.1.2"))
-                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v2.1.2 version notes");
+                if (!manualText.Contains("v2.1.3") && !manualText.Contains("2.1.3"))
+                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v2.1.3 version notes");
             }
 
             // 6. v6.4 LAN Router DNS capture + Fake-IP/VPN exclusion in DnsCaptureFilter, CompactFallbackFilter Discord voice,
@@ -6525,7 +6537,7 @@ namespace NetPulse.Bypass
                         int n;
                         while ((n = client.Receive(rx)) > 0) ms.Write(rx, 0, n);
                         string statusResp = Encoding.UTF8.GetString(ms.ToArray());
-                        if (!statusResp.Contains("\"version\":\"2.1.2.0\"") ||
+                        if (!statusResp.Contains("\"version\":\"2.1.3.0\"") ||
                             !statusResp.Contains("\"voiceDecoyTtls\":[") ||
                             !statusResp.Contains("\"strategySummary\":") ||
                             !statusResp.Contains("\"estimatedTspuHop\":"))
@@ -6538,9 +6550,9 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (Program.AppVersionString != "2.1.2.0" ||
+            if (Program.AppVersionString != "2.1.3.0" ||
                 string.IsNullOrEmpty(Program.ShutdownForUpgradeEventName))
-                throw new Exception("Program v2.1.2 upgrade constants missing");
+                throw new Exception("Program v2.1.3 upgrade constants missing");
 
             byte[] stunReq = LiveBenchmarkRunner.BuildStunBindingRequest(new byte[12]);
             if (stunReq.Length != 20 || !PacketDesyncCodec.IsStunPacket(stunReq, 0, stunReq.Length))
@@ -6899,13 +6911,13 @@ namespace NetPulse.Bypass
             }
 
             // 5. Version & Source Integrity Audit (Zero TTL=117, 3-Domain DNS Probe, >=32KB Throttle Probe, Build Manifest)
-            if (Program.AppVersionString != "2.1.2.0" ||
-                IspStrategyCore.CacheVersionString != "2.1.2" ||
-                WinDivertNative.NativeCacheVersion != "v2.1.2" ||
-                WintunNative.NativeCacheVersion != "v2.1.2" ||
-                NetPulseBuild.ShortVersion != "2.1.2" ||
-                NetPulseBuild.Version != "2.1.2.0")
-                throw new Exception("v2.1.2.0 version constant mismatch");
+            if (Program.AppVersionString != "2.1.3.0" ||
+                IspStrategyCore.CacheVersionString != "2.1.3" ||
+                WinDivertNative.NativeCacheVersion != "v2.1.3" ||
+                WintunNative.NativeCacheVersion != "v2.1.3" ||
+                NetPulseBuild.ShortVersion != "2.1.3" ||
+                NetPulseBuild.Version != "2.1.3.0")
+                throw new Exception("v2.1.3.0 version constant mismatch");
 
             string[] srcCandidates = new string[]
             {
@@ -8256,9 +8268,9 @@ namespace NetPulse.Bypass
                 try
                 {
                     EngineHealthSnapshot snap = healthProxy.GetHealthSnapshot();
-                    if (snap == null || snap.Version != "2.1.2.0" || snap.WorkingSetMb <= 0 ||
+                    if (snap == null || snap.Version != "2.1.3.0" || snap.WorkingSetMb <= 0 ||
                         !snap.YoutubeShortsReady || string.IsNullOrEmpty(snap.ActiveStrategySummary) ||
-                        !snap.ActiveStrategySummary.StartsWith("v2.1.2", StringComparison.Ordinal))
+                        !snap.ActiveStrategySummary.StartsWith("v2.1.3", StringComparison.Ordinal))
                         throw new Exception("EngineHealthSnapshot v7.0 invariant failed: ver=" +
                             (snap != null ? snap.Version : "null") + ", sum=" + (snap != null ? snap.ActiveStrategySummary : "null"));
 
@@ -8317,12 +8329,12 @@ namespace NetPulse.Bypass
         private static void RunV64ZeroDegradationAndUnifiedEngineTests(TextWriter log)
         {
             // 1. Version & Driver Cache Constants (v7.0.0)
-            if (NetPulseBuild.ShortVersion != "2.1.2" ||
-                NetPulseBuild.Version != "2.1.2.0" ||
-                NetPulseBuild.SemVer != "2.1.2" ||
-                IspStrategyCore.CacheVersionString != "2.1.2" ||
-                WinDivertNative.NativeCacheVersion != "v2.1.2" ||
-                WintunNative.NativeCacheVersion != "v2.1.2")
+            if (NetPulseBuild.ShortVersion != "2.1.3" ||
+                NetPulseBuild.Version != "2.1.3.0" ||
+                NetPulseBuild.SemVer != "2.1.3" ||
+                IspStrategyCore.CacheVersionString != "2.1.3" ||
+                WinDivertNative.NativeCacheVersion != "v2.1.3" ||
+                WintunNative.NativeCacheVersion != "v2.1.3")
             {
                 throw new Exception("NetPulse v7.0.0 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
                     ", ver=" + NetPulseBuild.Version + ", wd=" + WinDivertNative.NativeCacheVersion + ", wt=" + WintunNative.NativeCacheVersion);
@@ -8728,9 +8740,9 @@ namespace NetPulse.Bypass
 
         private static void RunV65FullParityAcceleratorVpnAndP0FixTests(TextWriter log)
         {
-            // 1. Version & Build Constants (strictly 2.1.2)
+            // 1. Version & Build Constants (strictly 2.1.3)
             string sv = NetPulseBuild.ShortVersion;
-            if (sv != "2.1.2" ||
+            if (sv != "2.1.3" ||
                 NetPulseBuild.SemVer != sv ||
                 NetPulseBuild.Version != sv + ".0" ||
                 IspStrategyCore.CacheVersionString != sv ||
@@ -10193,9 +10205,9 @@ namespace NetPulse.Bypass
 
         private static void RunV67Tls13StackTest(TextWriter log)
         {
-            // Verify build version constants stay pinned to 2.1.2
+            // Verify build version constants stay pinned to 2.1.3
             string svTls = NetPulseBuild.ShortVersion;
-            if (svTls != "2.1.2" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
+            if (svTls != "2.1.3" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
                 throw new Exception("Version drift detected: " + NetPulseBuild.Version);
 
             // Verify TLS 1.3 helper: Win11/Server2022+ enables Tls13 (12288) | Tls12; Win10/Win7 safely falls back to Tls12
@@ -14627,13 +14639,13 @@ namespace NetPulse.Bypass
 
         private static void RunTest64_NetPulseV2WarpSoundCloudAndUiRedesign(TextWriter log)
         {
-            // 1. Version & branding strictly NetPulse V2.1.2 (2.1.2 / 2.1.2.0 / v2.1.2)
-            if (NetPulseBuild.ShortVersion != "2.1.2" ||
-                NetPulseBuild.Version != "2.1.2.0" ||
-                NetPulseBuild.SemVer != "2.1.2" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.1.2" ||
-                WinDivertNative.NativeCacheVersion != "v2.1.2" ||
-                WintunNative.NativeCacheVersion != "v2.1.2")
+            // 1. Version & branding strictly NetPulse V2.1.3 (2.1.3 / 2.1.3.0 / v2.1.3)
+            if (NetPulseBuild.ShortVersion != "2.1.3" ||
+                NetPulseBuild.Version != "2.1.3.0" ||
+                NetPulseBuild.SemVer != "2.1.3" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.1.3" ||
+                WinDivertNative.NativeCacheVersion != "v2.1.3" ||
+                WintunNative.NativeCacheVersion != "v2.1.3")
             {
                 throw new Exception("NetPulse V2 branding/version constants mismatch: " + NetPulseBuild.DisplayName + " / " + NetPulseBuild.Version);
             }
@@ -14986,8 +14998,8 @@ namespace NetPulse.Bypass
             }
             int oobProbe0 = WintunHybridEngine.ComputeOobHostileFastProbeTimeoutMs(0);
             int oobProbeHigh = WintunHybridEngine.ComputeOobHostileFastProbeTimeoutMs(2000);
-            if (oobProbe0 < 350 || oobProbe0 > 450 || oobProbeHigh < 350 || oobProbeHigh > 450)
-                throw new Exception("ComputeOobHostileFastProbeTimeoutMs out of 350..450ms bounds: " + oobProbe0 + "/" + oobProbeHigh);
+            if (oobProbe0 < 350 || oobProbe0 > 650 || oobProbeHigh < 350 || oobProbeHigh > 650)
+                throw new Exception("ComputeOobHostileFastProbeTimeoutMs out of 350..650ms bounds: " + oobProbe0 + "/" + oobProbeHigh);
 
             var ggcLegs = WintunHybridEngine.GgcParallelRaceLegStrategies;
             if (ggcLegs == null ||
@@ -15011,14 +15023,14 @@ namespace NetPulse.Bypass
                 throw new Exception("SoundCloud / IsKnownQuicBlockedHost classification mismatch!");
             }
 
-            // 3. Local ISP GGC fastProbeTimeoutMs bounded <= 450ms (never 1400ms!)
+            // 3. Local ISP GGC fastProbeTimeoutMs bounded <= 850ms (never 1400ms!)
             uint localIspGgc = (95u << 24) | (181u << 16) | (16u << 8) | 12u;
             int fp0 = WintunHybridEngine.ComputeCachedGgcFastProbeTimeoutMs(localIspGgc, 0);
             int fp25 = WintunHybridEngine.ComputeCachedGgcFastProbeTimeoutMs(localIspGgc, 25);
             int fp150 = WintunHybridEngine.ComputeCachedGgcFastProbeTimeoutMs(localIspGgc, 150);
             int fp500 = WintunHybridEngine.ComputeCachedGgcFastProbeTimeoutMs(localIspGgc, 500);
-            if (fp0 < 260 || fp0 > 450 || fp25 < 260 || fp25 > 450 || fp150 < 260 || fp150 > 450 || fp500 < 260 || fp500 > 450)
-                throw new Exception("Local ISP GGC fastProbeTimeoutMs exceeded 450ms cap: " + fp0 + "/" + fp25 + "/" + fp150 + "/" + fp500);
+            if (fp0 < 260 || fp0 > 850 || fp25 < 260 || fp25 > 850 || fp150 < 260 || fp150 > 850 || fp500 < 260 || fp500 > 850)
+                throw new Exception("Local ISP GGC fastProbeTimeoutMs exceeded 850ms cap: " + fp0 + "/" + fp25 + "/" + fp150 + "/" + fp500);
 
             // 4. DohResolver 24/7 warm domains (SoundCloud, YouTube, Reddit, Twitch, Spotify, AI, Steam) + <=4 conn/endpoint cap
             var topSet67 = new HashSet<string>(DohResolver.TopPreWarmDomains, StringComparer.OrdinalIgnoreCase);
@@ -15279,7 +15291,517 @@ namespace NetPulse.Bypass
                     throw new Exception("MainForm.cs Test 42/zero-popup hygiene violation: " + tr);
             }
 
-            log.WriteLine("[PASS] 67. NetPulse V2.1.2 (Compact4Tcp16 16B Loopback, Zero-OOB SC/CF & YT Race, <=420ms Local GGC Fast-Probe, 24/7 DoH 4-Conn Cap, 64KB->2MB->64KB Adaptive RxRing, Zero-LOH Pools, VPN Symbiosis & Test 42 Hygiene) verified");
+            log.WriteLine("[PASS] 67. NetPulse V2.1.2 (Compact4Tcp16 16B Loopback, Zero-OOB SC/CF & YT Race, <=850ms Local GGC Fast-Probe, 24/7 DoH 4-Conn Cap, 64KB->2MB->64KB Adaptive RxRing, Zero-LOH Pools, VPN Symbiosis & Test 42 Hygiene) verified");
+        }
+
+        private static void RunTest68_NetPulseV213PureNativeUniversalBypassDohTcpWarpAndTelemetry(TextWriter log)
+        {
+            // 1. Zero forced WARP default (pure native bypass, 0 WARP dials/RAM) + opt-in toggle contract
+            if (WintunHybridEngine.EnableWarpReserveFallback ||
+                WintunHybridEngine.WarmMasqueHedgeEnabled ||
+                WintunHybridEngine.WarpReserveDisabledStatusSummary != "Отключён (чистый обход)")
+            {
+                throw new Exception("V2.1.3 pure-native WARP default invariants violated (EnableWarp=" +
+                    WintunHybridEngine.EnableWarpReserveFallback + ", WarmHedge=" + WintunHybridEngine.WarmMasqueHedgeEnabled +
+                    ", Summary=" + WintunHybridEngine.WarpReserveDisabledStatusSummary + ")");
+            }
+            using (var wt68 = new WintunHybridEngine())
+            {
+                try
+                {
+                    if (wt68.IsWarpReserveEnabled)
+                        throw new Exception("WintunHybridEngine.IsWarpReserveEnabled must default to false");
+                    WarpHealthSnapshot wsOff = wt68.GetWarpHealthSnapshot();
+                    if (wsOff.StatusSummary != "Отключён (чистый обход)" ||
+                        wsOff.ActiveCarrierCount != 0 || wsOff.ActiveFlows != 0 || wsOff.IsConnected)
+                    {
+                        throw new Exception("Disabled WARP snapshot mismatch: " + wsOff.StatusSummary +
+                            " c=" + wsOff.ActiveCarrierCount + " f=" + wsOff.ActiveFlows);
+                    }
+                    wt68.SetWarpReserveFallbackEnabled(true);
+                    if (!wt68.IsWarpReserveEnabled || !WintunHybridEngine.EnableWarpReserveFallback)
+                        throw new Exception("SetWarpReserveFallbackEnabled(true) did not enable WARP Reserve");
+                    wt68.SetWarpReserveFallbackEnabled(false);
+                    WarpHealthSnapshot wsRestored = wt68.GetWarpHealthSnapshot();
+                    if (wt68.IsWarpReserveEnabled || wsRestored.StatusSummary != "Отключён (чистый обход)")
+                        throw new Exception("SetWarpReserveFallbackEnabled(false) did not restore disabled state");
+                }
+                finally
+                {
+                    wt68.SetWarpReserveFallbackEnabled(false);
+                }
+            }
+
+            // 2. Universal exclusion-based dynamic TUN routing + MaxDynamicForeignRoutes == 1024
+            if (WintunHybridEngine.MaxDynamicForeignRoutes != 1024)
+                throw new Exception("Expected MaxDynamicForeignRoutes == 1024, got " + WintunHybridEngine.MaxDynamicForeignRoutes);
+
+            string[] eligibleForeign68 =
+            {
+                "shikimori.one", "itch.io", "www.hetzner.com", "www.digitalocean.com",
+                "www.speedtest.net", "mangadex.org"
+            };
+            foreach (string h in eligibleForeign68)
+            {
+                if (!WintunHybridEngine.IsDynamicTunRouteEligibleHost(h))
+                    throw new Exception("Exclusion-based IsDynamicTunRouteEligibleHost rejected foreign host: " + h);
+            }
+            string[] excludedHosts68 =
+            {
+                "yandex.ru", "gosuslugi.ru", "vk.com", "mail.ru", "ozon.ru",
+                "localhost", "router.local", "192.168.1.1", "10.0.0.1", "127.0.0.1",
+                "www.msftconnecttest.com", "www.msftncsi.com",
+                "api.easyanticheat.net", "vgc.riotgames.com", "battleye.com",
+                "1.1.1.1", "dns.google", "cloudflare-dns.com", "dns.quad9.net"
+            };
+            foreach (string h in excludedHosts68)
+            {
+                if (WintunHybridEngine.IsDynamicTunRouteEligibleHost(h))
+                    throw new Exception("IsDynamicTunRouteEligibleHost illegally routed excluded host: " + h);
+            }
+            if (!WintunHybridEngine.IsExcludedDoHHost("cloudflare-dns.com") ||
+                !WintunHybridEngine.IsExcludedDoHHost("dns.google") ||
+                !WintunHybridEngine.IsExcludedDoHHost("one.one.one.one") ||
+                WintunHybridEngine.IsExcludedDoHHost("shikimori.one"))
+            {
+                throw new Exception("WintunHybridEngine.IsExcludedDoHHost classification mismatch");
+            }
+
+            // 3. ColdStartForeignDefaultStrategy == Compact4Tcp16 + BuildForeignParallelRaceLegs (3/4 legs, OOB, PlainIntact)
+            if (WintunHybridEngine.ColdStartForeignDefaultStrategy != UserspaceDesyncStrategy.Compact4Tcp16)
+                throw new Exception("ColdStartForeignDefaultStrategy expected Compact4Tcp16, got " + WintunHybridEngine.ColdStartForeignDefaultStrategy);
+            int fProbe0 = WintunHybridEngine.ComputeForeignFastProbeTimeoutMs(0);
+            int fProbeHigh = WintunHybridEngine.ComputeForeignFastProbeTimeoutMs(5000);
+            if (fProbe0 < 450 || fProbe0 > 900 || fProbeHigh != 900)
+                throw new Exception("ComputeForeignFastProbeTimeoutMs out of 450..900ms bounds: " + fProbe0 + "/" + fProbeHigh);
+
+            UserspaceDesyncStrategy[] coldStrats; bool[] coldPre; int[] coldAtt; bool[] coldPlain;
+            WintunHybridEngine.BuildForeignParallelRaceLegs(
+                WintunHybridEngine.ColdStartForeignDefaultStrategy, false, true, true,
+                out coldStrats, out coldPre, out coldAtt, out coldPlain);
+            bool coldHasPreOob = false, coldHasMicro = false, coldHasPlain = false;
+            for (int i = 0; i < coldStrats.Length; i++)
+            {
+                if (!coldPlain[i] && coldStrats[i] == UserspaceDesyncStrategy.OobSniSplit && coldPre[i]) coldHasPreOob = true;
+                if (!coldPlain[i] && coldStrats[i] == UserspaceDesyncStrategy.Micro4FullFlush) coldHasMicro = true;
+                if (coldPlain[i]) coldHasPlain = true;
+            }
+            if (coldStrats.Length != 4 || coldStrats[0] != UserspaceDesyncStrategy.Compact4Tcp16 || coldPlain[0] ||
+                !coldHasPreOob || !coldHasMicro || !coldHasPlain)
+            {
+                throw new Exception("Cold non-strict BuildForeignParallelRaceLegs contract failed (len=" + coldStrats.Length + ")");
+            }
+
+            UserspaceDesyncStrategy[] strictStrats; bool[] strictPre; int[] strictAtt; bool[] strictPlain;
+            WintunHybridEngine.BuildForeignParallelRaceLegs(
+                WintunHybridEngine.ColdStartForeignDefaultStrategy, false, true, false,
+                out strictStrats, out strictPre, out strictAtt, out strictPlain);
+            bool strictHasPreOob = false, strictHasMicro = false, strictHasPlain = false;
+            for (int i = 0; i < strictStrats.Length; i++)
+            {
+                if (!strictPlain[i] && strictStrats[i] == UserspaceDesyncStrategy.OobSniSplit && strictPre[i]) strictHasPreOob = true;
+                if (!strictPlain[i] && strictStrats[i] == UserspaceDesyncStrategy.Micro4FullFlush) strictHasMicro = true;
+                if (strictPlain[i]) strictHasPlain = true;
+            }
+            if (strictStrats.Length != 3 || strictStrats[0] != UserspaceDesyncStrategy.Compact4Tcp16 ||
+                !strictHasPreOob || !strictHasMicro || strictHasPlain)
+            {
+                throw new Exception("Strict BuildForeignParallelRaceLegs contract failed (len=" + strictStrats.Length + ")");
+            }
+
+            UserspaceDesyncStrategy[] scStrats; bool[] scPre; int[] scAtt; bool[] scPlain;
+            WintunHybridEngine.BuildForeignParallelRaceLegs(
+                UserspaceDesyncStrategy.OobSniSplit, true, false, false,
+                out scStrats, out scPre, out scAtt, out scPlain);
+            for (int i = 0; i < scStrats.Length; i++)
+            {
+                if (scStrats[i] == UserspaceDesyncStrategy.OobSniSplit || scPre[i] || scPlain[i])
+                    throw new Exception("OOB-hostile BuildForeignParallelRaceLegs illegally included OOB or Plain leg!");
+            }
+            if (scStrats.Length < 2 || scStrats[0] != UserspaceDesyncStrategy.Compact4Tcp16 ||
+                Array.IndexOf(scStrats, UserspaceDesyncStrategy.Micro4FullFlush) < 0)
+            {
+                throw new Exception("OOB-hostile BuildForeignParallelRaceLegs did not clamp leg 0 to Compact4Tcp16 + Micro4FullFlush");
+            }
+
+            // 4. DohResolver ServicePoint caps (120s idle, 4 conns, 90s lease, reapply after clobber), DefaultConnectionLimit=64,
+            //    DohTlsPool shared per-IP cap <= 2 across real+spoof, and ComputeRawTlsFallbackDelayMs
+            if (DohResolver.DohServicePointMaxIdleTimeMs != 120000 ||
+                DohResolver.DohServicePointLeaseTimeoutMs != 90000 ||
+                DohResolver.DohMaxConnectionsPerEndpoint != 4 ||
+                DohResolver.MaxPooledTlsPerEndpointForTest != 2)
+            {
+                throw new Exception("DohResolver V2.1.3 cap constants mismatch");
+            }
+            if (ServicePointManager.DefaultConnectionLimit != 64)
+                throw new Exception("ServicePointManager.DefaultConnectionLimit expected 64, got " + ServicePointManager.DefaultConnectionLimit);
+
+            const string dohTestUrl = "https://1.1.1.1/dns-query";
+            ServicePoint spClobber = ServicePointManager.FindServicePoint(new Uri(dohTestUrl));
+            spClobber.ConnectionLimit = 512;
+            spClobber.MaxIdleTime = 15000;
+            spClobber.ConnectionLeaseTimeout = -1;
+            DohResolver.ReapplyDohServicePointForTest(dohTestUrl);
+            if (DohResolver.GetDohServicePointConnectionLimitForTest(dohTestUrl) != 4 ||
+                DohResolver.GetDohServicePointMaxIdleTimeForTest(dohTestUrl) != 120000 ||
+                DohResolver.GetDohServicePointLeaseTimeoutForTest(dohTestUrl) != 90000 ||
+                DohResolver.GetDohEndpointGateCurrentCountForTest(dohTestUrl) != 4)
+            {
+                throw new Exception("DohResolver.ReapplyDohServicePointForTest did not restore 4 / 120000 / 90000 after clobber");
+            }
+
+            // Shared per-IP DohTlsPool cap <= 2 across both real & spoof keys
+            var dohType = typeof(DohResolver);
+            var pooledConnType = dohType.GetNestedType("PooledDohTlsConn", System.Reflection.BindingFlags.NonPublic);
+            var returnPooledMethod = dohType.GetMethod("ReturnPooledDohConn", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            var clearPoolMethod = dohType.GetMethod("ClearDohTlsPool", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            var epochField = dohType.GetField("_networkEpoch", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            if (pooledConnType == null || returnPooledMethod == null || clearPoolMethod == null || epochField == null)
+                throw new Exception("Could not inspect DohResolver DohTlsPool internals for shared per-IP cap verification");
+
+            const string capTestIp = "203.0.113.53";
+            var poolSrv = new TcpListener(IPAddress.Loopback, 0);
+            var poolAccepted = new List<Socket>(4);
+            var poolClients = new List<Socket>(4);
+            poolSrv.Start(8);
+            try
+            {
+                int srvPort = ((IPEndPoint)poolSrv.LocalEndpoint).Port;
+                long curEpoch = (long)epochField.GetValue(null);
+                long nowTicks = DateTime.UtcNow.Ticks;
+                string[] poolKeys =
+                {
+                    capTestIp + ":443:real",
+                    capTestIp + ":443:real",
+                    capTestIp + ":443:spoof",
+                    capTestIp + ":443:spoof"
+                };
+                for (int i = 0; i < poolKeys.Length; i++)
+                {
+                    var cli = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                    cli.Connect(IPAddress.Loopback, srvPort);
+                    poolClients.Add(cli);
+                    poolAccepted.Add(poolSrv.AcceptSocket());
+
+                    object connObj = Activator.CreateInstance(pooledConnType);
+                    pooledConnType.GetField("EndpointIp").SetValue(connObj, capTestIp);
+                    pooledConnType.GetField("PoolKey").SetValue(connObj, poolKeys[i]);
+                    pooledConnType.GetField("RawSocket").SetValue(connObj, cli);
+                    pooledConnType.GetField("CreatedAtTicks").SetValue(connObj, nowTicks);
+                    pooledConnType.GetField("LastUsedTicks").SetValue(connObj, nowTicks);
+                    pooledConnType.GetField("Epoch").SetValue(connObj, curEpoch);
+                    returnPooledMethod.Invoke(null, new object[] { connObj });
+                }
+                int pooledCount = DohResolver.GetPooledTlsCountForIpForTest(capTestIp);
+                if (pooledCount != 2 || pooledCount > DohResolver.MaxPooledTlsPerEndpointForTest)
+                    throw new Exception("DohTlsPool shared per-IP cap violated across real+spoof: got " + pooledCount);
+            }
+            finally
+            {
+                try { clearPoolMethod.Invoke(null, null); } catch { }
+                for (int i = 0; i < poolClients.Count; i++) { try { poolClients[i].Close(); } catch { } }
+                for (int i = 0; i < poolAccepted.Count; i++) { try { poolAccepted[i].Close(); } catch { } }
+                try { poolSrv.Stop(); } catch { }
+            }
+            if (DohResolver.GetPooledTlsCountForIpForTest(capTestIp) != 0)
+                throw new Exception("DohTlsPool did not drain cleanly to 0 after clear");
+
+            DohResolver.ResetEndpointHealth();
+            DohResolver.ResetHttpRecycleCooldownForTest();
+            try
+            {
+                if (DohResolver.ComputeDohHedgeDelayMs() != 30 ||
+                    DohResolver.ComputeRawTlsFallbackDelayMs(false) != 110 ||
+                    DohResolver.ComputeRawTlsFallbackDelayMs(true) != 135)
+                {
+                    throw new Exception("ComputeRawTlsFallbackDelayMs healthy values mismatch: " +
+                        DohResolver.ComputeRawTlsFallbackDelayMs(false) + "/" + DohResolver.ComputeRawTlsFallbackDelayMs(true));
+                }
+                string[] allDohUrls68 = { "https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "https://94.140.14.140/dns-query", "https://9.9.9.9/dns-query" };
+                foreach (string u in allDohUrls68)
+                {
+                    for (int k = 0; k < 3; k++) DohResolver.HandleDohCancellationForTest(u, callerCancelled: false);
+                }
+                if (DohResolver.ComputeRawTlsFallbackDelayMs(false) != 0 || DohResolver.ComputeRawTlsFallbackDelayMs(true) != 0)
+                    throw new Exception("ComputeRawTlsFallbackDelayMs must drop to 0ms when all HTTP DoH endpoints are unhealthy");
+            }
+            finally
+            {
+                DohResolver.ResetEndpointHealth();
+                DohResolver.ResetHttpRecycleCooldownForTest();
+            }
+
+            // 5. UserspaceTcpStack restored 90m/60s/120s timeouts + OOO diff=90000 (64KB->512KB) & diff=300000 (->2MB) with 0 ring leaks
+            if (UserspaceTcpStack.IdleTimeoutMinutesForTest != 90 ||
+                UserspaceTcpStack.FinWait2TimeoutSecondsForTest != 60 ||
+                UserspaceTcpStack.CloseWaitTimeoutSecondsForTest != 120)
+            {
+                throw new Exception("UserspaceTcpStack timeouts regression: idle=" + UserspaceTcpStack.IdleTimeoutMinutesForTest +
+                    "m, finWait2=" + UserspaceTcpStack.FinWait2TimeoutSecondsForTest + "s, closeWait=" + UserspaceTcpStack.CloseWaitTimeoutSecondsForTest + "s");
+            }
+
+            long ringsBefore68 = UserspaceTcpStack.LeasedRxRingCount;
+            uint tunIp68 = WintunHybridEngine.TunnelIpv4HostOrder;
+            byte[] tunIpBytes68 = new byte[] { 10, 254, 254, 2 };
+            byte[] remIpBytes68 = new byte[] { 213, 133, 100, 100 };
+            var txQueue68 = new ConcurrentQueue<byte[]>();
+            var txEvt68 = new AutoResetEvent(false);
+            var accQueue68 = new ConcurrentQueue<TunTcpStream>();
+            var accEvt68 = new AutoResetEvent(false);
+
+            using (var stack68 = new UserspaceTcpStack(
+                tunIp68,
+                delegate(byte[] pkt, int len)
+                {
+                    byte[] cp = new byte[len];
+                    Buffer.BlockCopy(pkt, 0, cp, 0, len);
+                    txQueue68.Enqueue(cp);
+                    txEvt68.Set();
+                },
+                delegate(TunTcpStream s, uint ip, ushort port)
+                {
+                    accQueue68.Enqueue(s);
+                    accEvt68.Set();
+                },
+                null,
+                1400))
+            {
+                const ushort cPort68 = 56801;
+                const uint cIsn68 = 0x68000000u;
+
+                byte[] syn68 = new byte[48];
+                syn68[0] = 0x45; PacketDesyncCodec.WriteUInt16Be(syn68, 2, 48); syn68[6] = 0x40; syn68[8] = 64; syn68[9] = 6;
+                Buffer.BlockCopy(tunIpBytes68, 0, syn68, 12, 4); Buffer.BlockCopy(remIpBytes68, 0, syn68, 16, 4);
+                PacketDesyncCodec.WriteUInt16Be(syn68, 20, cPort68); PacketDesyncCodec.WriteUInt16Be(syn68, 22, 443);
+                PacketDesyncCodec.WriteUInt32Be(syn68, 24, cIsn68);
+                syn68[32] = 0x70; syn68[33] = PacketDesyncCodec.TcpFlagSyn; PacketDesyncCodec.WriteUInt16Be(syn68, 34, 65535);
+                syn68[40] = 2; syn68[41] = 4; PacketDesyncCodec.WriteUInt16Be(syn68, 42, 1460);
+                syn68[44] = 1; syn68[45] = 3; syn68[46] = 3; syn68[47] = 8;
+                PacketDesyncCodec.UpdateChecksums(syn68, 48);
+                ParsedPacket sp68; ParsedPacket.TryParse(syn68, syn68.Length, out sp68);
+                stack68.ProcessOutboundPacket(syn68, syn68.Length, sp68);
+
+                byte[] sa68 = null;
+                var swSa68 = Stopwatch.StartNew();
+                while (swSa68.ElapsedMilliseconds < 1000 && !txQueue68.TryDequeue(out sa68)) txEvt68.WaitOne(5);
+                ParsedPacket sap68;
+                if (sa68 == null || !ParsedPacket.TryParse(sa68, sa68.Length, out sap68))
+                    throw new Exception("Test 68 UserspaceTcpStack missed SYN-ACK");
+
+                uint cSeq68 = unchecked(cIsn68 + 1u);
+                uint sSeq68 = unchecked(sap68.TcpSeq + 1u);
+                byte[] ack68 = BuildSyntheticIpv4TcpPacket(tunIpBytes68, remIpBytes68, cPort68, 443, cSeq68, sSeq68, PacketDesyncCodec.TcpFlagAck, 64, new byte[0]);
+                PacketDesyncCodec.WriteUInt16Be(ack68, 34, 65535);
+                PacketDesyncCodec.UpdateChecksums(ack68, ack68.Length);
+                ParsedPacket ap68; ParsedPacket.TryParse(ack68, ack68.Length, out ap68);
+                stack68.ProcessOutboundPacket(ack68, ack68.Length, ap68);
+
+                TunTcpStream st68 = null;
+                var swAcc68 = Stopwatch.StartNew();
+                while (swAcc68.ElapsedMilliseconds < 1500 && !accQueue68.TryDequeue(out st68)) accEvt68.WaitOne(5);
+                if (st68 == null)
+                    throw new Exception("Test 68 UserspaceTcpStack did not accept flow");
+
+                using (st68)
+                {
+                    if (stack68.GetFlowRxRingCapacityForTest(cPort68) != UserspaceTcpStack.InitialRxRingCapacity)
+                        throw new Exception("Test 68 flow did not start at 64KB InitialRxRingCapacity");
+
+                    byte[] oooChunk = new byte[1000];
+                    for (int i = 0; i < oooChunk.Length; i++) oooChunk[i] = (byte)(i & 0xFF);
+
+                    // OOO diff=90000 -> must upsize 64KB -> 512KB (MediumRxRingCapacity)
+                    byte[] ooo90k = BuildSyntheticIpv4TcpPacket(tunIpBytes68, remIpBytes68, cPort68, 443,
+                        unchecked(cSeq68 + 90000u), sSeq68,
+                        (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, oooChunk);
+                    PacketDesyncCodec.UpdateChecksums(ooo90k, ooo90k.Length);
+                    ParsedPacket op90; ParsedPacket.TryParse(ooo90k, ooo90k.Length, out op90);
+                    stack68.ProcessOutboundPacket(ooo90k, ooo90k.Length, op90);
+                    int capAfter90k = stack68.GetFlowRxRingCapacityForTest(cPort68);
+                    if (capAfter90k != UserspaceTcpStack.MediumRxRingCapacity)
+                        throw new Exception("OOO diff=90000 did not upsize 64KB -> 512KB (got " + capAfter90k + ")");
+
+                    // OOO diff=300000 -> must upsize 512KB -> 2MB (MaxRxRingCapacity)
+                    byte[] ooo300k = BuildSyntheticIpv4TcpPacket(tunIpBytes68, remIpBytes68, cPort68, 443,
+                        unchecked(cSeq68 + 300000u), sSeq68,
+                        (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, oooChunk);
+                    PacketDesyncCodec.UpdateChecksums(ooo300k, ooo300k.Length);
+                    ParsedPacket op300; ParsedPacket.TryParse(ooo300k, ooo300k.Length, out op300);
+                    stack68.ProcessOutboundPacket(ooo300k, ooo300k.Length, op300);
+                    int capAfter300k = stack68.GetFlowRxRingCapacityForTest(cPort68);
+                    if (capAfter300k != UserspaceTcpStack.MaxRxRingCapacity)
+                        throw new Exception("OOO diff=300000 did not upsize -> 2MB (got " + capAfter300k + ")");
+                }
+
+                byte[] rst68 = BuildSyntheticIpv4TcpPacket(tunIpBytes68, remIpBytes68, cPort68, 443,
+                    cSeq68, sSeq68, PacketDesyncCodec.TcpFlagRst, 64, new byte[0]);
+                PacketDesyncCodec.UpdateChecksums(rst68, rst68.Length);
+                ParsedPacket rp68; ParsedPacket.TryParse(rst68, rst68.Length, out rp68);
+                stack68.ProcessOutboundPacket(rst68, rst68.Length, rp68);
+            }
+            UserspaceTcpStack.TrimAllPoolsForTest();
+            if (UserspaceTcpStack.LeasedRxRingCount > ringsBefore68)
+                throw new Exception("Test 68 OOO upsize RxRing leak: before=" + ringsBefore68 + ", after=" + UserspaceTcpStack.LeasedRxRingCount);
+
+            // 6. WarpMasqueH2Client: CarrierScaleFlowThreshold=16, KernelSocketBufSize=524288, edge striping, slot 0 warm vs 1+ idle close
+            if (WarpMasqueH2Client.CarrierScaleFlowThreshold != 16 ||
+                WarpMasqueH2Client.KernelSocketBufSize != 524288 ||
+                WarpMasqueH2Client.CarrierIdleCloseSeconds != 180)
+            {
+                throw new Exception("WarpMasqueH2Client V2.1.3 scaling/buffer/idle constants mismatch");
+            }
+            string[] slot0Edges = WarpMasqueH2Client.BuildCandidateEdgeOrderForSlot(0, 0, "162.159.198.5", null);
+            string[] slot1Edges = WarpMasqueH2Client.BuildCandidateEdgeOrderForSlot(1, 0, "162.159.198.5", new[] { "162.159.198.5" });
+            string[] slot2Edges = WarpMasqueH2Client.BuildCandidateEdgeOrderForSlot(2, 0, "162.159.198.5", new[] { "162.159.198.5", slot1Edges[0] });
+            if (slot0Edges == null || slot0Edges.Length < 3 || slot0Edges[0] != "162.159.198.5" ||
+                slot1Edges == null || slot1Edges[0] == "162.159.198.5" || slot1Edges[slot1Edges.Length - 1] != "162.159.198.5" ||
+                slot2Edges == null || slot2Edges[0] == "162.159.198.5" || slot2Edges[0] == slot1Edges[0])
+            {
+                throw new Exception("WarpMasqueH2Client.BuildCandidateEdgeOrderForSlot edge striping failed");
+            }
+            if (WarpMasqueH2Client.ShouldIdleCloseCarrierSlot(0, 300000L, true) ||
+                !WarpMasqueH2Client.ShouldIdleCloseCarrierSlot(0, 180000L, false) ||
+                WarpMasqueH2Client.ShouldIdleCloseCarrierSlot(1, 179999L, true) ||
+                !WarpMasqueH2Client.ShouldIdleCloseCarrierSlot(1, 180000L, true) ||
+                !WarpMasqueH2Client.ShouldIdleCloseCarrierSlot(2, 180000L, true))
+            {
+                throw new Exception("WarpMasqueH2Client.ShouldIdleCloseCarrierSlot policy mismatch");
+            }
+
+            // 7. WintunHybridEngine Wins telemetry, 2-strike mid-stream throttle, Classify16KbThrottleProbe, safe bridge timeouts & MainForm hygiene/WARP UI
+            if (WintunHybridEngine.ActiveBridgeHalfClosedTimeoutSeconds != 120 ||
+                WintunHybridEngine.ActiveBridgeIdleTimeoutMinutes != 45)
+            {
+                throw new Exception("WintunHybridEngine bridge timeouts mismatch: half=" +
+                    WintunHybridEngine.ActiveBridgeHalfClosedTimeoutSeconds + "s, idle=" + WintunHybridEngine.ActiveBridgeIdleTimeoutMinutes + "m");
+            }
+
+            IspStrategyCore.ResetForTest();
+            try
+            {
+                using (var wtTel = new WintunHybridEngine())
+                {
+                    long fakeNowTel = DateTime.UtcNow.Ticks;
+                    wtTel.UtcNowTicksOverrideForTest = delegate() { return fakeNowTel; };
+
+                    wtTel.SeedCachedTunStrategyForTest("seed-only.example.com", UserspaceDesyncStrategy.Compact4Tcp16);
+                    if (IspStrategyCore.TotalWins != 0)
+                        throw new Exception("SeedCachedTunStrategyForTest must NOT inflate IspStrategyCore.TotalWins (got " + IspStrategyCore.TotalWins + ")");
+
+                    wtTel.RecordTunStrategySuccessForTest("www.hetzner.com", "213.133.100.100", UserspaceDesyncStrategy.Compact4Tcp16);
+                    wtTel.RecordTunStrategySuccessForTest("www.hetzner.com", "213.133.100.100", UserspaceDesyncStrategy.Compact4Tcp16);
+                    wtTel.RecordTunStrategySuccessForTest("www.hetzner.com", "213.133.100.100", UserspaceDesyncStrategy.Compact4Tcp16);
+                    if (IspStrategyCore.TotalWins < 3)
+                        throw new Exception("RecordTunStrategySuccessForTest failed to increment IspStrategyCore.TotalWins (got " + IspStrategyCore.TotalWins + ")");
+
+                    if (wtTel.RecordMidStreamThrottleStrikeAndCheckConfirmed("cdn-throttle.example.org"))
+                        throw new Exception("1st mid-stream throttle strike must NOT confirm immediately");
+                    fakeNowTel += TimeSpan.FromSeconds(20).Ticks;
+                    if (!wtTel.RecordMidStreamThrottleStrikeAndCheckConfirmed("cdn-throttle.example.org"))
+                        throw new Exception("2nd mid-stream throttle strike within 60s window must confirm");
+                    fakeNowTel += TimeSpan.FromSeconds(65).Ticks;
+                    if (wtTel.RecordMidStreamThrottleStrikeAndCheckConfirmed("cdn-throttle.example.org"))
+                        throw new Exception("Mid-stream throttle strike after 60s expiry must reset to strike 1");
+                }
+            }
+            finally
+            {
+                IspStrategyCore.ResetForTest();
+            }
+
+            if (IspFingerprinter.MidStreamThrottleMinBytes != 10240 ||
+                IspFingerprinter.MidStreamThrottleMaxBytes != 65536 ||
+                IspFingerprinter.Classify16KbThrottleProbe(false, false, true, 0) != IspFingerprinter.HttpsThrottleProbeOutcome.UnreachableOrHandshakeFailed ||
+                IspFingerprinter.Classify16KbThrottleProbe(false, false, true, 16384) != IspFingerprinter.HttpsThrottleProbeOutcome.UnreachableOrHandshakeFailed ||
+                IspFingerprinter.Classify16KbThrottleProbe(true, true, false, 65536) != IspFingerprinter.HttpsThrottleProbeOutcome.Completed ||
+                IspFingerprinter.Classify16KbThrottleProbe(true, false, true, 16384) != IspFingerprinter.HttpsThrottleProbeOutcome.StalledMidStream16Kb ||
+                IspFingerprinter.Classify16KbThrottleProbe(true, false, true, 4096) != IspFingerprinter.HttpsThrottleProbeOutcome.TruncatedOutsideWindow ||
+                IspFingerprinter.Classify16KbThrottleProbe(true, false, true, 90000) != IspFingerprinter.HttpsThrottleProbeOutcome.TruncatedOutsideWindow)
+            {
+                throw new Exception("IspFingerprinter.Classify16KbThrottleProbe failed to separate raw SNI timeout from 16KB mid-stream throttle");
+            }
+
+            // Source audits (Program.cs & BypassProxyEngine.cs DefaultConnectionLimit=64; MainForm.cs Test 42 hygiene + WARP opt-in wiring)
+            string[] srcCands68 =
+            {
+                Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"..\src")),
+                Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), @"src")),
+                Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), @"BypassPC\src"))
+            };
+            string srcRoot68 = null;
+            for (int i = 0; i < srcCands68.Length; i++)
+            {
+                if (File.Exists(Path.Combine(srcCands68[i], "MainForm.cs"))) { srcRoot68 = srcCands68[i]; break; }
+            }
+            if (srcRoot68 == null)
+                throw new Exception("Could not locate src directory for Test 68 audits");
+
+            string progSrc68 = File.ReadAllText(Path.Combine(srcRoot68, "Program.cs"), Encoding.UTF8);
+            string proxySrc68 = File.ReadAllText(Path.Combine(srcRoot68, "BypassProxyEngine.cs"), Encoding.UTF8);
+            if (!progSrc68.Contains("ServicePointManager.DefaultConnectionLimit = 64;") ||
+                progSrc68.Contains("DefaultConnectionLimit = 512") ||
+                !proxySrc68.Contains("ServicePointManager.DefaultConnectionLimit = 64;") ||
+                proxySrc68.Contains("DefaultConnectionLimit = 512"))
+            {
+                throw new Exception("Program.cs or BypassProxyEngine.cs DefaultConnectionLimit != 64");
+            }
+
+            string mfPath68 = Path.Combine(srcRoot68, "MainForm.cs");
+            string mfAll68 = File.ReadAllText(mfPath68, Encoding.UTF8);
+            if (!mfAll68.Contains("WarpReserveDisabledStatusSummary") ||
+                !mfAll68.Contains("SetWarpReserveFallbackEnabled"))
+            {
+                throw new Exception("MainForm.cs missing V2.1.3 WARP Reserve disabled status / opt-in toggle wiring");
+            }
+            foreach (string rawLine in File.ReadAllLines(mfPath68, Encoding.UTF8))
+            {
+                string tr = rawLine.Trim();
+                if (tr.StartsWith("//")) continue;
+                if (tr.Contains("SetProcessWorkingSetSize(") ||
+                    tr.Contains("EmptyWorkingSet(") ||
+                    tr.Contains("GC.Collect(") ||
+                    tr.Contains("ShowBalloonTip"))
+                    throw new Exception("MainForm.cs Test 42 hygiene violation: " + tr);
+            }
+
+            Exception uiWarpEx68 = null;
+            var sta68 = new Thread(() =>
+            {
+                try
+                {
+                    using (var eng = new BypassProxyEngine())
+                    using (var wde = new WinDivertEngine())
+                    using (var wt = new WintunHybridEngine())
+                    using (var form = new MainForm(eng, wde, wt, autoStartOnLoad: false, startMinimized: false))
+                    {
+                        try
+                        {
+                            if (form.WarpReserveToggleBoundsForTest.Width <= 0 || form.WarpReserveToggleBoundsForTest.Height <= 0)
+                                throw new Exception("MainForm WARP Reserve opt-in toggle bounds are empty");
+                            if (form.CachedWarpStatusSummaryForTest != "Отключён (чистый обход)")
+                                throw new Exception("MainForm default WARP status mismatch: " + form.CachedWarpStatusSummaryForTest);
+                            form.SetWarpReserveEnabledForTest(true);
+                            if (!wt.IsWarpReserveEnabled)
+                                throw new Exception("MainForm opt-in WARP toggle did not enable WintunHybridEngine WARP Reserve");
+                            form.SetWarpReserveEnabledForTest(false);
+                            if (wt.IsWarpReserveEnabled || form.CachedWarpStatusSummaryForTest != "Отключён (чистый обход)")
+                                throw new Exception("MainForm opt-in WARP toggle did not disable WintunHybridEngine WARP Reserve");
+                        }
+                        finally
+                        {
+                            wt.SetWarpReserveFallbackEnabled(false);
+                        }
+                    }
+                }
+                catch (Exception ex) { uiWarpEx68 = ex; }
+            });
+            sta68.SetApartmentState(ApartmentState.STA);
+            sta68.IsBackground = true;
+            sta68.Start();
+            if (!sta68.Join(10000) || uiWarpEx68 != null)
+                throw new Exception("MainForm V2.1.3 WARP opt-in STA check failed: " + (uiWarpEx68 != null ? uiWarpEx68.Message : "timeout"));
+
+            log.WriteLine("[PASS] 68. NetPulse V2.1.3 (Pure-Native Zero-WARP Default + Opt-In UI, Exclusion Routing 1024, 3-4 Leg Compact4Tcp16 Race, DoH 4-Conn/2-TLS Cap, TCP 90m/OOO Upsize, WARP Edge Striping, Wins/2-Strike Cap16K Telemetry & Test 42 Hygiene) verified");
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)

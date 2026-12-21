@@ -17,7 +17,7 @@ namespace NetPulse.Bypass
     /// Full-Parity EAC / Vanguard / ARM64-safe L3 Hybrid Engine powered by official WHQL-signed Wintun 0.14.1:
     /// - Full system-wide coverage for Google/YouTube/Shorts/GGC, Discord TCP+Voice, Telegram, Cloudflare,
     ///   Meta/Instagram, AWS EU/US GameLift/DBD, Roblox, Hetzner, DigitalOcean, OVH, Fastly, Akamai —
-    ///   plus real-time dynamic /32 route injection via DohResolver.OnForeignIpsResolved (cap 512, LRU eviction).
+    ///   plus real-time dynamic /32 route injection via DohResolver.OnForeignIpsResolved (cap 1024, LRU eviction).
     /// - NEVER adds 0.0.0.0/0 or ::/0 default routes, and NEVER routes RFC1918/LAN, DoH servers, VPN/Fake-IP ranges,
     ///   or domestic Russian banks/VK/Yandex/Gosuslugi through TUN.
     /// - Userspace TCP: full PQ ML-KEM ClientHello reassembly, OOB+SLD split for YouTube/Shorts/GGC,
@@ -265,7 +265,18 @@ namespace NetPulse.Bypass
         private const int MaxUdpSessions = 512;
         private const int UdpSessionIdleSeconds = 300;
         public const int MaxDynamicDiscordRoutes = 64;
-        public const int MaxDynamicForeignRoutes = 512;
+        public const int MaxDynamicForeignRoutes = 1024;
+        public static volatile bool EnableWarpReserveFallback = false;
+        public const string WarpReserveDisabledStatusSummary = "Отключён (чистый обход)";
+        internal const bool WarmMasqueHedgeEnabled = false;
+        internal const UserspaceDesyncStrategy ColdStartForeignDefaultStrategy = UserspaceDesyncStrategy.Compact4Tcp16;
+        internal const int ActiveBridgeHalfClosedTimeoutSeconds = 120;
+        internal const int ActiveBridgeIdleTimeoutMinutes = 45;
+        internal const int ActiveMasqueBridgeHalfClosedTimeoutSeconds = 60;
+        internal const int ActiveMasqueBridgeIdleTimeoutMinutes = 15;
+        internal const int MidStreamThrottleConfirmThreshold = 2;
+        internal const int MidStreamThrottleConfirmWindowSeconds = 60;
+        private static readonly long MidStreamThrottleConfirmWindowTicks = TimeSpan.FromSeconds(MidStreamThrottleConfirmWindowSeconds).Ticks;
         private static readonly long DynamicDiscordRouteTtlTicks = TimeSpan.FromMinutes(30).Ticks;
         private static readonly long DynamicForeignRouteTtlTicks = TimeSpan.FromMinutes(30).Ticks;
         public const uint PoliteRouteMetric = 35;
@@ -318,6 +329,12 @@ namespace NetPulse.Bypass
             public long LastFailureTicks;
         }
 
+        private sealed class MidStreamThrottleStrikeState
+        {
+            public int Strikes;
+            public long WindowStartTicks;
+        }
+
         internal const int Dead443GgcFailureThreshold = 2;
         internal const int Dead443GgcTtlSeconds = 600;
         internal const int Dead443GgcProbeIntervalSeconds = 180;
@@ -327,10 +344,12 @@ namespace NetPulse.Bypass
         internal const int GgcParallelRaceBudgetMs = 2200;
         internal const int CachedStrategyFastProbeTimeoutMs = 350;
         internal const int LocalIspGgcFastProbeMinMs = 260;
-        internal const int LocalIspGgcFastProbeMaxMs = 420;
+        internal const int LocalIspGgcFastProbeMaxMs = 850;
         internal const int OobHostileParallelRaceBudgetMs = 1200;
         internal const int OobHostileWarmFastProbeMinMs = 350;
-        internal const int OobHostileWarmFastProbeMaxMs = 450;
+        internal const int OobHostileWarmFastProbeMaxMs = 650;
+        internal const int ForeignWarmFastProbeMinMs = 450;
+        internal const int ForeignWarmFastProbeMaxMs = 900;
         internal const int GlobalGgcWarmMasqueHedgeDelayMs = 180;
         internal const int DefaultWarmMasqueHedgeDelayMs = 400;
         internal const int NonGgcParallelRaceBudgetMs = 1500;
@@ -347,8 +366,8 @@ namespace NetPulse.Bypass
         internal static readonly UserspaceDesyncStrategy[] GgcParallelRaceLegStrategies = new UserspaceDesyncStrategy[]
         {
             UserspaceDesyncStrategy.OobSniSplit,
-            UserspaceDesyncStrategy.Compact4Record,
             UserspaceDesyncStrategy.Compact4Tcp16,
+            UserspaceDesyncStrategy.Compact4Record,
             UserspaceDesyncStrategy.OobSniSplit,
             UserspaceDesyncStrategy.Micro4FullFlush
         };
@@ -357,6 +376,13 @@ namespace NetPulse.Bypass
         {
             UserspaceDesyncStrategy.Compact4Tcp16,
             UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
+            UserspaceDesyncStrategy.Micro4FullFlush
+        };
+
+        internal static readonly UserspaceDesyncStrategy[] ForeignParallelRaceDefaultLegs = new UserspaceDesyncStrategy[]
+        {
+            UserspaceDesyncStrategy.Compact4Tcp16,
+            UserspaceDesyncStrategy.OobSniSplit,
             UserspaceDesyncStrategy.Micro4FullFlush
         };
 
@@ -380,12 +406,18 @@ namespace NetPulse.Bypass
             return Math.Max(OobHostileWarmFastProbeMinMs, Math.Min(OobHostileWarmFastProbeMaxMs, target));
         }
 
+        internal static int ComputeForeignFastProbeTimeoutMs(int cachedLastMs)
+        {
+            int target = cachedLastMs > 0 ? cachedLastMs + 250 : 600;
+            return Math.Max(ForeignWarmFastProbeMinMs, Math.Min(ForeignWarmFastProbeMaxMs, target));
+        }
+
         private static readonly UserspaceDesyncStrategy[] TunYoutubeLadder = new UserspaceDesyncStrategy[]
         {
-            UserspaceDesyncStrategy.Compact4Record,
             UserspaceDesyncStrategy.Compact4Tcp16,
             UserspaceDesyncStrategy.OobSniSplit,
             UserspaceDesyncStrategy.Micro4FullFlush,
+            UserspaceDesyncStrategy.Compact4Record,
             UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
             UserspaceDesyncStrategy.Hdr2Sni2Bulk,
             UserspaceDesyncStrategy.Micro6SldFlush
@@ -393,12 +425,12 @@ namespace NetPulse.Bypass
 
         private static readonly UserspaceDesyncStrategy[] TunForeignLadder = new UserspaceDesyncStrategy[]
         {
-            UserspaceDesyncStrategy.Compact4Record,
             UserspaceDesyncStrategy.Compact4Tcp16,
-            UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
-            UserspaceDesyncStrategy.Hdr2Sni2Bulk,
             UserspaceDesyncStrategy.OobSniSplit,
             UserspaceDesyncStrategy.Micro4FullFlush,
+            UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
+            UserspaceDesyncStrategy.Hdr2Sni2Bulk,
+            UserspaceDesyncStrategy.Compact4Record,
             UserspaceDesyncStrategy.Micro6SldFlush
         };
 
@@ -853,6 +885,8 @@ namespace NetPulse.Bypass
             new ConcurrentDictionary<uint, Dead443GgcEntry>();
         private readonly ConcurrentDictionary<uint, GgcRaceFailureState> _ggcRaceFailureStreaks =
             new ConcurrentDictionary<uint, GgcRaceFailureState>();
+        private readonly ConcurrentDictionary<string, MidStreamThrottleStrikeState> _midStreamThrottleStrikes =
+            new ConcurrentDictionary<string, MidStreamThrottleStrikeState>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<int, TunAsyncTcpBridge> _activeBridges =
             new ConcurrentDictionary<int, TunAsyncTcpBridge>();
         private readonly ConcurrentDictionary<int, TunMasqueStreamBridge> _activeMasqueBridges =
@@ -892,9 +926,62 @@ namespace NetPulse.Bypass
         public int DynamicForeignRouteCount { get { lock (_dynamicRouteLock) return _dynamicRoutes.Count; } }
         public int DynamicVoiceRouteCount => DynamicForeignRouteCount;
 
+        public bool IsWarpReserveEnabled => EnableWarpReserveFallback;
+
+        public void SetWarpReserveFallbackEnabled(bool enabled)
+        {
+            EnableWarpReserveFallback = enabled;
+            WarpMasqueH2Client cur = Volatile.Read(ref _masqueClient);
+            if (!enabled)
+            {
+                ClearDeadTelegramDcOpener();
+                foreach (var kv in _activeMasqueBridges)
+                {
+                    try { kv.Value.AbortBridge(); } catch { }
+                }
+                if (cur != null)
+                {
+                    cur.KeepSlot0WarmWhenEnabled = false;
+                    try { cur.ResetCarrier(); } catch { }
+                }
+            }
+            else
+            {
+                if (cur != null)
+                {
+                    cur.KeepSlot0WarmWhenEnabled = true;
+                }
+                if (_running)
+                {
+                    Func<uint, ushort, int, CancellationToken, Stream> deadDcOpener = OpenSurgicalMasqueDeadTelegramDc;
+                    _registeredDeadDcOpener = deadDcOpener;
+                    TelegramWssFront.SurgicalMasqueDeadDcOpener = deadDcOpener;
+                }
+            }
+        }
+
         public WarpHealthSnapshot GetWarpHealthSnapshot()
         {
             WarpMasqueH2Client cur = Volatile.Read(ref _masqueClient);
+            if (!EnableWarpReserveFallback)
+            {
+                if (cur == null || (!cur.IsConnected && cur.ActiveCarrierCount == 0))
+                {
+                    return new WarpHealthSnapshot
+                    {
+                        ActiveCarrierCount = 0,
+                        ActiveFlows = 0L,
+                        BytesTransferred = cur != null ? cur.BytesTransferred : 0L,
+                        IsConnected = false,
+                        IsLastInitFailed = false,
+                        ConsecutiveFailures = 0,
+                        LastFailCooldownRemainingMs = 0L,
+                        LastFailureReason = "",
+                        ActiveEdgeIp = "",
+                        StatusSummary = WarpReserveDisabledStatusSummary
+                    };
+                }
+            }
             if (cur != null)
             {
                 return cur.GetHealthSnapshot();
@@ -1384,9 +1471,16 @@ namespace NetPulse.Bypass
                         _tunMtu,
                         WritePacketsBatchToTun);
 
-                    Func<uint, ushort, int, CancellationToken, Stream> deadDcOpener = OpenSurgicalMasqueDeadTelegramDc;
-                    _registeredDeadDcOpener = deadDcOpener;
-                    TelegramWssFront.SurgicalMasqueDeadDcOpener = deadDcOpener;
+                    if (EnableWarpReserveFallback)
+                    {
+                        Func<uint, ushort, int, CancellationToken, Stream> deadDcOpener = OpenSurgicalMasqueDeadTelegramDc;
+                        _registeredDeadDcOpener = deadDcOpener;
+                        TelegramWssFront.SurgicalMasqueDeadDcOpener = deadDcOpener;
+                    }
+                    else
+                    {
+                        ClearDeadTelegramDcOpener();
+                    }
 
                     TelegramWssFront.PrewarmedWsPool.AcquireOwner();
                     _poolOwned = true;
@@ -1676,6 +1770,7 @@ namespace NetPulse.Bypass
                 _wintunStrategyCache.Clear();
                 _dead443GgcIps.Clear();
                 _ggcRaceFailureStreaks.Clear();
+                _midStreamThrottleStrikes.Clear();
                 try { IspStrategyCore.ClearBlackholedTcp443Ips(); } catch { }
                 ClearAllDynamicRoutes();
                 try { DeleteAllStaticRoutes(_adapterLuid, _adapterIfIndex); } catch { }
@@ -1874,7 +1969,7 @@ namespace NetPulse.Bypass
 
         private Stream OpenSurgicalMasqueDeadTelegramDc(uint ipHostOrder, ushort port, int timeoutMs, CancellationToken ct)
         {
-            if (!_running) return null;
+            if (!EnableWarpReserveFallback || !_running) return null;
             if (NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive) return null;
             if (!WarpMasqueH2Client.ShouldRouteViaSurgicalMasque(null, ipHostOrder, true, true))
                 return null;
@@ -2052,6 +2147,25 @@ namespace NetPulse.Bypass
                    PacketDesyncCodec.IsPassthroughGameDomain(host);
         }
 
+        internal static bool IsExcludedDoHHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (h.Length == 0) return false;
+            return h == "dns.google" || h.EndsWith(".dns.google", StringComparison.Ordinal) ||
+                   h == "cloudflare-dns.com" || h.EndsWith(".cloudflare-dns.com", StringComparison.Ordinal) ||
+                   h == "one.one.one.one" ||
+                   h == "dns.quad9.net" || h.EndsWith(".quad9.net", StringComparison.Ordinal) ||
+                   h == "dns.adguard-dns.com" || h == "dns.adguard.com" || h.EndsWith(".adguard-dns.com", StringComparison.Ordinal) ||
+                   h == "dns.alidns.com" ||
+                   h == "doh.opendns.com" || h == "dns.opendns.com" ||
+                   h == "dns.nextdns.io" || h.EndsWith(".dns.nextdns.io", StringComparison.Ordinal) ||
+                   h == "doh.dns.sb" ||
+                   h == "dns.comss.one" ||
+                   h == "doh.cleanbrowsing.org" ||
+                   h == "dns.controld.com" || h.EndsWith(".freedns.controld.com", StringComparison.Ordinal);
+        }
+
         internal static bool IsDynamicTunRouteEligibleHost(string host)
         {
             if (string.IsNullOrWhiteSpace(host)) return true; // IP-only cached ISP strategy entries
@@ -2061,33 +2175,24 @@ namespace NetPulse.Bypass
                 PacketDesyncCodec.IsNcsiOrConnectivityDomain(h) ||
                 IsNcsiOrConnectivityCheckDomain(h) ||
                 PacketDesyncCodec.IsPureDomesticDomain(h) ||
-                PacketDesyncCodec.IsAntiCheatDomain(h))
+                BypassProxyEngine.IsPureDomesticOrLocalHost(h) ||
+                PacketDesyncCodec.IsAntiCheatDomain(h) ||
+                IsExcludedDoHHost(h))
                 return false;
 
-            if (IsDiscordMediaHost(h) ||
-                IsDiscordTcpRaceHost(h) ||
-                PacketDesyncCodec.IsYoutubeOrGoogleVideoHost(h) ||
-                PacketDesyncCodec.IsStrictTspuTargetHost(h) ||
-                DohResolver.ShouldRescueGameDns(h) ||
-                DohResolver.IsDynamicPoisonedOrBlockedDomain(h) ||
-                DohResolver.NeedsDohOverride(h))
-                return true;
-
-            // NetPulse V2.1 Full Zero-Lag Game Bypass: route game auth/API/lobby/CDN/GameLift/Epic/Roblox/Steam
-            // hostnames dynamically through Wintun (/32) using 0-sleep RFC-safe single-record split (<0.05ms, 0 fake, 0 OOB)
-            // and zero-decoy match UDP fast-path, while Anti-Cheat domains above remain strictly excluded!
-            if (PacketDesyncCodec.IsPassthroughGameDomain(h))
-                return true;
-
-            for (int i = 0; i < WintunNrptNamespaces.Length; i++)
+            IPAddress parsedIp;
+            if (IPAddress.TryParse(h, out parsedIp))
             {
-                string ns = WintunNrptNamespaces[i];
-                if (string.IsNullOrEmpty(ns) || ns.Length < 2) continue;
-                string bare = ns[0] == '.' ? ns.Substring(1) : ns;
-                if (h.Equals(bare, StringComparison.Ordinal) || h.EndsWith(ns, StringComparison.Ordinal))
-                    return true;
+                if (parsedIp.AddressFamily != AddressFamily.InterNetwork) return false;
+                byte[] b = parsedIp.GetAddressBytes();
+                uint ipHost = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+                return IsSafeForTunRoute(ipHost);
             }
-            return false;
+
+            // NetPulse V2.1.3 exclusion-based universal foreign routing: route ALL public foreign domains
+            // (including unlisted blocked/throttled sites) through Wintun's pure-native DPI bypass while
+            // strictly excluding local/LAN, NCSI, domestic Russian domains, anti-cheats, and DoH endpoints.
+            return true;
         }
 
         private HashSet<uint> SnapshotActiveDestinationIps()
@@ -2260,15 +2365,17 @@ namespace NetPulse.Bypass
                 (PacketDesyncCodec.IsLocalOnlyHostname(host) ||
                  PacketDesyncCodec.IsNcsiOrConnectivityDomain(host) ||
                  PacketDesyncCodec.IsPureDomesticDomain(host) ||
-                 IsNcsiOrConnectivityCheckDomain(host)))
+                 BypassProxyEngine.IsPureDomesticOrLocalHost(host) ||
+                 IsNcsiOrConnectivityCheckDomain(host) ||
+                 IsExcludedDoHHost(host)))
                 return;
 
             // NEVER route Anti-Cheat domains into Wintun (even when IspGameThrottlingDetected == true)!
             if (!string.IsNullOrEmpty(host) && PacketDesyncCodec.IsAntiCheatDomain(host))
                 return;
 
-            // Keep unblocked foreign sites, banks, Microsoft/Apple, and non-blocked game CDNs off TUN:
-            // inject dynamic /32 routes only for eligible blocked/throttled/allowlist targets (tests pass bypassRunningCheck=true).
+            // Exclusion-based universal foreign routing: install dynamic /32 routes for all eligible public
+            // foreign domains (IP-level IsSafeForTunRoute & IsDomesticRussianKnownIpv4 guards still apply below).
             if (!bypassRunningCheck && !isDiscordMedia && !string.IsNullOrEmpty(host) && !IsDynamicTunRouteEligibleHost(host))
                 return;
 
@@ -3553,8 +3660,8 @@ namespace NetPulse.Bypass
 
         private bool TryGetCachedTunStrategy(string hostKey, out UserspaceDesyncStrategy strategy, out bool preferPreHeaderOob, out int lastHandshakeMs)
         {
-            strategy = UserspaceDesyncStrategy.Compact4Record;
-            preferPreHeaderOob = true;
+            strategy = ColdStartForeignDefaultStrategy;
+            preferPreHeaderOob = false;
             lastHandshakeMs = 0;
             if (!string.IsNullOrEmpty(hostKey))
             {
@@ -3590,15 +3697,21 @@ namespace NetPulse.Bypass
             bool ignoredPreOob;
             if (TryGetCachedTunStrategy(hostKey, out cached, out ignoredPreOob))
                 return cached;
-            return isYoutube ? UserspaceDesyncStrategy.OobSniSplit : UserspaceDesyncStrategy.Compact4Record;
+            return isYoutube ? UserspaceDesyncStrategy.OobSniSplit : ColdStartForeignDefaultStrategy;
         }
 
         private void RecordTunStrategySuccess(string hostKey, UserspaceDesyncStrategy strategy)
         {
-            RecordTunStrategySuccess(hostKey, strategy, strategy == UserspaceDesyncStrategy.OobSniSplit, 0);
+            RecordTunStrategySuccess(hostKey, strategy, strategy == UserspaceDesyncStrategy.OobSniSplit, 0, null, true);
         }
 
-        private void RecordTunStrategySuccess(string hostKey, UserspaceDesyncStrategy strategy, bool preferPreHeaderOob, int lastHandshakeMs = 0)
+        private void RecordTunStrategySuccess(
+            string hostKey,
+            UserspaceDesyncStrategy strategy,
+            bool preferPreHeaderOob,
+            int lastHandshakeMs = 0,
+            string dstIpStr = null,
+            bool recordIspTelemetry = true)
         {
             if (string.IsNullOrEmpty(hostKey)) return;
             long now = NowUtcTicks();
@@ -3619,6 +3732,10 @@ namespace NetPulse.Bypass
                 !string.Equals(parentKey, hostKey, StringComparison.OrdinalIgnoreCase))
             {
                 _wintunStrategyCache[parentKey] = entry;
+            }
+            if (recordIspTelemetry)
+            {
+                IspStrategyCore.RecordProvisionalSuccess(hostKey, dstIpStr, MapUserspaceToKernelStrategy(strategy));
             }
         }
 
@@ -3662,7 +3779,12 @@ namespace NetPulse.Bypass
 
         internal void SeedCachedTunStrategyForTest(string hostKey, UserspaceDesyncStrategy strategy, bool preferPreHeaderOob = true)
         {
-            RecordTunStrategySuccess(hostKey, strategy, preferPreHeaderOob);
+            RecordTunStrategySuccess(hostKey, strategy, preferPreHeaderOob, 0, null, recordIspTelemetry: false);
+        }
+
+        internal void RecordTunStrategySuccessForTest(string hostKey, string dstIpStr, UserspaceDesyncStrategy strategy, bool preferPreHeaderOob = false)
+        {
+            RecordTunStrategySuccess(hostKey, strategy, preferPreHeaderOob, 120, dstIpStr, recordIspTelemetry: true);
         }
 
         internal static bool IsGlobalGoogleGgcIpv4(uint ipHostOrder)
@@ -3727,6 +3849,34 @@ namespace NetPulse.Bypass
             }
         }
 
+        internal bool RecordMidStreamThrottleStrikeAndCheckConfirmed(string strategyKey)
+        {
+            if (string.IsNullOrEmpty(strategyKey)) return false;
+            long now = NowUtcTicks();
+            if (_midStreamThrottleStrikes.Count >= 256)
+            {
+                EvictHalfEntries(_midStreamThrottleStrikes, e => e.WindowStartTicks, now - MidStreamThrottleConfirmWindowTicks, 128);
+            }
+            MidStreamThrottleStrikeState state = _midStreamThrottleStrikes.GetOrAdd(strategyKey, _ => new MidStreamThrottleStrikeState());
+            lock (state)
+            {
+                if (state.WindowStartTicks <= 0 || (now - state.WindowStartTicks) > MidStreamThrottleConfirmWindowTicks)
+                {
+                    state.WindowStartTicks = now;
+                    state.Strikes = 1;
+                    return false;
+                }
+                state.Strikes++;
+                if (state.Strikes >= MidStreamThrottleConfirmThreshold)
+                {
+                    state.Strikes = 0;
+                    state.WindowStartTicks = now;
+                    return true;
+                }
+                return false;
+            }
+        }
+
         private void OnBridgeMidStreamThrottle(string strategyKey, string dstIpStr, UserspaceDesyncStrategy throttledStrategy, bool isYoutube)
         {
             if (string.IsNullOrEmpty(strategyKey)) return;
@@ -3749,15 +3899,10 @@ namespace NetPulse.Bypass
                     }
                 }
             }
-            else if (PacketDesyncCodec.IsOobHostileOrCloudFrontHost(strategyKey))
-            {
-                // SoundCloud/CloudFront: evict cache so next connection re-races the zero-OOB legs cleanly
-                EvictTunStrategyCache(strategyKey);
-            }
             else
             {
-                UserspaceDesyncStrategy next = NextTunStrategy(throttledStrategy, false);
-                RecordTunStrategySuccess(strategyKey, next, next == UserspaceDesyncStrategy.OobSniSplit);
+                // Evict stale strategy so the next connection re-races the pure-native legs cleanly
+                EvictTunStrategyCache(strategyKey);
             }
             IspStrategyCore.RecordMidStreamThrottle(strategyKey, dstIpStr, MapUserspaceToKernelStrategy(throttledStrategy));
         }
@@ -4164,7 +4309,9 @@ namespace NetPulse.Bypass
             if (PacketDesyncCodec.IsLocalOnlyHostname(qname) ||
                 PacketDesyncCodec.IsNcsiOrConnectivityDomain(qname) ||
                 PacketDesyncCodec.IsPureDomesticDomain(qname) ||
-                IsNcsiOrConnectivityCheckDomain(qname))
+                BypassProxyEngine.IsPureDomesticOrLocalHost(qname) ||
+                IsNcsiOrConnectivityCheckDomain(qname) ||
+                IsExcludedDoHHost(qname))
                 return;
             try
             {
@@ -4752,6 +4899,10 @@ namespace NetPulse.Bypass
                 if (total < 10240 || total > 73728) return;
                 if (Interlocked.CompareExchange(ref _midStreamReported, 1, 0) != 0) return;
 
+                // Require 2 mid-stream RSTs/stalls in the 60s window before escalating to IspStrategyCore
+                if (!_owner.RecordMidStreamThrottleStrikeAndCheckConfirmed(_strategyKey))
+                    return;
+
                 _owner.OnBridgeMidStreamThrottle(_strategyKey, _dstIpStr, _strategy, _isYoutube);
             }
 
@@ -5112,8 +5263,8 @@ namespace NetPulse.Bypass
         internal void SweepActiveBridgesForTest()
         {
             long now = NowUtcTicks();
-            long halfClosedCutoff = now - TimeSpan.FromSeconds(120).Ticks;
-            long idleBridgeCutoff = now - TimeSpan.FromMinutes(45).Ticks;
+            long halfClosedCutoff = now - TimeSpan.FromSeconds(ActiveBridgeHalfClosedTimeoutSeconds).Ticks;
+            long idleBridgeCutoff = now - TimeSpan.FromMinutes(ActiveBridgeIdleTimeoutMinutes).Ticks;
             foreach (var kv in _activeBridges)
             {
                 TunAsyncTcpBridge br = kv.Value;
@@ -5413,7 +5564,7 @@ namespace NetPulse.Bypass
             int firstLen,
             bool allowGenericAfterDirectFailure = false)
         {
-            if (!_running || origDstPort != 443) return false;
+            if (!EnableWarpReserveFallback || !_running || origDstPort != 443) return false;
             if (!WarpMasqueH2Client.ShouldRouteViaSurgicalMasque(hostHint, origDstIpHostOrder, true, false, allowGenericAfterDirectFailure))
                 return false;
             if (!TryAcquireMasqueBridgeSlot())
@@ -5486,19 +5637,16 @@ namespace NetPulse.Bypass
             byte[] firstBuf,
             int firstLen,
             int timeoutMs,
-            bool allowWarmMasqueHedge,
             out UserspaceDesyncStrategy winningStrategy,
             out bool winningPreferPreHeaderOob,
             out byte[] initialReplyBuf,
             out int initialReplyLen,
-            out Stream masqueWinnerStream,
             out int winningElapsedMs)
         {
             winningStrategy = UserspaceDesyncStrategy.OobSniSplit;
             winningPreferPreHeaderOob = true;
             initialReplyBuf = null;
             initialReplyLen = 0;
-            masqueWinnerStream = null;
             winningElapsedMs = 0;
 
             if (firstBuf == null || firstLen <= 0 || dstIp == null)
@@ -5510,11 +5658,11 @@ namespace NetPulse.Bypass
             byte[] helloCopy = new byte[firstLen];
             Buffer.BlockCopy(firstBuf, 0, helloCopy, 0, firstLen);
 
-            // NetPulse V2.1.2 5-leg parallel TLS race (YouTube/GGC + youtubei.googleapis.com + Discord hosts):
+            // NetPulse V2.1.3 pure-native 5-leg parallel TLS race (ZERO warm WARP hedges!):
             // - For *.googleapis.com (youtubei.googleapis.com): lead Leg 0 (reusing primarySock) with Compact4Tcp16
-            //   so cold handshakes win in ~180ms with 0 OOB, while still racing OOB/Compact4/Micro4 in parallel!
-            // - For GGC/YouTube/Discord: Leg 0 = Pre-Header OOB (4-rec), Leg 1 = Compact4Record (local GGC 7-25ms),
-            //   Leg 2 = Compact4Tcp16 (0-OOB 4-rec + 16B TCP chunks), Leg 3 = Post-Header OOB, Leg 4 = Micro4FullFlush.
+            //   so cold handshakes win in ~96-180ms with 0 OOB, while still racing OOB/Compact4/Micro4 in parallel.
+            // - For GGC/YouTube/Discord: Leg 0 = Pre-Header OOB (4-rec), Leg 1 = Compact4Tcp16 (0-OOB 4-rec + 16B TCP chunks),
+            //   Leg 2 = Compact4Record, Leg 3 = Post-Header OOB, Leg 4 = Micro4FullFlush.
             bool isGoogleApisHost = !string.IsNullOrEmpty(strategyKey) &&
                 strategyKey.EndsWith(".googleapis.com", StringComparison.OrdinalIgnoreCase);
             UserspaceDesyncStrategy[] legStrategies;
@@ -5543,7 +5691,6 @@ namespace NetPulse.Bypass
             int legCount = legStrategies.Length;
             object raceLock = new object();
             Socket[] legSockets = new Socket[legCount];
-            Stream hedgedMasqueWinner = null;
             bool raceEnded = false;
             int winnerIdx = -1;
             byte[] winnerBuf = null;
@@ -5553,7 +5700,6 @@ namespace NetPulse.Bypass
             int budgetMs = Math.Max(600, timeoutMs);
             var raceSw = Stopwatch.StartNew();
             var doneEvent = new ManualResetEventSlim(false);
-            CancellationTokenSource hedgeCts = null;
             long deadlineTicks = DateTime.UtcNow.AddMilliseconds(budgetMs).Ticks;
 
             for (int i = 0; i < legCount; i++)
@@ -5622,7 +5768,7 @@ namespace NetPulse.Bypass
                             Socket[] losersToClose = null;
                             lock (raceLock)
                             {
-                                if (!raceEnded && winnerIdx < 0 && hedgedMasqueWinner == null)
+                                if (!raceEnded && winnerIdx < 0)
                                 {
                                     winnerIdx = legIdx;
                                     winnerBuf = recvBuf;
@@ -5682,153 +5828,13 @@ namespace NetPulse.Bypass
                         if (Interlocked.Decrement(ref eventRefs) == 0)
                         {
                             try { doneEvent.Dispose(); } catch { }
-                            CancellationTokenSource ctsToDispose = Volatile.Read(ref hedgeCts);
-                            try { if (ctsToDispose != null) ctsToDispose.Dispose(); } catch { }
                         }
                     }
                 });
             }
 
-            // If WARP carrier is already warm and target is eligible for surgical MASQUE (never local GGC / games / Telegram),
-            // wait 180ms on global Google GGCs (74.125.*, 173.194.*) or 400ms otherwise; if still stalled, launch a hedged warm MASQUE leg!
-            bool signaled = false;
-            int warmHedgeDelayMs = ComputeWarmMasqueHedgeDelayMs(dstIpHostOrder);
-            if (allowWarmMasqueHedge && budgetMs > warmHedgeDelayMs + 100 && Volatile.Read(ref _activeMasqueBridgeSlots) < MaxConcurrentMasqueBridges)
-            {
-                try { signaled = doneEvent.Wait(warmHedgeDelayMs); } catch { }
-                bool needHedge;
-                lock (raceLock) { needHedge = !raceEnded && _running; }
-                if (!signaled && needHedge)
-                {
-                    WarpMasqueH2Client warmClient = Volatile.Read(ref _masqueClient);
-                    if (warmClient != null && warmClient.IsConnected)
-                    {
-                        var createdCts = new CancellationTokenSource();
-                        Volatile.Write(ref hedgeCts, createdCts);
-                        CancellationToken hToken = createdCts.Token;
-                        Interlocked.Increment(ref remainingLegs);
-                        Interlocked.Increment(ref eventRefs);
-                        ThreadPool.QueueUserWorkItem(_ =>
-                        {
-                            SyncWorkerThreadAntiThrottle();
-                            Stream mStream = null;
-                            byte[] mBuf = null;
-                            bool wonMasque = false;
-                            try
-                            {
-                                mStream = warmClient.OpenTcpFlow(dstIpHostOrder, dstPort, Math.Max(800, budgetMs), hToken);
-                                if (mStream == null || hToken.IsCancellationRequested) return;
-                                bool alreadyDone;
-                                lock (raceLock) { alreadyDone = raceEnded || !_running; }
-                                if (alreadyDone) return;
-
-                                using (hToken.Register(delegate()
-                                {
-                                    bool closeNow;
-                                    lock (raceLock) { closeNow = !wonMasque; }
-                                    if (closeNow && mStream != null)
-                                    {
-                                        IAbortableStream ab = mStream as IAbortableStream;
-                                        if (ab != null) { try { ab.Abort(); } catch { } }
-                                        try { mStream.Dispose(); } catch { }
-                                    }
-                                }))
-                                {
-                                    if (hToken.IsCancellationRequested) return;
-                                    mStream.WriteTimeout = 2000;
-                                    mStream.Write(helloCopy, 0, helloCopy.Length);
-                                    mStream.WriteTimeout = Timeout.Infinite;
-                                    if (hToken.IsCancellationRequested) return;
-
-                                    mBuf = RentHelloBuffer();
-                                    mStream.ReadTimeout = Math.Max(800, budgetMs);
-                                    int n = mStream.Read(mBuf, 0, mBuf.Length);
-                                    mStream.ReadTimeout = Timeout.Infinite;
-                                    if (hToken.IsCancellationRequested) return;
-
-                                    bool valid = n >= 5 &&
-                                        mBuf[0] == 0x16 && mBuf[1] == 0x03 &&
-                                        !TlsDpiSplitter.LooksLikeFatalTlsAlert(mBuf, n) &&
-                                        !TlsDpiSplitter.LooksLikeIspBlockRedirect(mBuf, n);
-                                    if (valid)
-                                    {
-                                        Socket[] directLosers = null;
-                                        lock (raceLock)
-                                        {
-                                            if (!raceEnded && !hToken.IsCancellationRequested && winnerIdx < 0 && hedgedMasqueWinner == null)
-                                            {
-                                                hedgedMasqueWinner = mStream;
-                                                winnerBuf = mBuf;
-                                                winnerLen = n;
-                                                wonMasque = true;
-                                                raceEnded = true;
-                                                directLosers = new Socket[legCount];
-                                                for (int j = 0; j < legCount; j++)
-                                                {
-                                                    if (legSockets[j] != null)
-                                                    {
-                                                        directLosers[j] = legSockets[j];
-                                                        legSockets[j] = null;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if (wonMasque)
-                                        {
-                                            mBuf = null;
-                                            try { doneEvent.Set(); } catch { }
-                                            if (directLosers != null)
-                                            {
-                                                for (int j = 0; j < legCount; j++)
-                                                {
-                                                    if (directLosers[j] != null)
-                                                    {
-                                                        try { directLosers[j].Close(); } catch { }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            catch { }
-                            finally
-                            {
-                                if (mBuf != null) ReturnHelloBuffer(mBuf);
-                                if (!wonMasque && mStream != null)
-                                {
-                                    try { mStream.Dispose(); } catch { }
-                                }
-                                if (Interlocked.Decrement(ref remainingLegs) == 0)
-                                {
-                                    try { doneEvent.Set(); } catch { }
-                                }
-                                if (Interlocked.Decrement(ref eventRefs) == 0)
-                                {
-                                    try { doneEvent.Dispose(); } catch { }
-                                    CancellationTokenSource ctsToDispose = Volatile.Read(ref hedgeCts);
-                                    try { if (ctsToDispose != null) ctsToDispose.Dispose(); } catch { }
-                                }
-                            }
-                        });
-                    }
-                }
-                if (!signaled)
-                {
-                    int remWait = Math.Max(200, (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond));
-                    try { doneEvent.Wait(remWait); } catch { }
-                }
-            }
-            else
-            {
-                try { doneEvent.Wait(budgetMs); } catch { }
-            }
-
-            CancellationTokenSource activeCts = Volatile.Read(ref hedgeCts);
-            if (activeCts != null)
-            {
-                try { activeCts.Cancel(); } catch { }
-            }
+            // Pure-native race wait: ZERO warm WARP MASQUE hedges so WARP never steals native wins or evicts strategy cache.
+            try { doneEvent.Wait(budgetMs); } catch { }
 
             raceSw.Stop();
             Socket winnerSocket = null;
@@ -5846,14 +5852,6 @@ namespace NetPulse.Bypass
                     winningElapsedMs = (int)Math.Min(int.MaxValue, raceSw.ElapsedMilliseconds);
                     winnerBuf = null;
                 }
-                else if (hedgedMasqueWinner != null)
-                {
-                    masqueWinnerStream = hedgedMasqueWinner;
-                    hedgedMasqueWinner = null;
-                    initialReplyBuf = winnerBuf;
-                    initialReplyLen = winnerLen;
-                    winnerBuf = null;
-                }
                 for (int i = 0; i < legCount; i++)
                 {
                     if (legSockets[i] != null)
@@ -5867,8 +5865,6 @@ namespace NetPulse.Bypass
             if (Interlocked.Decrement(ref eventRefs) == 0)
             {
                 try { doneEvent.Dispose(); } catch { }
-                CancellationTokenSource ctsToDispose = Volatile.Read(ref hedgeCts);
-                try { if (ctsToDispose != null) ctsToDispose.Dispose(); } catch { }
             }
 
             if (winnerSocket != null)
@@ -5901,36 +5897,31 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// Parallel zero-OOB, zero-fake TLS race for SoundCloud &amp; CloudFront origins (replaces sequential 1.1s+1.1s waterfall):
+        /// Parallel zero-OOB, zero-fake TLS race for SoundCloud &amp; CloudFront origins (ZERO warm WARP hedges):
         /// Leg 0 (reuses primarySock): Compact4Tcp16 (4 compact &lt;=512B records in 16B TCP chunks — live-proven 4/4 SoundCloud win!)
         /// Leg 1: SldRecord3Tcp1BFlush (intact single-record TCP split)
         /// Leg 2: Micro4FullFlush (0-OOB micro-records)
-        /// Leg 3: PlainIntact (unmodified ClientHello fallback, never cached as SldRecord3Tcp1BFlush)
-        /// Strictly 0 OOB, 0 fake packets, bounded ~1200ms budget, optional warm MASQUE hedge on strict TSPU targets.
+        /// Leg 3: PlainIntact (unmodified ClientHello fallback, never cached as a DPI bypass strategy)
+        /// Strictly 0 OOB, 0 fake packets, bounded ~1200ms budget.
         /// </summary>
         private Socket TryRaceWintunOobHostileTlsHandshake(
             Socket primarySock,
             IPAddress dstIp,
-            uint dstIpHostOrder,
             ushort dstPort,
             string strategyKey,
             byte[] firstBuf,
             int firstLen,
             int timeoutMs,
-            bool allowWarmMasqueHedge,
-            int warmHedgeDelayMs,
             out UserspaceDesyncStrategy winningStrategy,
             out bool winningWasPlain,
             out byte[] initialReplyBuf,
             out int initialReplyLen,
-            out Stream masqueWinnerStream,
             out int winningElapsedMs)
         {
             winningStrategy = UserspaceDesyncStrategy.Compact4Tcp16;
             winningWasPlain = false;
             initialReplyBuf = null;
             initialReplyLen = 0;
-            masqueWinnerStream = null;
             winningElapsedMs = 0;
 
             if (firstBuf == null || firstLen <= 0 || dstIp == null)
@@ -5954,7 +5945,6 @@ namespace NetPulse.Bypass
             int legCount = legStrategies.Length;
             object raceLock = new object();
             Socket[] legSockets = new Socket[legCount];
-            Stream hedgedMasqueWinner = null;
             bool raceEnded = false;
             int winnerIdx = -1;
             byte[] winnerBuf = null;
@@ -5964,7 +5954,6 @@ namespace NetPulse.Bypass
             int budgetMs = Math.Max(600, timeoutMs);
             var raceSw = Stopwatch.StartNew();
             var doneEvent = new ManualResetEventSlim(false);
-            CancellationTokenSource hedgeCts = null;
             long deadlineTicks = DateTime.UtcNow.AddMilliseconds(budgetMs).Ticks;
 
             for (int i = 0; i < legCount; i++)
@@ -6039,7 +6028,7 @@ namespace NetPulse.Bypass
                             Socket[] losersToClose = null;
                             lock (raceLock)
                             {
-                                if (!raceEnded && winnerIdx < 0 && hedgedMasqueWinner == null)
+                                if (!raceEnded && winnerIdx < 0)
                                 {
                                     winnerIdx = legIdx;
                                     winnerBuf = recvBuf;
@@ -6096,150 +6085,13 @@ namespace NetPulse.Bypass
                         if (Interlocked.Decrement(ref eventRefs) == 0)
                         {
                             try { doneEvent.Dispose(); } catch { }
-                            CancellationTokenSource ctsToDispose = Volatile.Read(ref hedgeCts);
-                            try { if (ctsToDispose != null) ctsToDispose.Dispose(); } catch { }
                         }
                     }
                 });
             }
 
-            bool signaled = false;
-            if (allowWarmMasqueHedge && budgetMs > warmHedgeDelayMs + 100 && Volatile.Read(ref _activeMasqueBridgeSlots) < MaxConcurrentMasqueBridges)
-            {
-                try { signaled = doneEvent.Wait(warmHedgeDelayMs); } catch { }
-                bool needHedge;
-                lock (raceLock) { needHedge = !raceEnded && _running; }
-                if (!signaled && needHedge)
-                {
-                    WarpMasqueH2Client warmClient = Volatile.Read(ref _masqueClient);
-                    if (warmClient != null && warmClient.IsConnected)
-                    {
-                        var createdCfCts = new CancellationTokenSource();
-                        Volatile.Write(ref hedgeCts, createdCfCts);
-                        CancellationToken hToken = createdCfCts.Token;
-                        Interlocked.Increment(ref remainingLegs);
-                        Interlocked.Increment(ref eventRefs);
-                        ThreadPool.QueueUserWorkItem(delegate(object state)
-                        {
-                            SyncWorkerThreadAntiThrottle();
-                            Stream mStream = null;
-                            byte[] mBuf = null;
-                            bool wonMasque = false;
-                            try
-                            {
-                                mStream = warmClient.OpenTcpFlow(dstIpHostOrder, dstPort, Math.Max(800, budgetMs), hToken);
-                                if (mStream == null || hToken.IsCancellationRequested) return;
-                                bool alreadyDone;
-                                lock (raceLock) { alreadyDone = raceEnded || !_running; }
-                                if (alreadyDone) return;
-
-                                using (hToken.Register(delegate()
-                                {
-                                    bool closeNow;
-                                    lock (raceLock) { closeNow = !wonMasque; }
-                                    if (closeNow && mStream != null)
-                                    {
-                                        IAbortableStream ab = mStream as IAbortableStream;
-                                        if (ab != null) { try { ab.Abort(); } catch { } }
-                                        try { mStream.Dispose(); } catch { }
-                                    }
-                                }))
-                                {
-                                    if (hToken.IsCancellationRequested) return;
-                                    mStream.WriteTimeout = 2000;
-                                    mStream.Write(helloCopy, 0, helloCopy.Length);
-                                    mStream.WriteTimeout = Timeout.Infinite;
-                                    if (hToken.IsCancellationRequested) return;
-
-                                    mBuf = RentHelloBuffer();
-                                    mStream.ReadTimeout = Math.Max(800, budgetMs);
-                                    int n = mStream.Read(mBuf, 0, mBuf.Length);
-                                    mStream.ReadTimeout = Timeout.Infinite;
-                                    if (hToken.IsCancellationRequested) return;
-
-                                    bool valid = n >= 5 &&
-                                        mBuf[0] == 0x16 && mBuf[1] == 0x03 &&
-                                        !TlsDpiSplitter.LooksLikeFatalTlsAlert(mBuf, n) &&
-                                        !TlsDpiSplitter.LooksLikeIspBlockRedirect(mBuf, n);
-                                    if (valid)
-                                    {
-                                        Socket[] directLosers = null;
-                                        lock (raceLock)
-                                        {
-                                            if (!raceEnded && !hToken.IsCancellationRequested && winnerIdx < 0 && hedgedMasqueWinner == null)
-                                            {
-                                                hedgedMasqueWinner = mStream;
-                                                winnerBuf = mBuf;
-                                                winnerLen = n;
-                                                wonMasque = true;
-                                                raceEnded = true;
-                                                directLosers = new Socket[legCount];
-                                                for (int j = 0; j < legCount; j++)
-                                                {
-                                                    if (legSockets[j] != null)
-                                                    {
-                                                        directLosers[j] = legSockets[j];
-                                                        legSockets[j] = null;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if (wonMasque)
-                                        {
-                                            mBuf = null;
-                                            try { doneEvent.Set(); } catch { }
-                                            if (directLosers != null)
-                                            {
-                                                for (int j = 0; j < legCount; j++)
-                                                {
-                                                    if (directLosers[j] != null)
-                                                    {
-                                                        try { directLosers[j].Close(); } catch { }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            catch { }
-                            finally
-                            {
-                                if (mBuf != null) ReturnHelloBuffer(mBuf);
-                                if (!wonMasque && mStream != null)
-                                {
-                                    try { mStream.Dispose(); } catch { }
-                                }
-                                if (Interlocked.Decrement(ref remainingLegs) == 0)
-                                {
-                                    try { doneEvent.Set(); } catch { }
-                                }
-                                if (Interlocked.Decrement(ref eventRefs) == 0)
-                                {
-                                    try { doneEvent.Dispose(); } catch { }
-                                    CancellationTokenSource ctsToDispose = Volatile.Read(ref hedgeCts);
-                                    try { if (ctsToDispose != null) ctsToDispose.Dispose(); } catch { }
-                                }
-                            }
-                        });
-                    }
-                }
-                if (!signaled)
-                {
-                    int remWait = Math.Max(150, (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond));
-                    try { doneEvent.Wait(remWait); } catch { }
-                }
-            }
-            else
-            {
-                try { doneEvent.Wait(budgetMs); } catch { }
-            }
-
-            CancellationTokenSource activeCfCts = Volatile.Read(ref hedgeCts);
-            if (activeCfCts != null)
-            {
-                try { activeCfCts.Cancel(); } catch { }
-            }
+            // Pure-native zero-OOB race wait: ZERO warm WARP MASQUE hedges.
+            try { doneEvent.Wait(budgetMs); } catch { }
 
             raceSw.Stop();
             Socket winnerSocket = null;
@@ -6257,14 +6109,6 @@ namespace NetPulse.Bypass
                     winningElapsedMs = (int)Math.Min(int.MaxValue, raceSw.ElapsedMilliseconds);
                     winnerBuf = null;
                 }
-                else if (hedgedMasqueWinner != null)
-                {
-                    masqueWinnerStream = hedgedMasqueWinner;
-                    hedgedMasqueWinner = null;
-                    initialReplyBuf = winnerBuf;
-                    initialReplyLen = winnerLen;
-                    winnerBuf = null;
-                }
                 for (int i = 0; i < legCount; i++)
                 {
                     if (legSockets[i] != null)
@@ -6278,8 +6122,6 @@ namespace NetPulse.Bypass
             if (Interlocked.Decrement(ref eventRefs) == 0)
             {
                 try { doneEvent.Dispose(); } catch { }
-                CancellationTokenSource ctsToDispose = Volatile.Read(ref hedgeCts);
-                try { if (ctsToDispose != null) ctsToDispose.Dispose(); } catch { }
             }
 
             if (winnerSocket != null)
@@ -6290,10 +6132,82 @@ namespace NetPulse.Bypass
             return winnerSocket;
         }
 
+        internal static void BuildForeignParallelRaceLegs(
+            UserspaceDesyncStrategy leg0Strategy,
+            bool leg0PreOob,
+            bool allowOobLeg,
+            bool includePlainLeg,
+            out UserspaceDesyncStrategy[] legStrategies,
+            out bool[] legForcePreOob,
+            out int[] legAttempts,
+            out bool[] legIsPlain)
+        {
+            if (!allowOobLeg && leg0Strategy == UserspaceDesyncStrategy.OobSniSplit)
+            {
+                leg0Strategy = ColdStartForeignDefaultStrategy;
+                leg0PreOob = false;
+            }
+
+            var strats = new List<UserspaceDesyncStrategy>(4);
+            var preOob = new List<bool>(4);
+            var attempts = new List<int>(4);
+            var isPlain = new List<bool>(4);
+
+            Action<UserspaceDesyncStrategy, bool, int, bool> addUnique = delegate(UserspaceDesyncStrategy st, bool pre, int att, bool plain)
+            {
+                for (int i = 0; i < strats.Count; i++)
+                {
+                    if (isPlain[i] == plain &&
+                        (plain || (strats[i] == st && preOob[i] == pre && attempts[i] == att)))
+                    {
+                        return;
+                    }
+                }
+                strats.Add(st);
+                preOob.Add(pre);
+                attempts.Add(att);
+                isPlain.Add(plain);
+            };
+
+            // Leg 0 (reuses primarySock): Compact4Tcp16 on cold start (0 OOB, 0 fake — live-proven 21/24 pass!)
+            bool leg0IsPre = (leg0Strategy == UserspaceDesyncStrategy.OobSniSplit && leg0PreOob);
+            int leg0Att = (leg0Strategy == UserspaceDesyncStrategy.OobSniSplit && !leg0PreOob) ? 1 : 0;
+            addUnique(leg0Strategy, leg0IsPre, leg0Att, false);
+
+            // Ensure Compact4Tcp16 is always present
+            addUnique(UserspaceDesyncStrategy.Compact4Tcp16, false, 0, false);
+
+            // Leg 1: Pre-Header OOB (wins hetzner.com & strict DPI nodes; skipped ONLY for OOB-hostile/domestic/AC/games)
+            if (allowOobLeg)
+            {
+                addUnique(UserspaceDesyncStrategy.OobSniSplit, true, 0, false);
+            }
+
+            // Leg 2: Micro4FullFlush (0-OOB fallback for origins where Compact4Tcp16 fails)
+            addUnique(UserspaceDesyncStrategy.Micro4FullFlush, false, 0, false);
+
+            // Leg 3 (cold non-strict hosts): PlainIntact in parallel — eliminates 1500ms serial DirectIntact waterfall!
+            if (includePlainLeg)
+            {
+                addUnique(UserspaceDesyncStrategy.Compact4Tcp16, false, 0, true);
+            }
+
+            legStrategies = strats.ToArray();
+            legForcePreOob = preOob.ToArray();
+            legAttempts = attempts.ToArray();
+            legIsPlain = isPlain.ToArray();
+        }
+
+        /// <summary>
+        /// Pure-native 3-4 leg parallel foreign TLS race (ZERO warm WARP hedges, ZERO 1500ms serial DirectIntact stall):
+        /// Leg 0 (reuses primarySock): Compact4Tcp16 (0 OOB, 0 fake)
+        /// Leg 1: OobSniSplit with Pre-Header OOB (skipped ONLY for OOB-hostile/CloudFront, domestic, anti-cheat, games)
+        /// Leg 2: Micro4FullFlush (0-OOB fallback)
+        /// Leg 3 (cold non-strict hosts): PlainIntact (never cached as a DPI bypass strategy)
+        /// </summary>
         private Socket TryRaceWintunForeignTlsHandshake(
             Socket primarySock,
             IPAddress dstIp,
-            uint dstIpHostOrder,
             ushort dstPort,
             string strategyKey,
             byte[] firstBuf,
@@ -6301,20 +6215,21 @@ namespace NetPulse.Bypass
             UserspaceDesyncStrategy leg0Strategy,
             bool leg0PreOob,
             int timeoutMs,
-            bool allowWarmMasqueHedge,
-            int warmHedgeDelayMs,
             bool allowOobLeg,
+            bool includePlainLeg,
             out UserspaceDesyncStrategy winningStrategy,
             out bool winningPreferPreHeaderOob,
+            out bool winningWasPlain,
             out byte[] initialReplyBuf,
             out int initialReplyLen,
-            out Stream masqueWinnerStream)
+            out int winningElapsedMs)
         {
             winningStrategy = leg0Strategy;
             winningPreferPreHeaderOob = leg0PreOob;
+            winningWasPlain = false;
             initialReplyBuf = null;
             initialReplyLen = 0;
-            masqueWinnerStream = null;
+            winningElapsedMs = 0;
 
             if (firstBuf == null || firstLen <= 0 || dstIp == null)
             {
@@ -6325,60 +6240,17 @@ namespace NetPulse.Bypass
             byte[] helloCopy = new byte[firstLen];
             Buffer.BlockCopy(firstBuf, 0, helloCopy, 0, firstLen);
 
-            if (!allowOobLeg && leg0Strategy == UserspaceDesyncStrategy.OobSniSplit)
-            {
-                leg0Strategy = UserspaceDesyncStrategy.Compact4Record;
-                leg0PreOob = false;
-            }
-            UserspaceDesyncStrategy leg1Strategy;
-            bool leg1PreOob;
-            if (leg0Strategy == UserspaceDesyncStrategy.Compact4Record)
-            {
-                // Avoid injecting 1B TCP URG/OOB bytes into arbitrary/unblocked or OOB-hostile origins
-                leg1Strategy = allowOobLeg ? UserspaceDesyncStrategy.OobSniSplit : UserspaceDesyncStrategy.Compact4Tcp16;
-                leg1PreOob = allowOobLeg;
-            }
-            else if (leg0Strategy == UserspaceDesyncStrategy.Compact4Tcp16)
-            {
-                leg1Strategy = UserspaceDesyncStrategy.Compact4Record;
-                leg1PreOob = false;
-            }
-            else if (leg0Strategy == UserspaceDesyncStrategy.Micro4FullFlush)
-            {
-                leg1Strategy = UserspaceDesyncStrategy.Compact4Tcp16;
-                leg1PreOob = false;
-            }
-            else if (leg0Strategy == UserspaceDesyncStrategy.OobSniSplit)
-            {
-                leg1Strategy = UserspaceDesyncStrategy.Compact4Record;
-                leg1PreOob = false;
-            }
-            else
-            {
-                leg1Strategy = NextTunStrategy(leg0Strategy, false);
-                if (!allowOobLeg && leg1Strategy == UserspaceDesyncStrategy.OobSniSplit)
-                {
-                    leg1Strategy = UserspaceDesyncStrategy.Compact4Tcp16;
-                }
-                leg1PreOob = allowOobLeg && (leg1Strategy == UserspaceDesyncStrategy.OobSniSplit);
-            }
+            UserspaceDesyncStrategy[] legStrategies;
+            bool[] legForcePreOob;
+            int[] legAttempts;
+            bool[] legIsPlain;
+            BuildForeignParallelRaceLegs(
+                leg0Strategy, leg0PreOob, allowOobLeg, includePlainLeg,
+                out legStrategies, out legForcePreOob, out legAttempts, out legIsPlain);
 
-            UserspaceDesyncStrategy[] legStrategies = new UserspaceDesyncStrategy[] { leg0Strategy, leg1Strategy };
-            bool[] legForcePreOob = new bool[]
-            {
-                leg0Strategy == UserspaceDesyncStrategy.OobSniSplit && leg0PreOob,
-                leg1Strategy == UserspaceDesyncStrategy.OobSniSplit && leg1PreOob
-            };
-            int[] legAttempts = new int[]
-            {
-                (leg0Strategy == UserspaceDesyncStrategy.OobSniSplit && !leg0PreOob) ? 1 : 0,
-                (leg1Strategy == UserspaceDesyncStrategy.OobSniSplit && !leg1PreOob) ? 1 : 0
-            };
-
-            const int legCount = 2;
+            int legCount = legStrategies.Length;
             object raceLock = new object();
             Socket[] legSockets = new Socket[legCount];
-            Stream hedgedMasqueWinner = null;
             bool raceEnded = false;
             int winnerIdx = -1;
             byte[] winnerBuf = null;
@@ -6386,8 +6258,8 @@ namespace NetPulse.Bypass
             int remainingLegs = legCount;
             int eventRefs = legCount + 1;
             int budgetMs = Math.Max(450, timeoutMs);
+            var raceSw = Stopwatch.StartNew();
             var doneEvent = new ManualResetEventSlim(false);
-            CancellationTokenSource hedgeCts = null;
             long deadlineTicks = DateTime.UtcNow.AddMilliseconds(budgetMs).Ticks;
 
             for (int i = 0; i < legCount; i++)
@@ -6410,7 +6282,7 @@ namespace NetPulse.Bypass
                             int remConnMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
                             if (remConnMs > 150 && _running)
                             {
-                                sock = DialPhysicalOutboundTcp(dstIp, dstPort, Math.Min(remConnMs, 550));
+                                sock = DialPhysicalOutboundTcp(dstIp, dstPort, Math.Min(remConnMs, 750));
                             }
                         }
 
@@ -6427,8 +6299,15 @@ namespace NetPulse.Bypass
                             legSockets[legIdx] = sock;
                         }
 
-                        BypassProxyEngine.SendUserspaceStrategyPacket(
-                            sock, helloCopy, helloCopy.Length, legStrategies[legIdx], strategyKey, legAttempts[legIdx], legForcePreOob[legIdx]);
+                        if (legIsPlain[legIdx])
+                        {
+                            TlsDpiSplitter.SendAllSocket(sock, helloCopy, 0, helloCopy.Length);
+                        }
+                        else
+                        {
+                            BypassProxyEngine.SendUserspaceStrategyPacket(
+                                sock, helloCopy, helloCopy.Length, legStrategies[legIdx], strategyKey, legAttempts[legIdx], legForcePreOob[legIdx]);
+                        }
 
                         recvBuf = RentHelloBuffer();
                         int totalRead = 0;
@@ -6456,7 +6335,7 @@ namespace NetPulse.Bypass
                             Socket[] losersToClose = null;
                             lock (raceLock)
                             {
-                                if (!raceEnded && winnerIdx < 0 && hedgedMasqueWinner == null)
+                                if (!raceEnded && winnerIdx < 0)
                                 {
                                     winnerIdx = legIdx;
                                     winnerBuf = recvBuf;
@@ -6513,151 +6392,15 @@ namespace NetPulse.Bypass
                         if (Interlocked.Decrement(ref eventRefs) == 0)
                         {
                             try { doneEvent.Dispose(); } catch { }
-                            CancellationTokenSource ctsToDispose = Volatile.Read(ref hedgeCts);
-                            try { if (ctsToDispose != null) ctsToDispose.Dispose(); } catch { }
                         }
                     }
                 });
             }
 
-            bool signaled = false;
-            if (allowWarmMasqueHedge && budgetMs > warmHedgeDelayMs + 100 && Volatile.Read(ref _activeMasqueBridgeSlots) < MaxConcurrentMasqueBridges)
-            {
-                try { signaled = doneEvent.Wait(warmHedgeDelayMs); } catch { }
-                bool needHedge;
-                lock (raceLock) { needHedge = !raceEnded && _running; }
-                if (!signaled && needHedge)
-                {
-                    WarpMasqueH2Client warmClient = Volatile.Read(ref _masqueClient);
-                    if (warmClient != null && warmClient.IsConnected)
-                    {
-                        var createdForeignCts = new CancellationTokenSource();
-                        Volatile.Write(ref hedgeCts, createdForeignCts);
-                        CancellationToken hToken = createdForeignCts.Token;
-                        Interlocked.Increment(ref remainingLegs);
-                        Interlocked.Increment(ref eventRefs);
-                        ThreadPool.QueueUserWorkItem(delegate(object state)
-                        {
-                            SyncWorkerThreadAntiThrottle();
-                            Stream mStream = null;
-                            byte[] mBuf = null;
-                            bool wonMasque = false;
-                            try
-                            {
-                                mStream = warmClient.OpenTcpFlow(dstIpHostOrder, dstPort, Math.Max(800, budgetMs), hToken);
-                                if (mStream == null || hToken.IsCancellationRequested) return;
-                                bool alreadyDone;
-                                lock (raceLock) { alreadyDone = raceEnded || !_running; }
-                                if (alreadyDone) return;
+            // Pure-native foreign race wait: ZERO warm WARP MASQUE hedges.
+            try { doneEvent.Wait(budgetMs); } catch { }
 
-                                using (hToken.Register(delegate()
-                                {
-                                    bool closeNow;
-                                    lock (raceLock) { closeNow = !wonMasque; }
-                                    if (closeNow && mStream != null)
-                                    {
-                                        IAbortableStream ab = mStream as IAbortableStream;
-                                        if (ab != null) { try { ab.Abort(); } catch { } }
-                                        try { mStream.Dispose(); } catch { }
-                                    }
-                                }))
-                                {
-                                    if (hToken.IsCancellationRequested) return;
-                                    mStream.WriteTimeout = 2000;
-                                    mStream.Write(helloCopy, 0, helloCopy.Length);
-                                    mStream.WriteTimeout = Timeout.Infinite;
-                                    if (hToken.IsCancellationRequested) return;
-
-                                    mBuf = RentHelloBuffer();
-                                    mStream.ReadTimeout = Math.Max(800, budgetMs);
-                                    int n = mStream.Read(mBuf, 0, mBuf.Length);
-                                    mStream.ReadTimeout = Timeout.Infinite;
-                                    if (hToken.IsCancellationRequested) return;
-
-                                    bool valid = n >= 5 &&
-                                        mBuf[0] == 0x16 && mBuf[1] == 0x03 &&
-                                        !TlsDpiSplitter.LooksLikeFatalTlsAlert(mBuf, n) &&
-                                        !TlsDpiSplitter.LooksLikeIspBlockRedirect(mBuf, n);
-                                    if (valid)
-                                    {
-                                        Socket[] directLosers = null;
-                                        lock (raceLock)
-                                        {
-                                            if (!raceEnded && !hToken.IsCancellationRequested && winnerIdx < 0 && hedgedMasqueWinner == null)
-                                            {
-                                                hedgedMasqueWinner = mStream;
-                                                winnerBuf = mBuf;
-                                                winnerLen = n;
-                                                wonMasque = true;
-                                                raceEnded = true;
-                                                directLosers = new Socket[legCount];
-                                                for (int j = 0; j < legCount; j++)
-                                                {
-                                                    if (legSockets[j] != null)
-                                                    {
-                                                        directLosers[j] = legSockets[j];
-                                                        legSockets[j] = null;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if (wonMasque)
-                                        {
-                                            mBuf = null;
-                                            try { doneEvent.Set(); } catch { }
-                                            if (directLosers != null)
-                                            {
-                                                for (int j = 0; j < legCount; j++)
-                                                {
-                                                    if (directLosers[j] != null)
-                                                    {
-                                                        try { directLosers[j].Close(); } catch { }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            catch { }
-                            finally
-                            {
-                                if (mBuf != null) ReturnHelloBuffer(mBuf);
-                                if (!wonMasque && mStream != null)
-                                {
-                                    try { mStream.Dispose(); } catch { }
-                                }
-                                if (Interlocked.Decrement(ref remainingLegs) == 0)
-                                {
-                                    try { doneEvent.Set(); } catch { }
-                                }
-                                if (Interlocked.Decrement(ref eventRefs) == 0)
-                                {
-                                    try { doneEvent.Dispose(); } catch { }
-                                    CancellationTokenSource ctsToDispose = Volatile.Read(ref hedgeCts);
-                                    try { if (ctsToDispose != null) ctsToDispose.Dispose(); } catch { }
-                                }
-                            }
-                        });
-                    }
-                }
-                if (!signaled)
-                {
-                    int remWait = Math.Max(150, (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond));
-                    try { doneEvent.Wait(remWait); } catch { }
-                }
-            }
-            else
-            {
-                try { doneEvent.Wait(budgetMs); } catch { }
-            }
-
-            CancellationTokenSource activeForeignCts = Volatile.Read(ref hedgeCts);
-            if (activeForeignCts != null)
-            {
-                try { activeForeignCts.Cancel(); } catch { }
-            }
-
+            raceSw.Stop();
             Socket winnerSocket = null;
             lock (raceLock)
             {
@@ -6668,16 +6411,10 @@ namespace NetPulse.Bypass
                     legSockets[winnerIdx] = null;
                     winningStrategy = legStrategies[winnerIdx];
                     winningPreferPreHeaderOob = legForcePreOob[winnerIdx];
+                    winningWasPlain = legIsPlain[winnerIdx];
                     initialReplyBuf = winnerBuf;
                     initialReplyLen = winnerLen;
-                    winnerBuf = null;
-                }
-                else if (hedgedMasqueWinner != null)
-                {
-                    masqueWinnerStream = hedgedMasqueWinner;
-                    hedgedMasqueWinner = null;
-                    initialReplyBuf = winnerBuf;
-                    initialReplyLen = winnerLen;
+                    winningElapsedMs = (int)Math.Min(int.MaxValue, raceSw.ElapsedMilliseconds);
                     winnerBuf = null;
                 }
                 for (int i = 0; i < legCount; i++)
@@ -6693,8 +6430,6 @@ namespace NetPulse.Bypass
             if (Interlocked.Decrement(ref eventRefs) == 0)
             {
                 try { doneEvent.Dispose(); } catch { }
-                CancellationTokenSource ctsToDispose = Volatile.Read(ref hedgeCts);
-                try { if (ctsToDispose != null) ctsToDispose.Dispose(); } catch { }
             }
 
             if (winnerSocket != null)
@@ -6743,11 +6478,11 @@ namespace NetPulse.Bypass
                     ? acceptHintEntry.Host
                     : null;
 
-                // Known dead-443 GGC / blackholed foreign IP: route IMMEDIATELY via Surgical WARP MASQUE H2 (0ms wasted direct burn!)
-                // Strictly gated: NEVER routes local GGC (95.181.16.x), games, anti-cheat, domestic, shared CDN without SNI, or Telegram!
+                // Known dead-443 GGC / blackholed foreign IP: when EnableWarpReserveFallback == true, route via WARP MASQUE;
+                // when false (pure-native default), immediately fast-abort (RST) in <1ms so browser Happy Eyeballs switches to the next IP!
                 if (origDstPort == 443 && !fullVpnAtAccept && !isSharedCdnIp && ShouldRouteDead443Immediately(origDstIpHostOrder, acceptHostHint))
                 {
-                    if (WarpMasqueH2Client.ShouldRouteViaSurgicalMasque(acceptHostHint, origDstIpHostOrder, true))
+                    if (EnableWarpReserveFallback && WarpMasqueH2Client.ShouldRouteViaSurgicalMasque(acceptHostHint, origDstIpHostOrder, true))
                     {
                         byte[] deadFirstBuf = RentHelloBuffer();
                         try
@@ -6790,28 +6525,39 @@ namespace NetPulse.Bypass
                         tunStream.Abort();
                         return;
                     }
-                    // Physical TCP SYN blackholed on foreign TCP:443 -> surgical WARP MASQUE H2 failover!
+                    // Physical TCP SYN blackholed on foreign TCP:443:
+                    // - Pure-native default (EnableWarpReserveFallback == false): immediately fast-abort (RST) so Chromium/OS
+                    //   Happy Eyeballs switches to the next healthy A-record in <10ms instead of stalling 7s in WARP cold-dial!
+                    // - Opt-in WARP Reserve (EnableWarpReserveFallback == true): fall back via surgical WARP MASQUE H2.
                     if (origDstPort == 443 && !vpnNowSyn)
                     {
-                        byte[] synFailBuf = RentHelloBuffer();
-                        try
+                        if (EnableWarpReserveFallback)
                         {
-                            int synFailLen = ReadInitialClientHelloFromTun(tunStream, synFailBuf);
-                            string synSni = (synFailLen >= 5 && TlsDpiSplitter.LooksLikeClientHello(synFailBuf, synFailLen))
-                                ? TlsDpiSplitter.ExtractSniHostname(synFailBuf, synFailLen)
-                                : null;
-                            string synEffectiveHost = !string.IsNullOrEmpty(synSni) ? synSni : acceptHostHint;
-                            if (synFailLen > 0 &&
-                                TryOpenAndBridgeViaSurgicalMasque(tunStream, origDstIpHostOrder, origDstPort, synEffectiveHost, synFailBuf, synFailLen, allowGenericAfterDirectFailure: true))
+                            byte[] synFailBuf = RentHelloBuffer();
+                            try
                             {
-                                IspStrategyCore.RecordBlackholedTcp443Ip(origDstIpHostOrder, synEffectiveHost, false);
-                                handedOffToBridge = true;
-                                return;
+                                int synFailLen = ReadInitialClientHelloFromTun(tunStream, synFailBuf);
+                                string synSni = (synFailLen >= 5 && TlsDpiSplitter.LooksLikeClientHello(synFailBuf, synFailLen))
+                                    ? TlsDpiSplitter.ExtractSniHostname(synFailBuf, synFailLen)
+                                    : null;
+                                string synEffectiveHost = !string.IsNullOrEmpty(synSni) ? synSni : acceptHostHint;
+                                if (synFailLen > 0 &&
+                                    TryOpenAndBridgeViaSurgicalMasque(tunStream, origDstIpHostOrder, origDstPort, synEffectiveHost, synFailBuf, synFailLen, allowGenericAfterDirectFailure: true))
+                                {
+                                    IspStrategyCore.RecordBlackholedTcp443Ip(origDstIpHostOrder, synEffectiveHost, false);
+                                    handedOffToBridge = true;
+                                    return;
+                                }
+                            }
+                            finally
+                            {
+                                ReturnHelloBuffer(synFailBuf);
                             }
                         }
-                        finally
+                        else
                         {
-                            ReturnHelloBuffer(synFailBuf);
+                            IspStrategyCore.RecordBlackholedTcp443Ip(origDstIpHostOrder, acceptHostHint, false);
+                            Interlocked.Increment(ref _blackholedGgcFastFailsCount);
                         }
                     }
                     tunStream.Abort();
@@ -6827,7 +6573,7 @@ namespace NetPulse.Bypass
                 }
 
                 string bridgeStrategyKey = null;
-                UserspaceDesyncStrategy bridgeStrategy = UserspaceDesyncStrategy.Compact4Record;
+                UserspaceDesyncStrategy bridgeStrategy = ColdStartForeignDefaultStrategy;
                 bool bridgeIsTlsBypassed = false;
                 bool bridgeIsYoutube = false;
                 long initialRemoteBytes = 0;
@@ -6897,10 +6643,10 @@ namespace NetPulse.Bypass
                                     // Strictly 0-fake, 0-OOB RFC-legal escalation for TSPU-blocked game auth/API/lobby/CDN endpoints!
                                     UserspaceDesyncStrategy[] gameLadder = new UserspaceDesyncStrategy[]
                                     {
-                                        UserspaceDesyncStrategy.Compact4Record,
                                         UserspaceDesyncStrategy.Compact4Tcp16,
-                                        UserspaceDesyncStrategy.Hdr2Sni2Bulk,
-                                        UserspaceDesyncStrategy.Micro4FullFlush
+                                        UserspaceDesyncStrategy.Micro4FullFlush,
+                                        UserspaceDesyncStrategy.Compact4Record,
+                                        UserspaceDesyncStrategy.Hdr2Sni2Bulk
                                     };
                                     for (int attempt = 0; attempt < gameLadder.Length && _running; attempt++)
                                     {
@@ -6913,7 +6659,7 @@ namespace NetPulse.Bypass
                                         int probeRead = TryReadFirstValidTlsReply(remoteSock, probeBuf, 1400);
                                         if (probeRead > 0)
                                         {
-                                            RecordTunStrategySuccess(strategyKey, cand);
+                                            RecordTunStrategySuccess(strategyKey, cand, false, 0, dstIpStr);
                                             tunStream.Write(probeBuf, 0, probeRead);
                                             bridgeStrategyKey = strategyKey;
                                             bridgeStrategy = cand;
@@ -6971,7 +6717,7 @@ namespace NetPulse.Bypass
                                         fastSw.Stop();
                                         if (fastRead > 0)
                                         {
-                                            RecordTunStrategySuccess(strategyKey, cachedStrat, cachedPreOob, (int)Math.Min(int.MaxValue, fastSw.ElapsedMilliseconds));
+                                            RecordTunStrategySuccess(strategyKey, cachedStrat, cachedPreOob, (int)Math.Min(int.MaxValue, fastSw.ElapsedMilliseconds), dstIpStr);
                                             if (origDstPort == 443)
                                             {
                                                 ClearDead443GgcIp(origDstIpHostOrder);
@@ -7013,19 +6759,16 @@ namespace NetPulse.Bypass
                                     bool winPreOob;
                                     byte[] winReplyBuf;
                                     int winReplyLen;
-                                    Stream hedgedMasqueStream;
                                     int winElapsedMs;
-                                    bool allowWarmHedge = !isDiscordRace && origDstPort == 443 && !fullVpn &&
-                                        WarpMasqueH2Client.ShouldRouteViaSurgicalMasque(hostHint, origDstIpHostOrder, true);
                                     Socket raceWinner = TryRaceWintunGgcTlsHandshake(
                                         primaryForRace, dstIp, origDstIpHostOrder, origDstPort, strategyKey,
-                                        firstBuf, firstLen, GgcParallelRaceBudgetMs, allowWarmHedge,
-                                        out winStrat, out winPreOob, out winReplyBuf, out winReplyLen, out hedgedMasqueStream, out winElapsedMs);
+                                        firstBuf, firstLen, GgcParallelRaceBudgetMs,
+                                        out winStrat, out winPreOob, out winReplyBuf, out winReplyLen, out winElapsedMs);
 
                                     if (raceWinner != null)
                                     {
                                         remoteSock = raceWinner;
-                                        RecordTunStrategySuccess(strategyKey, winStrat, winPreOob, winElapsedMs);
+                                        RecordTunStrategySuccess(strategyKey, winStrat, winPreOob, winElapsedMs, dstIpStr);
                                         if (origDstPort == 443)
                                         {
                                             ClearDead443GgcIp(origDstIpHostOrder);
@@ -7055,43 +6798,6 @@ namespace NetPulse.Bypass
                                         initialRemoteBytes = winReplyLen;
                                         gotGgcReply = true;
                                     }
-                                    else if (hedgedMasqueStream != null)
-                                    {
-                                        // Warm MASQUE hedge won during GGC stall: do NOT promote dead-443/blackhole on warm-hedge win alone!
-                                        EvictTunStrategyCache(strategyKey);
-                                        if (!TryAcquireMasqueBridgeSlot())
-                                        {
-                                            if (winReplyBuf != null) ReturnHelloBuffer(winReplyBuf);
-                                            try { hedgedMasqueStream.Dispose(); } catch { }
-                                            tunStream.Abort();
-                                            return;
-                                        }
-                                        try
-                                        {
-                                            if (winReplyBuf != null && winReplyLen > 0)
-                                            {
-                                                try { tunStream.WriteTimeout = 5000; } catch { }
-                                                tunStream.Write(winReplyBuf, 0, winReplyLen);
-                                                try { tunStream.WriteTimeout = Timeout.Infinite; } catch { }
-                                            }
-                                        }
-                                        catch
-                                        {
-                                            ReleaseMasqueBridgeSlot();
-                                            try { hedgedMasqueStream.Dispose(); } catch { }
-                                            throw;
-                                        }
-                                        finally
-                                        {
-                                            if (winReplyBuf != null) ReturnHelloBuffer(winReplyBuf);
-                                        }
-                                        Interlocked.Increment(ref _surgicalMasqueFallbacks);
-                                        int masqueBridgeId = Interlocked.Increment(ref _nextBridgeId);
-                                        var masqueBridge = new TunMasqueStreamBridge(this, masqueBridgeId, origDstIpHostOrder, tunStream, hedgedMasqueStream);
-                                        handedOffToBridge = true;
-                                        masqueBridge.Start();
-                                        return;
-                                    }
                                     else
                                     {
                                         if (winReplyBuf != null) ReturnHelloBuffer(winReplyBuf);
@@ -7114,8 +6820,8 @@ namespace NetPulse.Bypass
                                                 }
                                             }
                                         }
-                                        // Surgical WARP MASQUE H2 failover for TSPU-blackholed Stockholm/Nordic GGCs (0% local GGC / games / Telegram!)
-                                        if (origDstPort == 443 && !vpnNowGgc &&
+                                        // Opt-in Surgical WARP MASQUE H2 failover ONLY when EnableWarpReserveFallback == true
+                                        if (EnableWarpReserveFallback && origDstPort == 443 && !vpnNowGgc &&
                                             TryOpenAndBridgeViaSurgicalMasque(tunStream, origDstIpHostOrder, origDstPort, hostHint, firstBuf, firstLen))
                                         {
                                             handedOffToBridge = true;
@@ -7140,8 +6846,8 @@ namespace NetPulse.Bypass
                                 bool hasCachedForeign = TryGetCachedTunStrategy(strategyKey, out curStrat, out cachedPreOob, out cachedForeignLastMs);
                                 if (!hasCachedForeign)
                                 {
-                                    curStrat = isOobHostileOrCf ? UserspaceDesyncStrategy.Compact4Tcp16 : UserspaceDesyncStrategy.Compact4Record;
-                                    cachedPreOob = isStrictTspuHost && !isOobHostileOrCf;
+                                    curStrat = ColdStartForeignDefaultStrategy;
+                                    cachedPreOob = false;
                                 }
                                 else if (isOobHostileOrCf && curStrat == UserspaceDesyncStrategy.OobSniSplit)
                                 {
@@ -7151,14 +6857,9 @@ namespace NetPulse.Bypass
                                     cachedPreOob = false;
                                 }
 
-                                bool directIntactOk = false;
                                 if (isOobHostileOrCf)
                                 {
-                                    // NetPulse V2.1.2 SoundCloud/CloudFront strictly zero-OOB path (0 OOB, 0 fake):
-                                    // 1. Warm cache fast-probe (~350-450ms) for the winning zero-OOB strategy (e.g. Compact4Tcp16).
-                                    // 2. On cold cache or warm miss -> evict & immediately run parallel zero-OOB race
-                                    //    [Compact4Tcp16, SldRecord3Tcp1BFlush, Micro4FullFlush, PlainIntact] (budget 1200ms).
-                                    //    NEVER re-enter a sequential 1.1s+1.1s waterfall and NEVER cache PlainIntact as SldRecord3Tcp1BFlush!
+                                    // NetPulse V2.1.3 SoundCloud/CloudFront strictly zero-OOB pure-native path (0 OOB, 0 fake, 0 warm WARP hedge):
                                     bool cfHandled = false;
                                     if (hasCachedForeign && curStrat != UserspaceDesyncStrategy.OobSniSplit)
                                     {
@@ -7172,7 +6873,7 @@ namespace NetPulse.Bypass
                                             cfFastSw.Stop();
                                             if (cfFastRead > 0)
                                             {
-                                                RecordTunStrategySuccess(strategyKey, curStrat, false, (int)Math.Min(int.MaxValue, cfFastSw.ElapsedMilliseconds));
+                                                RecordTunStrategySuccess(strategyKey, curStrat, false, (int)Math.Min(int.MaxValue, cfFastSw.ElapsedMilliseconds), dstIpStr);
                                                 if (origDstPort == 443)
                                                 {
                                                     ClearDead443GgcIp(origDstIpHostOrder);
@@ -7211,24 +6912,20 @@ namespace NetPulse.Bypass
                                         bool winCfWasPlain;
                                         byte[] winCfReplyBuf;
                                         int winCfReplyLen;
-                                        Stream hedgedCfMasqueStream;
                                         int winCfElapsedMs;
-                                        bool allowCfWarmHedge = isStrictTspuHost && !isDiscordRace && origDstPort == 443 && !fullVpn &&
-                                            WarpMasqueH2Client.ShouldRouteViaSurgicalMasque(hostHint, origDstIpHostOrder, true);
                                         int cfBudgetMs = (origDstPort == 443) ? OobHostileParallelRaceBudgetMs : 1200;
 
                                         Socket cfWinner = TryRaceWintunOobHostileTlsHandshake(
-                                            primaryCf, dstIp, origDstIpHostOrder, origDstPort, strategyKey,
-                                            firstBuf, firstLen, cfBudgetMs, allowCfWarmHedge, NonGgcWarmMasqueHedgeDelayMs,
-                                            out winCfStrat, out winCfWasPlain, out winCfReplyBuf, out winCfReplyLen,
-                                            out hedgedCfMasqueStream, out winCfElapsedMs);
+                                            primaryCf, dstIp, origDstPort, strategyKey,
+                                            firstBuf, firstLen, cfBudgetMs,
+                                            out winCfStrat, out winCfWasPlain, out winCfReplyBuf, out winCfReplyLen, out winCfElapsedMs);
 
                                         if (cfWinner != null)
                                         {
                                             remoteSock = cfWinner;
                                             if (!winCfWasPlain)
                                             {
-                                                RecordTunStrategySuccess(strategyKey, winCfStrat, false, winCfElapsedMs);
+                                                RecordTunStrategySuccess(strategyKey, winCfStrat, false, winCfElapsedMs, dstIpStr);
                                             }
                                             if (origDstPort == 443)
                                             {
@@ -7254,42 +6951,6 @@ namespace NetPulse.Bypass
                                             bridgeIsYoutube = false;
                                             initialRemoteBytes = winCfReplyLen;
                                         }
-                                        else if (hedgedCfMasqueStream != null)
-                                        {
-                                            EvictTunStrategyCache(strategyKey);
-                                            if (!TryAcquireMasqueBridgeSlot())
-                                            {
-                                                if (winCfReplyBuf != null) ReturnHelloBuffer(winCfReplyBuf);
-                                                try { hedgedCfMasqueStream.Dispose(); } catch { }
-                                                tunStream.Abort();
-                                                return;
-                                            }
-                                            try
-                                            {
-                                                if (winCfReplyBuf != null && winCfReplyLen > 0)
-                                                {
-                                                    try { tunStream.WriteTimeout = 5000; } catch { }
-                                                    tunStream.Write(winCfReplyBuf, 0, winCfReplyLen);
-                                                    try { tunStream.WriteTimeout = Timeout.Infinite; } catch { }
-                                                }
-                                            }
-                                            catch
-                                            {
-                                                ReleaseMasqueBridgeSlot();
-                                                try { hedgedCfMasqueStream.Dispose(); } catch { }
-                                                throw;
-                                            }
-                                            finally
-                                            {
-                                                if (winCfReplyBuf != null) ReturnHelloBuffer(winCfReplyBuf);
-                                            }
-                                            Interlocked.Increment(ref _surgicalMasqueFallbacks);
-                                            int cfMasqueBridgeId = Interlocked.Increment(ref _nextBridgeId);
-                                            var cfMasqueBridge = new TunMasqueStreamBridge(this, cfMasqueBridgeId, origDstIpHostOrder, tunStream, hedgedCfMasqueStream);
-                                            handedOffToBridge = true;
-                                            cfMasqueBridge.Start();
-                                            return;
-                                        }
                                         else
                                         {
                                             if (winCfReplyBuf != null) ReturnHelloBuffer(winCfReplyBuf);
@@ -7299,7 +6960,7 @@ namespace NetPulse.Bypass
                                             {
                                                 IspStrategyCore.RecordBlackholedTcp443Ip(origDstIpHostOrder, hostHint, isStrictTspuHost);
                                             }
-                                            if (origDstPort == 443 && !vpnNowCf &&
+                                            if (EnableWarpReserveFallback && origDstPort == 443 && !vpnNowCf &&
                                                 TryOpenAndBridgeViaSurgicalMasque(tunStream, origDstIpHostOrder, origDstPort, hostHint, firstBuf, firstLen, allowGenericAfterDirectFailure: true))
                                             {
                                                 handedOffToBridge = true;
@@ -7313,158 +6974,145 @@ namespace NetPulse.Bypass
                                             return;
                                         }
                                     }
-                                    directIntactOk = true;
                                 }
-                                else if (!isStrictTspuHost && !hasCachedForeign)
+                                else
                                 {
-                                    // For unknown/unblocked foreign hosts without a learned DPI strategy: try intact direct TLS FIRST
-                                    // so WAFs, banks, and strict origins NEVER receive split records or OOB URG bytes unnecessarily!
-                                    byte[] intactBuf = RentHelloBuffer();
-                                    try
+                                    // NetPulse V2.1.3 pure-native foreign TLS path:
+                                    // 1. Warm cache hit -> single-socket fast-probe (450-900ms); on miss, evict & enter parallel race.
+                                    // 2. Cold host -> immediate 3-4 leg parallel race [Compact4Tcp16, OobSniSplit(pre), Micro4FullFlush, (PlainIntact)]
+                                    //    eliminating the 1500ms serial DirectIntact waterfall and ZERO warm WARP hedges!
+                                    bool foreignHandled = false;
+                                    if (hasCachedForeign)
                                     {
-                                        TlsDpiSplitter.SendAllSocket(remoteSock, firstBuf, 0, firstLen);
-                                        int intactRead = TryReadFirstValidTlsReply(remoteSock, intactBuf, 1500);
-                                        if (intactRead > 0)
-                                        {
-                                            if (origDstPort == 443)
-                                            {
-                                                IspStrategyCore.ClearBlackholedTcp443Ip(origDstIpHostOrder, hostHint);
-                                            }
-                                            try { tunStream.WriteTimeout = 5000; } catch { }
-                                            tunStream.Write(intactBuf, 0, intactRead);
-                                            try { tunStream.WriteTimeout = Timeout.Infinite; } catch { }
-                                            bridgeStrategyKey = strategyKey;
-                                            bridgeStrategy = UserspaceDesyncStrategy.Compact4Record;
-                                            bridgeIsTlsBypassed = false;
-                                            bridgeIsYoutube = false;
-                                            initialRemoteBytes = intactRead;
-                                            directIntactOk = true;
-                                        }
-                                    }
-                                    catch { directIntactOk = false; }
-                                    finally
-                                    {
-                                        ReturnHelloBuffer(intactBuf);
-                                    }
-
-                                    if (!directIntactOk)
-                                    {
-                                        try { remoteSock.Close(); } catch { }
-                                        remoteSock = DialPhysicalOutboundTcp(dstIp, origDstPort, 2500);
-                                    }
-                                }
-
-                                if (!directIntactOk)
-                                {
-                                    Socket primaryForeign = remoteSock;
-                                    remoteSock = null;
-                                    UserspaceDesyncStrategy winForeignStrat;
-                                    bool winForeignPreOob;
-                                    byte[] winForeignReplyBuf;
-                                    int winForeignReplyLen;
-                                    Stream hedgedForeignMasqueStream;
-                                    // ONLY warm-hedge to WARP MASQUE for explicit known TSPU-blackholed targets (NEVER arbitrary/WAF/bank foreign sites!)
-                                    bool allowForeignWarmHedge = isStrictTspuHost && !isDiscordRace && origDstPort == 443 && !fullVpn &&
-                                        WarpMasqueH2Client.ShouldRouteViaSurgicalMasque(hostHint, origDstIpHostOrder, true);
-                                    int foreignBudgetMs = (origDstPort == 443) ? NonGgcParallelRaceBudgetMs : 1500;
-                                    bool allowOobLeg = !isOobHostileOrCf &&
-                                        (isStrictTspuHost || (hasCachedForeign && curStrat == UserspaceDesyncStrategy.OobSniSplit));
-
-                                    Socket foreignWinner = TryRaceWintunForeignTlsHandshake(
-                                        primaryForeign, dstIp, origDstIpHostOrder, origDstPort, strategyKey,
-                                        firstBuf, firstLen, curStrat, cachedPreOob, foreignBudgetMs,
-                                        allowForeignWarmHedge, NonGgcWarmMasqueHedgeDelayMs, allowOobLeg,
-                                        out winForeignStrat, out winForeignPreOob,
-                                        out winForeignReplyBuf, out winForeignReplyLen, out hedgedForeignMasqueStream);
-
-                                    if (foreignWinner != null)
-                                    {
-                                        remoteSock = foreignWinner;
-                                        RecordTunStrategySuccess(strategyKey, winForeignStrat, winForeignPreOob);
-                                        if (origDstPort == 443)
-                                        {
-                                            ClearDead443GgcIp(origDstIpHostOrder);
-                                            IspStrategyCore.ClearBlackholedTcp443Ip(origDstIpHostOrder, hostHint);
-                                        }
+                                        byte[] foreignFastBuf = RentHelloBuffer();
                                         try
                                         {
-                                            if (winForeignReplyBuf != null && winForeignReplyLen > 0)
+                                            int foreignFastAttempt = (curStrat == UserspaceDesyncStrategy.OobSniSplit && !cachedPreOob) ? 1 : 0;
+                                            var foreignFastSw = Stopwatch.StartNew();
+                                            BypassProxyEngine.SendUserspaceStrategyPacket(
+                                                remoteSock, firstBuf, firstLen, curStrat, strategyKey, foreignFastAttempt,
+                                                curStrat == UserspaceDesyncStrategy.OobSniSplit && cachedPreOob);
+                                            int foreignFastTimeoutMs = ComputeForeignFastProbeTimeoutMs(cachedForeignLastMs);
+                                            int foreignFastRead = TryReadFirstValidTlsReply(remoteSock, foreignFastBuf, foreignFastTimeoutMs);
+                                            foreignFastSw.Stop();
+                                            if (foreignFastRead > 0)
                                             {
+                                                RecordTunStrategySuccess(
+                                                    strategyKey, curStrat, cachedPreOob,
+                                                    (int)Math.Min(int.MaxValue, foreignFastSw.ElapsedMilliseconds), dstIpStr);
+                                                if (origDstPort == 443)
+                                                {
+                                                    ClearDead443GgcIp(origDstIpHostOrder);
+                                                    IspStrategyCore.ClearBlackholedTcp443Ip(origDstIpHostOrder, hostHint);
+                                                }
                                                 try { tunStream.WriteTimeout = 5000; } catch { }
-                                                tunStream.Write(winForeignReplyBuf, 0, winForeignReplyLen);
+                                                tunStream.Write(foreignFastBuf, 0, foreignFastRead);
                                                 try { tunStream.WriteTimeout = Timeout.Infinite; } catch { }
+                                                bridgeStrategyKey = strategyKey;
+                                                bridgeStrategy = curStrat;
+                                                bridgeIsTlsBypassed = true;
+                                                bridgeIsYoutube = false;
+                                                initialRemoteBytes = foreignFastRead;
+                                                foreignHandled = true;
                                             }
                                         }
+                                        catch { foreignHandled = false; }
                                         finally
                                         {
-                                            if (winForeignReplyBuf != null) ReturnHelloBuffer(winForeignReplyBuf);
+                                            ReturnHelloBuffer(foreignFastBuf);
                                         }
-                                        bridgeStrategyKey = strategyKey;
-                                        bridgeStrategy = winForeignStrat;
-                                        bridgeIsTlsBypassed = true;
-                                        bridgeIsYoutube = false;
-                                        initialRemoteBytes = winForeignReplyLen;
+
+                                        if (!foreignHandled)
+                                        {
+                                            EvictTunStrategyCache(strategyKey);
+                                            try { remoteSock.Close(); } catch { }
+                                            remoteSock = null;
+                                            hasCachedForeign = false;
+                                            curStrat = ColdStartForeignDefaultStrategy;
+                                            cachedPreOob = false;
+                                        }
                                     }
-                                    else if (hedgedForeignMasqueStream != null)
+
+                                    if (!foreignHandled)
                                     {
-                                        // NEVER promote blackhole on warm-hedge win alone!
-                                        EvictTunStrategyCache(strategyKey);
-                                        if (!TryAcquireMasqueBridgeSlot())
+                                        Socket primaryForeign = remoteSock;
+                                        remoteSock = null;
+                                        UserspaceDesyncStrategy winForeignStrat;
+                                        bool winForeignPreOob;
+                                        bool winForeignWasPlain;
+                                        byte[] winForeignReplyBuf;
+                                        int winForeignReplyLen;
+                                        int winForeignElapsedMs;
+                                        int foreignBudgetMs = (origDstPort == 443) ? NonGgcParallelRaceBudgetMs : 1500;
+                                        bool allowOobLeg = !isOobHostileOrCf &&
+                                            (string.IsNullOrEmpty(hostHint) ||
+                                             (!PacketDesyncCodec.IsPureDomesticDomain(hostHint) &&
+                                              !PacketDesyncCodec.IsAntiCheatDomain(hostHint) &&
+                                              !PacketDesyncCodec.IsPassthroughGameDomain(hostHint)));
+                                        bool includePlainLeg = !isStrictTspuHost && !hasCachedForeign;
+
+                                        Socket foreignWinner = TryRaceWintunForeignTlsHandshake(
+                                            primaryForeign, dstIp, origDstPort, strategyKey,
+                                            firstBuf, firstLen, curStrat, cachedPreOob, foreignBudgetMs,
+                                            allowOobLeg, includePlainLeg,
+                                            out winForeignStrat, out winForeignPreOob, out winForeignWasPlain,
+                                            out winForeignReplyBuf, out winForeignReplyLen, out winForeignElapsedMs);
+
+                                        if (foreignWinner != null)
+                                        {
+                                            remoteSock = foreignWinner;
+                                            if (!winForeignWasPlain)
+                                            {
+                                                RecordTunStrategySuccess(strategyKey, winForeignStrat, winForeignPreOob, winForeignElapsedMs, dstIpStr);
+                                            }
+                                            if (origDstPort == 443)
+                                            {
+                                                ClearDead443GgcIp(origDstIpHostOrder);
+                                                IspStrategyCore.ClearBlackholedTcp443Ip(origDstIpHostOrder, hostHint);
+                                            }
+                                            try
+                                            {
+                                                if (winForeignReplyBuf != null && winForeignReplyLen > 0)
+                                                {
+                                                    try { tunStream.WriteTimeout = 5000; } catch { }
+                                                    tunStream.Write(winForeignReplyBuf, 0, winForeignReplyLen);
+                                                    try { tunStream.WriteTimeout = Timeout.Infinite; } catch { }
+                                                }
+                                            }
+                                            finally
+                                            {
+                                                if (winForeignReplyBuf != null) ReturnHelloBuffer(winForeignReplyBuf);
+                                            }
+                                            bridgeStrategyKey = strategyKey;
+                                            bridgeStrategy = winForeignWasPlain ? ColdStartForeignDefaultStrategy : winForeignStrat;
+                                            bridgeIsTlsBypassed = !winForeignWasPlain;
+                                            bridgeIsYoutube = false;
+                                            initialRemoteBytes = winForeignReplyLen;
+                                        }
+                                        else
                                         {
                                             if (winForeignReplyBuf != null) ReturnHelloBuffer(winForeignReplyBuf);
-                                            try { hedgedForeignMasqueStream.Dispose(); } catch { }
+                                            EvictTunStrategyCache(strategyKey);
+                                            bool vpnNowForeign = fullVpn || _vpnPausedRoutes || NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive;
+                                            if (origDstPort == 443 && !isDiscordRace && !vpnNowForeign)
+                                            {
+                                                // Direct TCP/TLS genuinely failed across all strategies: record host-scoped failure (2-strike for non-strict hosts)
+                                                IspStrategyCore.RecordBlackholedTcp443Ip(origDstIpHostOrder, hostHint, isStrictTspuHost);
+                                            }
+                                            // Opt-in Surgical WARP MASQUE H2 failover ONLY when EnableWarpReserveFallback == true
+                                            if (EnableWarpReserveFallback && origDstPort == 443 && !vpnNowForeign &&
+                                                TryOpenAndBridgeViaSurgicalMasque(tunStream, origDstIpHostOrder, origDstPort, hostHint, firstBuf, firstLen, allowGenericAfterDirectFailure: true))
+                                            {
+                                                handedOffToBridge = true;
+                                                return;
+                                            }
+                                            if (origDstPort == 443 && !isDiscordRace && !vpnNowForeign)
+                                            {
+                                                Interlocked.Increment(ref _blackholedGgcFastFailsCount);
+                                            }
                                             tunStream.Abort();
                                             return;
                                         }
-                                        try
-                                        {
-                                            if (winForeignReplyBuf != null && winForeignReplyLen > 0)
-                                            {
-                                                try { tunStream.WriteTimeout = 5000; } catch { }
-                                                tunStream.Write(winForeignReplyBuf, 0, winForeignReplyLen);
-                                                try { tunStream.WriteTimeout = Timeout.Infinite; } catch { }
-                                            }
-                                        }
-                                        catch
-                                        {
-                                            ReleaseMasqueBridgeSlot();
-                                            try { hedgedForeignMasqueStream.Dispose(); } catch { }
-                                            throw;
-                                        }
-                                        finally
-                                        {
-                                            if (winForeignReplyBuf != null) ReturnHelloBuffer(winForeignReplyBuf);
-                                        }
-                                        Interlocked.Increment(ref _surgicalMasqueFallbacks);
-                                        int foreignMasqueBridgeId = Interlocked.Increment(ref _nextBridgeId);
-                                        var foreignMasqueBridge = new TunMasqueStreamBridge(this, foreignMasqueBridgeId, origDstIpHostOrder, tunStream, hedgedForeignMasqueStream);
-                                        handedOffToBridge = true;
-                                        foreignMasqueBridge.Start();
-                                        return;
-                                    }
-                                    else
-                                    {
-                                        if (winForeignReplyBuf != null) ReturnHelloBuffer(winForeignReplyBuf);
-                                        EvictTunStrategyCache(strategyKey);
-                                        bool vpnNowForeign = fullVpn || _vpnPausedRoutes || NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive;
-                                        if (origDstPort == 443 && !isDiscordRace && !vpnNowForeign)
-                                        {
-                                            // Direct TCP/TLS genuinely failed across all strategies: record host-scoped failure (2-strike for non-strict hosts)
-                                            IspStrategyCore.RecordBlackholedTcp443Ip(origDstIpHostOrder, hostHint, isStrictTspuHost);
-                                        }
-                                        // Surgical WARP MASQUE H2 failover ONLY after direct TCP/TLS actually failed/timed out/RST'd
-                                        if (origDstPort == 443 && !vpnNowForeign &&
-                                            TryOpenAndBridgeViaSurgicalMasque(tunStream, origDstIpHostOrder, origDstPort, hostHint, firstBuf, firstLen, allowGenericAfterDirectFailure: true))
-                                        {
-                                            handedOffToBridge = true;
-                                            return;
-                                        }
-                                        if (origDstPort == 443 && !isDiscordRace && !vpnNowForeign)
-                                        {
-                                            Interlocked.Increment(ref _blackholedGgcFastFailsCount);
-                                        }
-                                        tunStream.Abort();
-                                        return;
                                     }
                                 }
                             }
@@ -7664,8 +7312,8 @@ namespace NetPulse.Bypass
                 long now = NowUtcTicks();
                 if (!_activeBridges.IsEmpty)
                 {
-                    long halfClosedCutoff = now - TimeSpan.FromSeconds(60).Ticks;
-                    long idleBridgeCutoff = now - TimeSpan.FromMinutes(20).Ticks;
+                    long halfClosedCutoff = now - TimeSpan.FromSeconds(ActiveBridgeHalfClosedTimeoutSeconds).Ticks;
+                    long idleBridgeCutoff = now - TimeSpan.FromMinutes(ActiveBridgeIdleTimeoutMinutes).Ticks;
                     foreach (var kv in _activeBridges)
                     {
                         TunAsyncTcpBridge br = kv.Value;
@@ -7692,8 +7340,8 @@ namespace NetPulse.Bypass
 
                     if (!_activeMasqueBridges.IsEmpty)
                     {
-                        long halfClosedCutoff = now - TimeSpan.FromSeconds(30).Ticks;
-                        long idleBridgeCutoff = now - TimeSpan.FromMinutes(5).Ticks;
+                        long halfClosedCutoff = now - TimeSpan.FromSeconds(ActiveMasqueBridgeHalfClosedTimeoutSeconds).Ticks;
+                        long idleBridgeCutoff = now - TimeSpan.FromMinutes(ActiveMasqueBridgeIdleTimeoutMinutes).Ticks;
                         foreach (var kv in _activeMasqueBridges)
                         {
                             TunMasqueStreamBridge mb = kv.Value;
@@ -7802,6 +7450,18 @@ namespace NetPulse.Bypass
                             {
                                 GgcRaceFailureState ignored;
                                 _ggcRaceFailureStreaks.TryRemove(kv.Key, out ignored);
+                            }
+                        }
+                    }
+                    if (!_midStreamThrottleStrikes.IsEmpty)
+                    {
+                        long msCutoff = now - MidStreamThrottleConfirmWindowTicks;
+                        foreach (var kv in _midStreamThrottleStrikes)
+                        {
+                            if (kv.Value == null || kv.Value.WindowStartTicks < msCutoff)
+                            {
+                                MidStreamThrottleStrikeState ignored;
+                                _midStreamThrottleStrikes.TryRemove(kv.Key, out ignored);
                             }
                         }
                     }
@@ -7971,6 +7631,7 @@ namespace NetPulse.Bypass
                 }
                 _dead443GgcIps.Clear();
                 _ggcRaceFailureStreaks.Clear();
+                _midStreamThrottleStrikes.Clear();
                 WarpMasqueH2Client curMasque = Volatile.Read(ref _masqueClient);
                 if (curMasque != null)
                 {

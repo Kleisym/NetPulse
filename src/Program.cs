@@ -12,16 +12,16 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("NetPulse")]
-[assembly: AssemblyDescription("NetPulse 2.1.2 — Compact4Tcp16 SoundCloud/YouTube Speed, SOH 64KB RAM Diet, 24/7 DoH & VPN Symbiosis")]
+[assembly: AssemblyDescription("NetPulse 2.1.3 — Pure-Native Universal Bypass, Zero Forced WARP, DoH Cap & Reliable Telemetry")]
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("NetPulse")]
 [assembly: AssemblyProduct("NetPulse")]
 [assembly: AssemblyCopyright("Copyright © 2026 NetPulse")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
-[assembly: AssemblyVersion("2.1.2.0")]
-[assembly: AssemblyFileVersion("2.1.2.0")]
-[assembly: AssemblyInformationalVersion("2.1.2.0")]
+[assembly: AssemblyVersion("2.1.3.0")]
+[assembly: AssemblyFileVersion("2.1.3.0")]
+[assembly: AssemblyInformationalVersion("2.1.3.0")]
 
 namespace NetPulse.Bypass
 {
@@ -441,7 +441,7 @@ namespace NetPulse.Bypass
             catch { }
             try
             {
-                ServicePointManager.DefaultConnectionLimit = 512;
+                ServicePointManager.DefaultConnectionLimit = 64;
                 ServicePointManager.Expect100Continue = false;
                 ServicePointManager.UseNagleAlgorithm = false;
             }

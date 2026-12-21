@@ -280,7 +280,7 @@ namespace NetPulse.Bypass
             catch { }
             try
             {
-                ServicePointManager.DefaultConnectionLimit = 512;
+                ServicePointManager.DefaultConnectionLimit = 64;
                 ServicePointManager.Expect100Continue = false;
                 ServicePointManager.UseNagleAlgorithm = false;
             }

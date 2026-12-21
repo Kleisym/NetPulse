@@ -190,10 +190,13 @@ namespace NetPulse.Bypass
         private const int MaxOooSegments = 256;
         private const int DefaultMss = 1460;
         public const int ServerWindowShift = 8;                       // Advertises up to 16 MB window (65535 << 8)
-        private const int IdleTimeoutMinutes = 30;
+        private const int IdleTimeoutMinutes = 90;
         private const int HalfClosedFinTimeoutSeconds = 20;
-        private const int FinWait2TimeoutSeconds = 15;
-        private const int CloseWaitTimeoutSeconds = 30;
+        private const int FinWait2TimeoutSeconds = 60;
+        private const int CloseWaitTimeoutSeconds = 120;
+        internal static int IdleTimeoutMinutesForTest => IdleTimeoutMinutes;
+        internal static int FinWait2TimeoutSecondsForTest => FinWait2TimeoutSeconds;
+        internal static int CloseWaitTimeoutSecondsForTest => CloseWaitTimeoutSeconds;
         public const int MaxConsecutiveUnansweredZeroWndProbes = 15;  // Reap dead local peer only after 15 unanswered persist probes
         public const int ZeroWindowZombieCapSeconds = 600;            // 10 min hard cap on continuous Win=0 without ACK advance
         public const int ZeroWindowZombieTimeoutSeconds = ZeroWindowZombieCapSeconds;
@@ -1345,24 +1348,36 @@ namespace NetPulse.Bypass
                     }
                 }
             }
-            else if (diff > 0 && diff < tcb.RxCapacity && tcb.OooList.Count < MaxOooSegments)
+            else if (diff > 0 && diff < MaxRxRingCapacity && tcb.OooList.Count < MaxOooSegments)
             {
-                bool dup = false;
-                for (int i = 0; i < tcb.OooList.Count; i++)
+                long requiredEnd = (long)diff + payloadLen;
+                if (requiredEnd <= MaxRxRingCapacity)
                 {
-                    if (tcb.OooList[i].Seq == seq) { dup = true; break; }
+                    MaybeUpsizeRxRingLocked(tcb, (int)requiredEnd);
                 }
-                if (!dup)
+                else
                 {
-                    byte[] copy = RentSegmentSlab(payloadLen);
-                    Buffer.BlockCopy(buf, payloadOff, copy, 0, payloadLen);
-                    tcb.OooList.Add(new OutOfOrderSegment
+                    MaybeUpsizeRxRingLocked(tcb, MaxRxRingCapacity);
+                }
+                if (diff < tcb.RxCapacity)
+                {
+                    bool dup = false;
+                    for (int i = 0; i < tcb.OooList.Count; i++)
                     {
-                        Seq = seq,
-                        Data = copy,
-                        Length = payloadLen,
-                        DataPooled = (copy.Length == SegmentSlabSize)
-                    });
+                        if (tcb.OooList[i].Seq == seq) { dup = true; break; }
+                    }
+                    if (!dup)
+                    {
+                        byte[] copy = RentSegmentSlab(payloadLen);
+                        Buffer.BlockCopy(buf, payloadOff, copy, 0, payloadLen);
+                        tcb.OooList.Add(new OutOfOrderSegment
+                        {
+                            Seq = seq,
+                            Data = copy,
+                            Length = payloadLen,
+                            DataPooled = (copy.Length == SegmentSlabSize)
+                        });
+                    }
                 }
             }
 

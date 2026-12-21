@@ -134,6 +134,7 @@ namespace NetPulse.Bypass
 
         private Rectangle _gamesAccelToggleBounds;
 
+        private Rectangle _warpReserveToggleBounds;
         private Rectangle _warpRefreshBtnBounds;
         private Rectangle _warpProbeBtnBounds;
 
@@ -150,7 +151,7 @@ namespace NetPulse.Bypass
         // 0=none, 1=power, 2=servicesRow, 3=drawer, 4=elevate, 5=telegram, 6=probeBtn, 7=headerRefresh,
         // 8=faceRail, 9=shieldServicesChip, 10=shieldWarpChip, 11=servicesHeaderProbe,
         // 12=gamesAccelToggle, 13=warpRefresh, 14=warpProbe, 15=settingsAutostart,
-        // 16=settingsTray, 17=settingsCopyDiag, 18=settingsOpenDrawer, 19=logsCopy, 20=logsExpand
+        // 16=settingsTray, 17=settingsCopyDiag, 18=settingsOpenDrawer, 19=logsCopy, 20=logsExpand, 21=warpReserveToggle
         private int _hoverTarget;
         private int _hoverTableRow = -1;
         private bool _powerPressed;
@@ -370,7 +371,9 @@ namespace NetPulse.Bypass
                 {
                     _cachedWarpSnap = new WarpHealthSnapshot
                     {
-                        StatusSummary = _bypassActive ? "Готов (резерв)" : "Отключён",
+                        StatusSummary = !WintunHybridEngine.EnableWarpReserveFallback
+                            ? WintunHybridEngine.WarpReserveDisabledStatusSummary
+                            : (_bypassActive ? "Готов (резерв)" : "Отключён"),
                         ActiveEdgeIp = "",
                         LastFailureReason = ""
                     };
@@ -466,8 +469,9 @@ namespace NetPulse.Bypass
             _cubeControl.SetFaceMetricText(NetPulseCubeFace.Games, gamesMetric);
 
             // Face 3: WARP
+            bool warpOptIn = WintunHybridEngine.EnableWarpReserveFallback;
             string warpMetric;
-            if (!active) warpMetric = "ВЫКЛ";
+            if (!active || !warpOptIn) warpMetric = "ВЫКЛ";
             else if (_cachedWarpSnap.IsConnected || _cachedWarpSnap.ActiveCarrierCount > 0)
                 warpMetric = "АКТИВ " + Math.Max(1, _cachedWarpSnap.ActiveCarrierCount);
             else if (_cachedWarpSnap.IsLastInitFailed && _cachedWarpSnap.LastFailCooldownRemainingMs > 0)
@@ -614,7 +618,8 @@ namespace NetPulse.Bypass
             _gamesAccelToggleBounds = new Rectangle(innerX - S(2), d.Y + S(104), innerW + S(4), S(38));
 
             // --- Face 3: WarpNet ---
-            int warpBtnY = d.Y + S(146);
+            _warpReserveToggleBounds = new Rectangle(innerX - S(2), d.Y + S(6), innerW + S(4), S(36));
+            int warpBtnY = d.Y + S(148);
             int warpBtnH = S(34);
             int halfW = (innerW - actGap) / 2;
             _warpRefreshBtnBounds = new Rectangle(innerX, warpBtnY, halfW, warpBtnH);
@@ -1680,7 +1685,8 @@ namespace NetPulse.Bypass
                 long cdSec = _cachedWarpSnap.LastFailCooldownRemainingMs > 0
                     ? ((_cachedWarpSnap.LastFailCooldownRemainingMs + 999) / 1000)
                     : 0;
-                return "W|" + (_bypassActive ? 1 : 0) + "|" + (_cachedWarpSnap.IsConnected ? 1 : 0) + "|" +
+                return "W|" + (_bypassActive ? 1 : 0) + "|" + (WintunHybridEngine.EnableWarpReserveFallback ? 1 : 0) + "|" +
+                    (_cachedWarpSnap.IsConnected ? 1 : 0) + "|" +
                     _cachedWarpSnap.ActiveCarrierCount + "|" + _cachedWarpSnap.ActiveFlows + "|" +
                     _cachedWarpSnap.ConsecutiveFailures + "|" + cdSec + "|" +
                     (_cachedWarpSnap.StatusSummary ?? "") + "|" + (_cachedWarpSnap.ActiveEdgeIp ?? "") + "|" +
@@ -1689,7 +1695,8 @@ namespace NetPulse.Bypass
             if (_activeFace == NetPulseCubeFace.Shield)
             {
                 return "H|" + (_bypassActive ? 1 : 0) + "|" + (_vpnSyncActive ? 1 : 0) + "|" +
-                    (IsWintunRunning() ? 1 : 0) + "|" + (_cachedDohProvider ?? "") + "|" +
+                    (IsWintunRunning() ? 1 : 0) + "|" + (WintunHybridEngine.EnableWarpReserveFallback ? 1 : 0) + "|" +
+                    (_cachedDohProvider ?? "") + "|" +
                     (_cachedWarpSnap.StatusSummary ?? "") + "|" +
                     _tileYouTube.Health + "|" + _tileShorts.Health + "|" + _tileSoundCloud.Health + "|" +
                     _tileDiscord.Health + "|" + _tileTelegram.Health + "|" + _tileYouTube.LatencyMs;
@@ -2619,6 +2626,30 @@ namespace NetPulse.Bypass
             SetAutostartAsync(_autostartToggle != null && _autostartToggle.Checked);
         }
 
+        private void SetWarpReserveFallbackUi(bool enabled)
+        {
+            if (_wintun != null)
+            {
+                _wintun.SetWarpReserveFallbackEnabled(enabled);
+            }
+            else
+            {
+                WintunHybridEngine.EnableWarpReserveFallback = enabled;
+            }
+
+            SyncWarpSnapshotLockFree();
+            SyncCubeVisualState(instant: false);
+            _lastDockStateKey = "";
+            _statusMessage = enabled
+                ? "WARP Резерв включён (опциональный резерв при сбое обхода)"
+                : ("WARP Резерв: " + WintunHybridEngine.WarpReserveDisabledStatusSummary);
+            _statusColor = enabled ? NetPulse7Theme.Cyan : NetPulse7Theme.TextSecondary;
+            OnEngineLog(enabled
+                ? "WARP Резерв включён пользователем (резервный канал MASQUE)."
+                : "WARP Резерв отключён (чистый нативный обход, 0 WARP-каналов).");
+            SafeInvalidate();
+        }
+
         private void OnMinimizeToTrayToggled(object sender, EventArgs e)
         {
             if (_suppressToggleEvents) return;
@@ -2727,7 +2758,11 @@ namespace NetPulse.Bypass
                 if (_wintun != null)
                 {
                     WarpHealthSnapshot warpSnap = _wintun.GetWarpHealthSnapshot();
-                    sb.AppendLine("WARP Reserve: " + (warpSnap.StatusSummary ?? "Ожидание") +
+                    string warpDiagSummary = !string.IsNullOrEmpty(warpSnap.StatusSummary)
+                        ? warpSnap.StatusSummary
+                        : (WintunHybridEngine.EnableWarpReserveFallback ? "Ожидание" : WintunHybridEngine.WarpReserveDisabledStatusSummary);
+                    sb.AppendLine("WARP Reserve: " + warpDiagSummary +
+                        " | OptIn=" + WintunHybridEngine.EnableWarpReserveFallback +
                         " | Carriers=" + warpSnap.ActiveCarrierCount +
                         " | Flows=" + warpSnap.ActiveFlows +
                         " | Failures=" + warpSnap.ConsecutiveFailures +
@@ -3022,6 +3057,7 @@ namespace NetPulse.Bypass
             }
             else if (_activeFace == NetPulseCubeFace.WarpNet)
             {
+                if (_warpReserveToggleBounds.Contains(pt)) return 21;
                 if (_warpRefreshBtnBounds.Contains(pt)) return 13;
                 if (_warpProbeBtnBounds.Contains(pt)) return 14;
             }
@@ -3196,6 +3232,10 @@ namespace NetPulse.Bypass
             else if (hit == 17 || hit == 19)
             {
                 OnCopyDiagnosticsClicked(this, EventArgs.Empty);
+            }
+            else if (hit == 21)
+            {
+                SetWarpReserveFallbackUi(!WintunHybridEngine.EnableWarpReserveFallback);
             }
         }
 
@@ -3505,12 +3545,17 @@ namespace NetPulse.Bypass
                 : (okCount >= 4 ? NetPulse7Theme.Emerald : NetPulse7Theme.Amber);
             DrawSummaryChip(g, _shieldServicesChipBounds, "СЕРВИСЫ", srvVal, srvClr, _hoverTarget == 9);
 
-            string warpVal = string.IsNullOrEmpty(_cachedWarpSnap.StatusSummary)
-                ? (_bypassActive ? "Готов (резерв)" : "Отключён")
-                : _cachedWarpSnap.StatusSummary;
+            bool warpOptInShield = WintunHybridEngine.EnableWarpReserveFallback;
+            string warpVal = !warpOptInShield
+                ? WintunHybridEngine.WarpReserveDisabledStatusSummary
+                : (string.IsNullOrEmpty(_cachedWarpSnap.StatusSummary)
+                    ? (_bypassActive ? "Готов (резерв)" : "Отключён")
+                    : _cachedWarpSnap.StatusSummary);
             Color warpClr = !_bypassActive
                 ? NetPulse7Theme.TextMuted
-                : (_cachedWarpSnap.IsConnected ? NetPulse7Theme.Emerald : (_cachedWarpSnap.IsLastInitFailed ? NetPulse7Theme.Amber : NetPulse7Theme.TextSecondary));
+                : (!warpOptInShield
+                    ? NetPulse7Theme.TextSecondary
+                    : (_cachedWarpSnap.IsConnected ? NetPulse7Theme.Emerald : (_cachedWarpSnap.IsLastInitFailed ? NetPulse7Theme.Amber : NetPulse7Theme.TextSecondary)));
             DrawSummaryChip(g, _shieldWarpChipBounds, "WARP РЕЗЕРВ", warpVal, warpClr, _hoverTarget == 10);
 
             // Bottom 2-button bar: 1-click Telegram + Probe
@@ -3645,51 +3690,52 @@ namespace NetPulse.Bypass
             int pad = S(12);
             int innerW = Math.Max(S(160), d.Width - pad * 2);
             WarpHealthSnapshot ws = _cachedWarpSnap;
+            bool warpOptIn = WintunHybridEngine.EnableWarpReserveFallback;
 
-            // Header bar
-            bool warpActive = _bypassActive && (ws.IsConnected || ws.ActiveCarrierCount > 0);
-            bool warpFail = _bypassActive && ws.IsLastInitFailed && ws.LastFailCooldownRemainingMs > 0;
-            Color badgeClr = !_bypassActive
+            // Opt-in WARP Reserve toggle row (default OFF: pure native bypass with 0 WARP dials/RAM)
+            bool warpActive = _bypassActive && warpOptIn && (ws.IsConnected || ws.ActiveCarrierCount > 0);
+            bool warpFail = _bypassActive && warpOptIn && ws.IsLastInitFailed && ws.LastFailCooldownRemainingMs > 0;
+            Color badgeClr = (!_bypassActive || !warpOptIn)
                 ? NetPulse7Theme.TextMuted
                 : (warpActive ? NetPulse7Theme.Emerald : (warpFail ? NetPulse7Theme.Amber : NetPulse7Theme.Cyan));
-            string badgeTxt = !_bypassActive
-                ? "ВЫКЛ"
-                : (warpActive ? "АКТИВЕН" : (warpFail ? "ПАУЗА" : "ГОТОВ"));
 
-            int pillW = S(78);
-            int pillH = S(22);
-            Rectangle pillRect = new Rectangle(d.Right - pad - pillW, d.Y + S(9), pillW, pillH);
-            Color pillFill = !_bypassActive
-                ? NetPulse7Theme.BgTop
-                : (warpActive ? NetPulse7Theme.EmeraldDeep : (warpFail ? NetPulse7Theme.AmberDeep : NetPulse7Theme.CyanDeep));
-            Color pillBorder = !_bypassActive
-                ? NetPulse7Theme.CardBorder
-                : (warpActive ? NetPulse7Theme.EmeraldBorder : (warpFail ? NetPulse7Theme.AmberBorder : NetPulse7Theme.CyanBorder));
-            NetPulse7Renderer.FillRoundedSolid(g, pillRect, S(4), pillFill, pillBorder, _uiRes.SF(1.0f));
-            g.DrawString(badgeTxt, _uiRes.MonoBadgeFont, _uiRes.ResolveBrushForColor(badgeClr), pillRect, _uiRes.CenterFormat);
+            NetPulse7Renderer.DrawDockToggleRow(
+                g,
+                _warpReserveToggleBounds,
+                warpOptIn ? "WARP Резерв (включён)" : "WARP Резерв · Отключён (чистый обход)",
+                warpOptIn ? "Опциональный резервный туннель при сбое обхода" : "100% нативный обход NetPulse · 0 WARP-каналов и 0 МБ ОЗУ",
+                warpOptIn,
+                true,
+                _hoverTarget == 21,
+                _uiRes);
 
-            int dotSz = S(7);
-            g.FillEllipse(_uiRes.ResolveBrushForColor(badgeClr), d.X + pad, d.Y + S(16), dotSz, dotSz);
-            g.DrawString("WARP Резерв · Сеть и DoH", _uiRes.HeroTitleCompactFont, _uiRes.TextPrimaryBrush,
-                new RectangleF(d.X + pad + dotSz + S(7), d.Y + S(8), Math.Max(S(80), pillRect.Left - (d.X + pad + dotSz + S(14))), S(24)),
-                _uiRes.LeftMidTrimFormat);
-
-            g.DrawLine(_uiRes.DividerPen, d.X + pad, d.Y + S(39), d.Right - pad, d.Y + S(39));
+            g.DrawLine(_uiRes.DividerPen, d.X + pad, d.Y + S(44), d.Right - pad, d.Y + S(44));
 
             // 2x2 architectural metrics grid
             int cellGap = S(6);
             int cellW = (innerW - cellGap) / 2;
             int cellH = S(42);
-            int row1Y = d.Y + S(46);
+            int row1Y = d.Y + S(50);
             int row2Y = row1Y + cellH + S(6);
 
-            string statusVal = string.IsNullOrEmpty(ws.StatusSummary)
-                ? (_bypassActive ? "Готов (резерв)" : "Отключён")
-                : ws.StatusSummary;
-            DrawSummaryChip(g, new Rectangle(d.X + pad, row1Y, cellW, cellH), "WARP РЕЗЕРВ", statusVal, badgeClr, false);
+            string statusVal = !warpOptIn
+                ? WintunHybridEngine.WarpReserveDisabledStatusSummary
+                : (string.IsNullOrEmpty(ws.StatusSummary)
+                    ? (_bypassActive ? "Готов (резерв)" : "Отключён")
+                    : ws.StatusSummary);
+            DrawSummaryChip(g, new Rectangle(d.X + pad, row1Y, cellW, cellH), "WARP РЕЗЕРВ", statusVal,
+                !warpOptIn ? NetPulse7Theme.TextSecondary : badgeClr, false);
 
-            string edgeIp = string.IsNullOrEmpty(ws.ActiveEdgeIp) ? "Авто (Anycast)" : ws.ActiveEdgeIp;
-            string edgeVal = edgeIp + " · " + ws.ActiveCarrierCount + "c/" + ws.ActiveFlows + "f";
+            string edgeVal;
+            if (!warpOptIn)
+            {
+                edgeVal = "0c/0f · чистый обход";
+            }
+            else
+            {
+                string edgeIp = string.IsNullOrEmpty(ws.ActiveEdgeIp) ? "Авто (Anycast)" : ws.ActiveEdgeIp;
+                edgeVal = edgeIp + " · " + ws.ActiveCarrierCount + "c/" + ws.ActiveFlows + "f";
+            }
             DrawSummaryChip(g, new Rectangle(d.X + pad + cellW + cellGap, row1Y, innerW - cellW - cellGap, cellH),
                 "EDGE / КАНАЛЫ", edgeVal, warpActive ? NetPulse7Theme.Emerald : NetPulse7Theme.TextSecondary, false);
 
@@ -3699,7 +3745,12 @@ namespace NetPulse.Bypass
 
             string reasonVal;
             Color reasonClr;
-            if (ws.LastFailCooldownRemainingMs > 0)
+            if (!warpOptIn)
+            {
+                reasonVal = "0 WARP-запросов · 0 МБ";
+                reasonClr = NetPulse7Theme.TextSecondary;
+            }
+            else if (ws.LastFailCooldownRemainingMs > 0)
             {
                 long sec = Math.Max(1, (ws.LastFailCooldownRemainingMs + 999) / 1000);
                 reasonVal = "Пауза " + sec + "с" + (!string.IsNullOrEmpty(ws.LastFailureReason) ? (" · " + ws.LastFailureReason) : "");
@@ -4079,6 +4130,9 @@ namespace NetPulse.Bypass
         public NetPulseCubeFace ActiveCubeFace { get { return _activeFace; } }
         internal ContextMenuStrip TrayMenuForTest { get { return _trayMenu; } }
         internal Rectangle TelegramButtonBoundsForTest { get { return _telegramBtnBounds; } }
+        internal Rectangle WarpReserveToggleBoundsForTest { get { return _warpReserveToggleBounds; } }
+        internal string CachedWarpStatusSummaryForTest { get { SyncWarpSnapshotLockFree(); return _cachedWarpSnap.StatusSummary ?? ""; } }
+        internal void SetWarpReserveEnabledForTest(bool enabled) { SetWarpReserveFallbackUi(enabled); }
         public Rectangle DrawerToggleBoundsForTest { get { return _drawerToggleBounds; } }
         public Rectangle StatusBoundsForTest { get { return _statusBounds; } }
         public Rectangle HealthCardBoundsForTest { get { return _healthCardBounds; } }
