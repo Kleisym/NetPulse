@@ -55,8 +55,8 @@ namespace NetPulse.Bypass
 
         // Window Logical Dimensions (96 DPI)
         public const int WindowLogicalWidth = 480;
-        public const int CompactLogicalHeight = 562;
-        public const int ExpandedLogicalHeight = 860;
+        public const int CompactLogicalHeight = 588;
+        public const int ExpandedLogicalHeight = 868;
 
         // Compact Games/Anti-Cheat strip subtitle (149px <= available column width at 96/120/144 DPI — zero truncation)
         public const string GamesStripSubtitle = "EAC · BattlEye · Vanguard · Steam";
@@ -1100,7 +1100,7 @@ namespace NetPulse.Bypass
 
             // Brand wordmark + crisp monospace version tag
             string title = string.IsNullOrEmpty(productName) ? "NetPulse" : productName;
-            string rawVer = string.IsNullOrEmpty(shortVersion) ? "2.0" : shortVersion;
+            string rawVer = string.IsNullOrEmpty(shortVersion) ? "2.1" : shortVersion;
             string ver = rawVer.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? rawVer : ("v" + rawVer);
 
             int textX = logoRect.Right + res.S(9);
@@ -1742,6 +1742,1894 @@ namespace NetPulse.Bypass
                     }
                 }
             }
+        }
+
+        /// <summary>
+        /// Renders the 6-pill face selector rail synced bidirectionally with the 3D DPI Block Cube.
+        /// </summary>
+        public static void DrawCubeFaceRail(
+            Graphics g,
+            Rectangle[] pillRects,
+            string[] labels,
+            int activeIndex,
+            int hoveredIndex,
+            Color activeAccent,
+            NetPulse7ResourceCache res)
+        {
+            if (g == null || res == null || !res.IsReady || pillRects == null || labels == null) return;
+            int count = Math.Min(pillRects.Length, labels.Length);
+            for (int i = 0; i < count; i++)
+            {
+                Rectangle r = pillRects[i];
+                if (r.Width <= 4 || r.Height <= 4) continue;
+                bool active = (i == activeIndex);
+                bool hovered = (i == hoveredIndex);
+
+                Color fill = active
+                    ? NetPulse7Theme.CardHoverTop
+                    : (hovered ? Color.FromArgb(24, 24, 28) : NetPulse7Theme.CardTop);
+                Color border = active
+                    ? NetPulse7Theme.CardBorderHover
+                    : (hovered ? NetPulse7Theme.CardBorderHover : NetPulse7Theme.CardBorder);
+
+                FillRoundedSolid(g, r, res.S(6), fill, border, res.SF(1.0f));
+
+                if (active)
+                {
+                    int barW = Math.Max(res.S(16), r.Width - res.S(22));
+                    int barH = Math.Max(2, res.S(2));
+                    int barX = r.X + (r.Width - barW) / 2;
+                    int barY = r.Bottom - barH - 1;
+                    g.FillRectangle(res.ResolveBrushForColor(activeAccent), barX, barY, barW, barH);
+                }
+
+                Brush textBrush = active
+                    ? res.TextPrimaryBrush
+                    : (hovered ? res.TextPrimaryBrush : res.TextSecondaryBrush);
+                Font labelFont = active ? res.HeroPillFont : res.HeroMetaFont;
+                g.DrawString(labels[i] ?? "", labelFont, textBrush, r, res.CenterFormat);
+            }
+        }
+
+        /// <summary>
+        /// Renders a flat architectural toggle row inside a 2D dock panel (matches NetPulseToggleSwitch).
+        /// </summary>
+        public static void DrawDockToggleRow(
+            Graphics g,
+            Rectangle r,
+            string title,
+            string subtitle,
+            bool isChecked,
+            bool enabled,
+            bool hovered,
+            NetPulse7ResourceCache res)
+        {
+            if (g == null || res == null || !res.IsReady || r.Width <= 20 || r.Height <= 14) return;
+
+            if (hovered && enabled)
+            {
+                FillRoundedSolid(g, r, res.S(5), NetPulse7Theme.CardHoverTop, Color.Transparent, 0f);
+            }
+
+            int swW = res.S(34);
+            int swH = res.S(18);
+            Rectangle swRect = new Rectangle(r.Right - res.S(8) - swW, r.Y + (r.Height - swH) / 2, swW, swH);
+
+            Color trackFill = !enabled
+                ? NetPulse7Theme.RowDivider
+                : (isChecked ? NetPulse7Theme.Emerald : NetPulse7Theme.CardBorder);
+            Color trackBorder = !enabled
+                ? NetPulse7Theme.CardBorder
+                : (isChecked ? NetPulse7Theme.Emerald : (hovered ? NetPulse7Theme.CardBorderHover : NetPulse7Theme.CardBorder));
+            FillRoundedSolid(g, swRect, swH / 2, trackFill, trackBorder, res.SF(1.0f));
+
+            int thumbSz = Math.Max(6, swH - res.S(6));
+            int thumbX = isChecked ? (swRect.Right - thumbSz - res.S(3)) : (swRect.X + res.S(3));
+            int thumbY = swRect.Y + (swH - thumbSz) / 2;
+            g.FillEllipse(enabled ? res.TextPrimaryBrush : res.TextMutedBrush, thumbX, thumbY, thumbSz, thumbSz);
+
+            int textX = r.X + res.S(8);
+            int textW = Math.Max(res.S(40), swRect.Left - textX - res.S(8));
+            bool hasSub = !string.IsNullOrEmpty(subtitle);
+            Brush titleBr = enabled ? res.TextPrimaryBrush : res.TextMutedBrush;
+
+            if (hasSub)
+            {
+                int topY = r.Y + Math.Max(1, (r.Height - res.S(29)) / 2);
+                g.DrawString(title ?? "", res.TileNameFont, titleBr,
+                    new RectangleF(textX, topY, textW, res.S(15)), res.LeftMidTrimFormat);
+                g.DrawString(subtitle, res.TileSubFont, res.TextMutedBrush,
+                    new RectangleF(textX, topY + res.S(15), textW, res.S(14)), res.LeftMidTrimFormat);
+            }
+            else
+            {
+                g.DrawString(title ?? "", res.TileNameFont, titleBr,
+                    new RectangleF(textX, r.Y, textW, r.Height), res.LeftMidTrimFormat);
+            }
+        }
+
+        /// <summary>
+        /// Renders a flat architectural action pill button inside a 2D dock panel.
+        /// </summary>
+        public static void DrawDockActionButton(
+            Graphics g,
+            Rectangle r,
+            string label,
+            PillGlyphKind glyph,
+            bool hovered,
+            bool enabled,
+            bool primaryMonochrome,
+            NetPulse7ResourceCache res)
+        {
+            if (g == null || res == null || !res.IsReady || r.Width <= 8 || r.Height <= 8) return;
+
+            Color fill;
+            Color border;
+            Brush textBr;
+            Color glyphClr;
+
+            if (!enabled)
+            {
+                fill = NetPulse7Theme.BgTop;
+                border = NetPulse7Theme.RowDivider;
+                textBr = res.TextMutedBrush;
+                glyphClr = NetPulse7Theme.TextMuted;
+            }
+            else if (primaryMonochrome)
+            {
+                fill = hovered ? Color.FromArgb(255, 255, 255) : NetPulse7Theme.TextPrimary;
+                border = fill;
+                textBr = res.DarkInkBrush;
+                glyphClr = NetPulse7Theme.BgTop;
+            }
+            else
+            {
+                fill = hovered ? Color.FromArgb(36, 36, 42) : NetPulse7Theme.CardHoverTop;
+                border = hovered ? Color.FromArgb(82, 82, 91) : NetPulse7Theme.CardBorder;
+                textBr = hovered ? res.TextPrimaryBrush : res.TextSecondaryBrush;
+                glyphClr = hovered ? NetPulse7Theme.TextPrimary : NetPulse7Theme.TextSecondary;
+            }
+
+            FillRoundedSolid(g, r, res.S(6), fill, border, res.SF(1.0f));
+
+            string text = label ?? "";
+            SizeF textSz = g.MeasureString(text, res.CtaFont);
+            bool hasGlyph = (glyph != PillGlyphKind.None);
+            int glyphW = hasGlyph ? res.S(12) : 0;
+            int gap = hasGlyph ? res.S(6) : 0;
+            float totalW = glyphW + gap + textSz.Width;
+            float startX = r.X + Math.Max(res.S(8), (r.Width - totalW) * 0.5f);
+            float cy = r.Y + r.Height * 0.5f;
+
+            if (hasGlyph)
+            {
+                NetPulse7Icons.DrawButtonGlyph(g, glyph, startX + glyphW * 0.5f, cy, glyphClr, res.Scale);
+            }
+
+            float textX = startX + glyphW + gap;
+            float availW = Math.Max(res.S(24), r.Right - textX - res.S(6));
+            g.DrawString(text, res.CtaFont, textBr,
+                new RectangleF(textX, r.Y, availW, r.Height), res.LeftMidTrimFormat);
+        }
+
+        /// <summary>
+        /// Renders a compact 5-row live service telemetry table inside the Services cube face dock.
+        /// </summary>
+        public static void DrawCompactServiceDockRows(
+            Graphics g,
+            Rectangle bodyBounds,
+            TelemetryTileData[] rows,
+            int hoveredRowIndex,
+            NetPulse7ResourceCache res)
+        {
+            if (g == null || res == null || !res.IsReady || rows == null || rows.Length == 0 ||
+                bodyBounds.Width <= 40 || bodyBounds.Height <= 40)
+            {
+                return;
+            }
+
+            int rowCount = rows.Length;
+            int baseRowH = bodyBounds.Height / rowCount;
+            int curY = bodyBounds.Y;
+            for (int i = 0; i < rowCount; i++)
+            {
+                int rh = (i == rowCount - 1) ? Math.Max(res.S(20), bodyBounds.Bottom - curY) : baseRowH;
+                Rectangle rowRect = new Rectangle(bodyBounds.X, curY, bodyBounds.Width, rh);
+                bool rowHovered = (hoveredRowIndex == i);
+
+                if (rowHovered)
+                {
+                    g.FillRectangle(res.CardHoverBrush, rowRect);
+                }
+                if (i > 0)
+                {
+                    g.DrawLine(res.RowDividerPen, bodyBounds.X + res.S(10), curY, bodyBounds.Right - res.S(10), curY);
+                }
+
+                DrawCompactServiceDockRow(g, rowRect, rows[i], rowHovered, res);
+                curY += rh;
+            }
+        }
+
+        private static void DrawCompactServiceDockRow(
+            Graphics g,
+            Rectangle r,
+            TelemetryTileData data,
+            bool hovered,
+            NetPulse7ResourceCache res)
+        {
+            if (data == null || r.Width <= 20 || r.Height <= 10) return;
+
+            int padL = res.S(12);
+            int padR = res.S(12);
+            Color qualityColor = NetPulse7Theme.GetLatencyQualityColor(data.LatencyMs, data.Health);
+
+            int rttW = res.S(58);
+            int dotSz = res.S(6);
+            int dotGap = res.S(5);
+            int barsW = res.S(16);
+            int barsGap = res.S(8);
+            int sparkW = res.S(36);
+            int sparkGap = res.S(8);
+
+            int rttX = r.Right - padR - rttW;
+            int dotX = rttX - dotGap - dotSz;
+            int barsX = dotX - barsGap - barsW;
+            int sparkX = barsX - sparkGap - sparkW;
+
+            float iconSz = res.SF(13f);
+            RectangleF iconRect = new RectangleF(r.X + padL, r.Y + (r.Height - iconSz) * 0.5f, iconSz, iconSz);
+            Color glyphColor = hovered
+                ? NetPulse7Theme.TextPrimary
+                : (data.Health == TelemetryTileHealth.Down ? NetPulse7Theme.SoftRose : NetPulse7Theme.TextSecondary);
+            NetPulse7Icons.DrawServiceGlyph(g, data.Kind, iconRect, glyphColor, res.Scale);
+
+            int nameX = r.X + padL + res.S(20);
+            int nameAvailW = Math.Max(res.S(70), sparkX - nameX - res.S(6));
+            string title = data.Title ?? "";
+            string sub = data.SubText ?? "";
+            SizeF titleSz = g.MeasureString(title, res.TileNameFont);
+            int titleW = Math.Min(nameAvailW, (int)Math.Ceiling(titleSz.Width) + res.S(4));
+
+            g.DrawString(title, res.TileNameFont, res.TextPrimaryBrush,
+                new RectangleF(nameX, r.Y, titleW, r.Height), res.LeftMidTrimFormat);
+
+            int subX = nameX + titleW + res.S(4);
+            int subW = nameX + nameAvailW - subX;
+            if (!string.IsNullOrEmpty(sub) && subW >= res.S(46))
+            {
+                g.DrawString(sub, res.TileSubFont, res.TextMutedBrush,
+                    new RectangleF(subX, r.Y + res.S(1), subW, r.Height), res.LeftMidTrimFormat);
+            }
+
+            int vizH = res.S(11);
+            int vizY = r.Y + (r.Height - vizH) / 2;
+            DrawInlineSparkline(g, new Rectangle(sparkX, vizY, sparkW, vizH), data, qualityColor, res.Scale);
+            DrawFourBarMeter(g, new Rectangle(barsX, vizY, barsW, vizH), data, qualityColor, res);
+
+            float dotY = r.Y + (r.Height - dotSz) * 0.5f;
+            g.FillEllipse(res.ResolveBrushForColor(qualityColor), dotX, dotY, dotSz, dotSz);
+
+            string statusStr = string.IsNullOrEmpty(data.StatusText) ? "Ожидание" : data.StatusText;
+            Brush statusBrush = (data.Health == TelemetryTileHealth.Unknown)
+                ? res.TextMutedBrush
+                : (data.Health == TelemetryTileHealth.Healthy
+                    ? res.TextPrimaryBrush
+                    : res.ResolveBrushForColor(qualityColor));
+            g.DrawString(statusStr, res.TileLatencyFont, statusBrush,
+                new RectangleF(rttX, r.Y, rttW, r.Height), res.RightMidTrimFormat);
+        }
+    }
+
+    // =========================================================================
+    // NetPulse V2.1 Interactive 3D Rotating "DPI Block" Cube Control (Pure GDI+)
+    // =========================================================================
+
+    public enum NetPulseCubeFace
+    {
+        Shield = 0,
+        Services = 1,
+        Games = 2,
+        WarpNet = 3,
+        Settings = 4,
+        Logs = 5
+    }
+
+    /// <summary>
+    /// Pure GDI+ software-rendered 3D matte carbon "DPI Block Cube" control.
+    /// Sealed carbon monolith when OFF; outer CNC armor panels smoothly slide open along their 3D normals
+    /// when ON to reveal the bypassed geometric wireframe core in matte Emerald / Steel Blue / Amber.
+    /// Strict 0.0% idle CPU: animation timer runs ONLY during inertia, snap, open/close, or busy transitions.
+    /// Zero per-frame GDI+ brush/pen/font leaks.
+    /// </summary>
+    public sealed class NetPulseCube3DControl : Control
+    {
+        private struct Vec3
+        {
+            public float X;
+            public float Y;
+            public float Z;
+
+            public Vec3(float x, float y, float z)
+            {
+                X = x;
+                Y = y;
+                Z = z;
+            }
+        }
+
+        private struct FaceSpec
+        {
+            public NetPulseCubeFace Face;
+            public Vec3 Normal;
+            public Vec3 AxisU;
+            public Vec3 AxisV;
+            public string Title;
+            public string ShortTitle;
+            public float RestYaw;
+            public float RestPitch;
+        }
+
+        private const float CameraDistance = 5.0f;
+        private const float PanelHalfSize = 0.925f;
+        private const float PanelThickness = 0.085f;
+        private const float MaxOpenOffset = 0.25f;
+        private const float CoreBoxHalf = 0.42f;
+        private const float CoreWireHalf = 0.62f;
+        private const int ShadeSteps = 24;
+
+        private static readonly FaceSpec[] Faces = new FaceSpec[]
+        {
+            new FaceSpec
+            {
+                Face = NetPulseCubeFace.Shield,
+                Normal = new Vec3(0f, 0f, 1f),
+                AxisU = new Vec3(1f, 0f, 0f),
+                AxisV = new Vec3(0f, 1f, 0f),
+                Title = "ЗАЩИТА",
+                ShortTitle = "ЗАЩИТА",
+                RestYaw = -0.56f,
+                RestPitch = 0.42f
+            },
+            new FaceSpec
+            {
+                Face = NetPulseCubeFace.Services,
+                Normal = new Vec3(1f, 0f, 0f),
+                AxisU = new Vec3(0f, 0f, -1f),
+                AxisV = new Vec3(0f, 1f, 0f),
+                Title = "СЕРВИСЫ",
+                ShortTitle = "СЕРВИСЫ",
+                RestYaw = -(float)(Math.PI * 0.5) - 0.56f,
+                RestPitch = 0.42f
+            },
+            new FaceSpec
+            {
+                Face = NetPulseCubeFace.Games,
+                Normal = new Vec3(0f, 0f, -1f),
+                AxisU = new Vec3(-1f, 0f, 0f),
+                AxisV = new Vec3(0f, 1f, 0f),
+                Title = "ИГРЫ 0мс",
+                ShortTitle = "ИГРЫ",
+                RestYaw = (float)Math.PI - 0.56f,
+                RestPitch = 0.42f
+            },
+            new FaceSpec
+            {
+                Face = NetPulseCubeFace.WarpNet,
+                Normal = new Vec3(-1f, 0f, 0f),
+                AxisU = new Vec3(0f, 0f, 1f),
+                AxisV = new Vec3(0f, 1f, 0f),
+                Title = "WARP",
+                ShortTitle = "WARP",
+                RestYaw = (float)(Math.PI * 0.5) - 0.56f,
+                RestPitch = 0.42f
+            },
+            new FaceSpec
+            {
+                Face = NetPulseCubeFace.Settings,
+                Normal = new Vec3(0f, 1f, 0f),
+                AxisU = new Vec3(1f, 0f, 0f),
+                AxisV = new Vec3(0f, 0f, -1f),
+                Title = "НАСТР",
+                ShortTitle = "НАСТР",
+                RestYaw = -0.44f,
+                RestPitch = 1.06f
+            },
+            new FaceSpec
+            {
+                Face = NetPulseCubeFace.Logs,
+                Normal = new Vec3(0f, -1f, 0f),
+                AxisU = new Vec3(1f, 0f, 0f),
+                AxisV = new Vec3(0f, 0f, 1f),
+                Title = "ЖУРНАЛ",
+                ShortTitle = "ЖУРНАЛ",
+                RestYaw = -0.44f,
+                RestPitch = -1.06f
+            }
+        };
+
+        private static readonly int[,] CubeEdges = new int[,]
+        {
+            { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 0 },
+            { 4, 5 }, { 5, 6 }, { 6, 7 }, { 7, 4 },
+            { 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 }
+        };
+
+        private static readonly int[,] OctaEdges = new int[,]
+        {
+            { 0, 2 }, { 0, 3 }, { 0, 4 }, { 0, 5 },
+            { 1, 2 }, { 1, 3 }, { 1, 4 }, { 1, 5 },
+            { 2, 4 }, { 4, 3 }, { 3, 5 }, { 5, 2 }
+        };
+
+        private static readonly Vec3 KeyLight = NormalizeVec(new Vec3(-0.36f, 0.58f, 0.73f));
+
+        private readonly string[] _faceMetrics = new string[] { "ВЫКЛ", "Ожид.", "0 мс", "Выкл", "Авто", "0" };
+        private readonly int[] _sortOrder = new int[6];
+        private readonly float[] _faceDepths = new float[6];
+        private readonly PointF[][] _outerQuads = new PointF[6][];
+        private readonly PointF[][] _innerQuads = new PointF[6][];
+        private readonly PointF[] _scratchQuad = new PointF[4];
+        private readonly PointF[] _wirePts = new PointF[8];
+        private readonly PointF[] _octaPts = new PointF[6];
+
+        private float _dpiScale = 1.0f;
+        private float _yaw;
+        private float _pitch;
+        private float _targetYaw;
+        private float _targetPitch;
+        private float _velYaw;
+        private float _velPitch;
+        private bool _snapping;
+        private bool _inInertia;
+
+        private bool _isBypassActive;
+        private bool _isVpnSync;
+        private bool _isBusy;
+        private float _openAmount;
+        private float _targetOpenAmount;
+        private float _busyPulsePhase;
+        private string _stateCaption = "БЛОКИРОВКА · ЗАКРЫТ";
+
+        private NetPulseCubeFace _activeFace = NetPulseCubeFace.Shield;
+        private int _hoveredFace = -1;
+        private bool _isDragging;
+        private bool _hasDraggedBeyondThreshold;
+        private Point _mouseDownPos;
+        private Point _lastMousePos;
+
+        private System.Windows.Forms.Timer _animTimer;
+
+        // Cached GDI+ resources (zero per-frame allocations/leaks)
+        private bool _resReady;
+        private SolidBrush _bgBrush;
+        private SolidBrush _backInteriorBrush;
+        private SolidBrush _slabRimBrush;
+        private SolidBrush _coreSolidBrush;
+        private SolidBrush _metricPillBgBrush;
+        private SolidBrush _textPrimaryBrush;
+        private SolidBrush _textSecondaryBrush;
+        private SolidBrush _textMutedBrush;
+        private SolidBrush _textDimBrush;
+        private SolidBrush _emeraldBrush;
+        private SolidBrush _cyanBrush;
+        private SolidBrush _amberBrush;
+        private SolidBrush _emeraldTintBrush;
+        private SolidBrush _cyanTintBrush;
+        private SolidBrush _amberTintBrush;
+        private SolidBrush[] _shadeBrushes;
+        private SolidBrush[] _hoverShadeBrushes;
+
+        private Pen _stageBracketPen;
+        private Pen _groundRingPen;
+        private Pen _backInteriorPen;
+        private Pen _slabRimPen;
+        private Pen _faceBorderPen;
+        private Pen _faceHoverBorderPen;
+        private Pen _innerBevelPen;
+        private Pen _strutPen;
+        private Pen _wireOffPen;
+        private Pen _wireEmeraldPen;
+        private Pen _wireCyanPen;
+        private Pen _wireAmberPen;
+        private Pen _octaEmeraldPen;
+        private Pen _octaCyanPen;
+        private Pen _octaAmberPen;
+        private Pen _octaOffPen;
+        private Pen _accentBorderEmeraldPen;
+        private Pen _accentBorderCyanPen;
+        private Pen _accentBorderAmberPen;
+        private Pen _accentBorderOffPen;
+        private Pen _glyphPrimaryPen;
+        private Pen _glyphEmeraldPen;
+        private Pen _glyphCyanPen;
+        private Pen _glyphAmberPen;
+        private Pen _glyphMutedPen;
+
+        private Font _frontTitleFont;
+        private Font _frontMetricFont;
+        private Font _sideTitleFont;
+        private Font _hudMonoFont;
+        private Font _hudHintFont;
+
+        private StringFormat _centerFmt;
+        private StringFormat _leftMidFmt;
+        private StringFormat _rightMidFmt;
+
+        public event Action<NetPulseCubeFace> ActiveFaceChanged;
+        public event Action<NetPulseCubeFace> FacePrimaryActionRequested;
+
+        public NetPulseCube3DControl()
+        {
+            for (int i = 0; i < 6; i++)
+            {
+                _outerQuads[i] = new PointF[4];
+                _innerQuads[i] = new PointF[4];
+            }
+
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.Selectable,
+                true);
+            UpdateStyles();
+
+            BackColor = NetPulse7Theme.BgTop;
+            ForeColor = NetPulse7Theme.TextPrimary;
+            Cursor = Cursors.Hand;
+            TabStop = false;
+
+            _yaw = Faces[0].RestYaw;
+            _pitch = Faces[0].RestPitch;
+            _targetYaw = _yaw;
+            _targetPitch = _pitch;
+            _activeFace = NetPulseCubeFace.Shield;
+
+            _animTimer = new System.Windows.Forms.Timer();
+            _animTimer.Interval = 33;
+            _animTimer.Tick += OnAnimTick;
+
+            RebuildCachedResources();
+        }
+
+        public float DpiScale
+        {
+            get { return _dpiScale; }
+            set
+            {
+                float clamped = Math.Max(0.75f, Math.Min(2.25f, value));
+                if (Math.Abs(_dpiScale - clamped) > 0.01f)
+                {
+                    _dpiScale = clamped;
+                    RebuildCachedResources();
+                    Invalidate();
+                }
+            }
+        }
+
+        public NetPulseCubeFace ActiveFace
+        {
+            get { return _activeFace; }
+        }
+
+        public bool IsBypassActive
+        {
+            get { return _isBypassActive; }
+        }
+
+        public float OpenAmount
+        {
+            get { return _openAmount; }
+        }
+
+        public float YawRad
+        {
+            get { return _yaw; }
+        }
+
+        public float PitchRad
+        {
+            get { return _pitch; }
+        }
+
+        public bool IsAnimationTimerRunning
+        {
+            get { return _animTimer != null && _animTimer.Enabled; }
+        }
+
+        public void SetStateCaption(string caption)
+        {
+            string next = string.IsNullOrEmpty(caption) ? "БЛОКИРОВКА · ЗАКРЫТ" : caption;
+            if (!string.Equals(_stateCaption, next, StringComparison.Ordinal))
+            {
+                _stateCaption = next;
+                Invalidate();
+            }
+        }
+
+        public void SetFaceMetricText(NetPulseCubeFace face, string metric)
+        {
+            int idx = (int)face;
+            if (idx < 0 || idx >= _faceMetrics.Length) return;
+            string clean = metric ?? "";
+            if (!string.Equals(_faceMetrics[idx], clean, StringComparison.Ordinal))
+            {
+                _faceMetrics[idx] = clean;
+                Invalidate();
+            }
+        }
+
+        public void SetRotationForTest(float yawRad, float pitchRad)
+        {
+            _isDragging = false;
+            _inInertia = false;
+            _snapping = false;
+            _velYaw = 0f;
+            _velPitch = 0f;
+            _yaw = NormalizeAngle(yawRad);
+            _pitch = Clamp(pitchRad, -(float)(Math.PI * 0.5), (float)(Math.PI * 0.5));
+            _targetYaw = _yaw;
+            _targetPitch = _pitch;
+            UpdateActiveFaceFromOrientation();
+            if (!_isBusy && Math.Abs(_targetOpenAmount - _openAmount) < 0.005f)
+            {
+                StopAnimTimer();
+            }
+            Invalidate();
+        }
+
+        public void SnapToFace(NetPulseCubeFace face, bool instant)
+        {
+            int idx = (int)face;
+            if (idx < 0 || idx >= Faces.Length) idx = 0;
+
+            _inInertia = false;
+            _velYaw = 0f;
+            _velPitch = 0f;
+
+            float dstYaw = Faces[idx].RestYaw;
+            float dstPitch = Faces[idx].RestPitch;
+
+            bool faceChanged = (_activeFace != face);
+            _activeFace = face;
+
+            bool canAnimate = !instant && !IsDisposed && !Disposing && Visible && IsHandleCreated && !IsParentHiddenOrMinimized();
+            if (!canAnimate)
+            {
+                _yaw = NormalizeAngle(dstYaw);
+                _pitch = dstPitch;
+                _targetYaw = _yaw;
+                _targetPitch = _pitch;
+                _snapping = false;
+                if (!_isBusy && Math.Abs(_targetOpenAmount - _openAmount) < 0.005f)
+                {
+                    StopAnimTimer();
+                }
+            }
+            else
+            {
+                _targetYaw = NormalizeAngle(dstYaw);
+                _targetPitch = dstPitch;
+                float dYaw = WrapAngleDelta(_targetYaw - _yaw);
+                float dPitch = _targetPitch - _pitch;
+                if (Math.Abs(dYaw) < 0.004f && Math.Abs(dPitch) < 0.004f)
+                {
+                    _yaw = _targetYaw;
+                    _pitch = _targetPitch;
+                    _snapping = false;
+                }
+                else
+                {
+                    _snapping = true;
+                    EnsureAnimTimerStarted();
+                }
+            }
+
+            Invalidate();
+
+            if (faceChanged)
+            {
+                Action<NetPulseCubeFace> handler = ActiveFaceChanged;
+                if (handler != null) handler(_activeFace);
+            }
+        }
+
+        public void SetOpenState(bool active, bool vpnSync, bool busy, bool instant)
+        {
+            bool changed = (_isBypassActive != active || _isVpnSync != vpnSync || _isBusy != busy);
+            _isBypassActive = active;
+            _isVpnSync = vpnSync;
+            _isBusy = busy;
+            _targetOpenAmount = active ? 1.0f : 0.0f;
+
+            bool canAnimate = !instant && !IsDisposed && !Disposing && Visible && IsHandleCreated && !IsParentHiddenOrMinimized();
+            if (!canAnimate)
+            {
+                _openAmount = _targetOpenAmount;
+                if (!_isBusy && !_snapping && !_inInertia)
+                {
+                    StopAnimTimer();
+                }
+            }
+            else
+            {
+                if (Math.Abs(_targetOpenAmount - _openAmount) >= 0.005f || _isBusy)
+                {
+                    EnsureAnimTimerStarted();
+                }
+                else if (!_snapping && !_inInertia)
+                {
+                    StopAnimTimer();
+                }
+            }
+
+            if (changed || instant)
+            {
+                Invalidate();
+            }
+        }
+
+        public void PauseAnimations()
+        {
+            _isDragging = false;
+            _inInertia = false;
+            _velYaw = 0f;
+            _velPitch = 0f;
+            if (_snapping)
+            {
+                _yaw = NormalizeAngle(_targetYaw);
+                _pitch = _targetPitch;
+                _snapping = false;
+            }
+            _openAmount = _targetOpenAmount;
+            _busyPulsePhase = 0f;
+            StopAnimTimer();
+        }
+
+        public void ProjectPoint(float x, float y, float z, out float sx, out float sy, out float sz)
+        {
+            int w = Width > 1 ? Width : 1;
+            int h = Height > 1 ? Height : 1;
+            ProjectPointForBounds(x, y, z, w, h, out sx, out sy, out sz);
+        }
+
+        private void ProjectPointForBounds(float x, float y, float z, float w, float h, out float sx, out float sy, out float sz)
+        {
+            float cy = (float)Math.Cos(_yaw);
+            float syYaw = (float)Math.Sin(_yaw);
+            float x1 = x * cy + z * syYaw;
+            float y1 = y;
+            float z1 = -x * syYaw + z * cy;
+
+            float cp = (float)Math.Cos(_pitch);
+            float sp = (float)Math.Sin(_pitch);
+            float vx = x1;
+            float vy = y1 * cp - z1 * sp;
+            float vz = y1 * sp + z1 * cp;
+
+            float denom = CameraDistance - vz;
+            if (denom < 0.5f) denom = 0.5f;
+
+            float minDim = Math.Min(Math.Max(1f, w), Math.Max(1f, h));
+            float focal = minDim * 1.18f;
+            float persp = focal / denom;
+
+            sx = w * 0.5f + vx * persp;
+            sy = h * 0.5f - vy * persp;
+            sz = vz;
+        }
+
+        private Vec3 RotateVector(Vec3 v)
+        {
+            float cy = (float)Math.Cos(_yaw);
+            float syYaw = (float)Math.Sin(_yaw);
+            float x1 = v.X * cy + v.Z * syYaw;
+            float y1 = v.Y;
+            float z1 = -v.X * syYaw + v.Z * cy;
+
+            float cp = (float)Math.Cos(_pitch);
+            float sp = (float)Math.Sin(_pitch);
+            return new Vec3(
+                x1,
+                y1 * cp - z1 * sp,
+                y1 * sp + z1 * cp);
+        }
+
+        public NetPulseCubeFace GetVisibleFrontFace()
+        {
+            int bestIdx = 0;
+            float bestZ = -999f;
+            for (int i = 0; i < Faces.Length; i++)
+            {
+                Vec3 rn = RotateVector(Faces[i].Normal);
+                if (rn.Z > bestZ)
+                {
+                    bestZ = rn.Z;
+                    bestIdx = i;
+                }
+            }
+            return Faces[bestIdx].Face;
+        }
+
+        private bool IsParentHiddenOrMinimized()
+        {
+            try
+            {
+                Form f = FindForm();
+                if (f != null && (!f.Visible || f.WindowState == FormWindowState.Minimized))
+                {
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private void EnsureAnimTimerStarted()
+        {
+            if (_animTimer == null || IsDisposed || Disposing || !Visible || !IsHandleCreated) return;
+            if (IsParentHiddenOrMinimized()) return;
+            if (!_animTimer.Enabled)
+            {
+                _animTimer.Start();
+            }
+        }
+
+        private void StopAnimTimer()
+        {
+            if (_animTimer != null && _animTimer.Enabled)
+            {
+                _animTimer.Stop();
+            }
+        }
+
+        private void UpdateActiveFaceFromOrientation()
+        {
+            NetPulseCubeFace front = GetVisibleFrontFace();
+            if (front != _activeFace)
+            {
+                _activeFace = front;
+                Action<NetPulseCubeFace> handler = ActiveFaceChanged;
+                if (handler != null) handler(_activeFace);
+            }
+        }
+
+        private void BeginSnapToFace(NetPulseCubeFace face)
+        {
+            int idx = (int)face;
+            if (idx < 0 || idx >= Faces.Length) idx = 0;
+            _targetYaw = NormalizeAngle(Faces[idx].RestYaw);
+            _targetPitch = Faces[idx].RestPitch;
+            _snapping = true;
+            _inInertia = false;
+            EnsureAnimTimerStarted();
+        }
+
+        private void OnAnimTick(object sender, EventArgs e)
+        {
+            if (IsDisposed || Disposing || !Visible || IsParentHiddenOrMinimized())
+            {
+                StopAnimTimer();
+                return;
+            }
+
+            bool needsMore = false;
+
+            if (_inInertia && !_isDragging)
+            {
+                _yaw = NormalizeAngle(_yaw + _velYaw);
+                _pitch = Clamp(_pitch + _velPitch, -1.42f, 1.42f);
+                _velYaw *= 0.84f;
+                _velPitch *= 0.84f;
+
+                UpdateActiveFaceFromOrientation();
+
+                if (Math.Abs(_velYaw) < 0.012f && Math.Abs(_velPitch) < 0.012f)
+                {
+                    _velYaw = 0f;
+                    _velPitch = 0f;
+                    _inInertia = false;
+                    BeginSnapToFace(GetVisibleFrontFace());
+                    needsMore = true;
+                }
+                else
+                {
+                    needsMore = true;
+                }
+            }
+            else if (_snapping && !_isDragging)
+            {
+                float dYaw = WrapAngleDelta(_targetYaw - _yaw);
+                float dPitch = _targetPitch - _pitch;
+                if (Math.Abs(dYaw) < 0.004f && Math.Abs(dPitch) < 0.004f)
+                {
+                    _yaw = NormalizeAngle(_targetYaw);
+                    _pitch = _targetPitch;
+                    _snapping = false;
+                }
+                else
+                {
+                    _yaw = NormalizeAngle(_yaw + dYaw * 0.26f);
+                    _pitch += dPitch * 0.26f;
+                    needsMore = true;
+                }
+                UpdateActiveFaceFromOrientation();
+            }
+
+            float dOpen = _targetOpenAmount - _openAmount;
+            if (Math.Abs(dOpen) < 0.005f)
+            {
+                _openAmount = _targetOpenAmount;
+            }
+            else
+            {
+                _openAmount += dOpen * 0.22f;
+                needsMore = true;
+            }
+
+            if (_isBusy)
+            {
+                _busyPulsePhase += 0.11f;
+                if (_busyPulsePhase >= (float)(Math.PI * 2.0))
+                {
+                    _busyPulsePhase -= (float)(Math.PI * 2.0);
+                }
+                needsMore = true;
+            }
+            else
+            {
+                _busyPulsePhase = 0f;
+            }
+
+            Invalidate();
+
+            if (!needsMore)
+            {
+                StopAnimTimer();
+            }
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (!Visible)
+            {
+                PauseAnimations();
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e == null || e.Button != MouseButtons.Left) return;
+            _isDragging = true;
+            _hasDraggedBeyondThreshold = false;
+            _inInertia = false;
+            _snapping = false;
+            _velYaw = 0f;
+            _velPitch = 0f;
+            _mouseDownPos = e.Location;
+            _lastMousePos = e.Location;
+            Capture = true;
+            Cursor = Cursors.SizeAll;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (e == null) return;
+
+            if (_isDragging)
+            {
+                int totalDx = Math.Abs(e.X - _mouseDownPos.X);
+                int totalDy = Math.Abs(e.Y - _mouseDownPos.Y);
+                if (!_hasDraggedBeyondThreshold && (totalDx + totalDy) >= 5)
+                {
+                    _hasDraggedBeyondThreshold = true;
+                }
+
+                if (_hasDraggedBeyondThreshold)
+                {
+                    int dx = e.X - _lastMousePos.X;
+                    int dy = e.Y - _lastMousePos.Y;
+                    float sens = 0.0115f / Math.Max(0.75f, _dpiScale);
+                    _yaw = NormalizeAngle(_yaw + dx * sens);
+                    _pitch = Clamp(_pitch + dy * sens, -1.42f, 1.42f);
+                    _velYaw = Clamp(dx * sens * 0.72f, -0.22f, 0.22f);
+                    _velPitch = Clamp(dy * sens * 0.72f, -0.18f, 0.18f);
+                    _lastMousePos = e.Location;
+                    UpdateActiveFaceFromOrientation();
+                    Invalidate();
+                }
+                return;
+            }
+
+            int hit = HitTestFace(e.Location);
+            if (hit != _hoveredFace)
+            {
+                _hoveredFace = hit;
+                Cursor = (hit >= 0) ? Cursors.Hand : Cursors.SizeAll;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (!_isDragging) return;
+
+            _isDragging = false;
+            Capture = false;
+
+            int hitAfter = (e != null) ? HitTestFace(e.Location) : -1;
+            _hoveredFace = hitAfter;
+            Cursor = (hitAfter >= 0) ? Cursors.Hand : Cursors.SizeAll;
+
+            if (!_hasDraggedBeyondThreshold && e != null && e.Button == MouseButtons.Left)
+            {
+                int clicked = HitTestFace(e.Location);
+                if (clicked >= 0)
+                {
+                    NetPulseCubeFace clickedFace = (NetPulseCubeFace)clicked;
+                    NetPulseCubeFace frontFace = GetVisibleFrontFace();
+                    if (clickedFace == frontFace)
+                    {
+                        SnapToFace(frontFace, false);
+                        Action<NetPulseCubeFace> primaryHandler = FacePrimaryActionRequested;
+                        if (primaryHandler != null) primaryHandler(frontFace);
+                    }
+                    else
+                    {
+                        SnapToFace(clickedFace, false);
+                    }
+                }
+                return;
+            }
+
+            if (Math.Abs(_velYaw) > 0.010f || Math.Abs(_velPitch) > 0.010f)
+            {
+                _inInertia = true;
+                EnsureAnimTimerStarted();
+            }
+            else
+            {
+                BeginSnapToFace(GetVisibleFrontFace());
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (!_isDragging && _hoveredFace != -1)
+            {
+                _hoveredFace = -1;
+                Cursor = Cursors.Hand;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            if (e == null || e.Delta == 0) return;
+            int cur = (int)_activeFace;
+            int next = (e.Delta < 0) ? ((cur + 1) % 6) : ((cur + 5) % 6);
+            SnapToFace((NetPulseCubeFace)next, false);
+        }
+
+        private int HitTestFace(Point pt)
+        {
+            if (Width <= 8 || Height <= 8) return -1;
+            float openDist = 1.0f + _openAmount * MaxOpenOffset;
+
+            int bestFace = -1;
+            float bestZ = -999f;
+
+            for (int i = 0; i < 6; i++)
+            {
+                FaceSpec f = Faces[i];
+                Vec3 center = ScaleVec(f.Normal, openDist);
+                Vec3 rCenter = RotateVector(center);
+                if (rCenter.Z <= bestZ) continue;
+
+                PointF[] q = _scratchQuad;
+                ProjectFaceQuad(f, openDist, PanelHalfSize, Width, Height, q);
+
+                float cross = (q[1].X - q[0].X) * (q[2].Y - q[0].Y) - (q[1].Y - q[0].Y) * (q[2].X - q[0].X);
+                if (cross <= 1.0f) continue;
+
+                if (IsPointInCwQuad(pt.X, pt.Y, q))
+                {
+                    bestZ = rCenter.Z;
+                    bestFace = i;
+                }
+            }
+
+            return bestFace;
+        }
+
+        private static bool IsPointInCwQuad(float px, float py, PointF[] q)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                PointF a = q[i];
+                PointF b = q[(i + 1) & 3];
+                float cross = (b.X - a.X) * (py - a.Y) - (b.Y - a.Y) * (px - a.X);
+                if (cross < 0f) return false;
+            }
+            return true;
+        }
+
+        private void ProjectFaceQuad(FaceSpec f, float distAlongNormal, float halfSize, float w, float h, PointF[] dest)
+        {
+            float cx = f.Normal.X * distAlongNormal;
+            float cy = f.Normal.Y * distAlongNormal;
+            float cz = f.Normal.Z * distAlongNormal;
+
+            float ux = f.AxisU.X * halfSize;
+            float uy = f.AxisU.Y * halfSize;
+            float uz = f.AxisU.Z * halfSize;
+
+            float vx = f.AxisV.X * halfSize;
+            float vy = f.AxisV.Y * halfSize;
+            float vz = f.AxisV.Z * halfSize;
+
+            float sx, sy, sz;
+            // 0: TL (-U, +V)
+            ProjectPointForBounds(cx - ux + vx, cy - uy + vy, cz - uz + vz, w, h, out sx, out sy, out sz);
+            dest[0] = new PointF(sx, sy);
+            // 1: TR (+U, +V)
+            ProjectPointForBounds(cx + ux + vx, cy + uy + vy, cz + uz + vz, w, h, out sx, out sy, out sz);
+            dest[1] = new PointF(sx, sy);
+            // 2: BR (+U, -V)
+            ProjectPointForBounds(cx + ux - vx, cy + uy - vy, cz + uz - vz, w, h, out sx, out sy, out sz);
+            dest[2] = new PointF(sx, sy);
+            // 3: BL (-U, -V)
+            ProjectPointForBounds(cx - ux - vx, cy - uy - vy, cz - uz - vz, w, h, out sx, out sy, out sz);
+            dest[3] = new PointF(sx, sy);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (e == null || e.Graphics == null || Width <= 4 || Height <= 4) return;
+            RenderScene(e.Graphics, ClientRectangle);
+        }
+
+        public void RenderScene(Graphics g, Rectangle bounds)
+        {
+            if (g == null || bounds.Width <= 4 || bounds.Height <= 4) return;
+            if (!_resReady) RebuildCachedResources();
+            if (!_resReady) return;
+
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            float w = bounds.Width;
+            float h = bounds.Height;
+
+            // 1. Matte carbon background + minimal architectural framing brackets + ground reticle
+            g.FillRectangle(_bgBrush, bounds);
+            DrawStageFrameAndHud(g, bounds);
+
+            // 2. Sort 6 outer faces back-to-front by view-space Z
+            float openDist = 1.0f + _openAmount * MaxOpenOffset;
+            float innerDist = openDist - PanelThickness;
+            for (int i = 0; i < 6; i++)
+            {
+                _sortOrder[i] = i;
+                Vec3 rc = RotateVector(ScaleVec(Faces[i].Normal, openDist));
+                _faceDepths[i] = rc.Z;
+                ProjectFaceQuad(Faces[i], openDist, PanelHalfSize, w, h, _outerQuads[i]);
+                if (_openAmount > 0.03f)
+                {
+                    ProjectFaceQuad(Faces[i], innerDist, PanelHalfSize, w, h, _innerQuads[i]);
+                }
+            }
+
+            // Insertion sort on 6 items (zero allocation)
+            for (int i = 1; i < 6; i++)
+            {
+                int key = _sortOrder[i];
+                float keyZ = _faceDepths[key];
+                int j = i - 1;
+                while (j >= 0 && _faceDepths[_sortOrder[j]] > keyZ)
+                {
+                    _sortOrder[j + 1] = _sortOrder[j];
+                    j--;
+                }
+                _sortOrder[j + 1] = key;
+            }
+
+            // 3. Layer 1: All perspective back-facing panels (visible inside the opened block enclosure when openAmount > 0.04)
+            if (_openAmount > 0.04f)
+            {
+                for (int k = 0; k < 6; k++)
+                {
+                    int idx = _sortOrder[k];
+                    PointF[] q = _outerQuads[idx];
+                    float crossBack = (q[1].X - q[0].X) * (q[2].Y - q[0].Y) -
+                                      (q[1].Y - q[0].Y) * (q[2].X - q[0].X);
+                    if (crossBack > 0.5f) continue;
+
+                    g.FillPolygon(_backInteriorBrush, q);
+                    g.DrawPolygon(_backInteriorPen, q);
+                }
+            }
+
+            // 4. Layer 2: Inner Bypassed Wireframe Core + Guide Struts
+            if (_openAmount > 0.015f || _isBusy)
+            {
+                DrawInnerBypassCore(g, w, h, openDist);
+            }
+
+            // 5. Layer 3: Front-facing outer matte carbon armor panels (back-to-front)
+            NetPulseCubeFace frontFace = GetVisibleFrontFace();
+            for (int k = 0; k < 6; k++)
+            {
+                int idx = _sortOrder[k];
+                PointF[] outer = _outerQuads[idx];
+                float cross = (outer[1].X - outer[0].X) * (outer[2].Y - outer[0].Y) -
+                              (outer[1].Y - outer[0].Y) * (outer[2].X - outer[0].X);
+                if (cross <= 0.5f) continue;
+
+                // CNC slab thickness rim when panels are separated
+                if (_openAmount > 0.03f)
+                {
+                    PointF[] inner = _innerQuads[idx];
+                    for (int edge = 0; edge < 4; edge++)
+                    {
+                        int next = (edge + 1) & 3;
+                        _scratchQuad[0] = outer[edge];
+                        _scratchQuad[1] = outer[next];
+                        _scratchQuad[2] = inner[next];
+                        _scratchQuad[3] = inner[edge];
+                        g.FillPolygon(_slabRimBrush, _scratchQuad);
+                        g.DrawPolygon(_slabRimPen, _scratchQuad);
+                    }
+                }
+
+                // Directional flat Lambertian matte zinc shading
+                Vec3 rn = RotateVector(Faces[idx].Normal);
+                float ndotl = Clamp(DotVec(rn, KeyLight), 0f, 1f);
+                int shadeIdx = (int)Math.Round(ndotl * (ShadeSteps - 1));
+                if (shadeIdx < 0) shadeIdx = 0;
+                if (shadeIdx >= ShadeSteps) shadeIdx = ShadeSteps - 1;
+
+                bool isHovered = (_hoveredFace == idx);
+                bool isFront = (Faces[idx].Face == frontFace);
+
+                SolidBrush faceBrush = isHovered ? _hoverShadeBrushes[shadeIdx] : _shadeBrushes[shadeIdx];
+                g.FillPolygon(faceBrush, outer);
+
+                // Outer crisp architectural bevel border
+                Pen borderPen;
+                if (isFront && (_isBypassActive || _isBusy))
+                {
+                    borderPen = ResolveAccentBorderPen();
+                }
+                else
+                {
+                    borderPen = (isHovered || isFront) ? _faceHoverBorderPen : _faceBorderPen;
+                }
+                g.DrawPolygon(borderPen, outer);
+
+                // Precision inset machined bezel line on each plate
+                ProjectFaceQuad(Faces[idx], openDist, PanelHalfSize * 0.855f, w, h, _scratchQuad);
+                g.DrawPolygon(_innerBevelPen, _scratchQuad);
+
+                // Upright face glyph, title, and live metric badge
+                DrawFaceOverlay(g, idx, openDist, rn.Z, isFront, isHovered, w, h);
+            }
+        }
+
+        private void DrawStageFrameAndHud(Graphics g, Rectangle bounds)
+        {
+            int x0 = bounds.X;
+            int y0 = bounds.Y;
+            int w = bounds.Width;
+            int h = bounds.Height;
+            int brk = S(8);
+
+            // Subtle architectural corner brackets
+            g.DrawLine(_stageBracketPen, x0 + 1, y0 + 1, x0 + 1 + brk, y0 + 1);
+            g.DrawLine(_stageBracketPen, x0 + 1, y0 + 1, x0 + 1, y0 + 1 + brk);
+
+            g.DrawLine(_stageBracketPen, x0 + w - 2 - brk, y0 + 1, x0 + w - 2, y0 + 1);
+            g.DrawLine(_stageBracketPen, x0 + w - 2, y0 + 1, x0 + w - 2, y0 + 1 + brk);
+
+            g.DrawLine(_stageBracketPen, x0 + 1, y0 + h - 2 - brk, x0 + 1, y0 + h - 2);
+            g.DrawLine(_stageBracketPen, x0 + 1, y0 + h - 2, x0 + 1 + brk, y0 + h - 2);
+
+            g.DrawLine(_stageBracketPen, x0 + w - 2 - brk, y0 + h - 2, x0 + w - 2, y0 + h - 2);
+            g.DrawLine(_stageBracketPen, x0 + w - 2, y0 + h - 2 - brk, x0 + w - 2, y0 + h - 2);
+
+            // Minimal grounded perspective ellipse beneath the cube
+            float ringW = Math.Min(w * 0.44f, h * 0.86f);
+            float ringH = ringW * 0.22f;
+            float ringX = x0 + (w - ringW) * 0.5f;
+            float ringY = y0 + h - ringH - SF(14f);
+            g.DrawEllipse(_groundRingPen, ringX, ringY, ringW, ringH);
+
+            // Top-left live block status indicator
+            int dotSz = S(5);
+            float dotX = x0 + S(10);
+            float dotY = y0 + S(10);
+            SolidBrush accentBr = ResolveAccentTextBrush();
+            g.FillEllipse(accentBr, dotX, dotY, dotSz, dotSz);
+            g.DrawString(
+                _stateCaption,
+                _hudMonoFont,
+                (_isBypassActive || _isBusy) ? accentBr : _textMutedBrush,
+                new RectangleF(dotX + dotSz + S(6), y0 + S(5), w * 0.56f, S(16)),
+                _leftMidFmt);
+
+            // Top-right face index (01 / 06)
+            string idxText = string.Format("0{0} / 06", ((int)_activeFace) + 1);
+            g.DrawString(
+                idxText,
+                _hudMonoFont,
+                _textMutedBrush,
+                new RectangleF(x0 + w - S(74), y0 + S(5), S(64), S(16)),
+                _rightMidFmt);
+
+            // Bottom-left tactile interaction hint
+            g.DrawString(
+                "ЛКМ — вращать · Колесо — грани",
+                _hudHintFont,
+                _textDimBrush,
+                new RectangleF(x0 + S(10), y0 + h - S(19), w * 0.65f, S(14)),
+                _leftMidFmt);
+
+            // Bottom-right front-face hint
+            string rightHint = (_activeFace == NetPulseCubeFace.Shield)
+                ? (_isBypassActive ? "Клик — выкл" : "Клик — вкл")
+                : Faces[(int)_activeFace].Title;
+            g.DrawString(
+                rightHint,
+                _hudHintFont,
+                _textDimBrush,
+                new RectangleF(x0 + w - S(118), y0 + h - S(19), S(108), S(14)),
+                _rightMidFmt);
+        }
+
+        private void DrawInnerBypassCore(Graphics g, float w, float h, float openDist)
+        {
+            // 1. Mechanical guide struts connecting inner core to opened armor panels
+            if (_openAmount > 0.08f)
+            {
+                float strutEnd = openDist - PanelThickness;
+                for (int i = 0; i < 6; i++)
+                {
+                    Vec3 n = Faces[i].Normal;
+                    float x0, y0, z0, x1, y1, z1;
+                    ProjectPointForBounds(n.X * CoreBoxHalf, n.Y * CoreBoxHalf, n.Z * CoreBoxHalf, w, h, out x0, out y0, out z0);
+                    ProjectPointForBounds(n.X * strutEnd, n.Y * strutEnd, n.Z * strutEnd, w, h, out x1, out y1, out z1);
+                    g.DrawLine(_strutPen, x0, y0, x1, y1);
+                }
+            }
+
+            // 2. Solid dark inner core box (gives occlusion and depth to the wireframe cage)
+            for (int i = 0; i < 6; i++)
+            {
+                ProjectFaceQuad(Faces[i], CoreBoxHalf, CoreBoxHalf, w, h, _scratchQuad);
+                float cross = (_scratchQuad[1].X - _scratchQuad[0].X) * (_scratchQuad[2].Y - _scratchQuad[0].Y) -
+                              (_scratchQuad[1].Y - _scratchQuad[0].Y) * (_scratchQuad[2].X - _scratchQuad[0].X);
+                if (cross > 0.2f)
+                {
+                    g.FillPolygon(_coreSolidBrush, _scratchQuad);
+                    SolidBrush tint = ResolveAccentTintBrush();
+                    if (tint != null)
+                    {
+                        g.FillPolygon(tint, _scratchQuad);
+                    }
+                }
+            }
+
+            // 3. Outer wireframe cage (8 vertices, 12 edges)
+            float ch = CoreWireHalf;
+            if (_isBusy)
+            {
+                ch += (float)Math.Sin(_busyPulsePhase) * 0.03f;
+            }
+            for (int i = 0; i < 8; i++)
+            {
+                float vx = ((i & 1) != 0) ? ch : -ch;
+                float vy = ((i & 2) != 0) ? ch : -ch;
+                float vz = ((i & 4) != 0) ? ch : -ch;
+                float sx, sy, sz;
+                ProjectPointForBounds(vx, vy, vz, w, h, out sx, out sy, out sz);
+                _wirePts[i] = new PointF(sx, sy);
+            }
+
+            Pen wirePen = ResolveCoreWirePen();
+            for (int e = 0; e < 12; e++)
+            {
+                int a = CubeEdges[e, 0];
+                int b = CubeEdges[e, 1];
+                g.DrawLine(wirePen, _wirePts[a], _wirePts[b]);
+            }
+
+            // 4. Inner bypassed flow octahedron diamond lattice
+            float dr = 0.38f + _openAmount * 0.28f;
+            if (_isBusy)
+            {
+                dr += (float)Math.Sin(_busyPulsePhase) * 0.04f;
+            }
+            float ox, oy, oz;
+            ProjectPointForBounds(dr, 0f, 0f, w, h, out ox, out oy, out oz); _octaPts[0] = new PointF(ox, oy);
+            ProjectPointForBounds(-dr, 0f, 0f, w, h, out ox, out oy, out oz); _octaPts[1] = new PointF(ox, oy);
+            ProjectPointForBounds(0f, dr, 0f, w, h, out ox, out oy, out oz); _octaPts[2] = new PointF(ox, oy);
+            ProjectPointForBounds(0f, -dr, 0f, w, h, out ox, out oy, out oz); _octaPts[3] = new PointF(ox, oy);
+            ProjectPointForBounds(0f, 0f, dr, w, h, out ox, out oy, out oz); _octaPts[4] = new PointF(ox, oy);
+            ProjectPointForBounds(0f, 0f, -dr, w, h, out ox, out oy, out oz); _octaPts[5] = new PointF(ox, oy);
+
+            Pen octaPen = ResolveCoreOctaPen();
+            for (int e = 0; e < 12; e++)
+            {
+                int a = OctaEdges[e, 0];
+                int b = OctaEdges[e, 1];
+                g.DrawLine(octaPen, _octaPts[a], _octaPts[b]);
+            }
+
+            // Crisp center flow node dot
+            float cx, cy, cz;
+            ProjectPointForBounds(0f, 0f, 0f, w, h, out cx, out cy, out cz);
+            float nodeR = SF(2.6f);
+            g.FillEllipse(ResolveAccentTextBrush(), cx - nodeR, cy - nodeR, nodeR * 2f, nodeR * 2f);
+        }
+
+        private void DrawFaceOverlay(Graphics g, int faceIdx, float openDist, float facing, bool isFront, bool isHovered, float w, float h)
+        {
+            if (facing < 0.28f) return;
+
+            FaceSpec f = Faces[faceIdx];
+            float cx, cy, cz;
+            ProjectPointForBounds(f.Normal.X * openDist, f.Normal.Y * openDist, f.Normal.Z * openDist, w, h, out cx, out cy, out cz);
+
+            PointF[] q = _outerQuads[faceIdx];
+            float minX = Math.Min(Math.Min(q[0].X, q[1].X), Math.Min(q[2].X, q[3].X));
+            float maxX = Math.Max(Math.Max(q[0].X, q[1].X), Math.Max(q[2].X, q[3].X));
+            float minY = Math.Min(Math.Min(q[0].Y, q[1].Y), Math.Min(q[2].Y, q[3].Y));
+            float maxY = Math.Max(Math.Max(q[0].Y, q[1].Y), Math.Max(q[2].Y, q[3].Y));
+            float spanX = maxX - minX;
+            float spanY = maxY - minY;
+
+            if (isFront && facing >= 0.45f)
+            {
+                // Front dominant face: vector icon + crisp uppercase title + compact metric pill
+                DrawFaceCenterGlyph(g, f.Face, cx, cy - SF(20f), isHovered);
+
+                float titleW = Math.Min(SF(108f), Math.Max(SF(44f), spanX * 0.86f));
+                RectangleF titleRect = new RectangleF(cx - titleW * 0.5f, cy - SF(4f), titleW, SF(17f));
+                g.DrawString(f.Title, _frontTitleFont, _textPrimaryBrush, titleRect, _centerFmt);
+
+                string metric = _faceMetrics[faceIdx];
+                if (!string.IsNullOrEmpty(metric))
+                {
+                    SizeF mSz = g.MeasureString(metric, _frontMetricFont);
+                    float maxPillW = Math.Min(SF(90f), Math.Max(SF(40f), spanX * 0.78f));
+                    float pillW = Math.Max(SF(42f), Math.Min(maxPillW, mSz.Width + SF(14f)));
+                    float pillH = SF(16f);
+                    Rectangle pillRect = new Rectangle(
+                        (int)Math.Round(cx - pillW * 0.5f),
+                        (int)Math.Round(cy + SF(16f)),
+                        (int)Math.Round(pillW),
+                        (int)Math.Round(pillH));
+
+                    g.FillRectangle(_metricPillBgBrush, pillRect);
+                    g.DrawRectangle(
+                        (f.Face == NetPulseCubeFace.Shield && (_isBypassActive || _isBusy)) ? ResolveAccentBorderPen() : _faceBorderPen,
+                        pillRect);
+
+                    Brush metricBr = ResolveFaceMetricBrush(f.Face);
+                    g.DrawString(metric, _frontMetricFont, metricBr, pillRect, _centerFmt);
+                }
+            }
+            else if (facing >= 0.34f && spanX >= SF(38f) && spanY >= SF(22f))
+            {
+                // Oblique visible side face: clean upright label strictly bounded inside projected face span
+                float sideW = Math.Min(SF(78f), spanX * 0.94f);
+                RectangleF sideRect = new RectangleF(cx - sideW * 0.5f, cy - SF(9f), sideW, SF(18f));
+                Brush sideBr = isHovered ? _textPrimaryBrush : _textMutedBrush;
+                g.DrawString(f.ShortTitle, _sideTitleFont, sideBr, sideRect, _centerFmt);
+            }
+        }
+
+        private void DrawFaceCenterGlyph(Graphics g, NetPulseCubeFace face, float cx, float cy, bool isHovered)
+        {
+            float s = _dpiScale;
+            Pen pen;
+            if (face == NetPulseCubeFace.Shield)
+            {
+                pen = (_isBypassActive || _isBusy) ? ResolveAccentGlyphPen() : (isHovered ? _glyphPrimaryPen : _glyphMutedPen);
+                if (!_isBypassActive && !_isBusy)
+                {
+                    // Sealed padlock glyph (representing the locked DPI block!)
+                    float bw = 11f * s;
+                    float bh = 8.5f * s;
+                    float bx = cx - bw * 0.5f;
+                    float by = cy - 1.0f * s;
+                    g.DrawRectangle(pen, bx, by, bw, bh);
+                    g.DrawArc(pen, cx - 3.6f * s, by - 5.2f * s, 7.2f * s, 9.2f * s, 180f, 180f);
+                    g.FillEllipse(_textMutedBrush, cx - 1.2f * s, by + bh * 0.42f, 2.4f * s, 2.4f * s);
+                }
+                else
+                {
+                    // Unlocked shield + pulse wave glyph (block bypassed!)
+                    PointF[] sh = new PointF[]
+                    {
+                        new PointF(cx, cy - 7.8f * s),
+                        new PointF(cx + 6.8f * s, cy - 4.8f * s),
+                        new PointF(cx + 5.8f * s, cy + 2.8f * s),
+                        new PointF(cx, cy + 7.6f * s),
+                        new PointF(cx - 5.8f * s, cy + 2.8f * s),
+                        new PointF(cx - 6.8f * s, cy - 4.8f * s)
+                    };
+                    g.DrawPolygon(pen, sh);
+                    g.DrawLines(pen, new PointF[]
+                    {
+                        new PointF(cx - 2.6f * s, cy + 0.4f * s),
+                        new PointF(cx - 0.5f * s, cy + 2.5f * s),
+                        new PointF(cx + 3.2f * s, cy - 2.0f * s)
+                    });
+                }
+                return;
+            }
+
+            pen = isHovered ? _glyphPrimaryPen : _glyphMutedPen;
+            if (face == NetPulseCubeFace.Services)
+            {
+                // 4 vertical telemetry signal bars
+                float baseY = cy + 6.0f * s;
+                g.DrawLine(pen, cx - 6.0f * s, baseY - 3.5f * s, cx - 6.0f * s, baseY);
+                g.DrawLine(pen, cx - 2.0f * s, baseY - 6.5f * s, cx - 2.0f * s, baseY);
+                g.DrawLine(pen, cx + 2.0f * s, baseY - 9.5f * s, cx + 2.0f * s, baseY);
+                g.DrawLine(pen, cx + 6.0f * s, baseY - 12.0f * s, cx + 6.0f * s, baseY);
+            }
+            else if (face == NetPulseCubeFace.Games)
+            {
+                // Crisp precision zero-ping crosshair reticle
+                float r = 6.2f * s;
+                g.DrawEllipse(pen, cx - r, cy - r, r * 2f, r * 2f);
+                g.DrawLine(pen, cx - r - 2.2f * s, cy, cx - 2.4f * s, cy);
+                g.DrawLine(pen, cx + 2.4f * s, cy, cx + r + 2.2f * s, cy);
+                g.DrawLine(pen, cx, cy - r - 2.2f * s, cx, cy - 2.4f * s);
+                g.DrawLine(pen, cx, cy + 2.4f * s, cx, cy + r + 2.2f * s);
+            }
+            else if (face == NetPulseCubeFace.WarpNet)
+            {
+                // Minimalist relay globe
+                float r = 6.5f * s;
+                g.DrawEllipse(pen, cx - r, cy - r, r * 2f, r * 2f);
+                g.DrawEllipse(pen, cx - r * 0.45f, cy - r, r * 0.9f, r * 2f);
+                g.DrawLine(pen, cx - r, cy, cx + r, cy);
+            }
+            else if (face == NetPulseCubeFace.Settings)
+            {
+                // Architectural 2-track sliders
+                float hw = 6.5f * s;
+                float y1 = cy - 3.0f * s;
+                float y2 = cy + 3.0f * s;
+                g.DrawLine(pen, cx - hw, y1, cx + hw, y1);
+                g.DrawLine(pen, cx - hw, y2, cx + hw, y2);
+                Brush knobBr = isHovered ? _textPrimaryBrush : _textSecondaryBrush;
+                float d = 3.6f * s;
+                g.FillEllipse(knobBr, cx - 2.8f * s - d * 0.5f, y1 - d * 0.5f, d, d);
+                g.FillEllipse(knobBr, cx + 2.8f * s - d * 0.5f, y2 - d * 0.5f, d, d);
+            }
+            else
+            {
+                // Logs: minimalist terminal >_
+                g.DrawRectangle(pen, cx - 7.5f * s, cy - 5.8f * s, 15.0f * s, 11.6f * s);
+                g.DrawLines(pen, new PointF[]
+                {
+                    new PointF(cx - 4.4f * s, cy - 2.4f * s),
+                    new PointF(cx - 1.4f * s, cy),
+                    new PointF(cx - 4.4f * s, cy + 2.4f * s)
+                });
+                g.DrawLine(pen, cx + 0.6f * s, cy + 2.4f * s, cx + 4.4f * s, cy + 2.4f * s);
+            }
+        }
+
+        private SolidBrush ResolveAccentTextBrush()
+        {
+            if (_isBusy) return _amberBrush;
+            if (!_isBypassActive) return _textMutedBrush;
+            if (_isVpnSync) return _cyanBrush;
+            return _emeraldBrush;
+        }
+
+        private SolidBrush ResolveAccentTintBrush()
+        {
+            if (_isBusy) return _amberTintBrush;
+            if (!_isBypassActive) return null;
+            if (_isVpnSync) return _cyanTintBrush;
+            return _emeraldTintBrush;
+        }
+
+        private Pen ResolveCoreWirePen()
+        {
+            if (_isBusy) return _wireAmberPen;
+            if (!_isBypassActive) return _wireOffPen;
+            if (_isVpnSync) return _wireCyanPen;
+            return _wireEmeraldPen;
+        }
+
+        private Pen ResolveCoreOctaPen()
+        {
+            if (_isBusy) return _octaAmberPen;
+            if (!_isBypassActive) return _octaOffPen;
+            if (_isVpnSync) return _octaCyanPen;
+            return _octaEmeraldPen;
+        }
+
+        private Pen ResolveAccentBorderPen()
+        {
+            if (_isBusy) return _accentBorderAmberPen;
+            if (!_isBypassActive) return _accentBorderOffPen;
+            if (_isVpnSync) return _accentBorderCyanPen;
+            return _accentBorderEmeraldPen;
+        }
+
+        private Pen ResolveAccentGlyphPen()
+        {
+            if (_isBusy) return _glyphAmberPen;
+            if (!_isBypassActive) return _glyphMutedPen;
+            if (_isVpnSync) return _glyphCyanPen;
+            return _glyphEmeraldPen;
+        }
+
+        private Brush ResolveFaceMetricBrush(NetPulseCubeFace face)
+        {
+            if (face == NetPulseCubeFace.Shield)
+            {
+                return ResolveAccentTextBrush();
+            }
+            if (face == NetPulseCubeFace.Games && _isBypassActive)
+            {
+                return _isVpnSync ? _cyanBrush : _emeraldBrush;
+            }
+            return _textSecondaryBrush;
+        }
+
+        private int S(int px) { return (int)Math.Round(px * _dpiScale); }
+        private float SF(float px) { return px * _dpiScale; }
+
+        private static float Clamp(float v, float min, float max)
+        {
+            if (v < min) return min;
+            if (v > max) return max;
+            return v;
+        }
+
+        private static float NormalizeAngle(float rad)
+        {
+            const float twoPi = (float)(Math.PI * 2.0);
+            const float pi = (float)Math.PI;
+            while (rad > pi) rad -= twoPi;
+            while (rad < -pi) rad += twoPi;
+            return rad;
+        }
+
+        private static float WrapAngleDelta(float delta)
+        {
+            return NormalizeAngle(delta);
+        }
+
+        private static Vec3 ScaleVec(Vec3 v, float s)
+        {
+            return new Vec3(v.X * s, v.Y * s, v.Z * s);
+        }
+
+        private static float DotVec(Vec3 a, Vec3 b)
+        {
+            return a.X * b.X + a.Y * b.Y + a.Z * b.Z;
+        }
+
+        private static Vec3 NormalizeVec(Vec3 v)
+        {
+            float len = (float)Math.Sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z);
+            if (len < 1e-5f) return new Vec3(0f, 0f, 1f);
+            return new Vec3(v.X / len, v.Y / len, v.Z / len);
+        }
+
+        private void RebuildCachedResources()
+        {
+            DisposeCachedResources();
+
+            float s = _dpiScale;
+            float fMul = s < 1.0f ? s : 1.0f;
+
+            _bgBrush = new SolidBrush(NetPulse7Theme.BgTop);
+            _backInteriorBrush = new SolidBrush(Color.FromArgb(14, 14, 17));
+            _slabRimBrush = new SolidBrush(Color.FromArgb(16, 16, 19));
+            _coreSolidBrush = new SolidBrush(Color.FromArgb(12, 12, 15));
+            _metricPillBgBrush = new SolidBrush(Color.FromArgb(15, 15, 18));
+            _textPrimaryBrush = new SolidBrush(NetPulse7Theme.TextPrimary);
+            _textSecondaryBrush = new SolidBrush(NetPulse7Theme.TextSecondary);
+            _textMutedBrush = new SolidBrush(NetPulse7Theme.TextMuted);
+            _textDimBrush = new SolidBrush(Color.FromArgb(82, 82, 91));
+            _emeraldBrush = new SolidBrush(NetPulse7Theme.Emerald);
+            _cyanBrush = new SolidBrush(NetPulse7Theme.Cyan);
+            _amberBrush = new SolidBrush(NetPulse7Theme.Amber);
+            _emeraldTintBrush = new SolidBrush(Color.FromArgb(30, 34, 197, 94));
+            _cyanTintBrush = new SolidBrush(Color.FromArgb(30, 96, 165, 250));
+            _amberTintBrush = new SolidBrush(Color.FromArgb(30, 245, 158, 11));
+
+            _shadeBrushes = new SolidBrush[ShadeSteps];
+            _hoverShadeBrushes = new SolidBrush[ShadeSteps];
+            for (int i = 0; i < ShadeSteps; i++)
+            {
+                float t = i / (float)(ShadeSteps - 1);
+                int r = (int)Math.Round(17 + t * 18);
+                int gr = (int)Math.Round(17 + t * 18);
+                int b = (int)Math.Round(20 + t * 20);
+                _shadeBrushes[i] = new SolidBrush(Color.FromArgb(r, gr, b));
+                _hoverShadeBrushes[i] = new SolidBrush(Color.FromArgb(Math.Min(255, r + 5), Math.Min(255, gr + 5), Math.Min(255, b + 6)));
+            }
+
+            _stageBracketPen = new Pen(NetPulse7Theme.CardBorder, Math.Max(1.0f, 1.0f * s));
+            _groundRingPen = new Pen(Color.FromArgb(29, 29, 34), Math.Max(1.0f, 1.0f * s));
+            _backInteriorPen = new Pen(Color.FromArgb(31, 31, 36), Math.Max(1.0f, 1.0f * s));
+            _slabRimPen = new Pen(Color.FromArgb(34, 34, 40), Math.Max(1.0f, 1.0f * s));
+            _faceBorderPen = new Pen(Color.FromArgb(52, 52, 58), Math.Max(1.0f, 1.1f * s));
+            _faceHoverBorderPen = new Pen(Color.FromArgb(92, 92, 102), Math.Max(1.1f, 1.25f * s));
+            _innerBevelPen = new Pen(Color.FromArgb(44, 255, 255, 255), Math.Max(0.9f, 0.9f * s));
+            _strutPen = new Pen(Color.FromArgb(63, 63, 70), Math.Max(1.0f, 1.15f * s));
+
+            _wireOffPen = new Pen(Color.FromArgb(72, 72, 82), Math.Max(1.1f, 1.25f * s));
+            _wireEmeraldPen = new Pen(Color.FromArgb(225, 34, 197, 94), Math.Max(1.25f, 1.45f * s));
+            _wireCyanPen = new Pen(Color.FromArgb(225, 96, 165, 250), Math.Max(1.25f, 1.45f * s));
+            _wireAmberPen = new Pen(Color.FromArgb(225, 245, 158, 11), Math.Max(1.25f, 1.45f * s));
+
+            _octaOffPen = new Pen(Color.FromArgb(60, 60, 68), Math.Max(1.0f, 1.0f * s));
+            _octaEmeraldPen = new Pen(Color.FromArgb(145, 34, 197, 94), Math.Max(1.0f, 1.1f * s));
+            _octaCyanPen = new Pen(Color.FromArgb(145, 96, 165, 250), Math.Max(1.0f, 1.1f * s));
+            _octaAmberPen = new Pen(Color.FromArgb(145, 245, 158, 11), Math.Max(1.0f, 1.1f * s));
+
+            _accentBorderEmeraldPen = new Pen(Color.FromArgb(160, 34, 197, 94), Math.Max(1.15f, 1.3f * s));
+            _accentBorderCyanPen = new Pen(Color.FromArgb(160, 96, 165, 250), Math.Max(1.15f, 1.3f * s));
+            _accentBorderAmberPen = new Pen(Color.FromArgb(160, 245, 158, 11), Math.Max(1.15f, 1.3f * s));
+            _accentBorderOffPen = new Pen(NetPulse7Theme.CardBorderHover, Math.Max(1.1f, 1.2f * s));
+
+            _glyphPrimaryPen = CreateRoundPen(NetPulse7Theme.TextPrimary, Math.Max(1.25f, 1.4f * s));
+            _glyphEmeraldPen = CreateRoundPen(NetPulse7Theme.Emerald, Math.Max(1.3f, 1.5f * s));
+            _glyphCyanPen = CreateRoundPen(NetPulse7Theme.Cyan, Math.Max(1.3f, 1.5f * s));
+            _glyphAmberPen = CreateRoundPen(NetPulse7Theme.Amber, Math.Max(1.3f, 1.5f * s));
+            _glyphMutedPen = CreateRoundPen(NetPulse7Theme.TextSecondary, Math.Max(1.25f, 1.4f * s));
+
+            _frontTitleFont = NetPulse7ResourceCache.CreateUiFont(8.2f * fMul, FontStyle.Regular, true);
+            _frontMetricFont = NetPulse7ResourceCache.CreateMonoFont(7.15f * fMul);
+            _sideTitleFont = NetPulse7ResourceCache.CreateUiFont(6.35f * fMul, FontStyle.Regular, true);
+            _hudMonoFont = NetPulse7ResourceCache.CreateMonoFont(7.0f * fMul);
+            _hudHintFont = NetPulse7ResourceCache.CreateUiFont(6.85f * fMul, FontStyle.Regular, false);
+
+            _centerFmt = new StringFormat
+            {
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap,
+                Trimming = StringTrimming.EllipsisCharacter
+            };
+            _leftMidFmt = new StringFormat
+            {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap,
+                Trimming = StringTrimming.EllipsisCharacter
+            };
+            _rightMidFmt = new StringFormat
+            {
+                Alignment = StringAlignment.Far,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap,
+                Trimming = StringTrimming.EllipsisCharacter
+            };
+
+            _resReady = true;
+        }
+
+        private static Pen CreateRoundPen(Color c, float width)
+        {
+            Pen p = new Pen(c, width);
+            p.StartCap = LineCap.Round;
+            p.EndCap = LineCap.Round;
+            p.LineJoin = LineJoin.Round;
+            return p;
+        }
+
+        private static void SafeDispose(IDisposable obj)
+        {
+            if (obj != null)
+            {
+                try { obj.Dispose(); } catch { }
+            }
+        }
+
+        private void DisposeCachedResources()
+        {
+            _resReady = false;
+            SafeDispose(_bgBrush); _bgBrush = null;
+            SafeDispose(_backInteriorBrush); _backInteriorBrush = null;
+            SafeDispose(_slabRimBrush); _slabRimBrush = null;
+            SafeDispose(_coreSolidBrush); _coreSolidBrush = null;
+            SafeDispose(_metricPillBgBrush); _metricPillBgBrush = null;
+            SafeDispose(_textPrimaryBrush); _textPrimaryBrush = null;
+            SafeDispose(_textSecondaryBrush); _textSecondaryBrush = null;
+            SafeDispose(_textMutedBrush); _textMutedBrush = null;
+            SafeDispose(_textDimBrush); _textDimBrush = null;
+            SafeDispose(_emeraldBrush); _emeraldBrush = null;
+            SafeDispose(_cyanBrush); _cyanBrush = null;
+            SafeDispose(_amberBrush); _amberBrush = null;
+            SafeDispose(_emeraldTintBrush); _emeraldTintBrush = null;
+            SafeDispose(_cyanTintBrush); _cyanTintBrush = null;
+            SafeDispose(_amberTintBrush); _amberTintBrush = null;
+
+            if (_shadeBrushes != null)
+            {
+                for (int i = 0; i < _shadeBrushes.Length; i++) SafeDispose(_shadeBrushes[i]);
+                _shadeBrushes = null;
+            }
+            if (_hoverShadeBrushes != null)
+            {
+                for (int i = 0; i < _hoverShadeBrushes.Length; i++) SafeDispose(_hoverShadeBrushes[i]);
+                _hoverShadeBrushes = null;
+            }
+
+            SafeDispose(_stageBracketPen); _stageBracketPen = null;
+            SafeDispose(_groundRingPen); _groundRingPen = null;
+            SafeDispose(_backInteriorPen); _backInteriorPen = null;
+            SafeDispose(_slabRimPen); _slabRimPen = null;
+            SafeDispose(_faceBorderPen); _faceBorderPen = null;
+            SafeDispose(_faceHoverBorderPen); _faceHoverBorderPen = null;
+            SafeDispose(_innerBevelPen); _innerBevelPen = null;
+            SafeDispose(_strutPen); _strutPen = null;
+            SafeDispose(_wireOffPen); _wireOffPen = null;
+            SafeDispose(_wireEmeraldPen); _wireEmeraldPen = null;
+            SafeDispose(_wireCyanPen); _wireCyanPen = null;
+            SafeDispose(_wireAmberPen); _wireAmberPen = null;
+            SafeDispose(_octaOffPen); _octaOffPen = null;
+            SafeDispose(_octaEmeraldPen); _octaEmeraldPen = null;
+            SafeDispose(_octaCyanPen); _octaCyanPen = null;
+            SafeDispose(_octaAmberPen); _octaAmberPen = null;
+            SafeDispose(_accentBorderEmeraldPen); _accentBorderEmeraldPen = null;
+            SafeDispose(_accentBorderCyanPen); _accentBorderCyanPen = null;
+            SafeDispose(_accentBorderAmberPen); _accentBorderAmberPen = null;
+            SafeDispose(_accentBorderOffPen); _accentBorderOffPen = null;
+            SafeDispose(_glyphPrimaryPen); _glyphPrimaryPen = null;
+            SafeDispose(_glyphEmeraldPen); _glyphEmeraldPen = null;
+            SafeDispose(_glyphCyanPen); _glyphCyanPen = null;
+            SafeDispose(_glyphAmberPen); _glyphAmberPen = null;
+            SafeDispose(_glyphMutedPen); _glyphMutedPen = null;
+
+            SafeDispose(_frontTitleFont); _frontTitleFont = null;
+            SafeDispose(_frontMetricFont); _frontMetricFont = null;
+            SafeDispose(_sideTitleFont); _sideTitleFont = null;
+            SafeDispose(_hudMonoFont); _hudMonoFont = null;
+            SafeDispose(_hudHintFont); _hudHintFont = null;
+
+            SafeDispose(_centerFmt); _centerFmt = null;
+            SafeDispose(_leftMidFmt); _leftMidFmt = null;
+            SafeDispose(_rightMidFmt); _rightMidFmt = null;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_animTimer != null)
+                {
+                    try { _animTimer.Stop(); } catch { }
+                    try { _animTimer.Tick -= OnAnimTick; } catch { }
+                    try { _animTimer.Dispose(); } catch { }
+                    _animTimer = null;
+                }
+                DisposeCachedResources();
+            }
+            base.Dispose(disposing);
         }
     }
 

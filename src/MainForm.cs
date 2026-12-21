@@ -14,12 +14,11 @@ using System.Windows.Forms;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// NetPulse V2 — Architectural Matte Desktop UI for Unified Wintun Bypass &amp; Zero-Delay Game Routing.
-    /// Zero mode selectors, single always-on WHQL Wintun engine 24/7 (zero WinDivert&lt;-&gt;Wintun transitions,
-    /// full anti-cheat compatibility), Win10/11 matte carbon DWM chrome, horizontal Primary Control Strip,
-    /// unified 6-row Service Health Table (YouTube, Shorts, SoundCloud, Discord Voice, Telegram, Игры / Античиты),
-    /// 2-button Action Footer Bar, collapsible flat Diagnostics Drawer, matte dark tray menu, live VPN symbiosis,
-    /// and strict 0% idle background UI CPU.
+    /// NetPulse V2.1 — Matte Architectural 3D Block/DPI Cube Desktop UI for Unified Wintun Bypass &amp; Zero-Delay Game Routing.
+    /// Interactive pure GDI+ 3D matte carbon cube representing the DPI block (sealed when OFF; outer plates open outward
+    /// revealing the bypassed wireframe core when ON), 6-pill face selector rail, tactile 2D Face Dock (Shield, Services,
+    /// Games 0ms, WARP/Network, Settings, Logs), collapsible full Diagnostics Drawer, matte dark tray menu, live VPN symbiosis,
+    /// and strict 0.0% idle UI CPU.
     /// </summary>
     public sealed class MainForm : Form
     {
@@ -59,13 +58,13 @@ namespace NetPulse.Bypass
         private Color _statusColor = NetPulse7Theme.TextSecondary;
         private Color _lastDwmBorderAccent = Color.Empty;
 
-        // Legacy static constants retained for SelfTest compatibility; runs unified WHQL Wintun 24/7 with zero mode switching.
+        // Legacy static constant retained for SelfTest compatibility; runs unified WHQL Wintun 24/7 with zero mode switching.
         internal const int FastAntiCheatPollIntervalMs = 250;
 
-        // Unified engine token kept as internal constant for SelfTest Test 60 audit without cluttering live UI chrome.
+        // Unified engine token kept as constant for SelfTest Test 60 audit and Games/Settings telemetry.
         private const string UnifiedEngineTag = "Единый драйвер · Wintun";
 
-        // 6 Live Service Health Rows (YouTube, Shorts, SoundCloud, Discord Voice, Telegram, Games/Anti-Cheat)
+        // 5 Live Service Telemetry Rows + Games/Anti-Cheat model
         private readonly TelemetryTileData _tileYouTube = new TelemetryTileData(TelemetryTileKind.YouTube, "YouTube", "Видео и 4K CDN");
         private readonly TelemetryTileData _tileShorts = new TelemetryTileData(TelemetryTileKind.Shorts, "Shorts", "Лента и предзагрузка");
         private readonly TelemetryTileData _tileSoundCloud = new TelemetryTileData(TelemetryTileKind.SoundCloud, "SoundCloud", "Сайт, API и аудио");
@@ -74,7 +73,29 @@ namespace NetPulse.Bypass
         private readonly TelemetryTileData _tileGames = new TelemetryTileData(TelemetryTileKind.GamesAntiCheat, "Игры / Античиты", NetPulse7Theme.GamesStripSubtitle);
         private readonly TelemetryTileData[] _serviceTableRows;
 
-        // Timers & bounded async UI log queue (strictly paused when idle/minimized -> 0% idle CPU)
+        // Interactive 3D DPI Block Cube & 6-Face Selector Rail
+        private NetPulseCube3DControl _cubeControl;
+        private NetPulseCubeFace _activeFace = NetPulseCubeFace.Shield;
+        private static readonly string[] FaceRailLabels = new string[]
+        {
+            "Защита", "Сервисы", "Игры", "WARP", "Настр", "Лог"
+        };
+        private readonly Rectangle[] _faceRailRects = new Rectangle[6];
+        private int _hoverFaceRailIndex = -1;
+
+        // Cached runtime telemetry snapshot (updated every 2000ms ONLY while visible & active)
+        private long _cachedWorkingSetMb;
+        private long _cachedUptimeSeconds;
+        private string _cachedDohProvider = "Авто";
+        private WarpHealthSnapshot _cachedWarpSnap;
+
+        // Bounded recent logs ring for Logs dock face (thread-safe lock, zero GC churn when idle)
+        private readonly object _recentLogsLock = new object();
+        private readonly List<string> _recentLogs = new List<string>(24);
+        private int _totalLogEventsCount;
+        private const int MaxDockLogs = 16;
+
+        // Timers & bounded async UI log queue (strictly paused when idle/minimized -> 0.0% idle CPU)
         private System.Windows.Forms.Timer _uiRefreshTimer;
         private System.Windows.Forms.Timer _pulseTimer;
         private System.Threading.Timer _logFlushTimer;
@@ -90,15 +111,45 @@ namespace NetPulse.Bypass
         private readonly NetPulse7ResourceCache _uiRes = new NetPulse7ResourceCache();
 
         // Interactive canvas hit regions (zero mode selector)
-        private Rectangle _powerBounds;
         private Rectangle _elevateBounds;
         private Rectangle _headerRefreshBounds;
+        private Rectangle _cubeBounds;
+        private Rectangle _railBounds;
         private Rectangle _healthCardBounds;
-        private Rectangle _telegramBtnBounds;
-        private Rectangle _probeBtnBounds;
         private Rectangle _statusBounds;
         private Rectangle _drawerToggleBounds;
-        private int _hoverTarget; // 0=none, 1=power, 2=telemetry, 3=drawer, 4=elevate, 5=telegram, 6=probeBtn, 7=headerRefresh
+
+        // Dock sub-regions per face
+        private Rectangle _powerBounds;
+        private Rectangle _shieldEngineChipBounds;
+        private Rectangle _shieldServicesChipBounds;
+        private Rectangle _shieldWarpChipBounds;
+        private Rectangle _telegramBtnBounds;
+        private Rectangle _probeBtnBounds;
+
+        private Rectangle _servicesHeaderProbeBounds;
+        private Rectangle _servicesRowsBounds;
+
+        private Rectangle _gamesAccelToggleBounds;
+
+        private Rectangle _warpRefreshBtnBounds;
+        private Rectangle _warpProbeBtnBounds;
+
+        private Rectangle _settingsAutostartBounds;
+        private Rectangle _settingsTrayBounds;
+        private Rectangle _settingsCopyDiagBounds;
+        private Rectangle _settingsOpenDrawerBounds;
+
+        private Rectangle _logsCopyBtnBounds;
+        private Rectangle _logsExpandBtnBounds;
+        private Rectangle _logsViewportBounds;
+
+        // Hover targets:
+        // 0=none, 1=power, 2=servicesRow, 3=drawer, 4=elevate, 5=telegram, 6=probeBtn, 7=headerRefresh,
+        // 8=faceRail, 9=shieldServicesChip, 10=shieldWarpChip, 11=servicesHeaderProbe,
+        // 12=gamesAccelToggle, 13=warpRefresh, 14=warpProbe, 15=settingsAutostart,
+        // 16=settingsTray, 17=settingsCopyDiag, 18=settingsOpenDrawer, 19=logsCopy, 20=logsExpand
+        private int _hoverTarget;
         private int _hoverTableRow = -1;
         private bool _powerPressed;
 
@@ -153,8 +204,7 @@ namespace NetPulse.Bypass
                 _tileShorts,
                 _tileSoundCloud,
                 _tileDiscord,
-                _tileTelegram,
-                _tileGames
+                _tileTelegram
             };
 
             _dpiScale = NetPulse7Dwm.ComputeSafeDpiScale(this, NetPulse7Theme.ExpandedLogicalHeight);
@@ -188,13 +238,14 @@ namespace NetPulse.Bypass
             _allowShowFromMinimizedStart = !_startMinimized;
             _minimizedToTray = _startMinimized;
 
+            BuildCube3DControl();
             BuildAdvancedDrawerControls();
             BuildTrayIcon();
 
-            _uiRefreshTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+            _uiRefreshTimer = new System.Windows.Forms.Timer { Interval = 2000 };
             _uiRefreshTimer.Tick += OnUiRefreshTick;
 
-            // Busy-only animation timer (NEVER runs during idle or steady-state -> 0% idle UI CPU)
+            // Busy-only animation timer (NEVER runs during idle or steady-state -> 0.0% idle UI CPU)
             _pulseTimer = new System.Windows.Forms.Timer { Interval = 260 };
             _pulseTimer.Tick += OnPulseAnimationTick;
 
@@ -207,6 +258,8 @@ namespace NetPulse.Bypass
 
             SyncVpnSnapshotLockFree();
             SyncGamesTelemetryTile();
+            SyncWarpSnapshotLockFree();
+            SyncCubeVisualState(instant: true);
 
             Shown += OnFormShown;
         }
@@ -234,6 +287,203 @@ namespace NetPulse.Bypass
         private bool IsFullParityEngineActive()
         {
             return IsWintunRunning();
+        }
+
+        private void BuildCube3DControl()
+        {
+            _cubeControl = new NetPulseCube3DControl();
+            _cubeControl.DpiScale = _dpiScale;
+            _cubeControl.Bounds = _cubeBounds;
+            _cubeControl.SnapToFace(NetPulseCubeFace.Shield, true);
+            _cubeControl.SetOpenState(false, false, false, true);
+            _cubeControl.ActiveFaceChanged += OnCubeActiveFaceChanged;
+            _cubeControl.FacePrimaryActionRequested += OnCubeFacePrimaryActionRequested;
+            Controls.Add(_cubeControl);
+        }
+
+        private void OnCubeActiveFaceChanged(NetPulseCubeFace face)
+        {
+            if (_activeFace == face) return;
+            _activeFace = face;
+            _hoverTableRow = -1;
+            _powerPressed = false;
+            if (face == NetPulseCubeFace.WarpNet || face == NetPulseCubeFace.Settings)
+            {
+                RefreshRuntimeSnapshotsLight();
+            }
+            UpdateUiRefreshTimerState();
+            InvalidateRailAndDock();
+        }
+
+        private void OnCubeFacePrimaryActionRequested(NetPulseCubeFace face)
+        {
+            if (_exitingCleanly || IsDisposed) return;
+            if (face == NetPulseCubeFace.Shield)
+            {
+                ToggleBypassState();
+            }
+        }
+
+        private void SelectCubeFace(NetPulseCubeFace face, bool instant)
+        {
+            bool changed = (_activeFace != face);
+            _activeFace = face;
+            if (_cubeControl != null && !_cubeControl.IsDisposed)
+            {
+                _cubeControl.SnapToFace(face, instant);
+            }
+            if (face == NetPulseCubeFace.WarpNet || face == NetPulseCubeFace.Settings)
+            {
+                RefreshRuntimeSnapshotsLight();
+            }
+            if (changed || instant)
+            {
+                UpdateUiRefreshTimerState();
+                InvalidateRailAndDock();
+            }
+        }
+
+        private void InvalidateRailAndDock()
+        {
+            if (IsUiPaused) return;
+            if (_railBounds.Width > 2 && _railBounds.Height > 2)
+            {
+                SafeInvalidate(_railBounds);
+            }
+            if (_healthCardBounds.Width > 2 && _healthCardBounds.Height > 2)
+            {
+                SafeInvalidate(_healthCardBounds);
+            }
+        }
+
+        private void SyncWarpSnapshotLockFree()
+        {
+            try
+            {
+                if (_wintun != null)
+                {
+                    _cachedWarpSnap = _wintun.GetWarpHealthSnapshot();
+                }
+                else
+                {
+                    _cachedWarpSnap = new WarpHealthSnapshot
+                    {
+                        StatusSummary = _bypassActive ? "Готов (резерв)" : "Отключён",
+                        ActiveEdgeIp = "",
+                        LastFailureReason = ""
+                    };
+                }
+            }
+            catch { }
+        }
+
+        private void RefreshRuntimeSnapshotsLight()
+        {
+            SyncWarpSnapshotLockFree();
+            try
+            {
+                EngineHealthSnapshot snap = _engine != null ? _engine.GetHealthSnapshot() : null;
+                if (snap != null)
+                {
+                    _cachedWorkingSetMb = snap.WorkingSetMb;
+                    _cachedUptimeSeconds = snap.UptimeSeconds;
+                    _cachedDohProvider = !string.IsNullOrEmpty(snap.DohProvider)
+                        ? snap.DohProvider
+                        : (DohResolver.LastActiveProvider ?? "Авто");
+                }
+                else
+                {
+                    _cachedDohProvider = DohResolver.LastActiveProvider ?? "Авто";
+                }
+            }
+            catch { }
+        }
+
+        private void SyncCubeVisualState(bool instant)
+        {
+            if (_cubeControl == null || _cubeControl.IsDisposed) return;
+
+            bool busy = Volatile.Read(ref _transitionInFlight) != 0 || Volatile.Read(ref _refreshInFlight) != 0;
+            bool active = _bypassActive;
+            bool vpn = _vpnSyncActive;
+
+            _cubeControl.SetOpenState(active, vpn, busy, instant);
+
+            string caption;
+            if (busy)
+            {
+                caption = "БЛОКИРОВКА · ПЕРЕКЛЮЧЕНИЕ";
+            }
+            else if (!active)
+            {
+                caption = "БЛОКИРОВКА · ЗАКРЫТ";
+            }
+            else if (vpn)
+            {
+                caption = "ОБХОД · VPN SYNC";
+            }
+            else if (IsWintunRunning())
+            {
+                caption = "ОБХОД · WINTUN ОТКРЫТ";
+            }
+            else
+            {
+                caption = "ОБХОД · ПРОКСИ";
+            }
+            _cubeControl.SetStateCaption(caption);
+
+            // Face 0: Shield
+            string shieldMetric;
+            if (busy) shieldMetric = "...";
+            else if (!active) shieldMetric = "ВЫКЛ";
+            else if (vpn) shieldMetric = "VPN";
+            else if (IsWintunRunning()) shieldMetric = "WINTUN";
+            else shieldMetric = "ПРОКСИ";
+            _cubeControl.SetFaceMetricText(NetPulseCubeFace.Shield, shieldMetric);
+
+            // Face 1: Services
+            int okCnt = 0;
+            int checkedCnt = 0;
+            for (int i = 0; i < _serviceTableRows.Length; i++)
+            {
+                TelemetryTileData row = _serviceTableRows[i];
+                if (row.Health != TelemetryTileHealth.Unknown) checkedCnt++;
+                if (row.Health == TelemetryTileHealth.Healthy) okCnt++;
+            }
+            string srvMetric;
+            if (Volatile.Read(ref _probeInFlight) != 0) srvMetric = "ТЕСТ";
+            else if (checkedCnt == 0) srvMetric = active ? "ГОТОВ" : "ОЖИД.";
+            else if (_tileYouTube.Health == TelemetryTileHealth.Healthy && _tileYouTube.LatencyMs > 0)
+                srvMetric = okCnt + "/5 · " + _tileYouTube.LatencyMs + "мс";
+            else
+                srvMetric = okCnt + "/5 OK";
+            _cubeControl.SetFaceMetricText(NetPulseCubeFace.Services, srvMetric);
+
+            // Face 2: Games
+            string gamesMetric = string.IsNullOrEmpty(_tileGames.StatusText) ? "0 мс" : _tileGames.StatusText;
+            _cubeControl.SetFaceMetricText(NetPulseCubeFace.Games, gamesMetric);
+
+            // Face 3: WARP
+            string warpMetric;
+            if (!active) warpMetric = "ВЫКЛ";
+            else if (_cachedWarpSnap.IsConnected || _cachedWarpSnap.ActiveCarrierCount > 0)
+                warpMetric = "АКТИВ " + Math.Max(1, _cachedWarpSnap.ActiveCarrierCount);
+            else if (_cachedWarpSnap.IsLastInitFailed && _cachedWarpSnap.LastFailCooldownRemainingMs > 0)
+                warpMetric = "ПАУЗА";
+            else
+                warpMetric = "ГОТОВ";
+            _cubeControl.SetFaceMetricText(NetPulseCubeFace.WarpNet, warpMetric);
+
+            // Face 4: Settings
+            bool autoOn = _autostartToggle != null && !_autostartToggle.IsDisposed && _autostartToggle.Checked;
+            string setMetric = autoOn
+                ? "АВТО"
+                : (_cachedWorkingSetMb > 0 ? (_cachedWorkingSetMb + " МБ") : "РУЧН.");
+            _cubeControl.SetFaceMetricText(NetPulseCubeFace.Settings, setMetric);
+
+            // Face 5: Logs
+            int logCnt = Volatile.Read(ref _totalLogEventsCount);
+            _cubeControl.SetFaceMetricText(NetPulseCubeFace.Logs, logCnt.ToString());
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -286,32 +536,107 @@ namespace NetPulse.Bypass
             _elevateBounds = new Rectangle(width - margin - statusPillReserve - S(6) - S(58), hdrBtnY, S(58), hdrBtnH);
             _headerRefreshBounds = new Rectangle(width - margin - statusPillReserve - S(6) - S(72), hdrBtnY, S(72), hdrBtnH);
 
-            // Primary Control Strip (Y=66, H=72)
-            _powerBounds = new Rectangle(margin, S(66), contentW, S(72));
+            // 3D DPI Block Cube Stage (Y=56, H=218 -> Bottom=274)
+            _cubeBounds = new Rectangle(margin, S(56), contentW, S(218));
+            if (_cubeControl != null && !_cubeControl.IsDisposed)
+            {
+                _cubeControl.Bounds = _cubeBounds;
+            }
 
-            // Service Health Table (Y=148, H=280: 28px column header + 6 rows * 42px)
-            _healthCardBounds = new Rectangle(margin, S(148), contentW, S(280));
+            // 6-Pill Face Selector Rail (Y=278, H=30 -> Bottom=308)
+            _railBounds = new Rectangle(margin, S(278), contentW, S(30));
+            int pillGap = S(4);
+            int totalGap = pillGap * 5;
+            int basePillW = Math.Max(S(36), (contentW - totalGap) / 6);
+            int curX = margin;
+            for (int i = 0; i < 6; i++)
+            {
+                int pw = (i == 5) ? Math.Max(S(36), margin + contentW - curX) : basePillW;
+                _faceRailRects[i] = new Rectangle(curX, _railBounds.Y, pw, _railBounds.Height);
+                curX += pw + pillGap;
+            }
 
-            // 2-part Action Footer Bar (Y=438, H=36)
-            int actionGap = S(8);
-            int probeBtnW = S(148);
-            int tgBtnW = Math.Max(S(160), contentW - probeBtnW - actionGap);
-            _telegramBtnBounds = new Rectangle(margin, S(438), tgBtnW, S(36));
-            _probeBtnBounds = new Rectangle(margin + tgBtnW + actionGap, S(438), contentW - tgBtnW - actionGap, S(36));
+            // Interactive Face Dock Card (Y=316, H=192 -> Bottom=508)
+            _healthCardBounds = new Rectangle(margin, S(316), contentW, S(192));
+            ComputeDockSubRectangles();
 
-            // Status Strip (Y=482, H=20)
-            _statusBounds = new Rectangle(margin, S(482), contentW, S(20));
+            // Status Strip (Y=514, H=20 -> Bottom=534)
+            _statusBounds = new Rectangle(margin, S(514), contentW, S(20));
 
-            // Diagnostics Drawer Toggle Row (Y=510, H=34 -> Bottom=544 <= CompactLogicalHeight-18=544)
-            _drawerToggleBounds = new Rectangle(margin, S(510), contentW, S(34));
+            // Diagnostics Drawer Toggle Row (Y=540, H=30 -> Bottom=570 <= CompactLogicalHeight-18=570)
+            _drawerToggleBounds = new Rectangle(margin, S(540), contentW, S(30));
 
-            // Collapsible Diagnostics Drawer Panel (Y=554, H=292 -> Bottom=846 <= ExpandedLogicalHeight-14=846)
+            // Collapsible Diagnostics Drawer Panel (Y=578, H=278 -> Bottom=856 <= ExpandedLogicalHeight-12=856)
             if (_advancedPanel != null && !_advancedPanel.IsDisposed)
             {
-                _advancedPanel.Location = new Point(margin, S(554));
-                _advancedPanel.Size = new Size(contentW, S(292));
+                _advancedPanel.Location = new Point(margin, S(578));
+                _advancedPanel.Size = new Size(contentW, S(278));
                 LayoutAdvancedDrawerChildren();
             }
+        }
+
+        private void ComputeDockSubRectangles()
+        {
+            Rectangle d = _healthCardBounds;
+            int pad = S(12);
+            int innerX = d.X + pad;
+            int innerW = Math.Max(S(180), d.Width - pad * 2);
+
+            // --- Face 0: Shield ---
+            _powerBounds = new Rectangle(d.X + S(1), d.Y + S(1), Math.Max(S(40), d.Width - S(2)), S(72));
+
+            int chipY = d.Y + S(84);
+            int chipH = S(42);
+            int chipGap = S(6);
+            int chipW = (innerW - chipGap * 2) / 3;
+            _shieldEngineChipBounds = new Rectangle(innerX, chipY, chipW, chipH);
+            _shieldServicesChipBounds = new Rectangle(innerX + chipW + chipGap, chipY, chipW, chipH);
+            _shieldWarpChipBounds = new Rectangle(innerX + (chipW + chipGap) * 2, chipY, innerW - (chipW + chipGap) * 2, chipH);
+
+            int actY = d.Y + S(140);
+            int actH = S(38);
+            int actGap = S(8);
+            int probeW = S(142);
+            int tgW = Math.Max(S(140), innerW - probeW - actGap);
+            _telegramBtnBounds = new Rectangle(innerX, actY, tgW, actH);
+            _probeBtnBounds = new Rectangle(innerX + tgW + actGap, actY, innerW - tgW - actGap, actH);
+
+            // --- Face 1: Services ---
+            int srvHdrH = S(28);
+            int srvProbeW = S(112);
+            int srvProbeH = S(20);
+            _servicesHeaderProbeBounds = new Rectangle(d.Right - pad - srvProbeW, d.Y + (srvHdrH - srvProbeH) / 2, srvProbeW, srvProbeH);
+            _servicesRowsBounds = new Rectangle(d.X + 1, d.Y + srvHdrH, Math.Max(S(40), d.Width - 2), Math.Max(S(60), d.Height - srvHdrH - 2));
+
+            // --- Face 2: Games ---
+            _gamesAccelToggleBounds = new Rectangle(innerX - S(2), d.Y + S(104), innerW + S(4), S(38));
+
+            // --- Face 3: WarpNet ---
+            int warpBtnY = d.Y + S(146);
+            int warpBtnH = S(34);
+            int halfW = (innerW - actGap) / 2;
+            _warpRefreshBtnBounds = new Rectangle(innerX, warpBtnY, halfW, warpBtnH);
+            _warpProbeBtnBounds = new Rectangle(innerX + halfW + actGap, warpBtnY, innerW - halfW - actGap, warpBtnH);
+
+            // --- Face 4: Settings ---
+            _settingsAutostartBounds = new Rectangle(innerX - S(2), d.Y + S(8), innerW + S(4), S(36));
+            _settingsTrayBounds = new Rectangle(innerX - S(2), d.Y + S(48), innerW + S(4), S(36));
+            int setBtnY = d.Y + S(94);
+            int setBtnH = S(34);
+            int openDrwW = S(118);
+            int copyW = Math.Max(S(140), innerW - openDrwW - actGap);
+            _settingsCopyDiagBounds = new Rectangle(innerX, setBtnY, copyW, setBtnH);
+            _settingsOpenDrawerBounds = new Rectangle(innerX + copyW + actGap, setBtnY, innerW - copyW - actGap, setBtnH);
+
+            // --- Face 5: Logs ---
+            int logHdrH = S(30);
+            int logChipH = S(20);
+            int logChipY = d.Y + (logHdrH - logChipH) / 2;
+            int logExpW = S(96);
+            int logCopyW = S(84);
+            _logsExpandBtnBounds = new Rectangle(d.Right - pad - logExpW, logChipY, logExpW, logChipH);
+            _logsCopyBtnBounds = new Rectangle(_logsExpandBtnBounds.Left - S(6) - logCopyW, logChipY, logCopyW, logChipH);
+            _logsViewportBounds = new Rectangle(innerX, d.Y + logHdrH + S(4), innerW, Math.Max(S(60), d.Height - logHdrH - S(14)));
         }
 
         private void ApplyWindowHeight(bool expanded)
@@ -373,8 +698,8 @@ namespace NetPulse.Bypass
             _advancedPanel = new NetPulseDrawerPanel
             {
                 DpiScale = _dpiScale,
-                Location = new Point(margin, S(554)),
-                Size = new Size(contentW, S(292)),
+                Location = new Point(margin, S(578)),
+                Size = new Size(contentW, S(278)),
                 Visible = false
             };
 
@@ -477,9 +802,9 @@ namespace NetPulse.Bypass
 
             int pad = S(10);
             int innerW = Math.Max(S(240), _advancedPanel.Width - pad * 2);
-            int rowH = S(35);
-            int rowStep = S(37);
-            int y0 = S(8);
+            int rowH = S(33);
+            int rowStep = S(35);
+            int y0 = S(7);
 
             _autostartToggle.Location = new Point(pad, y0);
             _autostartToggle.Size = new Size(innerW, rowH);
@@ -492,13 +817,13 @@ namespace NetPulse.Bypass
 
             int div1 = y0 + rowH + S(1);
             int div2 = y0 + rowStep + rowH + S(1);
-            int div3 = y0 + rowStep * 2 + rowH + S(4);
+            int div3 = y0 + rowStep * 2 + rowH + S(3);
             _advancedPanel.DividerYPositions = new int[] { div1, div2, div3 };
 
-            int btnY = div3 + S(7);
+            int btnY = div3 + S(6);
             int btnGap = S(6);
             int btnW = (innerW - btnGap * 2) / 3;
-            int btnH = S(30);
+            int btnH = S(28);
 
             _probeServicesBtn.Location = new Point(pad, btnY);
             _probeServicesBtn.Size = new Size(btnW, btnH);
@@ -509,12 +834,12 @@ namespace NetPulse.Bypass
             _copyDiagBtn.Location = new Point(pad + (btnW + btnGap) * 2, btnY);
             _copyDiagBtn.Size = new Size(innerW - (btnW + btnGap) * 2, btnH);
 
-            int telY = btnY + btnH + S(7);
+            int telY = btnY + btnH + S(6);
             _telemetryLabel.Location = new Point(pad + S(2), telY);
             _telemetryLabel.Size = new Size(innerW - S(4), S(16));
 
             int logY = telY + S(18);
-            int logH = Math.Max(S(74), _advancedPanel.Height - logY - pad);
+            int logH = Math.Max(S(64), _advancedPanel.Height - logY - pad);
             _advancedPanel.LogFrameBounds = new Rectangle(pad, logY, innerW, logH);
 
             _logListBox.Location = new Point(pad + 1, logY + 1);
@@ -572,6 +897,7 @@ namespace NetPulse.Bypass
             _trayProbeItem = new ToolStripMenuItem("Проверить связь", null, (s, e) =>
             {
                 ShowMainWindow();
+                SelectCubeFace(NetPulseCubeFace.Services, false);
                 ProbeServicesAsync(silent: false);
             })
             {
@@ -692,7 +1018,7 @@ namespace NetPulse.Bypass
             _tileGames.IsAntiCheatWintun = false;
             _tileGames.StatusText = "Прокси";
             _tileGames.SubText = WinDivertNative.IsAdministrator()
-                ? "Wintun не запущен — нажмите «Сбросить кэш»"
+                ? "Wintun не запущен — нажмите «Обновить сеть»"
                 : "Нужны права администратора для Wintun";
         }
 
@@ -713,7 +1039,7 @@ namespace NetPulse.Bypass
                     : "Wintun активен · игры напрямую (0 мс)";
             }
             return WinDivertNative.IsAdministrator()
-                ? "Резервный прокси активен (сбросьте кэш для Wintun)"
+                ? "Резервный прокси активен (обновите сеть для Wintun)"
                 : "Прокси для браузеров (нажмите «Админ» для Wintun)";
         }
 
@@ -736,6 +1062,17 @@ namespace NetPulse.Bypass
             if (IsWintunRunning())
                 return PowerHeroVisualState.ActiveGameWintun;
             return PowerHeroVisualState.ActiveFallbackProxy;
+        }
+
+        private Color ResolveActiveAccentColor(PowerHeroVisualState state)
+        {
+            if (state == PowerHeroVisualState.ActiveGameWintun || state == PowerHeroVisualState.ActiveKernel)
+                return NetPulse7Theme.Emerald;
+            if (state == PowerHeroVisualState.ActiveVpnSync)
+                return NetPulse7Theme.Cyan;
+            if (state == PowerHeroVisualState.Busy || state == PowerHeroVisualState.ActiveFallbackProxy)
+                return NetPulse7Theme.Amber;
+            return NetPulse7Theme.TextSecondary;
         }
 
         private string BuildHeaderStatusPillText(PowerHeroVisualState state)
@@ -765,7 +1102,7 @@ namespace NetPulse.Bypass
             {
                 model.EnginePillText = "ОБНОВЛ";
                 model.MainTitle = "Обновление сети";
-                model.SubLine = "Перезапуск DoH, маршрутов и пула Telegram";
+                model.SubLine = "Сброс DoH, маршрутов и пула Telegram";
                 model.PowerButtonText = "Ждите";
                 return model;
             }
@@ -785,7 +1122,7 @@ namespace NetPulse.Bypass
             {
                 model.EnginePillText = "VPN SYNC";
                 model.MainTitle = "Синхронизация с VPN";
-                model.SubLine = GetVpnSyncDisplayText() + " · Wintun вернётся сам";
+                model.SubLine = GetVpnSyncDisplayText() + " · Wintun на паузе";
                 model.PowerButtonText = "Выключить";
                 return model;
             }
@@ -795,8 +1132,8 @@ namespace NetPulse.Bypass
                 string doh = DohResolver.LastActiveProvider;
                 string dohPart = string.IsNullOrEmpty(doh) ? "DoH" : ("DoH (" + doh + ")");
                 model.EnginePillText = "WINTUN";
-                model.MainTitle = "Защита активна";
-                model.SubLine = "Wintun · игры напрямую (0 мс) · " + dohPart;
+                model.MainTitle = "Обход активен";
+                model.SubLine = UnifiedEngineTag + " · " + dohPart;
                 model.PowerButtonText = "Выключить";
                 return model;
             }
@@ -806,15 +1143,15 @@ namespace NetPulse.Bypass
                 model.EnginePillText = "ПРОКСИ";
                 model.MainTitle = "Резервный прокси";
                 model.SubLine = WinDivertNative.IsAdministrator()
-                    ? "Браузеры 127.0.0.1:10809 · Wintun недоступен"
-                    : "Браузеры 127.0.0.1:10809 · нужны права Админ";
+                    ? "127.0.0.1:10809 · Wintun недоступен"
+                    : "127.0.0.1:10809 · нужны права Админ";
                 model.PowerButtonText = "Выключить";
                 return model;
             }
 
             model.EnginePillText = "ВЫКЛ";
             model.MainTitle = "Защита выключена";
-            model.SubLine = "Wintun · игры напрямую (0 мс) · DoH";
+            model.SubLine = UnifiedEngineTag + " · игры 0 мс · DoH";
             model.PowerButtonText = "Включить";
             return model;
         }
@@ -875,6 +1212,8 @@ namespace NetPulse.Bypass
                     SetTrayText(BuildActiveTrayTooltip());
                 }
                 SyncGamesTelemetryTile();
+                SyncWarpSnapshotLockFree();
+                SyncCubeVisualState(instant: false);
                 UpdateDwmBorderAccentSafe();
                 UpdateTrayVisuals();
                 RefreshTelemetrySummary();
@@ -1045,6 +1384,8 @@ namespace NetPulse.Bypass
                     {
                         _suppressToggleEvents = false;
                     }
+                    SyncCubeVisualState(instant: true);
+                    if (_activeFace == NetPulseCubeFace.Settings) SafeInvalidate(_healthCardBounds);
                 });
             });
 
@@ -1093,6 +1434,11 @@ namespace NetPulse.Bypass
             bool paused = IsUiPaused;
             bool busy = Volatile.Read(ref _transitionInFlight) != 0 || Volatile.Read(ref _refreshInFlight) != 0;
 
+            if (paused && _cubeControl != null && !_cubeControl.IsDisposed)
+            {
+                _cubeControl.PauseAnimations();
+            }
+
             if (_uiRefreshTimer != null)
             {
                 bool shouldRunRefresh = !paused && _bypassActive;
@@ -1106,10 +1452,10 @@ namespace NetPulse.Bypass
                 }
             }
 
-            // Strictly animate ONLY while a start/stop/refresh transition is actively running -> zero continuous idle pulsing!
+            // Strictly animate ONLY while a start/stop/refresh transition is active on the Shield dock -> 0.0% idle CPU!
             if (_pulseTimer != null)
             {
-                bool shouldPulse = !paused && busy;
+                bool shouldPulse = !paused && busy && (_activeFace == NetPulseCubeFace.Shield);
                 if (shouldPulse && !_pulseTimer.Enabled)
                 {
                     _pulseTimer.Start();
@@ -1124,7 +1470,7 @@ namespace NetPulse.Bypass
         private void OnPulseAnimationTick(object sender, EventArgs e)
         {
             bool busy = Volatile.Read(ref _transitionInFlight) != 0 || Volatile.Read(ref _refreshInFlight) != 0;
-            if (IsUiPaused || !busy)
+            if (IsUiPaused || !busy || _activeFace != NetPulseCubeFace.Shield)
             {
                 UpdateUiRefreshTimerState();
                 return;
@@ -1148,7 +1494,11 @@ namespace NetPulse.Bypass
             }
 
             RefreshTelemetrySummary();
-            SafeInvalidate();
+            // Repaint ONLY the active dock (never redraw the entire window or cube needlessly)
+            if (_healthCardBounds.Width > 2 && _healthCardBounds.Height > 2)
+            {
+                SafeInvalidate(_healthCardBounds);
+            }
         }
 
         private static bool IsTelegramActivityRecent()
@@ -1233,9 +1583,23 @@ namespace NetPulse.Bypass
 
             SyncVpnSnapshotLockFree();
             SyncGamesTelemetryTile();
+            SyncWarpSnapshotLockFree();
 
             EngineHealthSnapshot snap = null;
             try { snap = _engine.GetHealthSnapshot(); } catch { }
+
+            if (snap != null)
+            {
+                _cachedWorkingSetMb = snap.WorkingSetMb;
+                _cachedUptimeSeconds = snap.UptimeSeconds;
+                _cachedDohProvider = !string.IsNullOrEmpty(snap.DohProvider)
+                    ? snap.DohProvider
+                    : (DohResolver.LastActiveProvider ?? "Авто");
+            }
+            else
+            {
+                _cachedDohProvider = DohResolver.LastActiveProvider ?? "Авто";
+            }
 
             if (_bypassActive && snap != null)
             {
@@ -1252,16 +1616,13 @@ namespace NetPulse.Bypass
                 }
             }
 
+            SyncCubeVisualState(instant: false);
+
             if (_advancedExpanded && _telemetryLabel != null && !_telemetryLabel.IsDisposed)
             {
-                long wsMb = snap != null ? snap.WorkingSetMb : 0;
-                long upSec = snap != null ? snap.UptimeSeconds : 0;
-                string upStr = upSec >= 3600
-                    ? string.Format("{0}ч {1}м", upSec / 3600, (upSec % 3600) / 60)
-                    : (upSec >= 60 ? string.Format("{0}м", upSec / 60) : (upSec + "с"));
-                string doh = (snap != null && !string.IsNullOrEmpty(snap.DohProvider))
-                    ? snap.DohProvider
-                    : (DohResolver.LastActiveProvider ?? "Авто");
+                long wsMb = _cachedWorkingSetMb;
+                string upStr = FormatUptimeShort(_cachedUptimeSeconds);
+                string doh = _cachedDohProvider;
                 long heals = snap != null ? snap.SelfHealCount : 0;
                 string healSuffix = heals > 0 ? (" · Heal:" + heals) : "";
 
@@ -1278,7 +1639,7 @@ namespace NetPulse.Bypass
 
                 if (_toolTip != null)
                 {
-                    string warpSummary = _wintun != null ? _wintun.GetWarpStatusSummary() : "";
+                    string warpSummary = _cachedWarpSnap.StatusSummary ?? "";
                     string tip = (snap != null && !string.IsNullOrEmpty(snap.ActiveStrategySummary)
                         ? snap.ActiveStrategySummary
                         : NetPulseBuild.DisplayName);
@@ -1293,6 +1654,15 @@ namespace NetPulse.Bypass
                     }
                 }
             }
+        }
+
+        private static string FormatUptimeShort(long upSec)
+        {
+            if (upSec >= 3600)
+                return string.Format("{0}ч {1}м", upSec / 3600, (upSec % 3600) / 60);
+            if (upSec >= 60)
+                return string.Format("{0}м", upSec / 60);
+            return upSec + "с";
         }
 
         private bool TryStartWintunFullParity(out string wtErr)
@@ -1353,6 +1723,7 @@ namespace NetPulse.Bypass
             _statusMessage = "Запуск Wintun и сетевого стека...";
             _statusColor = NetPulse7Theme.Amber;
             SetTrayText(NetPulseBuild.DisplayName + " — Запуск...");
+            SyncCubeVisualState(instant: false);
             UpdateDwmBorderAccentSafe();
             UpdateUiRefreshTimerState();
             SafeInvalidate();
@@ -1547,6 +1918,8 @@ namespace NetPulse.Bypass
                     }
 
                     SyncGamesTelemetryTile();
+                    SyncWarpSnapshotLockFree();
+                    SyncCubeVisualState(instant: false);
 
                     UpdateDwmBorderAccentSafe();
                     UpdateTrayVisuals();
@@ -1570,6 +1943,7 @@ namespace NetPulse.Bypass
 
             _statusMessage = "Отключение защиты и восстановление настроек сети...";
             _statusColor = NetPulse7Theme.TextSecondary;
+            SyncCubeVisualState(instant: false);
             UpdateDwmBorderAccentSafe();
             UpdateUiRefreshTimerState();
             SafeInvalidate();
@@ -1603,6 +1977,8 @@ namespace NetPulse.Bypass
                     _statusColor = NetPulse7Theme.TextSecondary;
                     ResetHealthTiles();
                     SyncGamesTelemetryTile();
+                    SyncWarpSnapshotLockFree();
+                    SyncCubeVisualState(instant: false);
                     UpdateDwmBorderAccentSafe();
                     UpdateTrayVisuals();
                     SetTrayText(NetPulseBuild.DisplayName + " — Выключен");
@@ -1627,6 +2003,7 @@ namespace NetPulse.Bypass
             _statusMessage = "Сброс кэша маршрутов, DoH и пула Telegram...";
             _statusColor = NetPulse7Theme.Amber;
             SetTrayText(NetPulseBuild.DisplayName + " — Обновление сети...");
+            SyncCubeVisualState(instant: false);
             UpdateDwmBorderAccentSafe();
             UpdateUiRefreshTimerState();
             SafeInvalidate();
@@ -1638,7 +2015,7 @@ namespace NetPulse.Bypass
                 try
                 {
                     // ForceRefreshNetworkState() resets proxy/strategy/DoH caches and refreshes Telegram WSS pool
-                    // without flushing Windows' global OS DNS cache.
+                    // without touching Windows' global OS DNS cache.
                     _engine.ForceRefreshNetworkState();
                     try { NetworkAccelerator.RefreshVpnSymbiosisSnapshotNow(); } catch { }
                     SyncVpnSnapshotLockFree();
@@ -1699,6 +2076,8 @@ namespace NetPulse.Bypass
                     }
 
                     SyncGamesTelemetryTile();
+                    SyncWarpSnapshotLockFree();
+                    SyncCubeVisualState(instant: false);
                     UpdateDwmBorderAccentSafe();
                     UpdateTrayVisuals();
                     SetTrayText(BuildActiveTrayTooltip());
@@ -1766,6 +2145,7 @@ namespace NetPulse.Bypass
                 _tileTelegram.StatusText = "Проверка";
                 _statusMessage = "Проверка YouTube, Shorts, SoundCloud, Discord и Telegram...";
                 _statusColor = NetPulse7Theme.TextSecondary;
+                SyncCubeVisualState(instant: false);
                 SafeInvalidate();
             }
 
@@ -1885,6 +2265,7 @@ namespace NetPulse.Bypass
                 {
                     ResetHealthTiles();
                     SyncGamesTelemetryTile();
+                    SyncCubeVisualState(instant: false);
                     SafeInvalidate();
                     return;
                 }
@@ -1896,6 +2277,7 @@ namespace NetPulse.Bypass
                         _statusMessage = "Не удалось выполнить проверку связи";
                         _statusColor = NetPulse7Theme.Amber;
                     }
+                    SyncCubeVisualState(instant: false);
                     SafeInvalidate();
                     return;
                 }
@@ -2016,7 +2398,7 @@ namespace NetPulse.Bypass
                     _tileShorts.StatusText = ytOk ? "Готов" : "Ожидание";
                 }
 
-                // 3. SoundCloud (first-class row; gracefully stays "Ожидание" if probe list lacks it)
+                // 3. SoundCloud
                 if (hasSoundCloud)
                 {
                     _tileSoundCloud.Health = scOk ? TelemetryTileHealth.Healthy : TelemetryTileHealth.Down;
@@ -2072,7 +2454,7 @@ namespace NetPulse.Bypass
                 _tileTelegram.StatusText = tgOk ? (tgMs > 0 ? (tgMs + " мс") : "OK") : (tgLive ? "WSS OK" : "Сбой");
                 if (tgOk && tgMs > 0) _tileTelegram.PushLatencySample(tgMs);
 
-                // 6. Games / Anti-Cheat row
+                // 6. Games / Anti-Cheat model
                 SyncGamesTelemetryTile();
 
                 if (!silent)
@@ -2105,6 +2487,7 @@ namespace NetPulse.Bypass
             if (_suppressToggleEvents) return;
             bool enable = _acceleratorToggle != null && _acceleratorToggle.Checked;
             _acceleratorEnabled = enable;
+            if (_activeFace == NetPulseCubeFace.Games) SafeInvalidate(_healthCardBounds);
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
@@ -2207,6 +2590,7 @@ namespace NetPulse.Bypass
                         _statusMessage = detail;
                         _statusColor = ok ? NetPulse7Theme.Emerald : NetPulse7Theme.Amber;
                     }
+                    SyncCubeVisualState(instant: false);
                     SafeInvalidate();
                 });
             });
@@ -2266,6 +2650,20 @@ namespace NetPulse.Bypass
                     {
                         object item = _logListBox.Items[i];
                         if (item != null) sb.AppendLine(item.ToString());
+                    }
+                }
+                else
+                {
+                    lock (_recentLogsLock)
+                    {
+                        if (_recentLogs.Count > 0)
+                        {
+                            sb.AppendLine("--- Recent Logs ---");
+                            for (int i = 0; i < _recentLogs.Count; i++)
+                            {
+                                sb.AppendLine(_recentLogs[i]);
+                            }
+                        }
                     }
                 }
 
@@ -2392,6 +2790,16 @@ namespace NetPulse.Bypass
                 ? entry
                 : ("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + entry);
 
+            lock (_recentLogsLock)
+            {
+                while (_recentLogs.Count >= MaxDockLogs)
+                {
+                    _recentLogs.RemoveAt(0);
+                }
+                _recentLogs.Add(formatted);
+            }
+            Interlocked.Increment(ref _totalLogEventsCount);
+
             while (Volatile.Read(ref _pendingUiLogCount) >= MaxQueuedLogs)
             {
                 string dropped;
@@ -2403,8 +2811,8 @@ namespace NetPulse.Bypass
             _pendingUiLogs.Enqueue(formatted);
             Interlocked.Increment(ref _pendingUiLogCount);
 
-            // Pause UI log marshaling while minimized to tray or drawer is collapsed
-            if (IsUiPaused || !_advancedExpanded)
+            // Strictly pause UI log marshaling while minimized to tray or neither Logs dock nor drawer is open
+            if (IsUiPaused || (!_advancedExpanded && _activeFace != NetPulseCubeFace.Logs))
                 return;
 
             ScheduleLogFlush();
@@ -2456,45 +2864,108 @@ namespace NetPulse.Bypass
 
             SafeBeginInvoke(() =>
             {
-                if (_exitingCleanly || IsDisposed || _logListBox == null || _logListBox.IsDisposed) return;
-                _logListBox.BeginUpdate();
-                try
+                if (_exitingCleanly || IsDisposed) return;
+                if (_logListBox != null && !_logListBox.IsDisposed)
                 {
-                    for (int i = 0; i < batch.Count; i++)
+                    _logListBox.BeginUpdate();
+                    try
                     {
-                        while (_logListBox.Items.Count >= MaxDisplayedLogs)
-                            _logListBox.Items.RemoveAt(0);
-                        _logListBox.Items.Add(batch[i]);
+                        for (int i = 0; i < batch.Count; i++)
+                        {
+                            while (_logListBox.Items.Count >= MaxDisplayedLogs)
+                                _logListBox.Items.RemoveAt(0);
+                            _logListBox.Items.Add(batch[i]);
+                        }
+                        if (_logListBox.Items.Count > 0)
+                            _logListBox.TopIndex = _logListBox.Items.Count - 1;
                     }
-                    if (_logListBox.Items.Count > 0)
-                        _logListBox.TopIndex = _logListBox.Items.Count - 1;
+                    finally
+                    {
+                        _logListBox.EndUpdate();
+                    }
                 }
-                finally
+                if (_cubeControl != null && !_cubeControl.IsDisposed)
                 {
-                    _logListBox.EndUpdate();
+                    _cubeControl.SetFaceMetricText(NetPulseCubeFace.Logs, Volatile.Read(ref _totalLogEventsCount).ToString());
+                }
+                if (_activeFace == NetPulseCubeFace.Logs && !IsUiPaused)
+                {
+                    SafeInvalidate(_healthCardBounds);
                 }
             });
         }
 
+        private int HitTestFaceRail(Point pt)
+        {
+            if (!_railBounds.Contains(pt)) return -1;
+            for (int i = 0; i < 6; i++)
+            {
+                if (_faceRailRects[i].Contains(pt)) return i;
+            }
+            return -1;
+        }
+
         private int HitTestInteractive(Point pt)
         {
-            if (_powerBounds.Contains(pt)) return 1;
-            if (_healthCardBounds.Contains(pt)) return 2;
-            if (_drawerToggleBounds.Contains(pt)) return 3;
             if (!WinDivertNative.IsAdministrator() && _elevateBounds.Contains(pt)) return 4;
             if (WinDivertNative.IsAdministrator() && _headerRefreshBounds.Contains(pt)) return 7;
-            if (_telegramBtnBounds.Contains(pt)) return 5;
-            if (_probeBtnBounds.Contains(pt)) return 6;
+            if (HitTestFaceRail(pt) >= 0) return 8;
+            if (_drawerToggleBounds.Contains(pt)) return 3;
+
+            if (_activeFace == NetPulseCubeFace.Shield)
+            {
+                if (_powerBounds.Contains(pt)) return 1;
+                if (_shieldServicesChipBounds.Contains(pt)) return 9;
+                if (_shieldWarpChipBounds.Contains(pt)) return 10;
+                if (_telegramBtnBounds.Contains(pt)) return 5;
+                if (_probeBtnBounds.Contains(pt)) return 6;
+            }
+            else if (_activeFace == NetPulseCubeFace.Services)
+            {
+                if (_servicesHeaderProbeBounds.Contains(pt)) return 11;
+                if (_servicesRowsBounds.Contains(pt)) return 2;
+            }
+            else if (_activeFace == NetPulseCubeFace.Games)
+            {
+                if (_gamesAccelToggleBounds.Contains(pt)) return 12;
+            }
+            else if (_activeFace == NetPulseCubeFace.WarpNet)
+            {
+                if (_warpRefreshBtnBounds.Contains(pt)) return 13;
+                if (_warpProbeBtnBounds.Contains(pt)) return 14;
+            }
+            else if (_activeFace == NetPulseCubeFace.Settings)
+            {
+                if (_settingsAutostartBounds.Contains(pt)) return 15;
+                if (_settingsTrayBounds.Contains(pt)) return 16;
+                if (_settingsCopyDiagBounds.Contains(pt)) return 17;
+                if (_settingsOpenDrawerBounds.Contains(pt)) return 18;
+            }
+            else if (_activeFace == NetPulseCubeFace.Logs)
+            {
+                if (_logsCopyBtnBounds.Contains(pt)) return 19;
+                if (_logsExpandBtnBounds.Contains(pt)) return 20;
+            }
+
             return 0;
+        }
+
+        private int HitTestCompactServicesRow(Point pt)
+        {
+            if (!_servicesRowsBounds.Contains(pt) || _serviceTableRows.Length == 0) return -1;
+            int rowH = Math.Max(1, _servicesRowsBounds.Height / _serviceTableRows.Length);
+            int idx = (pt.Y - _servicesRowsBounds.Y) / rowH;
+            if (idx < 0) return -1;
+            if (idx >= _serviceTableRows.Length) return _serviceTableRows.Length - 1;
+            return idx;
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
             int hit = HitTestInteractive(e.Location);
-            int row = (hit == 2)
-                ? NetPulse7Renderer.HitTestServiceTableRow(_healthCardBounds, e.Location, _serviceTableRows.Length, _uiRes)
-                : -1;
+            int railIdx = (hit == 8) ? HitTestFaceRail(e.Location) : -1;
+            int row = (hit == 2) ? HitTestCompactServicesRow(e.Location) : -1;
 
             if (_toolTip != null)
             {
@@ -2514,10 +2985,11 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (hit != _hoverTarget || row != _hoverTableRow)
+            if (hit != _hoverTarget || row != _hoverTableRow || railIdx != _hoverFaceRailIndex)
             {
                 _hoverTarget = hit;
                 _hoverTableRow = row;
+                _hoverFaceRailIndex = railIdx;
                 if (hit != 1) _powerPressed = false;
                 Cursor = (hit != 0) ? Cursors.Hand : Cursors.Default;
                 SafeInvalidate();
@@ -2527,10 +2999,11 @@ namespace NetPulse.Bypass
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            if (_hoverTarget != 0 || _hoverTableRow != -1 || _powerPressed)
+            if (_hoverTarget != 0 || _hoverTableRow != -1 || _hoverFaceRailIndex != -1 || _powerPressed)
             {
                 _hoverTarget = 0;
                 _hoverTableRow = -1;
+                _hoverFaceRailIndex = -1;
                 _powerPressed = false;
                 Cursor = Cursors.Default;
                 SafeInvalidate();
@@ -2572,11 +3045,11 @@ namespace NetPulse.Bypass
             {
                 ToggleBypassState();
             }
-            else if (hit == 2 || hit == 6)
+            else if (hit == 2 || hit == 6 || hit == 11 || hit == 14)
             {
                 ProbeServicesAsync(silent: false);
             }
-            else if (hit == 3)
+            else if (hit == 3 || hit == 18 || hit == 20)
             {
                 ToggleAdvancedDrawer();
             }
@@ -2588,9 +3061,50 @@ namespace NetPulse.Bypass
             {
                 OnConnectTelegramClicked(this, EventArgs.Empty);
             }
-            else if (hit == 7)
+            else if (hit == 7 || hit == 13)
             {
                 RefreshNetworkStateAsync();
+            }
+            else if (hit == 8)
+            {
+                int railIdx = HitTestFaceRail(e.Location);
+                if (railIdx >= 0 && railIdx < 6)
+                {
+                    SelectCubeFace((NetPulseCubeFace)railIdx, false);
+                }
+            }
+            else if (hit == 9)
+            {
+                SelectCubeFace(NetPulseCubeFace.Services, false);
+            }
+            else if (hit == 10)
+            {
+                SelectCubeFace(NetPulseCubeFace.WarpNet, false);
+            }
+            else if (hit == 12)
+            {
+                if (_acceleratorToggle != null && !_acceleratorToggle.IsDisposed)
+                {
+                    _acceleratorToggle.Checked = !_acceleratorToggle.Checked;
+                }
+            }
+            else if (hit == 15)
+            {
+                if (_autostartToggle != null && !_autostartToggle.IsDisposed && _autostartToggle.Enabled)
+                {
+                    _autostartToggle.Checked = !_autostartToggle.Checked;
+                }
+            }
+            else if (hit == 16)
+            {
+                if (_minimizeToTrayToggle != null && !_minimizeToTrayToggle.IsDisposed)
+                {
+                    _minimizeToTrayToggle.Checked = !_minimizeToTrayToggle.Checked;
+                }
+            }
+            else if (hit == 17 || hit == 19)
+            {
+                OnCopyDiagnosticsClicked(this, EventArgs.Empty);
             }
         }
 
@@ -2611,14 +3125,27 @@ namespace NetPulse.Bypass
         protected override void OnKeyDown(KeyEventArgs e)
         {
             base.OnKeyDown(e);
-            if ((e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter) &&
-                !(ActiveControl is Button) &&
-                !(ActiveControl is CheckBox) &&
-                !(ActiveControl is NetPulseToggleSwitch) &&
-                !(ActiveControl is NetPulsePillButton))
+            bool focusOnInteractiveChild =
+                (ActiveControl is Button) ||
+                (ActiveControl is CheckBox) ||
+                (ActiveControl is NetPulseToggleSwitch) ||
+                (ActiveControl is NetPulsePillButton) ||
+                (ActiveControl is ListBox);
+
+            if (!focusOnInteractiveChild && (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter))
             {
                 e.Handled = true;
                 ToggleBypassState();
+            }
+            else if (!focusOnInteractiveChild && e.KeyCode == Keys.Left)
+            {
+                e.Handled = true;
+                SelectCubeFace((NetPulseCubeFace)(((int)_activeFace + 5) % 6), false);
+            }
+            else if (!focusOnInteractiveChild && e.KeyCode == Keys.Right)
+            {
+                e.Handled = true;
+                SelectCubeFace((NetPulseCubeFace)(((int)_activeFace + 1) % 6), false);
             }
         }
 
@@ -2630,6 +3157,10 @@ namespace NetPulse.Bypass
             if (WindowState == FormWindowState.Minimized && !_restoringFromTray)
             {
                 _minimizedToTray = true;
+                if (_cubeControl != null && !_cubeControl.IsDisposed)
+                {
+                    _cubeControl.PauseAnimations();
+                }
                 UpdateUiRefreshTimerState();
                 // Never toggle ShowInTaskbar (RecreateHandle) or call Hide() synchronously inside WM_SIZE
                 SafeBeginInvoke(() =>
@@ -2659,7 +3190,7 @@ namespace NetPulse.Bypass
             if (!IsUiPaused)
             {
                 UpdateDwmBorderAccentSafe();
-                if (_advancedExpanded) FlushUiLogBatch();
+                if (_advancedExpanded || _activeFace == NetPulseCubeFace.Logs) FlushUiLogBatch();
                 RefreshTelemetrySummary();
                 SafeInvalidate();
             }
@@ -2677,7 +3208,7 @@ namespace NetPulse.Bypass
 
             _uiRes.EnsureReady(_dpiScale);
             if (!_uiRes.IsReady) return;
-            if (_powerBounds.Width <= 1 || _powerBounds.Height <= 1)
+            if (_healthCardBounds.Width <= 1 || _healthCardBounds.Height <= 1)
             {
                 ComputeLayoutRectangles();
             }
@@ -2709,30 +3240,21 @@ namespace NetPulse.Bypass
                 BuildHeaderStatusPillText(heroModel.State),
                 _uiRes);
 
-            NetPulse7Renderer.DrawHeroPowerCard(g, _powerBounds, heroModel, _uiRes);
-
-            NetPulse7Renderer.DrawServiceHealthTable(
+            // 6-Pill Face Selector Rail synced with 3D Cube
+            Color railAccent = ResolveActiveAccentColor(heroModel.State);
+            NetPulse7Renderer.DrawCubeFaceRail(
                 g,
-                _healthCardBounds,
-                _serviceTableRows,
-                _hoverTableRow,
-                _hoverTarget == 2,
+                _faceRailRects,
+                FaceRailLabels,
+                (int)_activeFace,
+                _hoverFaceRailIndex,
+                railAccent,
                 _uiRes);
 
-            NetPulse7Renderer.DrawTelegramCtaButton(
-                g,
-                _telegramBtnBounds,
-                _hoverTarget == 5,
-                "SOCKS5",
-                _uiRes);
+            // Interactive 2D Face Dock Card
+            DrawActiveFaceDock(g, heroModel);
 
-            NetPulse7Renderer.DrawProbeActionButton(
-                g,
-                _probeBtnBounds,
-                _hoverTarget == 6,
-                Volatile.Read(ref _probeInFlight) != 0,
-                _uiRes);
-
+            // Bottom Status Line & Collapsible Diagnostics Drawer Toggle
             NetPulse7Renderer.DrawStatusLineAndDrawerToggle(
                 g,
                 _statusBounds,
@@ -2742,6 +3264,577 @@ namespace NetPulse.Bypass
                 _advancedExpanded,
                 _hoverTarget == 3,
                 _uiRes);
+        }
+
+        private void DrawActiveFaceDock(Graphics g, PowerHeroRenderModel heroModel)
+        {
+            Rectangle d = _healthCardBounds;
+            if (d.Width <= 12 || d.Height <= 12) return;
+
+            // Flat matte carbon dock container (#141416 + 1px #27272A border)
+            NetPulse7Renderer.FillRoundedSolid(g, d, S(8), NetPulse7Theme.CardTop, NetPulse7Theme.CardBorder, _uiRes.SF(1.0f));
+
+            if (_activeFace == NetPulseCubeFace.Shield)
+            {
+                DrawShieldDock(g, d, heroModel);
+            }
+            else if (_activeFace == NetPulseCubeFace.Services)
+            {
+                DrawServicesDock(g, d);
+            }
+            else if (_activeFace == NetPulseCubeFace.Games)
+            {
+                DrawGamesDock(g, d, heroModel.State);
+            }
+            else if (_activeFace == NetPulseCubeFace.WarpNet)
+            {
+                DrawWarpNetDock(g, d);
+            }
+            else if (_activeFace == NetPulseCubeFace.Settings)
+            {
+                DrawSettingsDock(g, d);
+            }
+            else
+            {
+                DrawLogsDock(g, d);
+            }
+        }
+
+        private void DrawShieldDock(Graphics g, Rectangle d, PowerHeroRenderModel heroModel)
+        {
+            // Top Master Toggle Strip (integrated flush into top of Shield dock)
+            bool hover = heroModel.IsHovered;
+            bool busy = (heroModel.State == PowerHeroVisualState.Busy);
+            bool vpnSync = (heroModel.State == PowerHeroVisualState.ActiveVpnSync);
+            bool activeWintun = (heroModel.State == PowerHeroVisualState.ActiveGameWintun || heroModel.State == PowerHeroVisualState.ActiveKernel);
+            bool fallbackProxy = (heroModel.State == PowerHeroVisualState.ActiveFallbackProxy);
+            bool isOn = (heroModel.State != PowerHeroVisualState.Off && !busy);
+
+            int padX = S(14);
+            int btnW = S(108);
+            int btnH = S(34);
+            int btnY = _powerBounds.Y + (_powerBounds.Height - btnH) / 2 + (heroModel.IsPressed ? 1 : 0);
+            Rectangle btnRect = new Rectangle(_powerBounds.Right - padX - btnW, btnY, btnW, btnH);
+
+            string btnLabel = !string.IsNullOrEmpty(heroModel.PowerButtonText)
+                ? heroModel.PowerButtonText
+                : (busy ? "Ждите" : (isOn ? "Выключить" : "Включить"));
+
+            if (busy)
+            {
+                int dots = ((int)Math.Floor(heroModel.PulsePhase * 3.0f)) % 3 + 1;
+                string suffix = dots == 1 ? "." : (dots == 2 ? ".." : "...");
+                NetPulse7Renderer.FillRoundedSolid(g, btnRect, S(6), NetPulse7Theme.CardHoverTop, NetPulse7Theme.CardBorder, _uiRes.SF(1.0f));
+                g.DrawString(btnLabel + suffix, _uiRes.CtaFont, _uiRes.TextSecondaryBrush, btnRect, _uiRes.CenterFormat);
+            }
+            else if (isOn)
+            {
+                Color bFill = heroModel.IsPressed
+                    ? NetPulse7Theme.CardTop
+                    : (hover ? Color.FromArgb(36, 36, 42) : NetPulse7Theme.CardHoverTop);
+                Color bBorder = hover ? Color.FromArgb(82, 82, 91) : NetPulse7Theme.CardBorderHover;
+                NetPulse7Renderer.FillRoundedSolid(g, btnRect, S(6), bFill, bBorder, _uiRes.SF(1.0f));
+                g.DrawString(btnLabel, _uiRes.CtaFont, _uiRes.TextPrimaryBrush, btnRect, _uiRes.CenterFormat);
+            }
+            else
+            {
+                Color bFill = heroModel.IsPressed
+                    ? Color.FromArgb(212, 212, 216)
+                    : (hover ? Color.FromArgb(255, 255, 255) : NetPulse7Theme.TextPrimary);
+                NetPulse7Renderer.FillRoundedSolid(g, btnRect, S(6), bFill, bFill, _uiRes.SF(1.0f));
+                g.DrawString(btnLabel, _uiRes.CtaFont, _uiRes.DarkInkBrush, btnRect, _uiRes.CenterFormat);
+            }
+
+            int leftX = _powerBounds.X + padX;
+            int textAvailW = Math.Max(S(110), btnRect.Left - leftX - S(12));
+            Color dotColor = activeWintun
+                ? NetPulse7Theme.Emerald
+                : (vpnSync
+                    ? NetPulse7Theme.Cyan
+                    : ((busy || fallbackProxy) ? NetPulse7Theme.Amber : NetPulse7Theme.TextMuted));
+
+            int headlineY = _powerBounds.Y + S(14);
+            int headlineH = S(22);
+            int dotSz = S(8);
+            float dotX = leftX + S(1);
+            float dotY = headlineY + (headlineH - dotSz) * 0.5f;
+            if (activeWintun || vpnSync || fallbackProxy || busy)
+            {
+                SolidBrush tint = _uiRes.ResolveGlowBrushForColor(dotColor);
+                if (tint != null)
+                {
+                    float ringPad = _uiRes.SF(3.0f);
+                    g.FillEllipse(tint, dotX - ringPad, dotY - ringPad, dotSz + ringPad * 2f, dotSz + ringPad * 2f);
+                }
+            }
+            g.FillEllipse(_uiRes.ResolveBrushForColor(dotColor), dotX, dotY, dotSz, dotSz);
+
+            int titleX = leftX + S(17);
+            int titleW = Math.Max(S(90), btnRect.Left - titleX - S(10));
+            string mainTitle = string.IsNullOrEmpty(heroModel.MainTitle) ? "Защита выключена" : heroModel.MainTitle;
+            Font titleFont = (g.MeasureString(mainTitle, _uiRes.HeroTitleFont).Width <= titleW)
+                ? _uiRes.HeroTitleFont
+                : _uiRes.HeroTitleCompactFont;
+            g.DrawString(mainTitle, titleFont, _uiRes.TextPrimaryBrush,
+                new RectangleF(titleX, headlineY, titleW, headlineH), _uiRes.LeftMidTrimFormat);
+
+            string subLine = heroModel.SubLine ?? "";
+            Font subFont = (g.MeasureString(subLine, _uiRes.HeroSubFont).Width <= textAvailW)
+                ? _uiRes.HeroSubFont
+                : _uiRes.HeroMetaFont;
+            g.DrawString(subLine, subFont, _uiRes.TextSecondaryBrush,
+                new RectangleF(leftX, _powerBounds.Y + S(41), textAvailW, S(18)), _uiRes.LeftMidTrimFormat);
+
+            // Structural hairline below master strip
+            g.DrawLine(_uiRes.DividerPen, d.X + S(12), d.Y + S(74), d.Right - S(12), d.Y + S(74));
+
+            // Middle 3-chip live summary row
+            string engineVal = !_bypassActive
+                ? "Выключен"
+                : (_vpnSyncActive ? "VPN Sync" : (IsWintunRunning() ? "Wintun · 0 мс" : "Прокси"));
+            Color engineClr = !_bypassActive
+                ? NetPulse7Theme.TextMuted
+                : (_vpnSyncActive ? NetPulse7Theme.Cyan : (IsWintunRunning() ? NetPulse7Theme.Emerald : NetPulse7Theme.Amber));
+            DrawSummaryChip(g, _shieldEngineChipBounds, "ДВИЖОК", engineVal, engineClr, false);
+
+            int okCount = 0;
+            int totalChecked = 0;
+            for (int i = 0; i < _serviceTableRows.Length; i++)
+            {
+                if (_serviceTableRows[i].Health != TelemetryTileHealth.Unknown) totalChecked++;
+                if (_serviceTableRows[i].Health == TelemetryTileHealth.Healthy) okCount++;
+            }
+            string srvVal = (Volatile.Read(ref _probeInFlight) != 0)
+                ? "Проверка..."
+                : (totalChecked == 0
+                    ? (_bypassActive ? "Готов" : "Ожидание")
+                    : (_tileYouTube.LatencyMs > 0 ? (okCount + "/5 · " + _tileYouTube.LatencyMs + " мс") : (okCount + "/5 OK")));
+            Color srvClr = totalChecked == 0
+                ? NetPulse7Theme.TextSecondary
+                : (okCount >= 4 ? NetPulse7Theme.Emerald : NetPulse7Theme.Amber);
+            DrawSummaryChip(g, _shieldServicesChipBounds, "СЕРВИСЫ", srvVal, srvClr, _hoverTarget == 9);
+
+            string warpVal = string.IsNullOrEmpty(_cachedWarpSnap.StatusSummary)
+                ? (_bypassActive ? "Готов (резерв)" : "Отключён")
+                : _cachedWarpSnap.StatusSummary;
+            Color warpClr = !_bypassActive
+                ? NetPulse7Theme.TextMuted
+                : (_cachedWarpSnap.IsConnected ? NetPulse7Theme.Emerald : (_cachedWarpSnap.IsLastInitFailed ? NetPulse7Theme.Amber : NetPulse7Theme.TextSecondary));
+            DrawSummaryChip(g, _shieldWarpChipBounds, "WARP РЕЗЕРВ", warpVal, warpClr, _hoverTarget == 10);
+
+            // Bottom 2-button bar: 1-click Telegram + Probe
+            NetPulse7Renderer.DrawTelegramCtaButton(g, _telegramBtnBounds, _hoverTarget == 5, "SOCKS5", _uiRes);
+            NetPulse7Renderer.DrawProbeActionButton(g, _probeBtnBounds, _hoverTarget == 6, Volatile.Read(ref _probeInFlight) != 0, _uiRes);
+        }
+
+        private void DrawSummaryChip(Graphics g, Rectangle r, string label, string value, Color valueColor, bool hovered)
+        {
+            if (r.Width <= 8 || r.Height <= 8) return;
+            Color fill = hovered ? NetPulse7Theme.CardHoverTop : NetPulse7Theme.BgTop;
+            Color border = hovered ? NetPulse7Theme.CardBorderHover : NetPulse7Theme.CardBorder;
+            NetPulse7Renderer.FillRoundedSolid(g, r, S(6), fill, border, _uiRes.SF(1.0f));
+
+            int pad = S(8);
+            g.DrawString(label, _uiRes.TableHeaderFont, _uiRes.TextMutedBrush,
+                new RectangleF(r.X + pad, r.Y + S(5), r.Width - pad * 2, S(13)), _uiRes.LeftMidTrimFormat);
+
+            int dotSz = S(5);
+            float dotY = r.Y + S(23) + (S(14) - dotSz) * 0.5f;
+            g.FillEllipse(_uiRes.ResolveBrushForColor(valueColor), r.X + pad, dotY, dotSz, dotSz);
+
+            Brush valBr = (valueColor == NetPulse7Theme.TextMuted) ? _uiRes.TextMutedBrush : _uiRes.TextPrimaryBrush;
+            g.DrawString(value ?? "", _uiRes.MonoSmallFont, valBr,
+                new RectangleF(r.X + pad + dotSz + S(5), r.Y + S(21), Math.Max(S(20), r.Width - pad * 2 - dotSz - S(5)), S(16)),
+                _uiRes.LeftMidTrimFormat);
+        }
+
+        private void DrawServicesDock(Graphics g, Rectangle d)
+        {
+            int pad = S(12);
+            int hdrH = S(28);
+            bool probing = Volatile.Read(ref _probeInFlight) != 0;
+
+            g.DrawString("СЕРВИСЫ · ТЕЛЕМЕТРИЯ", _uiRes.TableHeaderFont, _uiRes.TextMutedBrush,
+                new RectangleF(d.X + pad, d.Y, S(180), hdrH), _uiRes.LeftMidTrimFormat);
+
+            // Compact clickable Probe pill in Services dock header
+            bool probeHover = (_hoverTarget == 11) && !probing;
+            Color pFill = probeHover ? NetPulse7Theme.CardHoverTop : NetPulse7Theme.BgTop;
+            Color pBorder = probeHover ? NetPulse7Theme.CardBorderHover : NetPulse7Theme.CardBorder;
+            NetPulse7Renderer.FillRoundedSolid(g, _servicesHeaderProbeBounds, S(4), pFill, pBorder, _uiRes.SF(1.0f));
+            string pLabel = probing ? "Проверка..." : "Проверить связь";
+            g.DrawString(pLabel, _uiRes.MonoSmallFont,
+                probing ? _uiRes.TextMutedBrush : (probeHover ? _uiRes.TextPrimaryBrush : _uiRes.TextSecondaryBrush),
+                _servicesHeaderProbeBounds, _uiRes.CenterFormat);
+
+            g.DrawLine(_uiRes.DividerPen, d.X + 1, d.Y + hdrH - 1, d.Right - 1, d.Y + hdrH - 1);
+
+            NetPulse7Renderer.DrawCompactServiceDockRows(
+                g,
+                _servicesRowsBounds,
+                _serviceTableRows,
+                _hoverTableRow,
+                _uiRes);
+        }
+
+        private void DrawGamesDock(Graphics g, Rectangle d, PowerHeroVisualState state)
+        {
+            int pad = S(12);
+            int innerW = Math.Max(S(160), d.Width - pad * 2);
+
+            // Header strip: Shield glyph + title + 0ms badge
+            RectangleF glyphRect = new RectangleF(d.X + pad, d.Y + S(14), _uiRes.SF(16f), _uiRes.SF(16f));
+            Color badgeColor = !_bypassActive
+                ? NetPulse7Theme.TextMuted
+                : (_vpnSyncActive ? NetPulse7Theme.Cyan : (IsWintunRunning() ? NetPulse7Theme.Emerald : NetPulse7Theme.Amber));
+            NetPulse7Icons.DrawServiceGlyph(g, TelemetryTileKind.GamesAntiCheat, glyphRect, badgeColor, _uiRes.Scale);
+
+            string pillText = !_bypassActive
+                ? "ВЫКЛ"
+                : (_vpnSyncActive ? "VPN SYNC" : (IsWintunRunning() ? "0 МС · WINTUN" : "ПРОКСИ"));
+            int pillW = S(96);
+            int pillH = S(22);
+            Rectangle pillRect = new Rectangle(d.Right - pad - pillW, d.Y + S(11), pillW, pillH);
+            Color pillFill = !_bypassActive
+                ? NetPulse7Theme.BgTop
+                : (_vpnSyncActive ? NetPulse7Theme.CyanDeep : (IsWintunRunning() ? NetPulse7Theme.EmeraldDeep : NetPulse7Theme.AmberDeep));
+            Color pillBorder = !_bypassActive
+                ? NetPulse7Theme.CardBorder
+                : (_vpnSyncActive ? NetPulse7Theme.CyanBorder : (IsWintunRunning() ? NetPulse7Theme.EmeraldBorder : NetPulse7Theme.AmberBorder));
+            NetPulse7Renderer.FillRoundedSolid(g, pillRect, S(4), pillFill, pillBorder, _uiRes.SF(1.0f));
+            g.DrawString(pillText, _uiRes.MonoBadgeFont, _uiRes.ResolveBrushForColor(badgeColor), pillRect, _uiRes.CenterFormat);
+
+            int titleX = d.X + pad + S(22);
+            int titleW = Math.Max(S(80), pillRect.Left - titleX - S(8));
+            g.DrawString("Игровой маршрут и античиты", _uiRes.HeroTitleCompactFont, _uiRes.TextPrimaryBrush,
+                new RectangleF(titleX, d.Y + S(10), titleW, S(24)), _uiRes.LeftMidTrimFormat);
+
+            g.DrawLine(_uiRes.DividerPen, d.X + pad, d.Y + S(42), d.Right - pad, d.Y + S(42));
+
+            // Honest RFC-safe game bypass & anti-cheat compatibility summary
+            g.DrawString(_tileGames.SubText ?? NetPulse7Theme.GamesStripSubtitle, _uiRes.TileNameFont, _uiRes.TextPrimaryBrush,
+                new RectangleF(d.X + pad, d.Y + S(49), innerW, S(16)), _uiRes.LeftMidTrimFormat);
+            g.DrawString("RFC-safe TCP split (0 фейков) для авторизации и игровых API", _uiRes.TileSubFont, _uiRes.TextSecondaryBrush,
+                new RectangleF(d.X + pad, d.Y + S(67), innerW, S(15)), _uiRes.LeftMidTrimFormat);
+            g.DrawString("Античит-трафик не модифицируется · игровой UDP напрямую (0 джиттера)", _uiRes.TileSubFont, _uiRes.TextMutedBrush,
+                new RectangleF(d.X + pad, d.Y + S(82), innerW, S(15)), _uiRes.LeftMidTrimFormat);
+
+            g.DrawLine(_uiRes.RowDividerPen, d.X + pad, d.Y + S(101), d.Right - pad, d.Y + S(101));
+
+            // Interactive Accelerator Toggle directly inside Games dock
+            string accTitle = _acceleratorEnabled ? "Ускоритель сети активен" : "Ускоритель игр (выкл)";
+            NetPulse7Renderer.DrawDockToggleRow(
+                g,
+                _gamesAccelToggleBounds,
+                accTitle,
+                "Приоритет игрового трафика, MMCSS и снижение сетевой задержки",
+                _acceleratorEnabled,
+                true,
+                _hoverTarget == 12,
+                _uiRes);
+
+            // Bottom architecture footer pills
+            int footY = d.Y + S(150);
+            int footH = S(30);
+            int gap = S(8);
+            int leftW = (innerW - gap) * 60 / 100;
+            Rectangle leftBox = new Rectangle(d.X + pad, footY, leftW, footH);
+            Rectangle rightBox = new Rectangle(d.X + pad + leftW + gap, footY, innerW - leftW - gap, footH);
+
+            NetPulse7Renderer.FillRoundedSolid(g, leftBox, S(5), NetPulse7Theme.BgTop, NetPulse7Theme.CardBorder, _uiRes.SF(1.0f));
+            g.DrawString(UnifiedEngineTag, _uiRes.MonoSmallFont, _uiRes.TextSecondaryBrush, leftBox, _uiRes.CenterFormat);
+
+            NetPulse7Renderer.FillRoundedSolid(g, rightBox, S(5), NetPulse7Theme.BgTop, NetPulse7Theme.CardBorder, _uiRes.SF(1.0f));
+            string udpText = "UDP: " + (_bypassActive ? "0 мс · прямой" : "штатный");
+            g.DrawString(udpText, _uiRes.MonoSmallFont, _bypassActive ? _uiRes.EmeraldBrush : _uiRes.TextMutedBrush, rightBox, _uiRes.CenterFormat);
+        }
+
+        private void DrawWarpNetDock(Graphics g, Rectangle d)
+        {
+            int pad = S(12);
+            int innerW = Math.Max(S(160), d.Width - pad * 2);
+            WarpHealthSnapshot ws = _cachedWarpSnap;
+
+            // Header bar
+            bool warpActive = _bypassActive && (ws.IsConnected || ws.ActiveCarrierCount > 0);
+            bool warpFail = _bypassActive && ws.IsLastInitFailed && ws.LastFailCooldownRemainingMs > 0;
+            Color badgeClr = !_bypassActive
+                ? NetPulse7Theme.TextMuted
+                : (warpActive ? NetPulse7Theme.Emerald : (warpFail ? NetPulse7Theme.Amber : NetPulse7Theme.Cyan));
+            string badgeTxt = !_bypassActive
+                ? "ВЫКЛ"
+                : (warpActive ? "АКТИВЕН" : (warpFail ? "ПАУЗА" : "ГОТОВ"));
+
+            int pillW = S(78);
+            int pillH = S(22);
+            Rectangle pillRect = new Rectangle(d.Right - pad - pillW, d.Y + S(9), pillW, pillH);
+            Color pillFill = !_bypassActive
+                ? NetPulse7Theme.BgTop
+                : (warpActive ? NetPulse7Theme.EmeraldDeep : (warpFail ? NetPulse7Theme.AmberDeep : NetPulse7Theme.CyanDeep));
+            Color pillBorder = !_bypassActive
+                ? NetPulse7Theme.CardBorder
+                : (warpActive ? NetPulse7Theme.EmeraldBorder : (warpFail ? NetPulse7Theme.AmberBorder : NetPulse7Theme.CyanBorder));
+            NetPulse7Renderer.FillRoundedSolid(g, pillRect, S(4), pillFill, pillBorder, _uiRes.SF(1.0f));
+            g.DrawString(badgeTxt, _uiRes.MonoBadgeFont, _uiRes.ResolveBrushForColor(badgeClr), pillRect, _uiRes.CenterFormat);
+
+            int dotSz = S(7);
+            g.FillEllipse(_uiRes.ResolveBrushForColor(badgeClr), d.X + pad, d.Y + S(16), dotSz, dotSz);
+            g.DrawString("WARP Резерв · Сеть и DoH", _uiRes.HeroTitleCompactFont, _uiRes.TextPrimaryBrush,
+                new RectangleF(d.X + pad + dotSz + S(7), d.Y + S(8), Math.Max(S(80), pillRect.Left - (d.X + pad + dotSz + S(14))), S(24)),
+                _uiRes.LeftMidTrimFormat);
+
+            g.DrawLine(_uiRes.DividerPen, d.X + pad, d.Y + S(39), d.Right - pad, d.Y + S(39));
+
+            // 2x2 architectural metrics grid
+            int cellGap = S(6);
+            int cellW = (innerW - cellGap) / 2;
+            int cellH = S(42);
+            int row1Y = d.Y + S(46);
+            int row2Y = row1Y + cellH + S(6);
+
+            string statusVal = string.IsNullOrEmpty(ws.StatusSummary)
+                ? (_bypassActive ? "Готов (резерв)" : "Отключён")
+                : ws.StatusSummary;
+            DrawSummaryChip(g, new Rectangle(d.X + pad, row1Y, cellW, cellH), "WARP РЕЗЕРВ", statusVal, badgeClr, false);
+
+            string edgeIp = string.IsNullOrEmpty(ws.ActiveEdgeIp) ? "Авто (Anycast)" : ws.ActiveEdgeIp;
+            string edgeVal = edgeIp + " · " + ws.ActiveCarrierCount + "c/" + ws.ActiveFlows + "f";
+            DrawSummaryChip(g, new Rectangle(d.X + pad + cellW + cellGap, row1Y, innerW - cellW - cellGap, cellH),
+                "EDGE / КАНАЛЫ", edgeVal, warpActive ? NetPulse7Theme.Emerald : NetPulse7Theme.TextSecondary, false);
+
+            string dohVal = string.IsNullOrEmpty(_cachedDohProvider) ? (DohResolver.LastActiveProvider ?? "Авто") : _cachedDohProvider;
+            DrawSummaryChip(g, new Rectangle(d.X + pad, row2Y, cellW, cellH),
+                "DoH ПРОВАЙДЕР", dohVal, _bypassActive ? NetPulse7Theme.Cyan : NetPulse7Theme.TextMuted, false);
+
+            string reasonVal;
+            Color reasonClr;
+            if (ws.LastFailCooldownRemainingMs > 0)
+            {
+                long sec = Math.Max(1, (ws.LastFailCooldownRemainingMs + 999) / 1000);
+                reasonVal = "Пауза " + sec + "с" + (!string.IsNullOrEmpty(ws.LastFailureReason) ? (" · " + ws.LastFailureReason) : "");
+                reasonClr = NetPulse7Theme.Amber;
+            }
+            else if (!string.IsNullOrEmpty(ws.LastFailureReason))
+            {
+                reasonVal = ws.LastFailureReason;
+                reasonClr = NetPulse7Theme.Amber;
+            }
+            else
+            {
+                reasonVal = ws.ConsecutiveFailures > 0 ? ("Сбоев: " + ws.ConsecutiveFailures) : "Без ошибок (0)";
+                reasonClr = ws.ConsecutiveFailures > 0 ? NetPulse7Theme.Amber : NetPulse7Theme.Emerald;
+            }
+            DrawSummaryChip(g, new Rectangle(d.X + pad + cellW + cellGap, row2Y, innerW - cellW - cellGap, cellH),
+                "СОСТОЯНИЕ / ПРИЧИНА", reasonVal, reasonClr, false);
+
+            // Bottom buttons: Обновить сеть + Проверить
+            bool busyRefresh = Volatile.Read(ref _refreshInFlight) != 0 || Volatile.Read(ref _transitionInFlight) != 0;
+            bool busyProbe = Volatile.Read(ref _probeInFlight) != 0;
+            NetPulse7Renderer.DrawDockActionButton(
+                g,
+                _warpRefreshBtnBounds,
+                busyRefresh ? "Обновление..." : "Обновить сеть",
+                PillGlyphKind.Refresh,
+                _hoverTarget == 13,
+                !busyRefresh,
+                false,
+                _uiRes);
+            NetPulse7Renderer.DrawDockActionButton(
+                g,
+                _warpProbeBtnBounds,
+                busyProbe ? "Проверка..." : "Проверить",
+                PillGlyphKind.Probe,
+                _hoverTarget == 14,
+                !busyProbe,
+                false,
+                _uiRes);
+        }
+
+        private void DrawSettingsDock(Graphics g, Rectangle d)
+        {
+            int pad = S(12);
+            int innerW = Math.Max(S(160), d.Width - pad * 2);
+
+            bool autoChecked = _autostartToggle != null && !_autostartToggle.IsDisposed && _autostartToggle.Checked;
+            bool autoEnabled = _autostartToggle == null || _autostartToggle.IsDisposed || _autostartToggle.Enabled;
+            NetPulse7Renderer.DrawDockToggleRow(
+                g,
+                _settingsAutostartBounds,
+                "Автозапуск с Windows",
+                "Тихий запуск в системном трее при входе",
+                autoChecked,
+                autoEnabled,
+                _hoverTarget == 15,
+                _uiRes);
+
+            g.DrawLine(_uiRes.RowDividerPen, d.X + pad, d.Y + S(46), d.Right - pad, d.Y + S(46));
+
+            NetPulse7Renderer.DrawDockToggleRow(
+                g,
+                _settingsTrayBounds,
+                "Сворачивать в трей",
+                "Кнопка × скрывает окно без остановки Wintun",
+                _minimizeToTrayOnClose,
+                true,
+                _hoverTarget == 16,
+                _uiRes);
+
+            g.DrawLine(_uiRes.RowDividerPen, d.X + pad, d.Y + S(87), d.Right - pad, d.Y + S(87));
+
+            NetPulse7Renderer.DrawDockActionButton(
+                g,
+                _settingsCopyDiagBounds,
+                "Копировать диагностику",
+                PillGlyphKind.Copy,
+                _hoverTarget == 17,
+                true,
+                false,
+                _uiRes);
+
+            NetPulse7Renderer.DrawDockActionButton(
+                g,
+                _settingsOpenDrawerBounds,
+                _advancedExpanded ? "Скрыть панель" : "Вся панель",
+                PillGlyphKind.None,
+                _hoverTarget == 18,
+                true,
+                false,
+                _uiRes);
+
+            // Compact RAM / uptime / engine footer bar
+            Rectangle footRect = new Rectangle(d.X + pad, d.Y + S(138), innerW, S(42));
+            NetPulse7Renderer.FillRoundedSolid(g, footRect, S(6), NetPulse7Theme.BgTop, NetPulse7Theme.CardBorder, _uiRes.SF(1.0f));
+
+            long wsMb = _cachedWorkingSetMb;
+            if (wsMb <= 0)
+            {
+                try
+                {
+                    using (Process p = Process.GetCurrentProcess()) { wsMb = Math.Max(1, p.WorkingSet64 / (1024L * 1024L)); }
+                }
+                catch { }
+            }
+            string upStr = FormatUptimeShort(_cachedUptimeSeconds);
+            string line1 = string.Format("{0} · RAM: {1} МБ · Аптайм: {2}", NetPulseBuild.DisplayName, wsMb, upStr);
+            string line2 = UnifiedEngineTag + " · DoH: " + (_cachedDohProvider ?? "Авто") + " · 0% idle UI";
+
+            g.DrawString(line1, _uiRes.MonoSmallFont, _uiRes.TextPrimaryBrush,
+                new RectangleF(footRect.X + S(10), footRect.Y + S(5), footRect.Width - S(20), S(16)), _uiRes.LeftMidTrimFormat);
+            g.DrawString(line2, _uiRes.MonoSmallFont, _uiRes.TextMutedBrush,
+                new RectangleF(footRect.X + S(10), footRect.Y + S(21), footRect.Width - S(20), S(16)), _uiRes.LeftMidTrimFormat);
+        }
+
+        private void DrawLogsDock(Graphics g, Rectangle d)
+        {
+            int pad = S(12);
+            int hdrH = S(30);
+            int totalLogs = Volatile.Read(ref _totalLogEventsCount);
+
+            g.DrawString("ЖУРНАЛ · " + totalLogs, _uiRes.TableHeaderFont, _uiRes.TextMutedBrush,
+                new RectangleF(d.X + pad, d.Y, S(160), hdrH), _uiRes.LeftMidTrimFormat);
+
+            // Copy chip
+            bool copyHover = (_hoverTarget == 19);
+            NetPulse7Renderer.FillRoundedSolid(g, _logsCopyBtnBounds, S(4),
+                copyHover ? NetPulse7Theme.CardHoverTop : NetPulse7Theme.BgTop,
+                copyHover ? NetPulse7Theme.CardBorderHover : NetPulse7Theme.CardBorder,
+                _uiRes.SF(1.0f));
+            g.DrawString("Копировать", _uiRes.MonoSmallFont,
+                copyHover ? _uiRes.TextPrimaryBrush : _uiRes.TextSecondaryBrush,
+                _logsCopyBtnBounds, _uiRes.CenterFormat);
+
+            // Expand drawer chip
+            bool expHover = (_hoverTarget == 20);
+            NetPulse7Renderer.FillRoundedSolid(g, _logsExpandBtnBounds, S(4),
+                expHover ? NetPulse7Theme.CardHoverTop : NetPulse7Theme.BgTop,
+                expHover ? NetPulse7Theme.CardBorderHover : NetPulse7Theme.CardBorder,
+                _uiRes.SF(1.0f));
+            g.DrawString(_advancedExpanded ? "Свернуть" : "Развернуть", _uiRes.MonoSmallFont,
+                expHover ? _uiRes.TextPrimaryBrush : _uiRes.TextSecondaryBrush,
+                _logsExpandBtnBounds, _uiRes.CenterFormat);
+
+            // Recessed monospace log console inside Logs dock
+            Rectangle vp = _logsViewportBounds;
+            g.FillRectangle(_uiRes.LogSurfaceBrush, vp);
+            g.DrawRectangle(_uiRes.CardBorderPen, vp.X, vp.Y, vp.Width - 1, vp.Height - 1);
+
+            string[] snapshot;
+            lock (_recentLogsLock)
+            {
+                snapshot = _recentLogs.ToArray();
+            }
+
+            if (snapshot.Length == 0)
+            {
+                g.DrawString("Ожидание событий сети...", _uiRes.MonoSmallFont, _uiRes.TextMutedBrush, vp, _uiRes.CenterFormat);
+                return;
+            }
+
+            int lineH = Math.Max(S(15), S(16));
+            int maxLines = Math.Max(1, (vp.Height - S(8)) / lineH);
+            int startIdx = Math.Max(0, snapshot.Length - maxLines);
+            int curY = vp.Y + S(4);
+            int textX = vp.X + S(7);
+            int textW = Math.Max(S(40), vp.Width - S(14));
+
+            for (int i = startIdx; i < snapshot.Length; i++)
+            {
+                string line = snapshot[i];
+                if (string.IsNullOrEmpty(line)) continue;
+                Brush fgBrush = ResolveLogLineBrush(line);
+
+                if (line.Length > 4 && line[0] == '[')
+                {
+                    int closeIdx = line.IndexOf(']');
+                    if (closeIdx > 1 && closeIdx <= 14 && closeIdx + 1 < line.Length)
+                    {
+                        string prefix = line.Substring(0, closeIdx + 1) + " ";
+                        string rest = line.Substring(closeIdx + 1).TrimStart();
+                        int prefixW = (int)Math.Ceiling(g.MeasureString(prefix, _uiRes.MonoSmallFont).Width);
+                        if (prefixW < textW - S(24))
+                        {
+                            g.DrawString(prefix, _uiRes.MonoSmallFont, _uiRes.TextMutedBrush,
+                                new RectangleF(textX, curY, prefixW + S(2), lineH), _uiRes.LeftMidTrimFormat);
+                            g.DrawString(rest, _uiRes.MonoSmallFont, fgBrush,
+                                new RectangleF(textX + prefixW, curY, Math.Max(S(20), textW - prefixW), lineH), _uiRes.LeftMidTrimFormat);
+                            curY += lineH;
+                            continue;
+                        }
+                    }
+                }
+
+                g.DrawString(line, _uiRes.MonoSmallFont, fgBrush,
+                    new RectangleF(textX, curY, textW, lineH), _uiRes.LeftMidTrimFormat);
+                curY += lineH;
+            }
+        }
+
+        private Brush ResolveLogLineBrush(string line)
+        {
+            if (line.IndexOf("[ERR]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("ошибка", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("сбой", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("FAIL", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return _uiRes.RoseBrush;
+            }
+            if (line.IndexOf("[WARN]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("таймаут", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("повтор", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("резерв", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("откат", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return _uiRes.AmberBrush;
+            }
+            if (line.IndexOf("поднят", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("актив", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("восстановлен", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("обновлен", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("OK", StringComparison.Ordinal) >= 0)
+            {
+                return _uiRes.EmeraldBrush;
+            }
+            return _uiRes.TextSecondaryBrush;
         }
 
         public void RequestCleanUpgradeShutdown()
@@ -2776,7 +3869,12 @@ namespace NetPulse.Bypass
             _minimizedToTray = true;
             _hoverTarget = 0;
             _hoverTableRow = -1;
+            _hoverFaceRailIndex = -1;
             _powerPressed = false;
+            if (_cubeControl != null && !_cubeControl.IsDisposed)
+            {
+                _cubeControl.PauseAnimations();
+            }
             try { Cursor = Cursors.Default; } catch { }
             try
             {
@@ -2848,7 +3946,7 @@ namespace NetPulse.Bypass
             {
                 NetworkAccelerator.ReassertProcessAntiThrottle(ensureHighPriority: IsFullParityEngineActive());
             }
-            if (_advancedExpanded) FlushUiLogBatch();
+            if (_advancedExpanded || _activeFace == NetPulseCubeFace.Logs) FlushUiLogBatch();
             RefreshTelemetrySummary();
             SafeInvalidate();
         }
@@ -2858,6 +3956,36 @@ namespace NetPulse.Bypass
             RestoreFromTray();
         }
 
+        // Preview & SelfTest inspection hooks
+        public void SelectCubeFaceForPreview(NetPulseCubeFace face, bool instant)
+        {
+            SyncCubeVisualState(instant: true);
+            SelectCubeFace(face, instant);
+        }
+
+        public void SetCubeAnglesForPreview(float yawDeg, float pitchDeg)
+        {
+            if (_cubeControl == null || _cubeControl.IsDisposed) return;
+            SyncCubeVisualState(instant: true);
+            float yawRad = (float)(yawDeg * Math.PI / 180.0);
+            float pitchRad = (float)(pitchDeg * Math.PI / 180.0);
+            _cubeControl.SetRotationForTest(yawRad, pitchRad);
+            _activeFace = _cubeControl.ActiveFace;
+            InvalidateRailAndDock();
+        }
+
+        public void SetCubeOpenStateForPreview(bool active, bool vpnSync, bool busy, bool instant)
+        {
+            if (_cubeControl == null || _cubeControl.IsDisposed) return;
+            SyncCubeVisualState(instant: true);
+            _cubeControl.SetOpenState(active, vpnSync, busy, instant);
+            _cubeControl.SetStateCaption(
+                busy ? "БЛОКИРОВКА · ПЕРЕКЛЮЧЕНИЕ" : (!active ? "БЛОКИРОВКА · ЗАКРЫТ" : (vpnSync ? "ОБХОД · VPN SYNC" : "ОБХОД · WINTUN ОТКРЫТ")));
+            _cubeControl.SetFaceMetricText(NetPulseCubeFace.Shield, busy ? "..." : (!active ? "ВЫКЛ" : (vpnSync ? "VPN" : "WINTUN")));
+        }
+
+        public NetPulseCube3DControl CubeControlForTest { get { return _cubeControl; } }
+        public NetPulseCubeFace ActiveCubeFace { get { return _activeFace; } }
         internal ContextMenuStrip TrayMenuForTest { get { return _trayMenu; } }
         internal Rectangle TelegramButtonBoundsForTest { get { return _telegramBtnBounds; } }
         public Rectangle DrawerToggleBoundsForTest { get { return _drawerToggleBounds; } }
@@ -2946,6 +4074,13 @@ namespace NetPulse.Bypass
             WinDivertEngine.OnIspGameThrottlingDetected -= OnIspGameThrottlingDetectedHandler;
             if (_engine != null) _engine.OnLogEvent -= OnEngineLog;
             if (_wintun != null) _wintun.OnLogEvent -= OnEngineLog;
+
+            if (_cubeControl != null)
+            {
+                try { _cubeControl.PauseAnimations(); } catch { }
+                try { _cubeControl.ActiveFaceChanged -= OnCubeActiveFaceChanged; } catch { }
+                try { _cubeControl.FacePrimaryActionRequested -= OnCubeFacePrimaryActionRequested; } catch { }
+            }
 
             if (_uiRefreshTimer != null)
             {

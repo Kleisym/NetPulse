@@ -1073,7 +1073,7 @@ namespace NetPulse.Bypass
 
             try
             {
-                int minWorkers = Math.Max(64, Math.Min(128, Environment.ProcessorCount * 16));
+                int minWorkers = Math.Max(32, Math.Min(40, Environment.ProcessorCount * 4));
                 ThreadPool.SetMinThreads(minWorkers, minWorkers);
             }
             catch { }

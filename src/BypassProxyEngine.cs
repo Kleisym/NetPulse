@@ -153,9 +153,9 @@ namespace NetPulse.Bypass
         {
             UserspaceDesyncStrategy.OobSniSplit,
             UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
-            UserspaceDesyncStrategy.Hdr2Sni2Bulk,
-            UserspaceDesyncStrategy.Micro4FullFlush,
             UserspaceDesyncStrategy.Compact4Record,
+            UserspaceDesyncStrategy.Micro4FullFlush,
+            UserspaceDesyncStrategy.Hdr2Sni2Bulk,
             UserspaceDesyncStrategy.Micro6SldFlush
         };
 
@@ -274,7 +274,7 @@ namespace NetPulse.Bypass
             DohResolver.ConfigureSafeGlobalTls();
             try
             {
-                int minWorkers = Math.Max(64, Math.Min(128, Environment.ProcessorCount * 16));
+                int minWorkers = Math.Max(32, Math.Min(40, Environment.ProcessorCount * 4));
                 ThreadPool.SetMinThreads(minWorkers, minWorkers);
             }
             catch { }
@@ -4041,7 +4041,29 @@ namespace NetPulse.Bypass
                             Buffer.BlockCopy(firstPacket, 0, retryFirstHello, 0, firstLen);
                         }
 
-                        if (IsTelegramHttpsHost(targetHost, sni) &&
+                        bool isOobHostileOrCf =
+                            PacketDesyncCodec.IsOobHostileOrCloudFrontHost(desyncHostHint) ||
+                            PacketDesyncCodec.IsOobHostileOrCloudFrontHost(targetHost);
+
+                        if (isOobHostileOrCf)
+                        {
+                            // Live-proven SoundCloud/CloudFront fix:
+                            // Edges drop MSG_OOB (a-v2.sndcdn.com) & multi-record splits (soundcloud.com / soundcloud.cloud).
+                            // Lead with intact single-record TCP split (0 fake, 0 OOB); retry falls back to plain BEFORE Compact4Record/Hdr2Sni2Bulk.
+                            if (!hasCachedUs ||
+                                pipeUsStrategy == UserspaceDesyncStrategy.SldRecord3Tcp1BFlush ||
+                                pipeUsStrategy == UserspaceDesyncStrategy.OobSniSplit)
+                            {
+                                pipeUsStrategy = UserspaceDesyncStrategy.SldRecord3Tcp1BFlush;
+                                SendRfcSafeGameClientHelloSplit(remoteSocket, firstPacket, firstLen, true);
+                            }
+                            else
+                            {
+                                SendUserspaceStrategyPacket(
+                                    remoteSocket, firstPacket, firstLen, pipeUsStrategy, desyncHostHint, 0, false);
+                            }
+                        }
+                        else if (IsTelegramHttpsHost(targetHost, sni) &&
                             (!hasCachedUs || pipeUsStrategy == UserspaceDesyncStrategy.SldRecord3Tcp1BFlush))
                         {
                             // Intact 2-segment ClientHello preserves Telegram edge compatibility across SLD cache hits; rotates on failure
@@ -4057,7 +4079,7 @@ namespace NetPulse.Bypass
                             UserspaceDesyncStrategy winningStrat;
                             Socket raceWinner = TryRaceGgcTlsHandshake(
                                 primarySock, targetHost, targetPort, desyncHostHint,
-                                firstPacket, firstLen, 1400,
+                                firstPacket, firstLen, WintunHybridEngine.GgcParallelRaceBudgetMs,
                                 out winningStrat, out ggcInitialReply, out ggcInitialReplyLen);
 
                             if (raceWinner != null)
@@ -4174,15 +4196,15 @@ namespace NetPulse.Bypass
 
             int[] sniSpan = TlsDpiSplitter.FindTlsSniSpan(buf, len);
             int midSplit = (sniSpan != null && sniSpan[1] - sniSpan[0] >= 2)
-                ? (sniSpan[0] + Math.Max(1, (sniSpan[1] - sniSpan[0]) / 2))
+                ? TlsDpiSplitter.FindSldMidpoint(buf, sniSpan[0], sniSpan[1])
                 : Math.Max(4, len / 2);
 
             TlsDpiSplitter.SendAllSocket(socket, buf, 0, 2);
-            TlsDpiSplitter.WaitMicroFlush(150);
+            TlsDpiSplitter.WaitMicroFlush(20);
             if (midSplit > 2 && midSplit < len)
             {
                 TlsDpiSplitter.SendAllSocket(socket, buf, 2, midSplit - 2);
-                TlsDpiSplitter.WaitMicroFlush(150);
+                TlsDpiSplitter.WaitMicroFlush(20);
                 TlsDpiSplitter.SendAllSocket(socket, buf, midSplit, len - midSplit);
             }
             else
@@ -4197,7 +4219,8 @@ namespace NetPulse.Bypass
             if (string.IsNullOrEmpty(hostHint)) return false;
             if (PacketDesyncCodec.IsPureDomesticDomain(hostHint) ||
                 PacketDesyncCodec.IsAntiCheatDomain(hostHint) ||
-                PacketDesyncCodec.IsPassthroughGameDomain(hostHint))
+                PacketDesyncCodec.IsPassthroughGameDomain(hostHint) ||
+                PacketDesyncCodec.IsOobHostileOrCloudFrontHost(hostHint))
                 return false;
             return true;
         }
@@ -4229,6 +4252,14 @@ namespace NetPulse.Bypass
                 socket != null && buf != null && len > 0 &&
                 TlsDpiSplitter.LooksLikeClientHello(buf, len))
             {
+                string helloSni = TlsDpiSplitter.ExtractSniHostname(buf, len);
+                string oobCheckHost = !string.IsNullOrEmpty(helloSni) ? helloSni : targetHostHint;
+                if (!string.IsNullOrEmpty(oobCheckHost) &&
+                    PacketDesyncCodec.IsOobHostileOrCloudFrontHost(oobCheckHost))
+                {
+                    SendRfcSafeGameClientHelloSplit(socket, buf, len, true);
+                    return helloSni;
+                }
                 string sni;
                 if (TrySendOobSniAndSldSplit(socket, buf, len, targetHostHint, retryAttempt, forcePreHeaderOob, out sni))
                     return sni;
@@ -4263,15 +4294,24 @@ namespace NetPulse.Bypass
             if (sniLen < 2) return false;
 
             detectedSni = TlsDpiSplitter.ExtractSniHostname(buf, recEnd);
-            int cut1 = sniStart + Math.Min(3, Math.Max(1, sniLen / 2));
-            if (cut1 <= 6 || cut1 >= recEnd - 1) return false;
             int sldMid = TlsDpiSplitter.FindSldMidpoint(buf, sniStart, sniEnd);
+            int cut1 = (sldMid > sniStart + 2)
+                ? (sniStart + 1)
+                : (sniStart + Math.Min(3, Math.Max(1, sniLen / 2)));
+            if (cut1 <= 7 || cut1 >= recEnd - 1)
+            {
+                cut1 = sniStart + Math.Min(3, Math.Max(1, sniLen / 2));
+                if (cut1 <= 6 || cut1 >= recEnd - 1) return false;
+            }
 
             byte recType = buf[0];
             byte verMaj = buf[1];
             byte verMin = buf[2];
             int trailingLen = len - recEnd;
             string effectiveHost = !string.IsNullOrEmpty(detectedSni) ? detectedSni : targetHostHint;
+            if (!string.IsNullOrEmpty(effectiveHost) &&
+                PacketDesyncCodec.IsOobHostileOrCloudFrontHost(effectiveHost))
+                return false;
             bool usePreHeaderOob = ShouldUsePreHeaderOob(effectiveHost, retryAttempt, forcePreHeaderOob);
 
             try { socket.NoDelay = true; } catch { }
@@ -4284,11 +4324,24 @@ namespace NetPulse.Bypass
                 socket.Send(new byte[] { preOobByte }, 0, 1, SocketFlags.OutOfBand);
                 TlsDpiSplitter.WaitMicroFlush(250);
 
-                // 2. Emit <=512B TLS records splitting BOTH cut1 and SLD midpoint cleanly across separate segments
-                EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, 5, cut1, splitFirstHeader2B: false, trailingLen: 0, trailingOff: 0);
+                // 2. Live-proven 4-record cut [5..7, 7..cut1, cut1..sldMid, sldMid..recEnd] (rec4_pre_oob: wins 95.181.16.12/.13/.14!)
+                //    Chunked <=512B per record for PQ ClientHello MSS safety with micro-flushes so tcpip.sys emits distinct TCP segments.
+                const int hdrCut = 7;
+                if (cut1 > hdrCut)
+                {
+                    EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, 5, hdrCut, splitFirstHeader2B: false, trailingLen: 0, trailingOff: 0);
+                    TlsDpiSplitter.WaitMicroFlush(150);
+                    EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, hdrCut, cut1, splitFirstHeader2B: false, trailingLen: 0, trailingOff: 0);
+                }
+                else
+                {
+                    EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, 5, cut1, splitFirstHeader2B: false, trailingLen: 0, trailingOff: 0);
+                }
+                TlsDpiSplitter.WaitMicroFlush(150);
                 if (sldMid > cut1 + 1 && sldMid < recEnd - 1)
                 {
                     EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, cut1, sldMid, splitFirstHeader2B: false, trailingLen: 0, trailingOff: 0);
+                    TlsDpiSplitter.WaitMicroFlush(150);
                     EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, sldMid, recEnd, splitFirstHeader2B: false, trailingLen: trailingLen, trailingOff: recEnd);
                 }
                 else
@@ -4304,11 +4357,13 @@ namespace NetPulse.Bypass
             // 2. Inject polymorphic non-zero TCP OutOfBand (URG) byte at cut1 (desyncs TSPU before subdomain OR SLD completes)
             byte oobByte = PolymorphicStealthCodec.NextNonZeroOobByte();
             socket.Send(new byte[] { oobByte }, 0, 1, SocketFlags.OutOfBand);
+            TlsDpiSplitter.WaitMicroFlush(120);
 
             // 3. Emit post-cut1 payload, also splitting at SLD midpoint when distinct from cut1
             if (sldMid > cut1 + 1 && sldMid < recEnd - 1)
             {
                 EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, cut1, sldMid, splitFirstHeader2B: false, trailingLen: 0, trailingOff: 0);
+                TlsDpiSplitter.WaitMicroFlush(120);
                 EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, sldMid, recEnd, splitFirstHeader2B: false, trailingLen: trailingLen, trailingOff: recEnd);
             }
             else
@@ -4377,45 +4432,37 @@ namespace NetPulse.Bypass
             UserspaceDesyncStrategy[] legStrategies;
             int[] legAttempts;
             bool[] legForcePreOob;
-            if (firstLen >= 900)
+            if (firstLen >= 900 || IsGoogleVideoHost(desyncHostHint) || PacketDesyncCodec.IsYoutubeOrGoogleVideoHost(desyncHostHint))
             {
-                // v7.0 YouTube Shorts & PQ GGC race:
-                // Leg 0: explicit Pre-Header OOB (defeats local ISP GGC 2-stage TSPU block on byte-0 0x16 0x03 + SNI)
-                // Leg 1: explicit Post-Header OOB (fallback if edge dislikes byte-0 URG)
-                // Leg 2: 0-OOB Hdr2Sni2Bulk
+                // NetPulse V2.1 4-leg YouTube/Shorts/GGC race (live-proven on 95.181.16.12/.13/.14 & OOB-dropping ISPs):
+                // Leg 0: 4-record Pre-Header OOB (rec4_pre_oob)
+                // Leg 1: Compact4Record (0-OOB 4-record cut — wins on OOB-hostile ISPs AND 95.181.16.12/.14!)
+                // Leg 2: Post-Header Mid-SNI OOB
+                // Leg 3: Micro4FullFlush (0-OOB micro-record fallback)
                 legStrategies = new UserspaceDesyncStrategy[]
                 {
                     UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.Compact4Record,
                     UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.Hdr2Sni2Bulk
+                    UserspaceDesyncStrategy.Micro4FullFlush
                 };
-                legAttempts = new int[] { 0, 1, 0 };
-                legForcePreOob = new bool[] { true, false, false };
-            }
-            else if (IsGoogleVideoHost(desyncHostHint) || PacketDesyncCodec.IsYoutubeOrGoogleVideoHost(desyncHostHint))
-            {
-                legStrategies = new UserspaceDesyncStrategy[]
-                {
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.Hdr2Sni2Bulk
-                };
-                legAttempts = new int[] { 0, 1, 0 };
-                legForcePreOob = new bool[] { true, false, false };
+                legAttempts = new int[] { 0, 0, 1, 0 };
+                legForcePreOob = new bool[] { true, false, false, false };
             }
             else
             {
                 legStrategies = new UserspaceDesyncStrategy[]
                 {
                     UserspaceDesyncStrategy.Compact4Record,
-                    UserspaceDesyncStrategy.Hdr2Sni2Bulk,
-                    UserspaceDesyncStrategy.OobSniSplit
+                    UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.Micro4FullFlush,
+                    UserspaceDesyncStrategy.Hdr2Sni2Bulk
                 };
-                legAttempts = new int[] { 0, 0, 0 };
-                legForcePreOob = new bool[] { false, false, true };
+                legAttempts = new int[] { 0, 0, 0, 0 };
+                legForcePreOob = new bool[] { false, true, false, false };
             }
 
-            const int legCount = 3;
+            const int legCount = 4;
             object raceLock = new object();
             Socket[] legSockets = new Socket[legCount];
             bool raceEnded = false;
@@ -5452,6 +5499,21 @@ namespace NetPulse.Bypass
 
             private static UserspaceDesyncStrategy NextSafeRetryUserspaceStrategy(string host, UserspaceDesyncStrategy cur, int attempt)
             {
+                if (PacketDesyncCodec.IsOobHostileOrCloudFrontHost(host))
+                {
+                    // Attempt 1 tries instant plain fallback; attempts >=2 escalate strictly through 0-OOB strategies (never OobSniSplit!)
+                    if (attempt == 1)
+                        return UserspaceDesyncStrategy.SldRecord3Tcp1BFlush;
+                    UserspaceDesyncStrategy[] cfLadder = new UserspaceDesyncStrategy[]
+                    {
+                        UserspaceDesyncStrategy.Micro4FullFlush,
+                        UserspaceDesyncStrategy.Compact4Record,
+                        UserspaceDesyncStrategy.Hdr2Sni2Bulk
+                    };
+                    int ci = Array.IndexOf(cfLadder, cur);
+                    if (ci >= 0) return cfLadder[(ci + 1) % cfLadder.Length];
+                    return cfLadder[Math.Max(0, attempt - 2) % cfLadder.Length];
+                }
                 // Attempt 0 uses pre-header OOB; attempt 1 retries OobSniSplit with post-header OOB before stepping strategies
                 if (cur == UserspaceDesyncStrategy.OobSniSplit && attempt == 1)
                     return UserspaceDesyncStrategy.OobSniSplit;
@@ -5565,14 +5627,22 @@ namespace NetPulse.Bypass
                         ConfigureHighSpeedSocket(newRemote);
                         if (_useUserspaceV4)
                         {
-                            if (nextUs == UserspaceDesyncStrategy.SldRecord3Tcp1BFlush &&
+                            bool isOobHostileOrCf =
+                                PacketDesyncCodec.IsOobHostileOrCloudFrontHost(_strategyHost) ||
+                                PacketDesyncCodec.IsOobHostileOrCloudFrontHost(_targetHost);
+                            if (isOobHostileOrCf && attempt == 1)
+                            {
+                                // SoundCloud/CloudFront fallback: try plain intact ClientHello right after intact single-record TCP split
+                                TlsDpiSplitter.SendAllSocket(newRemote, hello, 0, hello.Length);
+                            }
+                            else if (nextUs == UserspaceDesyncStrategy.SldRecord3Tcp1BFlush &&
                                 IsTelegramHttpsHost(_targetHost, _strategyHost))
                             {
                                 SendSingleRecordTcpSplit(newRemote, hello, hello.Length, 1);
                             }
                             else
                             {
-                                bool forcePreOob = (nextUs == UserspaceDesyncStrategy.OobSniSplit && prevUs != UserspaceDesyncStrategy.OobSniSplit);
+                                bool forcePreOob = !isOobHostileOrCf && (nextUs == UserspaceDesyncStrategy.OobSniSplit && prevUs != UserspaceDesyncStrategy.OobSniSplit);
                                 int sendAttempt = (nextUs == UserspaceDesyncStrategy.OobSniSplit && prevUs == UserspaceDesyncStrategy.OobSniSplit) ? 1 : attempt;
                                 SendUserspaceStrategyPacket(
                                     newRemote, hello, hello.Length, nextUs, _strategyHost, sendAttempt, forcePreOob);

@@ -49,8 +49,18 @@ namespace NetPulse.Bypass
         {
             PreHeaderOob = 0,
             MidSniOob = 1,
-            HelloRecordSplit = 2
+            HelloRecordSplit = 2,
+            NoSni = 3
         }
+
+        // Live-verified fallback order: MidSniOob (~370ms) -> PreHeaderOob (~410ms) -> 0-OOB NoSni (~270-390ms) -> HelloRecordSplit last
+        internal static readonly ClientHelloDesyncMode[] EdgeHandshakeFallbackOrder = new ClientHelloDesyncMode[]
+        {
+            ClientHelloDesyncMode.MidSniOob,
+            ClientHelloDesyncMode.PreHeaderOob,
+            ClientHelloDesyncMode.NoSni,
+            ClientHelloDesyncMode.HelloRecordSplit
+        };
 
         // Primary consumer-masque H2 (cf-connect-ip) edges first (all 4 verified SPKI-pinned + HTTP/2 200 OK),
         // followed by legacy fallback edges.
@@ -86,7 +96,7 @@ namespace NetPulse.Bypass
         public const int MaxEnrollmentBackoffMs = 120000;
         private const int CfApiPerDialTimeoutMs = 1800;
         private const int CfApiPerAttemptBudgetMs = 2200;
-        private const int EdgePerAttemptTimeoutMs = 2500;
+        private const int EdgePerAttemptTimeoutMs = 3200;
         private const int EdgeDialTimeoutMs = 1800;
         private const int FailureLogRepeatIntervalMs = 120000;
         private const long LastGoodCfApiTtlMs = 120000L;
@@ -129,6 +139,8 @@ namespace NetPulse.Bypass
         private const int H2WindowReplenishBatch = 262144;  // 256 KB batched WINDOW_UPDATE
         private const int CarrierIdleCloseSeconds = 180;
         private const int CarrierFailCooldownMs = 6000;
+        private const int MaintenanceActiveIntervalMs = 100;
+        private const int MaintenanceIdleCarrierIntervalMs = 2000;
         private const int KernelSocketBufSize = 4194304;    // 4 MB kernel send/recv buffer
 
         private static readonly long ProcessOriginTicks = Stopwatch.GetTimestamp();
@@ -138,6 +150,7 @@ namespace NetPulse.Bypass
         private readonly object _carrierLock = new object();
         private readonly object _identityLock = new object();
         private readonly object _failLogLock = new object();
+        private readonly object _maintenanceTimerLock = new object();
         private readonly ConcurrentDictionary<ulong, MasqueTcpTunnelStream> _flows =
             new ConcurrentDictionary<ulong, MasqueTcpTunnelStream>();
         private readonly H2Carrier[] _carriers = new H2Carrier[MaxParallelCarriers];
@@ -147,6 +160,7 @@ namespace NetPulse.Bypass
 
         private MasqueIdentity _identity;
         private Timer _maintenanceTimer;
+        private int _maintenanceTimerPeriodMs = Timeout.Infinite;
         private int _nextEphemeralPort;
         private int _nextIpId;
         private int _nextEdgeCursor;
@@ -168,6 +182,7 @@ namespace NetPulse.Bypass
         private int _disposed;
 
         internal Func<long> MonotonicMsOverrideForTest { get; set; }
+        internal int MaintenanceTimerPeriodMsForTest { get { return Volatile.Read(ref _maintenanceTimerPeriodMs); } }
 
         public WarpMasqueH2Client()
             : this(null, null)
@@ -954,7 +969,7 @@ namespace NetPulse.Bypass
                     continue;
                 }
                 Interlocked.Increment(ref _activeFlows);
-                EnsureMaintenanceTimerStarted();
+                UpdateMaintenanceTimerCadence(true);
 
                 bool handshaked = false;
                 try
@@ -1005,6 +1020,7 @@ namespace NetPulse.Bypass
                     CloseFlowsForCarrier(old[i]);
                 }
             }
+            UpdateMaintenanceTimerCadence(false);
             ResetEnrollmentBackoff();
         }
 
@@ -1012,7 +1028,13 @@ namespace NetPulse.Bypass
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
-            Timer t = Interlocked.Exchange(ref _maintenanceTimer, null);
+            Timer t;
+            lock (_maintenanceTimerLock)
+            {
+                t = _maintenanceTimer;
+                _maintenanceTimer = null;
+                Volatile.Write(ref _maintenanceTimerPeriodMs, Timeout.Infinite);
+            }
             if (t != null)
             {
                 try { t.Dispose(); } catch { }
@@ -1332,6 +1354,10 @@ namespace NetPulse.Bypass
                 {
                     try { discard.Close(); } catch { }
                 }
+                if (chosen != null)
+                {
+                    UpdateMaintenanceTimerCadence(false);
+                }
                 return chosen;
             }
         }
@@ -1344,17 +1370,17 @@ namespace NetPulse.Bypass
                 int idBudget = Math.Min(RemainingMs(deadlineTicks), 5200);
                 if (idBudget <= 200)
                 {
-                    RecordCarrierFailure(GetNowMs(), "budget", null, slotIndex);
+                    RecordCarrierFailure(GetNowMs(), "budget", new TimeoutException("WARP carrier init budget exhausted"), slotIndex);
                     return null;
                 }
                 MasqueIdentity id = LoadOrEnrollIdentity(idBudget, ct);
                 if (id == null)
                 {
-                    RecordCarrierFailure(GetNowMs(), "enroll", null, slotIndex);
+                    RecordCarrierFailure(GetNowMs(), "enroll", new IOException("WARP enrollment failed (API unreachable)"), slotIndex);
                     return null;
                 }
 
-                // Order candidate MASQUE edges: cached healthy edge first (if any), then rotated primary verified edges (max 3 attempts, <=2.5s each)
+                // Order candidate MASQUE edges: cached healthy edge first (if any), then rotated primary verified edges (max 3 attempts, <=3.2s each)
                 List<string> edgeOrder = new List<string>(MasqueH2EdgeIps.Length);
                 string cachedEdge = Volatile.Read(ref _lastConnectedEdgeIp);
                 if (!string.IsNullOrEmpty(cachedEdge))
@@ -1391,7 +1417,6 @@ namespace NetPulse.Bypass
                     {
                         H2Carrier next = H2Carrier.Open(this, slotIndex, id, edgeIp, 443, perEdgeTimeout, ct);
                         RecordCarrierSuccess(GetNowMs(), edgeIp);
-                        EnsureMaintenanceTimerStarted();
                         Log("WARP Резерв: туннель #" + (slotIndex + 1) + " поднят (" + edgeIp + ":443 · " + FormatIpv4Bytes(id.TunnelIpv4) + ")");
                         return next;
                     }
@@ -1405,7 +1430,7 @@ namespace NetPulse.Bypass
                     }
                 }
 
-                RecordCarrierFailure(GetNowMs(), "edge", lastErr, slotIndex);
+                RecordCarrierFailure(GetNowMs(), "edge", lastErr != null ? lastErr : new TimeoutException("MASQUE edge connect timeout"), slotIndex);
                 return null;
             }
             catch (Exception ex)
@@ -1442,6 +1467,7 @@ namespace NetPulse.Bypass
                 Monitor.PulseAll(_carrierLock);
             }
             CloseFlowsForCarrier(dead);
+            UpdateMaintenanceTimerCadence(false);
         }
 
         private void RemoveFlow(MasqueTcpTunnelStream flow)
@@ -1453,6 +1479,10 @@ namespace NetPulse.Bypass
                 Interlocked.Decrement(ref _activeFlows);
             }
             flow.ReleaseCarrierSlotOnce();
+            if (_flows.IsEmpty)
+            {
+                UpdateMaintenanceTimerCadence(false);
+            }
         }
 
         private void AddTransferredBytes(int count)
@@ -1463,14 +1493,69 @@ namespace NetPulse.Bypass
             }
         }
 
-        private void EnsureMaintenanceTimerStarted()
+        private void UpdateMaintenanceTimerCadence(bool forceActiveImmediate)
         {
-            if (Volatile.Read(ref _maintenanceTimer) != null || Volatile.Read(ref _disposed) != 0)
-                return;
-            Timer created = new Timer(OnMaintenanceTick, null, 100, 100);
-            if (Interlocked.CompareExchange(ref _maintenanceTimer, created, null) != null)
+            lock (_maintenanceTimerLock)
             {
-                try { created.Dispose(); } catch { }
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    Volatile.Write(ref _maintenanceTimerPeriodMs, Timeout.Infinite);
+                    return;
+                }
+
+                int desiredPeriod;
+                if (forceActiveImmediate || !_flows.IsEmpty)
+                {
+                    desiredPeriod = MaintenanceActiveIntervalMs;
+                }
+                else if (ActiveCarrierCount > 0)
+                {
+                    desiredPeriod = MaintenanceIdleCarrierIntervalMs;
+                }
+                else
+                {
+                    desiredPeriod = Timeout.Infinite;
+                }
+
+                Timer t = _maintenanceTimer;
+                if (t == null)
+                {
+                    if (desiredPeriod == Timeout.Infinite)
+                    {
+                        Volatile.Write(ref _maintenanceTimerPeriodMs, Timeout.Infinite);
+                        return;
+                    }
+                    try
+                    {
+                        _maintenanceTimer = new Timer(OnMaintenanceTick, null, desiredPeriod, desiredPeriod);
+                        Volatile.Write(ref _maintenanceTimerPeriodMs, desiredPeriod);
+                    }
+                    catch
+                    {
+                        Volatile.Write(ref _maintenanceTimerPeriodMs, Timeout.Infinite);
+                    }
+                    return;
+                }
+
+                if (_maintenanceTimerPeriodMs == desiredPeriod)
+                    return;
+
+                try
+                {
+                    if (desiredPeriod == Timeout.Infinite)
+                    {
+                        t.Change(Timeout.Infinite, Timeout.Infinite);
+                    }
+                    else
+                    {
+                        t.Change(desiredPeriod, desiredPeriod);
+                    }
+                    Volatile.Write(ref _maintenanceTimerPeriodMs, desiredPeriod);
+                }
+                catch
+                {
+                    Volatile.Write(ref _maintenanceTimerPeriodMs, Timeout.Infinite);
+                }
             }
         }
 
@@ -1582,6 +1667,8 @@ namespace NetPulse.Bypass
                     }
                 }
             }
+
+            UpdateMaintenanceTimerCadence(false);
         }
 
         private void DispatchInboundIpv4(H2Carrier sourceCarrier, byte[] buf, int off, int len, List<MasqueTcpTunnelStream> touchedFlows)
@@ -1782,6 +1869,8 @@ namespace NetPulse.Bypass
                     return null;
                 string json = File.ReadAllText(_credentialsPath, Encoding.UTF8);
                 if (string.IsNullOrEmpty(json)) return null;
+                if (json[0] == '\uFEFF') json = json.TrimStart('\uFEFF');
+                if (string.IsNullOrEmpty(json)) return null;
 
                 string keyName = ExtractJsonString(json, "keyName");
                 string pubB64 = ExtractJsonString(json, "pubSpkiB64");
@@ -1850,7 +1939,7 @@ namespace NetPulse.Bypass
                 sb.Append("}\n");
 
                 string tmp = _credentialsPath + ".tmp";
-                File.WriteAllText(tmp, sb.ToString(), Encoding.UTF8);
+                File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
                 if (File.Exists(_credentialsPath))
                 {
                     try { File.Replace(tmp, _credentialsPath, null); return; }
@@ -2444,6 +2533,11 @@ namespace NetPulse.Bypass
 
         internal static void SendDesyncedClientHello(Socket s, byte[] data, int off, int len, string sni, ClientHelloDesyncMode mode)
         {
+            if (mode == ClientHelloDesyncMode.NoSni)
+            {
+                SendAllRaw(s, data, off, len);
+                return;
+            }
             if (len >= 9 && data[off] == 0x16 && data[off + 1] == 0x03 && data[off + 5] == 0x01)
             {
                 int recLen = ((data[off + 3] & 0xFF) << 8) | (data[off + 4] & 0xFF);
@@ -2615,6 +2709,7 @@ namespace NetPulse.Bypass
 
             public readonly int SlotIndex;
             public readonly string EdgeIp;
+            private readonly bool _noSni;
 
             private NativeSchannel.SecHandle _hCred;
             private NativeSchannel.SecHandle _hCtx;
@@ -2758,6 +2853,7 @@ namespace NetPulse.Bypass
                 WarpMasqueH2Client owner,
                 int slotIndex,
                 string edgeIp,
+                bool noSni,
                 Socket sock,
                 byte[] tunnelIpv4,
                 NativeSchannel.SecHandle hCred,
@@ -2769,6 +2865,7 @@ namespace NetPulse.Bypass
                 _owner = owner;
                 SlotIndex = slotIndex;
                 EdgeIp = edgeIp ?? "";
+                _noSni = noSni;
                 _sock = sock;
                 _tunnelIpv4 = tunnelIpv4;
                 _hCred = hCred;
@@ -2824,12 +2921,7 @@ namespace NetPulse.Bypass
                 WarpMasqueH2Client owner, int slotIndex, MasqueIdentity id, string edgeIp, int port, int timeoutMs, CancellationToken ct)
             {
                 long edgeDeadlineTicks = Stopwatch.GetTimestamp() + (long)((Math.Max(500, timeoutMs) / 1000.0) * Stopwatch.Frequency);
-                ClientHelloDesyncMode[] modes = new ClientHelloDesyncMode[]
-                {
-                    ClientHelloDesyncMode.PreHeaderOob,
-                    ClientHelloDesyncMode.MidSniOob,
-                    ClientHelloDesyncMode.HelloRecordSplit
-                };
+                ClientHelloDesyncMode[] modes = EdgeHandshakeFallbackOrder;
                 Exception lastErr = null;
                 for (int i = 0; i < modes.Length; i++)
                 {
@@ -2935,7 +3027,7 @@ namespace NetPulse.Bypass
 
                         NativeSchannel.SecPkgContext_StreamSizes sizes = QueryStreamSizes(ref hCtx);
 
-                        carrier = new H2Carrier(owner, slotIndex, edgeIp, sock, id.TunnelIpv4, hCred, hCtx, sizes, rxBuf, rxLen);
+                        carrier = new H2Carrier(owner, slotIndex, edgeIp, mode == ClientHelloDesyncMode.NoSni, sock, id.TunnelIpv4, hCred, hCtx, sizes, rxBuf, rxLen);
                         hasCred = false; // ownership transferred
                         hasCtx = false;
                         sock = null;
@@ -3107,8 +3199,9 @@ namespace NetPulse.Bypass
                                     pCtx = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeSchannel.SecHandle)));
                                     Marshal.StructureToPtr(hCtx, pCtx, false);
                                 }
+                                string effectiveTargetSni = (desyncMode == ClientHelloDesyncMode.NoSni) ? null : targetSni;
                                 rc = NativeSchannel.InitializeSecurityContextW(
-                                    ref hCred, pCtx, targetSni, flags, 0,
+                                    ref hCred, pCtx, effectiveTargetSni, flags, 0,
                                     NativeSchannel.SECURITY_NATIVE_DREP, pIn, 0,
                                     ref hCtx, ref outDesc, out attrs, out exp);
                             }
@@ -3141,7 +3234,7 @@ namespace NetPulse.Bypass
                                 byte[] token = new byte[outBufs[0].cbBuffer];
                                 Marshal.Copy(outBufs[0].pvBuffer, token, 0, token.Length);
                                 NativeSchannel.FreeContextBuffer(outBufs[0].pvBuffer);
-                                if (firstSend && allowSplit)
+                                if (firstSend && allowSplit && desyncMode != ClientHelloDesyncMode.NoSni)
                                 {
                                     firstSend = false;
                                     SendDesyncedClientHello(sock, token, 0, token.Length, targetSni, desyncMode);
@@ -3261,7 +3354,7 @@ namespace NetPulse.Bypass
                         using (X509Certificate2 cert = new X509Certificate2(pRemoteCert))
                         {
                             byte[] gotSpki = ExtractSpkiFromX509Der(cert.RawData);
-                            if (gotSpki == null || !ConstantTimeEquals(gotSpki, expectedPeerSpki))
+                            if (gotSpki == null || expectedPeerSpki == null || expectedPeerSpki.Length < 32 || !ConstantTimeEquals(gotSpki, expectedPeerSpki))
                                 throw new IOException("MASQUE edge SPKI pin mismatch");
                         }
                     }
@@ -3625,7 +3718,7 @@ namespace NetPulse.Bypass
                                 if (Volatile.Read(ref _pendingTxWindowUpdateDelta) > 0)
                                     continue;
                                 fcBlockedSinceMs = 0L;
-                                Monitor.Wait(_txQueueLock, 250);
+                                Monitor.Wait(_txQueueLock, 1000);
                                 continue;
                             }
                             else
@@ -3931,7 +4024,11 @@ namespace NetPulse.Bypass
                 bool hasCtx = true;
                 lock (_writeLock)
                 {
-                    RunSchannelClientHandshake(_sock, ref _hCred, ref _hCtx, ref hasCtx, _tlsRxBuf, ref _tlsRxLen, EdgeSni, "h2", ClientHelloDesyncMode.HelloRecordSplit, false);
+                    RunSchannelClientHandshake(
+                        _sock, ref _hCred, ref _hCtx, ref hasCtx, _tlsRxBuf, ref _tlsRxLen,
+                        _noSni ? null : EdgeSni, "h2",
+                        _noSni ? ClientHelloDesyncMode.NoSni : ClientHelloDesyncMode.HelloRecordSplit,
+                        false);
                 }
             }
 
@@ -5794,11 +5891,12 @@ namespace NetPulse.Bypass
             return -1;
         }
 
-        private static string ExtractJsonString(string json, string key)
+        internal static string ExtractJsonString(string json, string key)
         {
             if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key)) return null;
             string needle = "\"" + key + "\"";
             int from = 0;
+            while (from < json.Length && json[from] == '\uFEFF') from++;
             while (from < json.Length)
             {
                 int idx = json.IndexOf(needle, from, StringComparison.Ordinal);

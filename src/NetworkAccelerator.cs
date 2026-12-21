@@ -57,7 +57,9 @@ namespace NetPulse.Bypass
         private const uint PowerThrottlingExecutionSpeed = 0x1u;
         private const uint PowerThrottlingIgnoreTimerResolution = 0x4u;
         private const uint MemoryPriorityNormal = 5u;
-        internal const int PeriodicAntiThrottleIntervalMs = 15000;
+        internal const int PeriodicAntiThrottleIntervalMs = 30000;
+        internal const int VpnFallbackPollIntervalMs = 30000;
+        internal const int VpnActiveSyncPollIntervalMs = 15000;
         internal const int TrayReassertShortDelayMs = 250;
         internal const int TrayReassertLongDelayMs = 1500;
 
@@ -300,7 +302,21 @@ namespace NetPulse.Bypass
 
         public static void SetVpnPollActive(bool active)
         {
+            bool prev = _forceVpnPollActive;
             _forceVpnPollActive = active;
+            if (prev != active)
+            {
+                try
+                {
+                    Timer t = Volatile.Read(ref _vpnRefreshTimer);
+                    if (t != null)
+                    {
+                        int period = active ? VpnActiveSyncPollIntervalMs : VpnFallbackPollIntervalMs;
+                        t.Change(period, period);
+                    }
+                }
+                catch { }
+            }
         }
 
         public static void RestoreProcessAntiThrottle()
@@ -968,8 +984,9 @@ namespace NetPulse.Bypass
             catch { }
             try
             {
+                int pollPeriod = _forceVpnPollActive ? VpnActiveSyncPollIntervalMs : VpnFallbackPollIntervalMs;
                 _vpnRefreshTimer = new Timer(_ => { try { TriggerVpnRefreshAsync(true); } catch { } },
-                    null, 5000, 5000);
+                    null, pollPeriod, pollPeriod);
             }
             catch { }
 
@@ -1312,7 +1329,7 @@ namespace NetPulse.Bypass
 
         /// <summary>
         /// Lock-free hot-path reader (&lt;10 ns). Never touches NetworkInterface.GetAllNetworkInterfaces() or locks.
-        /// Refresh happens strictly via background 5s timer + NetworkAddressChanged + explicit startup/resume calls.
+        /// Refresh happens strictly via background 30s fallback timer (15s during active VPN sync) + NetworkAddressChanged (75ms) + explicit startup/resume calls.
         /// </summary>
         public static void GetVpnSymbiosisState(
             out bool fullTunnelVpnActive,

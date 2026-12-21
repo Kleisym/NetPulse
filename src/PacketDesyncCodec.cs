@@ -822,6 +822,24 @@ namespace NetPulse.Bypass
                    MatchesDomainSuffix(h, "medium.com");
         }
 
+        /// <summary>
+        /// SoundCloud and CloudFront edges that silently drop TCP MSG_OOB (URG) bytes and multi-record TLS splits
+        /// (live-verified: a-v2.sndcdn.com drops MSG_OOB, soundcloud.com &amp; playback.media-streaming.soundcloud.cloud
+        /// drop multi-record splits, while intact single-record in-order TCP split succeeds in 0.14-0.21s).
+        /// </summary>
+        public static bool IsOobHostileOrCloudFrontHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            string h = host.Trim().TrimEnd('.');
+            if (h.Length == 0) return false;
+            return MatchesDomainSuffix(h, "soundcloud.com") ||
+                   MatchesDomainSuffix(h, "sndcdn.com") ||
+                   MatchesDomainSuffix(h, "soundcloud.cloud") ||
+                   MatchesDomainSuffix(h, "sc-static.net") ||
+                   MatchesDomainSuffix(h, "soundcloud.app.goo.gl") ||
+                   MatchesDomainSuffix(h, "cloudfront.net");
+        }
+
         public static bool IsRakNetGameHandshake(byte[] buf, int offset, int len)
         {
             // RakNet OpenConnectionRequest1 (Roblox, Minecraft Bedrock, etc.): 0x05 + 16-byte offline magic

@@ -14,7 +14,7 @@ using System.Threading;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// Zero-admin network topology and ISP behavioral fingerprinter for NetPulse v6.3.
+    /// Zero-admin network topology and ISP behavioral fingerprinter for NetPulse.
     /// Measures border hops (&lt;250ms parallel TTL 1..14 probes to 1.1.1.1 &amp; 8.8.8.8),
     /// interface MTU, 3-domain DNS poisoning consensus, QUIC UDP:443 blocking, and &gt;=32KB throttling,
     /// pushing calibrated telemetry into IspStrategyCore without static wire markers (zero TTL=117).
@@ -255,12 +255,14 @@ namespace NetPulse.Bypass
         {
             string fp = GetCurrentNetworkFingerprint();
 
-            // Ensure worker pool can launch 28 concurrent IcmpSendEcho probes immediately
+            // Keep ThreadPool MinThreads lean while allowing concurrent IcmpSendEcho discovery probes
             try
             {
                 int wMin, ioMin;
                 ThreadPool.GetMinThreads(out wMin, out ioMin);
-                if (wMin < 64) ThreadPool.SetMinThreads(64, Math.Max(ioMin, 64));
+                int targetMin = Math.Max(32, Math.Min(40, Environment.ProcessorCount * 4));
+                if (wMin < targetMin || ioMin < targetMin)
+                    ThreadPool.SetMinThreads(Math.Max(wMin, targetMin), Math.Max(ioMin, targetMin));
             }
             catch { }
 
@@ -491,7 +493,7 @@ namespace NetPulse.Bypass
 
                     if (log != null)
                     {
-                        log("Профиль провайдера v6.3: " +
+                        log("Профиль провайдера v" + NetPulseBuild.ShortVersion + ": " +
                             (profile.IsCleanIsp ? "Чистый ISP" : "ТСПУ/DPI активен") +
                             " [QUIC=" + (profile.DirectQuicBlocked ? "Блок" : "OK") +
                             ", DNS=" + (profile.HasDnsPoisoning ? "Подмена" : "Чистый") +

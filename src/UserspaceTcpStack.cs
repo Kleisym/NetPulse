@@ -681,7 +681,7 @@ namespace NetPulse.Bypass
         {
             try
             {
-                int targetMin = TargetMinThreads;
+                int targetMin = Math.Max(32, Math.Min(40, Environment.ProcessorCount * 4));
                 int curW, curIo;
                 ThreadPool.GetMinThreads(out curW, out curIo);
                 if (curW < targetMin || curIo < targetMin)

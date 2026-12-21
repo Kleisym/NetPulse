@@ -829,6 +829,10 @@ namespace NetPulse.Bypass
                 for (int i = 0; i < compactRecs.Count; i++)
                 {
                     SendAllSocket(socket, compactRecs[i], 0, compactRecs[i].Length);
+                    if (i < 3 && i + 1 < compactRecs.Count)
+                    {
+                        WaitMicroFlush(150);
+                    }
                 }
                 return detectedSni;
             }
@@ -846,14 +850,21 @@ namespace NetPulse.Bypass
 
             if (strategy == UserspaceDesyncStrategy.OobSniSplit && socket != null)
             {
+                string effectiveOobHost = !string.IsNullOrEmpty(detectedSni) ? detectedSni : targetHostHint;
+                if (!string.IsNullOrEmpty(effectiveOobHost) &&
+                    PacketDesyncCodec.IsOobHostileOrCloudFrontHost(effectiveOobHost))
+                {
+                    return SendIntactTlsRecordTcpMicroChunks(socket, buf, len, false);
+                }
                 byte[][] rec2 = SplitTlsRecordAtSni(buf, len, 2);
                 if (rec2 != null && rec2.Length == 2)
                 {
-                    string effectiveHost = !string.IsNullOrEmpty(detectedSni) ? detectedSni : targetHostHint;
+                    string effectiveHost = effectiveOobHost;
                     bool usePreHeaderOob = retryAttempt == 0 &&
                         (string.IsNullOrEmpty(effectiveHost) ||
                          (!PacketDesyncCodec.IsPureDomesticDomain(effectiveHost) &&
-                          !PacketDesyncCodec.IsAntiCheatDomain(effectiveHost)));
+                          !PacketDesyncCodec.IsAntiCheatDomain(effectiveHost) &&
+                          !PacketDesyncCodec.IsOobHostileOrCloudFrontHost(effectiveHost)));
                     if (usePreHeaderOob)
                     {
                         byte preOobByte = PolymorphicStealthCodec.NextNonZeroOobByte();
