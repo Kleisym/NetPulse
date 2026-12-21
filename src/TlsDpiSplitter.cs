@@ -1495,6 +1495,45 @@ namespace NetPulse.Bypass
                 && data[5] == 0x02;
         }
 
+        /// <summary>
+        /// Detects a client-sent TLS fatal certificate-rejection alert (record 0x15 0x03 .. len=2, level=0x02 fatal,
+        /// desc=bad_certificate(0x2a) | unsupported_certificate(0x2b) | certificate_revoked(0x2c) |
+        /// certificate_expired(0x2d) | certificate_unknown(0x2e) | unknown_ca(0x30) | unrecognized_name(0x70)).
+        /// Scans up to the first 3 TLS records in the buffer because clients sometimes coalesce ChangeCipherSpec
+        /// or handshake messages immediately before a fatal alert on TLS 1.2/1.3.
+        /// </summary>
+        public static bool LooksLikeClientCertRejectTlsAlert(byte[] data, int offset, int len)
+        {
+            if (data == null || offset < 0 || len < 7 || offset + len > data.Length) return false;
+            int pos = offset;
+            int end = offset + len;
+            for (int rec = 0; rec < 3 && pos + 5 <= end; rec++)
+            {
+                byte contentType = data[pos];
+                byte verMaj = data[pos + 1];
+                int recLen = ((data[pos + 3] & 0xFF) << 8) | (data[pos + 4] & 0xFF);
+                if (verMaj != 0x03 || recLen <= 0 || pos + 5 + recLen > end)
+                    break;
+
+                if (contentType == 0x15 && recLen == 2 && data[pos + 5] == 0x02)
+                {
+                    byte desc = data[pos + 6];
+                    if (desc == 0x2A || // bad_certificate (42)
+                        desc == 0x2B || // unsupported_certificate (43)
+                        desc == 0x2C || // certificate_revoked (44)
+                        desc == 0x2D || // certificate_expired (45)
+                        desc == 0x2E || // certificate_unknown (46)
+                        desc == 0x30 || // unknown_ca (48)
+                        desc == 0x70)   // unrecognized_name (112)
+                    {
+                        return true;
+                    }
+                }
+                pos += 5 + recLen;
+            }
+            return false;
+        }
+
         public static bool LooksLikeIspBlockRedirect(byte[] data, int len)
         {
             if (data == null || len < 16) return false;

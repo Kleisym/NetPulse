@@ -913,9 +913,10 @@ namespace NetPulse.Bypass
                         return false;
                     }
 
-                    // For googlevideo.com caches: ONLY allow global Google-owned GGC ranges (Stockholm/EU/US),
-                    // NEVER ISP-embedded local Russian GGC nodes (e.g., 95.181.16.x or any domestic ISP cache).
-                    if (h == "googlevideo.com" || h.EndsWith(".googlevideo.com", StringComparison.Ordinal))
+                    // For googlevideo.com / *.c.youtube.com GGC caches: ONLY allow global Google-owned GGC ranges (Stockholm/EU/US),
+                    // NEVER ISP-embedded local Russian GGC nodes (e.g., 95.181.16.x, 79.133.*, 85.249.*, 188.234.*).
+                    if (h == "googlevideo.com" || h.EndsWith(".googlevideo.com", StringComparison.Ordinal) ||
+                        h.EndsWith(".c.youtube.com", StringComparison.Ordinal))
                     {
                         return IsGoogleGlobalGgcIpv4(dstIpHostOrder);
                     }
@@ -983,6 +984,7 @@ namespace NetPulse.Bypass
             if (b0 == 209u && b1 == 85u && b2 >= 128u) return true;
             if (b0 == 64u && b1 == 233u && b2 >= 160u && b2 <= 191u) return true;
             if (b0 == 108u && b1 == 177u && b2 <= 127u) return true;
+            if (b0 == 192u && (b1 == 178u || b1 == 179u)) return true; // Google 192.178.0.0/15 (ytimg / YouTube edge)
             return false;
         }
 
