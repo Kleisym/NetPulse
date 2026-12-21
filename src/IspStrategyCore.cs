@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "2.1.4";
-        public const string Version = "2.1.4.0";
-        public const string SemVer = "2.1.4";
+        public const string ShortVersion = "2.2.0";
+        public const string Version = "2.2.0.0";
+        public const string SemVer = "2.2.0";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -83,19 +83,22 @@ namespace NetPulse.Bypass
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "2.1.4";
+        public const string CacheVersionString = "2.2.0";
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
 
         private const int MaxTargetEntries = 1024;
         private const int MaxBlackholedTcp443Entries = 1024;
         private const int MaxPersistedTargetsPerNetwork = 128;
+        private const int MaxPersistedDead443GlobalGgcPerNetwork = 64;
         private const int MaxSavedNetworks = 16;
         private const int MaxCachedServerHops = 64;
+        public const int PersistedDead443GlobalGgcTtlHours = 24;
         public const int BlackholedTcp443StrikeThreshold = 2;
         public const int BlackholedTcp443TtlSeconds = 600;
         public const int BlackholedTcp443StrikeWindowSeconds = 45;
         public const int BlackholedTcp443RecoveryProbeIntervalSeconds = 60;
+        private static readonly long PersistedDead443GlobalGgcTtlTicks = TimeSpan.FromHours(PersistedDead443GlobalGgcTtlHours).Ticks;
         private static readonly long BlackholedTcp443TtlTicks = TimeSpan.FromSeconds(BlackholedTcp443TtlSeconds).Ticks;
         private static readonly long BlackholedTcp443StrikeWindowTicks = TimeSpan.FromSeconds(BlackholedTcp443StrikeWindowSeconds).Ticks;
         private static readonly long BlackholedTcp443RecoveryProbeIntervalTicks = TimeSpan.FromSeconds(BlackholedTcp443RecoveryProbeIntervalSeconds).Ticks;
@@ -105,6 +108,7 @@ namespace NetPulse.Bypass
         private static readonly long FailureRotateReuseWindowTicks = TimeSpan.FromSeconds(20).Ticks;
 
         internal static Func<long> UtcNowTicksOverrideForTest;
+        internal static string CacheFilePathOverrideForTest { get; set; }
         private static long NowUtcTicks()
         {
             Func<long> hook = UtcNowTicksOverrideForTest;
@@ -227,16 +231,22 @@ namespace NetPulse.Bypass
         {
             public IspTopologyProfile Profile;
             public Dictionary<string, TargetStrategyEntry> Targets;
+            public Dictionary<uint, long> Dead443GlobalGgcIps;
             public long SavedAtUtcTicks;
         }
 
         private static readonly object SyncLock = new object();
+        private static readonly object SaveFileLock = new object();
         private static volatile IspTopologyProfile _activeProfile = CreateDefaultProfile();
         private static volatile byte[][] _voiceTtlTable = BuildVoiceTtlTable(_activeProfile.EstimatedTspuHop);
         private static readonly Dictionary<string, TargetStrategyEntry> _targets =
             new Dictionary<string, TargetStrategyEntry>(StringComparer.Ordinal);
         private static readonly ConcurrentDictionary<string, StrategySnapshot> _hotSnapshots =
             new ConcurrentDictionary<string, StrategySnapshot>(StringComparer.Ordinal);
+        private static readonly ConcurrentDictionary<uint, long> _persistedDead443GlobalGgcIps =
+            new ConcurrentDictionary<uint, long>();
+        private static int _pendingAsyncSave;
+        private static int _asyncSaveDirty;
         private struct BlackholedTcp443Key : IEquatable<BlackholedTcp443Key>
         {
             public readonly uint IpHostOrder;
@@ -724,6 +734,153 @@ namespace NetPulse.Bypass
         public static void ClearBlackholedTcp443Ips()
         {
             _blackholedTcp443Ips.Clear();
+        }
+
+        /// <summary>
+        /// Strictly validates global Google GGC IPv4 prefixes (74.125/16, 173.194/16, 208.117.224/19) eligible for
+        /// 24h cross-restart dead-443 persistence. Local ISP GGCs (95.181.*, 79.133.*, etc.) are NEVER persisted.
+        /// </summary>
+        internal static bool IsGlobalGoogleGgcIpv4ForPersist(uint ipHostOrder)
+        {
+            uint b0 = (ipHostOrder >> 24) & 0xFFu;
+            uint b1 = (ipHostOrder >> 16) & 0xFFu;
+            uint b2 = (ipHostOrder >> 8) & 0xFFu;
+            return (b0 == 74u && b1 == 125u) ||
+                   (b0 == 173u && b1 == 194u) ||
+                   (b0 == 208u && b1 == 117u && b2 >= 224u);
+        }
+
+        private static string FormatIpv4HostOrder(uint ipHostOrder)
+        {
+            return ((ipHostOrder >> 24) & 0xFFu).ToString(CultureInfo.InvariantCulture) + "." +
+                   ((ipHostOrder >> 16) & 0xFFu).ToString(CultureInfo.InvariantCulture) + "." +
+                   ((ipHostOrder >> 8) & 0xFFu).ToString(CultureInfo.InvariantCulture) + "." +
+                   (ipHostOrder & 0xFFu).ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static bool TryParseIpv4HostOrder(string ipStr, out uint ipHostOrder)
+        {
+            ipHostOrder = 0u;
+            if (string.IsNullOrWhiteSpace(ipStr)) return false;
+            System.Net.IPAddress parsed;
+            if (!System.Net.IPAddress.TryParse(ipStr.Trim(), out parsed) ||
+                parsed.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+                return false;
+            byte[] b = parsed.GetAddressBytes();
+            ipHostOrder = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+            return ipHostOrder != 0u;
+        }
+
+        private static void RunAsyncSaveLoop(object state)
+        {
+            try
+            {
+                while (true)
+                {
+                    if (System.Threading.Interlocked.Exchange(ref _asyncSaveDirty, 0) == 0)
+                        break;
+                    SaveCacheQuietly();
+                    if (System.Threading.Volatile.Read(ref _asyncSaveDirty) == 0)
+                        break;
+                }
+            }
+            catch { }
+            finally
+            {
+                System.Threading.Interlocked.Exchange(ref _pendingAsyncSave, 0);
+                if (System.Threading.Volatile.Read(ref _asyncSaveDirty) != 0 &&
+                    System.Threading.Interlocked.CompareExchange(ref _pendingAsyncSave, 1, 0) == 0)
+                {
+                    System.Threading.ThreadPool.QueueUserWorkItem(RunAsyncSaveLoop);
+                }
+            }
+        }
+
+        private static void ScheduleAsyncCacheSave()
+        {
+            System.Threading.Interlocked.Exchange(ref _asyncSaveDirty, 1);
+            if (System.Threading.Interlocked.CompareExchange(ref _pendingAsyncSave, 1, 0) != 0)
+                return;
+            System.Threading.ThreadPool.QueueUserWorkItem(RunAsyncSaveLoop);
+        }
+
+        public static bool RecordPersistedDead443GlobalGgcIp(uint ipHostOrder, bool saveAsync = true)
+        {
+            if (!IsGlobalGoogleGgcIpv4ForPersist(ipHostOrder))
+                return false;
+
+            long now = NowUtcTicks();
+            long expires = now + PersistedDead443GlobalGgcTtlTicks;
+            bool changed;
+            lock (SyncLock)
+            {
+                if (_persistedDead443GlobalGgcIps.Count >= MaxPersistedDead443GlobalGgcPerNetwork)
+                {
+                    foreach (var kv in _persistedDead443GlobalGgcIps)
+                    {
+                        if (kv.Value <= now)
+                        {
+                            long ignored;
+                            _persistedDead443GlobalGgcIps.TryRemove(kv.Key, out ignored);
+                        }
+                    }
+                    while (_persistedDead443GlobalGgcIps.Count >= MaxPersistedDead443GlobalGgcPerNetwork &&
+                           !_persistedDead443GlobalGgcIps.ContainsKey(ipHostOrder))
+                    {
+                        uint oldestIp = 0u;
+                        long oldestExp = long.MaxValue;
+                        foreach (var kv in _persistedDead443GlobalGgcIps)
+                        {
+                            if (kv.Value < oldestExp)
+                            {
+                                oldestExp = kv.Value;
+                                oldestIp = kv.Key;
+                            }
+                        }
+                        if (oldestIp == 0u) break;
+                        long ignored;
+                        _persistedDead443GlobalGgcIps.TryRemove(oldestIp, out ignored);
+                    }
+                }
+
+                long prevExp;
+                changed = !_persistedDead443GlobalGgcIps.TryGetValue(ipHostOrder, out prevExp) ||
+                          (expires - prevExp) > TimeSpan.FromMinutes(5).Ticks;
+                _persistedDead443GlobalGgcIps[ipHostOrder] = expires;
+            }
+            if (saveAsync && changed)
+            {
+                ScheduleAsyncCacheSave();
+            }
+            return true;
+        }
+
+        public static void ClearPersistedDead443GlobalGgcIp(uint ipHostOrder, bool saveAsync = true)
+        {
+            if (ipHostOrder == 0u || _persistedDead443GlobalGgcIps.IsEmpty) return;
+            long removed;
+            if (_persistedDead443GlobalGgcIps.TryRemove(ipHostOrder, out removed) && saveAsync)
+            {
+                ScheduleAsyncCacheSave();
+            }
+        }
+
+        public static KeyValuePair<uint, long>[] GetPersistedDead443GlobalGgcIps()
+        {
+            if (_persistedDead443GlobalGgcIps.IsEmpty) return new KeyValuePair<uint, long>[0];
+            long now = NowUtcTicks();
+            var list = new List<KeyValuePair<uint, long>>(_persistedDead443GlobalGgcIps.Count);
+            foreach (var kv in _persistedDead443GlobalGgcIps)
+            {
+                if (!IsGlobalGoogleGgcIpv4ForPersist(kv.Key) || kv.Value <= now)
+                {
+                    long ignored;
+                    _persistedDead443GlobalGgcIps.TryRemove(kv.Key, out ignored);
+                    continue;
+                }
+                list.Add(kv);
+            }
+            return list.ToArray();
         }
 
         public static void ClearBlackholedTcp443Ip(uint ipHostOrder)
@@ -1641,6 +1798,10 @@ namespace NetPulse.Bypass
 
         private static string GetCacheFilePath()
         {
+            string testOverride = CacheFilePathOverrideForTest;
+            if (!string.IsNullOrWhiteSpace(testOverride))
+                return testOverride;
+
             string baseDir = null;
             try
             {
@@ -1707,6 +1868,7 @@ namespace NetPulse.Bypass
             {
                 _targets.Clear();
                 _hotSnapshots.Clear();
+                _persistedDead443GlobalGgcIps.Clear();
                 ClearBlackholedTcp443Ips();
                 long now = NowUtcTicks();
                 NetworkCacheRecord match;
@@ -1726,6 +1888,17 @@ namespace NetPulse.Bypass
                             SyncHotSnapshotLocked(kv.Key, kv.Value);
                         }
                     }
+                    if (match.Dead443GlobalGgcIps != null)
+                    {
+                        foreach (var dkv in match.Dead443GlobalGgcIps)
+                        {
+                            if (_persistedDead443GlobalGgcIps.Count >= MaxPersistedDead443GlobalGgcPerNetwork) break;
+                            if (IsGlobalGoogleGgcIpv4ForPersist(dkv.Key) && dkv.Value > now)
+                            {
+                                _persistedDead443GlobalGgcIps[dkv.Key] = dkv.Value;
+                            }
+                        }
+                    }
                     if (sanitized.ActiveMtu >= 576 && sanitized.ActiveMtu < 1500)
                     {
                         PacketDesyncCodec.SetActiveInterfaceMtu(sanitized.ActiveMtu);
@@ -1742,113 +1915,161 @@ namespace NetPulse.Bypass
 
         public static void SaveCacheQuietly()
         {
+            string tmpPath = null;
             try
             {
-                string path = GetCacheFilePath();
-                if (string.IsNullOrEmpty(path)) return;
-
-                string dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir))
+                lock (SaveFileLock)
                 {
-                    Directory.CreateDirectory(dir);
-                }
+                    string path = GetCacheFilePath();
+                    if (string.IsNullOrEmpty(path)) return;
 
-                Dictionary<string, NetworkCacheRecord> records = null;
-                if (File.Exists(path))
-                {
-                    try
+                    string dir = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir))
                     {
-                        string existingJson = File.ReadAllText(path, Encoding.UTF8);
-                        records = ParseCacheFileJson(existingJson);
+                        Directory.CreateDirectory(dir);
                     }
-                    catch { }
-                }
-                if (records == null)
-                {
-                    records = new Dictionary<string, NetworkCacheRecord>(StringComparer.Ordinal);
-                }
 
-                // Snapshot inside lock briefly (<0.1ms), then clone/sort/write completely OUTSIDE SyncLock!
-                IspTopologyProfile snapProfile;
-                string fp;
-                List<KeyValuePair<string, TargetStrategyEntry>> candidates;
-                lock (SyncLock)
-                {
-                    snapProfile = _activeProfile.Clone();
-                    fp = string.IsNullOrWhiteSpace(snapProfile.NetworkFingerprint) ? "default" : snapProfile.NetworkFingerprint;
-                    snapProfile.NetworkFingerprint = fp;
-
-                    candidates = new List<KeyValuePair<string, TargetStrategyEntry>>(_targets.Count);
-                    foreach (var kv in _targets)
+                    Dictionary<string, NetworkCacheRecord> records = null;
+                    if (File.Exists(path))
                     {
-                        if (kv.Value == null) continue;
-                        candidates.Add(new KeyValuePair<string, TargetStrategyEntry>(kv.Key, new TargetStrategyEntry
+                        try
                         {
-                            Strategy = kv.Value.Strategy,
-                            Locked = kv.Value.Locked,
-                            LockedUntilUtcTicks = kv.Value.LockedUntilUtcTicks,
-                            SuccessCount = kv.Value.SuccessCount,
-                            ProvisionalWins = kv.Value.ProvisionalWins,
-                            RotationCount = kv.Value.RotationCount,
-                            ThrottledMask = kv.Value.ThrottledMask,
-                            ThrottledUntilUtcTicks = kv.Value.ThrottledUntilUtcTicks,
-                            LastUsedTicks = kv.Value.LastUsedTicks
-                        }));
+                            string existingJson = File.ReadAllText(path, Encoding.UTF8);
+                            records = ParseCacheFileJson(existingJson);
+                        }
+                        catch { }
                     }
-                }
-
-                var snapTargets = new Dictionary<string, TargetStrategyEntry>(StringComparer.Ordinal);
-                candidates.Sort(delegate(KeyValuePair<string, TargetStrategyEntry> a, KeyValuePair<string, TargetStrategyEntry> b)
-                {
-                    int lockCmp = b.Value.Locked.CompareTo(a.Value.Locked);
-                    if (lockCmp != 0) return lockCmp;
-                    int succCmp = b.Value.SuccessCount.CompareTo(a.Value.SuccessCount);
-                    if (succCmp != 0) return succCmp;
-                    return b.Value.LastUsedTicks.CompareTo(a.Value.LastUsedTicks);
-                });
-
-                int count = Math.Min(candidates.Count, MaxPersistedTargetsPerNetwork);
-                for (int i = 0; i < count; i++)
-                {
-                    var kv = candidates[i];
-                    snapTargets[kv.Key] = kv.Value;
-                }
-
-                records[fp] = new NetworkCacheRecord
-                {
-                    Profile = snapProfile,
-                    Targets = snapTargets,
-                    SavedAtUtcTicks = DateTime.UtcNow.Ticks
-                };
-
-                while (records.Count > MaxSavedNetworks)
-                {
-                    string oldestKey = null;
-                    long oldestTime = long.MaxValue;
-                    foreach (var kv in records)
+                    if (records == null)
                     {
-                        if (kv.Key == fp) continue;
-                        long t = kv.Value != null ? kv.Value.SavedAtUtcTicks : 0L;
-                        if (oldestKey == null || t < oldestTime)
+                        records = new Dictionary<string, NetworkCacheRecord>(StringComparer.Ordinal);
+                    }
+
+                    // Snapshot profile, targets, AND dead-443 global GGCs atomically inside SyncLock!
+                    long saveNow = NowUtcTicks();
+                    IspTopologyProfile snapProfile;
+                    string fp;
+                    List<KeyValuePair<string, TargetStrategyEntry>> candidates;
+                    var deadGgcCandidates = new List<KeyValuePair<uint, long>>();
+                    lock (SyncLock)
+                    {
+                        snapProfile = _activeProfile.Clone();
+                        fp = string.IsNullOrWhiteSpace(snapProfile.NetworkFingerprint) ? "default" : snapProfile.NetworkFingerprint;
+                        snapProfile.NetworkFingerprint = fp;
+
+                        candidates = new List<KeyValuePair<string, TargetStrategyEntry>>(_targets.Count);
+                        foreach (var kv in _targets)
                         {
-                            oldestKey = kv.Key;
-                            oldestTime = t;
+                            if (kv.Value == null) continue;
+                            candidates.Add(new KeyValuePair<string, TargetStrategyEntry>(kv.Key, new TargetStrategyEntry
+                            {
+                                Strategy = kv.Value.Strategy,
+                                Locked = kv.Value.Locked,
+                                LockedUntilUtcTicks = kv.Value.LockedUntilUtcTicks,
+                                SuccessCount = kv.Value.SuccessCount,
+                                ProvisionalWins = kv.Value.ProvisionalWins,
+                                RotationCount = kv.Value.RotationCount,
+                                ThrottledMask = kv.Value.ThrottledMask,
+                                ThrottledUntilUtcTicks = kv.Value.ThrottledUntilUtcTicks,
+                                LastUsedTicks = kv.Value.LastUsedTicks
+                            }));
+                        }
+
+                        foreach (var dkv in _persistedDead443GlobalGgcIps)
+                        {
+                            if (IsGlobalGoogleGgcIpv4ForPersist(dkv.Key) && dkv.Value > saveNow)
+                            {
+                                deadGgcCandidates.Add(dkv);
+                            }
                         }
                     }
-                    if (oldestKey == null) break;
-                    records.Remove(oldestKey);
-                }
 
-                string serialized = SerializeCacheFileJson(records);
-                string tmpPath = path + "." + System.Diagnostics.Process.GetCurrentProcess().Id + ".tmp";
-                File.WriteAllText(tmpPath, serialized, new UTF8Encoding(false));
-                if (File.Exists(path))
-                {
-                    File.Delete(path);
+                    var snapTargets = new Dictionary<string, TargetStrategyEntry>(StringComparer.Ordinal);
+                    candidates.Sort(delegate(KeyValuePair<string, TargetStrategyEntry> a, KeyValuePair<string, TargetStrategyEntry> b)
+                    {
+                        int lockCmp = b.Value.Locked.CompareTo(a.Value.Locked);
+                        if (lockCmp != 0) return lockCmp;
+                        int succCmp = b.Value.SuccessCount.CompareTo(a.Value.SuccessCount);
+                        if (succCmp != 0) return succCmp;
+                        return b.Value.LastUsedTicks.CompareTo(a.Value.LastUsedTicks);
+                    });
+
+                    int count = Math.Min(candidates.Count, MaxPersistedTargetsPerNetwork);
+                    for (int i = 0; i < count; i++)
+                    {
+                        var kv = candidates[i];
+                        snapTargets[kv.Key] = kv.Value;
+                    }
+
+                    deadGgcCandidates.Sort((a, b) => b.Value.CompareTo(a.Value));
+                    var snapDeadGgcs = new Dictionary<uint, long>();
+                    int deadCount = Math.Min(deadGgcCandidates.Count, MaxPersistedDead443GlobalGgcPerNetwork);
+                    for (int i = 0; i < deadCount; i++)
+                    {
+                        snapDeadGgcs[deadGgcCandidates[i].Key] = deadGgcCandidates[i].Value;
+                    }
+
+                    records[fp] = new NetworkCacheRecord
+                    {
+                        Profile = snapProfile,
+                        Targets = snapTargets,
+                        Dead443GlobalGgcIps = snapDeadGgcs,
+                        SavedAtUtcTicks = saveNow
+                    };
+
+                    while (records.Count > MaxSavedNetworks)
+                    {
+                        string oldestKey = null;
+                        long oldestTime = long.MaxValue;
+                        foreach (var kv in records)
+                        {
+                            if (kv.Key == fp) continue;
+                            long t = kv.Value != null ? kv.Value.SavedAtUtcTicks : 0L;
+                            if (oldestKey == null || t < oldestTime)
+                            {
+                                oldestKey = kv.Key;
+                                oldestTime = t;
+                            }
+                        }
+                        if (oldestKey == null) break;
+                        records.Remove(oldestKey);
+                    }
+
+                    string serialized = SerializeCacheFileJson(records);
+                    tmpPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    File.WriteAllText(tmpPath, serialized, new UTF8Encoding(false));
+                    if (File.Exists(path))
+                    {
+                        try
+                        {
+                            File.Replace(tmpPath, path, null, true);
+                        }
+                        catch
+                        {
+                            File.Copy(tmpPath, path, true);
+                            try { File.Delete(tmpPath); } catch { }
+                        }
+                    }
+                    else
+                    {
+                        try
+                        {
+                            File.Move(tmpPath, path);
+                        }
+                        catch
+                        {
+                            File.Replace(tmpPath, path, null, true);
+                        }
+                    }
+                    tmpPath = null;
                 }
-                File.Move(tmpPath, path);
             }
-            catch { }
+            catch
+            {
+                if (!string.IsNullOrEmpty(tmpPath))
+                {
+                    try { File.Delete(tmpPath); } catch { }
+                }
+            }
         }
 
         public static void HandleNetworkChanged(string newNetworkFingerprint)
@@ -1903,16 +2124,22 @@ namespace NetPulse.Bypass
 
         public static void ResetForTest()
         {
-            lock (SyncLock)
+            lock (SaveFileLock)
             {
-                _activeProfile = CreateDefaultProfile("default");
-                _voiceTtlTable = BuildVoiceTtlTable(0);
-                _targets.Clear();
-                _hotSnapshots.Clear();
-                _totalRotations = 0;
-                _totalLocks = 0;
-                System.Threading.Volatile.Write(ref _midStreamThrottlesDetected, 0);
-                System.Threading.Volatile.Write(ref _sldSharedHits, 0);
+                System.Threading.Interlocked.Exchange(ref _asyncSaveDirty, 0);
+                CacheFilePathOverrideForTest = null;
+                lock (SyncLock)
+                {
+                    _activeProfile = CreateDefaultProfile("default");
+                    _voiceTtlTable = BuildVoiceTtlTable(0);
+                    _targets.Clear();
+                    _hotSnapshots.Clear();
+                    _persistedDead443GlobalGgcIps.Clear();
+                    _totalRotations = 0;
+                    _totalLocks = 0;
+                    System.Threading.Volatile.Write(ref _midStreamThrottlesDetected, 0);
+                    System.Threading.Volatile.Write(ref _sldSharedHits, 0);
+                }
             }
             ClearBlackholedTcp443Ips();
             PacketDesyncCodec.SetActiveInterfaceMtu(1500);
@@ -1967,6 +2194,21 @@ namespace NetPulse.Bypass
                         sb.Append(", \"throttledMask\": ").Append(tkv.Value.ThrottledMask.ToString(CultureInfo.InvariantCulture));
                         sb.Append(", \"throttledUntilUtcTicks\": ").Append(tkv.Value.ThrottledUntilUtcTicks.ToString(CultureInfo.InvariantCulture));
                         sb.Append(", \"lastUsedTicks\": ").Append(tkv.Value.LastUsedTicks.ToString(CultureInfo.InvariantCulture));
+                        sb.Append("}");
+                    }
+                }
+                sb.Append("\n      ],\n      \"dead443GlobalGgcIps\": [");
+                if (netKv.Value.Dead443GlobalGgcIps != null && netKv.Value.Dead443GlobalGgcIps.Count > 0)
+                {
+                    bool firstDead = true;
+                    foreach (var dkv in netKv.Value.Dead443GlobalGgcIps)
+                    {
+                        if (!IsGlobalGoogleGgcIpv4ForPersist(dkv.Key)) continue;
+                        if (!firstDead) sb.Append(",");
+                        firstDead = false;
+                        sb.Append("\n        {\"ip\": \"");
+                        AppendJsonEscaped(sb, FormatIpv4HostOrder(dkv.Key));
+                        sb.Append("\", \"expiresAtUtcTicks\": ").Append(dkv.Value.ToString(CultureInfo.InvariantCulture));
                         sb.Append("}");
                     }
                 }
@@ -2074,10 +2316,33 @@ namespace NetPulse.Bypass
                     }
                 }
 
+                var deadGgcs = new Dictionary<uint, long>();
+                object deadObj;
+                if (recDict.TryGetValue("dead443GlobalGgcIps", out deadObj) && deadObj is List<object>)
+                {
+                    long deadLoadNow = NowUtcTicks();
+                    var dlist = (List<object>)deadObj;
+                    for (int i = 0; i < dlist.Count && deadGgcs.Count < MaxPersistedDead443GlobalGgcPerNetwork; i++)
+                    {
+                        var dd = dlist[i] as Dictionary<string, object>;
+                        if (dd == null) continue;
+                        string ipStr = GetJsonString(dd, "ip", null);
+                        long expTicks = GetJsonLong(dd, "expiresAtUtcTicks", 0);
+                        uint parsedIp;
+                        if (TryParseIpv4HostOrder(ipStr, out parsedIp) &&
+                            IsGlobalGoogleGgcIpv4ForPersist(parsedIp) &&
+                            expTicks > deadLoadNow)
+                        {
+                            deadGgcs[parsedIp] = expTicks;
+                        }
+                    }
+                }
+
                 result[netKv.Key] = new NetworkCacheRecord
                 {
                     Profile = p,
                     Targets = targets,
+                    Dead443GlobalGgcIps = deadGgcs,
                     SavedAtUtcTicks = GetJsonLong(recDict, "savedAtUtcTicks", 0)
                 };
             }

@@ -12,16 +12,16 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("NetPulse")]
-[assembly: AssemblyDescription("NetPulse 2.1.4 — Cert-Safe Universal Bypass, Cold YouTube/Shorts Rescue & Zero-Lag Games")]
+[assembly: AssemblyDescription("NetPulse 2.2.0 — Compact4Tcp16, Dead-GGC Persistence, Delayed-ACK 20ms & Zero-Lag Games")]
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("NetPulse")]
 [assembly: AssemblyProduct("NetPulse")]
 [assembly: AssemblyCopyright("Copyright © 2026 NetPulse")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
-[assembly: AssemblyVersion("2.1.4.0")]
-[assembly: AssemblyFileVersion("2.1.4.0")]
-[assembly: AssemblyInformationalVersion("2.1.4.0")]
+[assembly: AssemblyVersion("2.2.0.0")]
+[assembly: AssemblyFileVersion("2.2.0.0")]
+[assembly: AssemblyInformationalVersion("2.2.0.0")]
 
 namespace NetPulse.Bypass
 {
@@ -435,7 +435,7 @@ namespace NetPulse.Bypass
             DohResolver.ConfigureSafeGlobalTls();
             try
             {
-                int minWorkers = Math.Max(32, Math.Min(40, Environment.ProcessorCount * 4));
+                int minWorkers = UserspaceTcpStack.TargetMinThreads;
                 ThreadPool.SetMinThreads(minWorkers, minWorkers);
             }
             catch { }

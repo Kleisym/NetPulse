@@ -274,7 +274,7 @@ namespace NetPulse.Bypass
             DohResolver.ConfigureSafeGlobalTls();
             try
             {
-                int minWorkers = Math.Max(32, Math.Min(40, Environment.ProcessorCount * 4));
+                int minWorkers = UserspaceTcpStack.TargetMinThreads;
                 ThreadPool.SetMinThreads(minWorkers, minWorkers);
             }
             catch { }

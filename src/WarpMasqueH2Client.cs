@@ -50,16 +50,17 @@ namespace NetPulse.Bypass
             PreHeaderOob = 0,
             MidSniOob = 1,
             HelloRecordSplit = 2,
-            NoSni = 3
+            NoSni = 3,
+            Compact4Tcp16 = 4
         }
 
-        // Live-verified fallback order: MidSniOob (~370ms) -> PreHeaderOob (~410ms) -> 0-OOB NoSni (~270-390ms) -> HelloRecordSplit last
+        // Live-verified V2.2 fallback order: PreHeaderOob -> Compact4Tcp16 (0-OOB targeted 16B SNI split) -> NoSni (~124-270ms) -> MidSniOob
         internal static readonly ClientHelloDesyncMode[] EdgeHandshakeFallbackOrder = new ClientHelloDesyncMode[]
         {
-            ClientHelloDesyncMode.MidSniOob,
             ClientHelloDesyncMode.PreHeaderOob,
+            ClientHelloDesyncMode.Compact4Tcp16,
             ClientHelloDesyncMode.NoSni,
-            ClientHelloDesyncMode.HelloRecordSplit
+            ClientHelloDesyncMode.MidSniOob
         };
 
         // Primary consumer-masque H2 (cf-connect-ip) edges first (all 4 verified SPKI-pinned + HTTP/2 200 OK),
@@ -97,6 +98,7 @@ namespace NetPulse.Bypass
         private const int CfApiPerDialTimeoutMs = 1800;
         private const int CfApiPerAttemptBudgetMs = 2200;
         private const int EdgePerAttemptTimeoutMs = 3200;
+        internal const int EdgePerModeAttemptCapMs = 800;
         private const int EdgeDialTimeoutMs = 1800;
         private const int FailureLogRepeatIntervalMs = 120000;
         private const long LastGoodCfApiTtlMs = 120000L;
@@ -136,8 +138,10 @@ namespace NetPulse.Bypass
         private const int FlowMaxTxInFlight = 262144;   // 256 KB per-flow TX in-flight window
         private const int FlowMaxOooSegments = 512;
         private const int FlowMaxOooBytes = 1048576;
-        private const int H2InitialStreamWindow = 16777216; // 16 MB H2 RX window
-        private const int H2WindowReplenishBatch = 262144;  // 256 KB batched WINDOW_UPDATE
+        internal const int H2InitialStreamWindow = 16777216; // 16 MB H2 RX window
+        internal const int H2WindowReplenishBatch = 65536;   // 64 KB smooth WINDOW_UPDATE cadence (prevents 256KB sawtooth stalls!)
+        internal const int H2ClientMaxFrameSize = 32768;     // 32 KB H2 DATA frames (halves framing overhead on 720p/1080p SABR media)
+        internal const int FlowAckEverySegments = 2;         // RFC 5681 2:1 ACK clocking (eliminates 8:1 stretched-ACK slow-start throttle!)
         internal const int CarrierIdleCloseSeconds = 180;
         private const int CarrierFailCooldownMs = 6000;
         private const int MaintenanceActiveIntervalMs = 100;
@@ -181,7 +185,7 @@ namespace NetPulse.Bypass
         private long _lastFailureLogMs;
         private int _suppressedFailureLogs;
         private string _lastConnectedEdgeIp = "";
-        private int _keepSlot0WarmWhenEnabled = 1;
+        private int _keepSlot0WarmWhenEnabled = 0; // Default false unless EnableWarpReserveFallback == true (dead-GGC rescue stays warm 180s during Shorts, then auto-closes!)
         private int _disposed;
         private readonly Action<bool, string> _vpnSymbiosisChangedHandler;
 
@@ -1847,7 +1851,7 @@ namespace NetPulse.Bypass
             UpdateMaintenanceTimerCadence(false);
         }
 
-        private void DispatchInboundIpv4(H2Carrier sourceCarrier, byte[] buf, int off, int len, List<MasqueTcpTunnelStream> touchedFlows)
+        private void DispatchInboundIpv4(H2Carrier sourceCarrier, byte[] buf, int off, int len, List<MasqueTcpTunnelStream> touchedFlows, ref bool anyEnqueuedTx)
         {
             if (len < 20 || ((buf[off] >> 4) & 0x0F) != 4) return;
             int ihl = (buf[off] & 0x0F) * 4;
@@ -1864,7 +1868,9 @@ namespace NetPulse.Bypass
             MasqueTcpTunnelStream flow;
             if (_flows.TryGetValue(key, out flow) && ReferenceEquals(flow.Carrier, sourceCarrier))
             {
-                bool needsDelayedAck = flow.OnInboundSegment(buf, off, ihl, len);
+                bool enqueuedNow;
+                bool needsDelayedAck = flow.OnInboundSegment(buf, off, ihl, len, true, out enqueuedNow);
+                if (enqueuedNow) anyEnqueuedTx = true;
                 if (needsDelayedAck && touchedFlows != null)
                 {
                     if (!touchedFlows.Contains(flow))
@@ -2333,7 +2339,7 @@ namespace NetPulse.Bypass
                 }
             }
 
-            // Wave 2: Only if Wave 1 failed AND budget remains, query DoH + try HelloRecordSplit / untried candidates (162.159.x.x at tail)
+            // Wave 2: Only if Wave 1 failed AND budget remains, query DoH + try Compact4Tcp16 / untried candidates (162.159.x.x at tail)
             int remWave2 = RemainingMs(totalDeadlineTicks);
             if (remWave2 > 550 && !ct.IsCancellationRequested)
             {
@@ -2345,11 +2351,11 @@ namespace NetPulse.Bypass
                 List<ClientHelloDesyncMode> wave2Primary = new List<ClientHelloDesyncMode>(3);
                 List<ClientHelloDesyncMode> wave2Secondary = new List<ClientHelloDesyncMode>(3);
 
-                // Always include 0-OOB HelloRecordSplit on top verified anycast IP in case an ISP blocks all TCP URG/OOB
+                // Always include 0-OOB Compact4Tcp16 on top verified anycast IP in case an ISP blocks all TCP URG/OOB
                 if (fullCandidates.Length > 0)
                 {
                     wave2Ips.Add(fullCandidates[0]);
-                    wave2Primary.Add(ClientHelloDesyncMode.HelloRecordSplit);
+                    wave2Primary.Add(ClientHelloDesyncMode.Compact4Tcp16);
                     wave2Secondary.Add(ClientHelloDesyncMode.MidSniOob);
                 }
 
@@ -2369,7 +2375,7 @@ namespace NetPulse.Bypass
                     {
                         wave2Ips.Add(ip);
                         wave2Primary.Add(ClientHelloDesyncMode.PreHeaderOob);
-                        wave2Secondary.Add(ClientHelloDesyncMode.HelloRecordSplit);
+                        wave2Secondary.Add(ClientHelloDesyncMode.Compact4Tcp16);
                     }
                 }
 
@@ -2717,6 +2723,20 @@ namespace NetPulse.Bypass
             if (mode == ClientHelloDesyncMode.NoSni)
             {
                 SendAllRaw(s, data, off, len);
+                return;
+            }
+            if (mode == ClientHelloDesyncMode.Compact4Tcp16)
+            {
+                if (off == 0)
+                {
+                    TlsDpiSplitter.SendCompact4Tcp16(s, data, len);
+                }
+                else
+                {
+                    byte[] copy = new byte[len];
+                    Buffer.BlockCopy(data, off, copy, 0, len);
+                    TlsDpiSplitter.SendCompact4Tcp16(s, copy, len);
+                }
                 return;
             }
             if (len >= 9 && data[off] == 0x16 && data[off + 1] == 0x03 && data[off + 5] == 0x01)
@@ -3108,11 +3128,13 @@ namespace NetPulse.Bypass
                 {
                     if (ct.IsCancellationRequested) break;
                     int remMs = RemainingMs(edgeDeadlineTicks);
-                    if (i > 0 && remMs < 650) break;
+                    if (i > 0 && remMs < 450) break;
                     if (remMs <= 200) break;
+                    // Cap each mode attempt to EdgePerModeAttemptCapMs (800ms) so all 4 fallback modes run inside the 3200ms edge budget!
+                    int modeTimeoutMs = Math.Min(remMs, EdgePerModeAttemptCapMs);
                     try
                     {
-                        return OpenWithMode(owner, slotIndex, id, edgeIp, port, remMs, modes[i], ct);
+                        return OpenWithMode(owner, slotIndex, id, edgeIp, port, modeTimeoutMs, modes[i], ct);
                     }
                     catch (Exception ex)
                     {
@@ -3577,7 +3599,7 @@ namespace NetPulse.Bypass
                     byte[] settings = new byte[30];
                     PutH2Setting(settings, 0, 0x2, 0);                        // ENABLE_PUSH = 0
                     PutH2Setting(settings, 6, 0x4, H2InitialStreamWindow);    // INITIAL_WINDOW_SIZE = 16 MB
-                    PutH2Setting(settings, 12, 0x5, 16384);                   // MAX_FRAME_SIZE = 16 KB
+                    PutH2Setting(settings, 12, 0x5, H2ClientMaxFrameSize);    // MAX_FRAME_SIZE = 32 KB
                     PutH2Setting(settings, 18, 0x6, 10485760);                // MAX_HEADER_LIST_SIZE
                     PutH2Setting(settings, 24, 0x8, 1);                       // ENABLE_CONNECT_PROTOCOL = 1
                     WriteH2Frame(ms, 0x4, 0x0, 0, settings, 0, settings.Length);
@@ -4321,7 +4343,8 @@ namespace NetPulse.Bypass
                                 {
                                     RecordRxBytes(fLen, _owner.GetNowMs());
                                     _h2PendingRxCredit += fLen;
-                                    if (_h2PendingRxCredit >= H2WindowReplenishBatch)
+                                    if (_h2PendingRxCredit >= H2WindowReplenishBatch ||
+                                        (_h2PendingRxCredit >= 32768 && _plainLen == 0 && _tlsRxLen == 0))
                                     {
                                         int credit = _h2PendingRxCredit;
                                         _h2PendingRxCredit = 0;
@@ -4329,13 +4352,18 @@ namespace NetPulse.Bypass
                                     }
                                     AppendCapsuleChunk(fPayload, fLen);
                                     touchedFlows.Clear();
-                                    DrainCapsules(touchedFlows);
+                                    bool anyEnqueuedTx = false;
+                                    DrainCapsules(touchedFlows, ref anyEnqueuedTx);
                                     if (touchedFlows.Count > 0)
                                     {
                                         for (int i = 0; i < touchedFlows.Count; i++)
                                         {
                                             touchedFlows[i].FlushPendingAck(true);
                                         }
+                                        anyEnqueuedTx = true;
+                                    }
+                                    if (anyEnqueuedTx)
+                                    {
                                         SignalTx();
                                     }
                                 }
@@ -4521,7 +4549,7 @@ namespace NetPulse.Bypass
                 return true;
             }
 
-            private void DrainCapsules(List<MasqueTcpTunnelStream> touchedFlows)
+            private void DrainCapsules(List<MasqueTcpTunnelStream> touchedFlows, ref bool anyEnqueuedTx)
             {
                 while (_capsuleLen >= 2)
                 {
@@ -4541,7 +4569,7 @@ namespace NetPulse.Bypass
 
                     if (ipLen >= 20)
                     {
-                        _owner.DispatchInboundIpv4(this, _capsuleBuf, ipOff, ipLen, touchedFlows);
+                        _owner.DispatchInboundIpv4(this, _capsuleBuf, ipOff, ipLen, touchedFlows, ref anyEnqueuedTx);
                     }
                     _capsuleOff += consumed;
                     _capsuleLen -= consumed;
@@ -4889,8 +4917,8 @@ namespace NetPulse.Bypass
                         {
                             int freeNow = FlowRxRingCapacity - _rxCount;
                             if (_synAcked && !_closed &&
-                                ((_lastAdvertisedFree < 131072 && freeNow >= 262144) ||
-                                 (freeNow - _lastAdvertisedFree >= 262144)))
+                                ((_lastAdvertisedFree < 262144 && freeNow >= 393216) ||
+                                 (freeNow - _lastAdvertisedFree >= 131072)))
                             {
                                 prevAdvFree = _lastAdvertisedFree;
                                 prevUnackedSegs = _unackedRxSegs;
@@ -5252,6 +5280,13 @@ namespace NetPulse.Bypass
 
             public bool OnInboundSegment(byte[] buf, int ipOff, int ihl, int ipBufLen)
             {
+                bool ignoredEnqueued;
+                return OnInboundSegment(buf, ipOff, ihl, ipBufLen, false, out ignoredEnqueued);
+            }
+
+            public bool OnInboundSegment(byte[] buf, int ipOff, int ihl, int ipBufLen, bool deferTxSignal, out bool enqueuedTx)
+            {
+                enqueuedTx = false;
                 int tcpOff = ipOff + ihl;
                 if (ipBufLen < ihl + 20) return false;
 
@@ -5358,9 +5393,9 @@ namespace NetPulse.Bypass
                             bool delivered = PushRxDataLocked(seq, buf, payloadOff, payloadLen, fin, out outOfOrder);
                             _unackedRxSegs++;
 
-                            // Emit ACK immediately on FIN, OOO (triggers fast retransmit), or every 8 segments;
-                            // otherwise defer until end of decrypted H2 DATA batch via FlushPendingAck().
-                            if (fin || outOfOrder || _unackedRxSegs >= 8 || (FlowRxRingCapacity - _rxCount) < 16384)
+                            // RFC 5681 2:1 ACK clocking (every FlowAckEverySegments=2 segments, or immediately on FIN/OOO/low-window)
+                            // coalesced into a single H2 DATA frame per ReadLoop burst so remote GGC slow-start ramps at full fiber speed!
+                            if (fin || outOfOrder || _unackedRxSegs >= FlowAckEverySegments || (FlowRxRingCapacity - _rxCount) < 32768)
                             {
                                 _unackedRxSegs = 0;
                                 pktOut2 = BuildSegmentLocked(_sndNxt, null, 0, 0, 0x10, false);
@@ -5390,11 +5425,13 @@ namespace NetPulse.Bypass
                 {
                     if (pktOut1 != null)
                     {
-                        Carrier.TryEnqueueIpPacketNonBlocking(pktOut1, 0, pktOut1.Length, pktOut2 != null);
+                        if (Carrier.TryEnqueueIpPacketNonBlocking(pktOut1, 0, pktOut1.Length, deferTxSignal || pktOut2 != null))
+                            enqueuedTx = true;
                     }
                     if (pktOut2 != null)
                     {
-                        Carrier.TryEnqueueIpPacketNonBlocking(pktOut2, 0, pktOut2.Length, false);
+                        if (Carrier.TryEnqueueIpPacketNonBlocking(pktOut2, 0, pktOut2.Length, deferTxSignal))
+                            enqueuedTx = true;
                     }
                 }
 
