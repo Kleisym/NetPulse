@@ -572,17 +572,55 @@ namespace NetPulse.Bypass
             if (string.IsNullOrEmpty(url)) return;
             try
             {
-                ServicePoint sp = ServicePointManager.FindServicePoint(GetCachedDohUri(url));
-                if (sp.ConnectionLimit != DohMaxConnectionsPerEndpoint ||
-                    sp.ConnectionLeaseTimeout != DohServicePointLeaseTimeoutMs ||
-                    sp.MaxIdleTime != DohServicePointMaxIdleTimeMs)
+                Uri uri = GetCachedDohUri(url);
+                for (int attempt = 0; attempt < 16; attempt++)
                 {
-                    sp.ConnectionLimit = DohMaxConnectionsPerEndpoint;
-                    sp.ConnectionLeaseTimeout = DohServicePointLeaseTimeoutMs;
-                    sp.MaxIdleTime = DohServicePointMaxIdleTimeMs;
-                    sp.Expect100Continue = false;
-                    sp.UseNagleAlgorithm = false;
-                    sp.SetTcpKeepAlive(true, 15000, 3000);
+                    ServicePoint sp = ServicePointManager.FindServicePoint(uri);
+                    bool modified = false;
+                    // Set MaxIdleTime FIRST so any short .NET 4.x idle timer is cancelled before mutating other fields
+                    if (sp.MaxIdleTime != DohServicePointMaxIdleTimeMs)
+                    {
+                        sp.MaxIdleTime = DohServicePointMaxIdleTimeMs;
+                        modified = true;
+                    }
+                    if (sp.ConnectionLimit != DohMaxConnectionsPerEndpoint)
+                    {
+                        sp.ConnectionLimit = DohMaxConnectionsPerEndpoint;
+                        modified = true;
+                    }
+                    if (sp.ConnectionLeaseTimeout != DohServicePointLeaseTimeoutMs)
+                    {
+                        sp.ConnectionLeaseTimeout = DohServicePointLeaseTimeoutMs;
+                        modified = true;
+                    }
+                    if (modified)
+                    {
+                        sp.Expect100Continue = false;
+                        sp.UseNagleAlgorithm = false;
+                        try { sp.SetTcpKeepAlive(true, 15000, 3000); } catch { }
+                    }
+
+                    // In .NET 4.x, if sp's prior MaxIdleTime already expired, m_ExpiringTimer.Cancel() returns false:
+                    // set_MaxIdleTime silently no-ops while TimerThread removes `sp` from s_ServicePointTable!
+                    // Re-verify `live` is the same instance with all 3 properties applied; if `sp` is dying/evicted,
+                    // briefly yield so TimerThread finishes removing the corpse, then configure the fresh live instance.
+                    ServicePoint live = ServicePointManager.FindServicePoint(uri);
+                    if (ReferenceEquals(sp, live) &&
+                        live.ConnectionLimit == DohMaxConnectionsPerEndpoint &&
+                        live.ConnectionLeaseTimeout == DohServicePointLeaseTimeoutMs &&
+                        live.MaxIdleTime == DohServicePointMaxIdleTimeMs)
+                    {
+                        return;
+                    }
+
+                    if (attempt == 0)
+                    {
+                        Thread.Yield();
+                    }
+                    else
+                    {
+                        Thread.Sleep(attempt < 5 ? 1 : 5);
+                    }
                 }
             }
             catch { }

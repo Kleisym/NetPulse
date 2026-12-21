@@ -15437,17 +15437,22 @@ namespace NetPulse.Bypass
                 throw new Exception("ServicePointManager.DefaultConnectionLimit expected 64, got " + ServicePointManager.DefaultConnectionLimit);
 
             const string dohTestUrl = "https://1.1.1.1/dns-query";
+            const string freshDohGateUrl = "https://203.0.113.1/dns-query";
             ServicePoint spClobber = ServicePointManager.FindServicePoint(new Uri(dohTestUrl));
             spClobber.ConnectionLimit = 512;
             spClobber.MaxIdleTime = 15000;
             spClobber.ConnectionLeaseTimeout = -1;
             DohResolver.ReapplyDohServicePointForTest(dohTestUrl);
-            if (DohResolver.GetDohServicePointConnectionLimitForTest(dohTestUrl) != 4 ||
-                DohResolver.GetDohServicePointMaxIdleTimeForTest(dohTestUrl) != 120000 ||
-                DohResolver.GetDohServicePointLeaseTimeoutForTest(dohTestUrl) != 90000 ||
-                DohResolver.GetDohEndpointGateCurrentCountForTest(dohTestUrl) != 4)
+            int spLim68 = DohResolver.GetDohServicePointConnectionLimitForTest(dohTestUrl);
+            int spIdle68 = DohResolver.GetDohServicePointMaxIdleTimeForTest(dohTestUrl);
+            int spLease68 = DohResolver.GetDohServicePointLeaseTimeoutForTest(dohTestUrl);
+            int spGate68 = DohResolver.GetDohEndpointGateCurrentCountForTest(dohTestUrl);
+            int freshGate68 = DohResolver.GetDohEndpointGateCurrentCountForTest(freshDohGateUrl);
+            if (spLim68 != 4 || spIdle68 != 120000 || spLease68 != 90000 ||
+                spGate68 < 0 || spGate68 > 4 || freshGate68 != 4)
             {
-                throw new Exception("DohResolver.ReapplyDohServicePointForTest did not restore 4 / 120000 / 90000 after clobber");
+                throw new Exception("DohResolver.ReapplyDohServicePointForTest did not restore 4 / 120000 / 90000 after clobber (lim=" +
+                    spLim68 + ", idle=" + spIdle68 + ", lease=" + spLease68 + ", gate=" + spGate68 + ", freshGate=" + freshGate68 + ")");
             }
 
             // Shared per-IP DohTlsPool cap <= 2 across both real & spoof keys
