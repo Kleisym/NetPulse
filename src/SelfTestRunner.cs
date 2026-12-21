@@ -1376,8 +1376,14 @@ namespace NetPulse.Bypass
             int successStreams = 0;
             long totalBytesReceived = 0;
 
+            int prevMinW = 0, prevMinIo = 0;
+            ThreadPool.GetMinThreads(out prevMinW, out prevMinIo);
             try
             {
+                // This test spawns 30 clients + 30 server handlers + 30 proxy workers (90 sync blocking items)
+                // simultaneously; prevent CLR hill-climbing stalls on 2-4 vCPU CI runners without inflating production NetPulse.exe.
+                ThreadPool.SetMinThreads(Math.Max(prevMinW, 96), Math.Max(prevMinIo, 96));
+
                 var swBurst = Stopwatch.StartNew();
 
                 var tasks = new Task[streamCount];
@@ -1504,6 +1510,7 @@ namespace NetPulse.Bypass
             {
                 edgeRunning = false;
                 try { edgeListener.Stop(); } catch { }
+                try { ThreadPool.SetMinThreads(prevMinW, prevMinIo); } catch { }
             }
         }
 
