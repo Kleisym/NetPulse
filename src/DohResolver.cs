@@ -135,13 +135,24 @@ namespace NetPulse.Bypass
             "tenor.com",
             "github.com",
             "reddit.com",
+            "www.reddit.com",
             "twitch.tv",
+            "www.twitch.tv",
             "gql.twitch.tv",
             "spotify.com",
+            "open.spotify.com",
             "apresolve.spotify.com",
             "soundcloud.com",
             "api-v2.soundcloud.com",
+            "api-auth.soundcloud.com",
+            "secure.soundcloud.com",
+            "w.soundcloud.com",
             "a-v2.sndcdn.com",
+            "i1.sndcdn.com",
+            "style.sndcdn.com",
+            "cf-media.sndcdn.com",
+            "cf-hls-media.sndcdn.com",
+            "wave.sndcdn.com",
             "playback.media-streaming.soundcloud.cloud",
             "bhvrdbd.com",
             "prod.bhvrdbd.com",
@@ -324,15 +335,19 @@ namespace NetPulse.Bypass
             catch { return false; }
         }
 
-        private const int MaxAddressCacheEntries = 4096;
-        private const int PrunedAddressCacheTarget = 3072;
-        private const int MaxWireCacheEntries = 4096;
-        private const int PrunedWireCacheTarget = 3072;
-        private const int MaxPooledTlsPerEndpoint = 3;
-        private const int MaxBypassTargetIps = 8192;
+        private const int MaxAddressCacheEntries = 2048;
+        private const int PrunedAddressCacheTarget = 1536;
+        private const int MaxWireCacheEntries = 2048;
+        private const int PrunedWireCacheTarget = 1536;
+        private const int MaxPooledTlsPerEndpoint = 2;
+        public const int DohMaxConnectionsPerEndpoint = 4;
+        public const int KeepWarmMaxConcurrency = 2;
+        private const int MaxBypassTargetIps = 4096;
         private const int MaxMetaEnrichedEntries = 1024;
         private const int MaxTcpReachableEntries = 2048;
         private const int MaxDiscordAddressEntries = 1024;
+        internal static int MaxAddressCacheEntriesForTest => MaxAddressCacheEntries;
+        internal static int MaxWireCacheEntriesForTest => MaxWireCacheEntries;
         private static readonly long MetaEnrichedTtlTicks = TimeSpan.FromMinutes(30).Ticks;
         private static readonly long TcpReachablePositiveTtlTicks = TimeSpan.FromMinutes(15).Ticks;
         private static readonly long TcpReachableNegativeTtlTicks = TimeSpan.FromSeconds(60).Ticks;
@@ -450,6 +465,7 @@ namespace NetPulse.Bypass
         {
             "www.youtube.com",
             "m.youtube.com",
+            "music.youtube.com",
             "youtu.be",
             "i.ytimg.com",
             "yt3.ggpht.com",
@@ -467,7 +483,34 @@ namespace NetPulse.Bypass
             "web.telegram.org",
             "t.me",
             "kws2.web.telegram.org",
-            "kws4.web.telegram.org"
+            "kws4.web.telegram.org",
+            "soundcloud.com",
+            "api-v2.soundcloud.com",
+            "api-auth.soundcloud.com",
+            "a-v2.sndcdn.com",
+            "i1.sndcdn.com",
+            "style.sndcdn.com",
+            "cf-media.sndcdn.com",
+            "cf-hls-media.sndcdn.com",
+            "wave.sndcdn.com",
+            "secure.soundcloud.com",
+            "playback.media-streaming.soundcloud.cloud",
+            "x.com",
+            "www.instagram.com",
+            "instagram.com",
+            "www.reddit.com",
+            "reddit.com",
+            "www.twitch.tv",
+            "twitch.tv",
+            "gql.twitch.tv",
+            "chatgpt.com",
+            "open.spotify.com",
+            "spotify.com",
+            "rutracker.org",
+            "ntc.party",
+            "store.steampowered.com",
+            "steamcommunity.com",
+            "github.com"
         };
 
         public static bool RoutineNetworkChangeFlushesOsDns { get { return false; } }
@@ -492,13 +535,23 @@ namespace NetPulse.Bypass
             try
             {
                 ServicePoint sp = ServicePointManager.FindServicePoint(new Uri(url));
-                sp.ConnectionLeaseTimeout = 120000;
-                sp.MaxIdleTime = 60000;
+                sp.ConnectionLimit = DohMaxConnectionsPerEndpoint;
+                sp.ConnectionLeaseTimeout = 90000;
+                sp.MaxIdleTime = 30000;
                 sp.Expect100Continue = false;
                 sp.UseNagleAlgorithm = false;
                 sp.SetTcpKeepAlive(true, 15000, 3000);
             }
             catch { }
+        }
+
+        internal static int GetDohServicePointConnectionLimitForTest(string url)
+        {
+            try
+            {
+                return ServicePointManager.FindServicePoint(new Uri(url)).ConnectionLimit;
+            }
+            catch { return -1; }
         }
 
         private static volatile int _windowsBuildCache = -1;
@@ -557,7 +610,7 @@ namespace NetPulse.Bypass
             ConfigureSafeGlobalTls();
             try
             {
-                ServicePointManager.DefaultConnectionLimit = 512;
+                ServicePointManager.DefaultConnectionLimit = 64;
                 ServicePointManager.Expect100Continue = false;
                 ServicePointManager.UseNagleAlgorithm = false;
                 for (int i = 0; i < KnownDohUrls.Length; i++)
@@ -593,7 +646,7 @@ namespace NetPulse.Bypass
         internal const int FastDohHedgeDelayMs = 30;
         internal static HttpClient SharedDohHttpClientForTest => _sharedDohHttpClient;
         internal static bool HasAnyHealthyDohUrlForTest() => HasAnyHealthyDohUrl();
-        internal static int ComputeDohHedgeDelayMs() => (DohTlsPool.IsEmpty || !HasAnyHealthyDohUrl()) ? 0 : FastDohHedgeDelayMs;
+        internal static int ComputeDohHedgeDelayMs() => !HasAnyHealthyDohUrl() ? 0 : FastDohHedgeDelayMs;
         internal static void ResetHttpRecycleCooldownForTest() => Interlocked.Exchange(ref _lastHttpRecycleTicks, 0);
         internal static void TriggerHttpPoolFailureForTest(string url) => RecordHttpPoolFailure(url);
         internal static void HandleDohCancellationForTest(string url, bool callerCancelled)
@@ -719,6 +772,9 @@ namespace NetPulse.Bypass
                                  TelegramWssFront.PrewarmedWsPool.IsActive;
             if (!explicitMode && !enginesActive)
                 return;
+            // Skip background DoH sweeps while paused for a third-party full-tunnel VPN (zero idle churn/DNS clash)
+            if (!explicitMode && NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive)
+                return;
 
             if (Interlocked.CompareExchange(ref _keepWarmInFlight, 1, 0) != 0)
                 return;
@@ -773,43 +829,49 @@ namespace NetPulse.Bypass
             Interlocked.Increment(ref _keepWarmSweepCount);
             Task.Run(async () =>
             {
-                var gate = new SemaphoreSlim(4, 4);
+                var gate = new SemaphoreSlim(KeepWarmMaxConcurrency, KeepWarmMaxConcurrency);
+                int cursor = -1;
+                int workerCount = Math.Min(KeepWarmMaxConcurrency, dueDomains.Count);
                 try
                 {
-                    var tasks = new List<Task>(dueDomains.Count);
-                    for (int i = 0; i < dueDomains.Count; i++)
+                    var workers = new Task[workerCount];
+                    for (int w = 0; w < workerCount; w++)
                     {
-                        if (Interlocked.Read(ref _networkEpoch) != epoch) break;
-                        string domain = dueDomains[i];
-                        string dedupKey = epoch + "|" + FastNormalizeHost(domain) + "|1";
-                        if (!InFlightBackgroundWireRefreshes.TryAdd(dedupKey, 1)) continue;
-
-                        tasks.Add(Task.Run(async () =>
+                        workers[w] = Task.Run(async () =>
                         {
-                            bool entered = false;
-                            try
+                            while (true)
                             {
-                                await gate.WaitAsync().ConfigureAwait(false);
-                                entered = true;
                                 if (Interlocked.Read(ref _networkEpoch) != epoch) return;
-                                await RefreshWireEntryInBackgroundAsync(domain, 1, BuildDnsQueryWire(domain, 1), epoch).ConfigureAwait(false);
-                            }
-                            catch { }
-                            finally
-                            {
-                                if (entered)
+                                if (!explicitMode && NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive) return;
+                                int idx = Interlocked.Increment(ref cursor);
+                                if (idx >= dueDomains.Count) return;
+
+                                string domain = dueDomains[idx];
+                                string dedupKey = epoch + "|" + FastNormalizeHost(domain) + "|1";
+                                if (!InFlightBackgroundWireRefreshes.TryAdd(dedupKey, 1)) continue;
+
+                                bool entered = false;
+                                try
                                 {
-                                    try { gate.Release(); } catch { }
+                                    await gate.WaitAsync().ConfigureAwait(false);
+                                    entered = true;
+                                    if (Interlocked.Read(ref _networkEpoch) != epoch) return;
+                                    await RefreshWireEntryInBackgroundAsync(domain, 1, BuildDnsQueryWire(domain, 1), epoch).ConfigureAwait(false);
                                 }
-                                byte ignored;
-                                InFlightBackgroundWireRefreshes.TryRemove(dedupKey, out ignored);
+                                catch { }
+                                finally
+                                {
+                                    if (entered)
+                                    {
+                                        try { gate.Release(); } catch { }
+                                    }
+                                    byte ignored;
+                                    InFlightBackgroundWireRefreshes.TryRemove(dedupKey, out ignored);
+                                }
                             }
-                        }));
+                        });
                     }
-                    if (tasks.Count > 0)
-                    {
-                        await Task.WhenAll(tasks).ConfigureAwait(false);
-                    }
+                    await Task.WhenAll(workers).ConfigureAwait(false);
                 }
                 catch { }
                 finally
@@ -878,7 +940,7 @@ namespace NetPulse.Bypass
                     }
                     catch { }
 
-                    Parallel.ForEach(TopPreWarmDomains, new ParallelOptions { MaxDegreeOfParallelism = 12 }, domain =>
+                    Parallel.ForEach(TopPreWarmDomains, new ParallelOptions { MaxDegreeOfParallelism = DohMaxConnectionsPerEndpoint }, domain =>
                     {
                         if (Interlocked.Read(ref _networkEpoch) != epoch)
                             return;
@@ -1457,7 +1519,36 @@ namespace NetPulse.Bypass
             InvalidateIpv6ConnectivityCache();
             ResetEndpointHealth();
             OnNetworkChanged();
-            StartBackgroundPreWarm();
+            if (!NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive)
+            {
+                StartBackgroundPreWarm();
+            }
+        }
+
+        internal static void OnVpnTransition(bool fullTunnelVpnActive)
+        {
+            if (fullTunnelVpnActive)
+            {
+                // Full-tunnel VPN active: drop pre-VPN DoH sockets cleanly without flushing OS DNS or firing pre-warm traffic
+                Interlocked.Increment(ref _networkEpoch);
+                ClearDohTlsPool();
+                ResetEndpointHealth();
+                try
+                {
+                    HttpClient newClient = CreateSharedDohHttpClient();
+                    HttpClient oldClient = Interlocked.Exchange(ref _sharedDohHttpClient, newClient);
+                    if (oldClient != null && !ReferenceEquals(oldClient, newClient))
+                    {
+                        try { oldClient.CancelPendingRequests(); } catch { }
+                        Task.Delay(500).ContinueWith(_ => { try { oldClient.Dispose(); } catch { } });
+                    }
+                }
+                catch { }
+                return;
+            }
+
+            // Full-tunnel VPN disconnected: clear VPN-era DNS caches/sockets cleanly (zero OS DNS flush!) and re-warm ISP DNS
+            OnNetworkChanged();
         }
 
         public static void OnNetworkChanged()
@@ -1501,7 +1592,7 @@ namespace NetPulse.Bypass
             if (oldClient != null && !ReferenceEquals(oldClient, newClient))
             {
                 try { oldClient.CancelPendingRequests(); } catch { }
-                Task.Delay(3000).ContinueWith(_ =>
+                Task.Delay(500).ContinueWith(_ =>
                 {
                     try { oldClient.Dispose(); } catch { }
                 });
@@ -1514,9 +1605,12 @@ namespace NetPulse.Bypass
             if (runHeavyReset)
             {
                 // NetPulse 7.0 (RC3): NEVER nuke Windows' global Dnscache on routine network changes!
-                // DoH/synthetic wire replies are clamped to 30-60s TTL so Windows refreshes naturally without breaking active apps.
+                // DoH/synthetic wire replies are clamped to 30-120s TTL so Windows refreshes naturally without breaking active apps.
                 Interlocked.Exchange(ref _preWarmStarted, 0);
-                StartBackgroundPreWarm(50);
+                if (!NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive)
+                {
+                    StartBackgroundPreWarm(50);
+                }
             }
         }
 
@@ -3128,6 +3222,15 @@ namespace NetPulse.Bypass
                 PruneExpiredTicksMap(BypassTargetIpv6s, wallNowTicks, MaxBypassTargetIps);
                 PruneExpiredTicksMap(DynamicPoisonedDomains, nowTicks, MaxDynamicPoisonedDomains);
                 PruneExpiredTicksMap(PreWarmedGgcClusters, nowTicks, MaxPreWarmedGgcClusters);
+
+                if (CachedDomesticOrAntiCheatIpv4s.Count > MaxBypassTargetIps) EvictHalfEntries(CachedDomesticOrAntiCheatIpv4s);
+                if (CachedDomesticOrAntiCheatIpv6s.Count > MaxBypassTargetIps) EvictHalfEntries(CachedDomesticOrAntiCheatIpv6s);
+                if (CachedAntiCheatIpv4s.Count > MaxBypassTargetIps) EvictHalfEntries(CachedAntiCheatIpv4s);
+                if (CachedAntiCheatIpv6s.Count > MaxBypassTargetIps) EvictHalfEntries(CachedAntiCheatIpv6s);
+                if (CachedPassthroughGameIpv4s.Count > MaxBypassTargetIps) EvictHalfEntries(CachedPassthroughGameIpv4s);
+                if (CachedPassthroughGameIpv6s.Count > MaxBypassTargetIps) EvictHalfEntries(CachedPassthroughGameIpv6s);
+                if (InFlightBackgroundWireRefreshes.Count > 512) EvictHalfEntries(InFlightBackgroundWireRefreshes);
+                if (TcpProbeInFlight.Count > 512) EvictHalfEntries(TcpProbeInFlight);
 
                 if (Cache.Count > MaxAddressCacheEntries)
                 {
@@ -5209,7 +5312,12 @@ namespace NetPulse.Bypass
             foreach (var kv in DohTlsPool)
             {
                 ConcurrentStack<PooledDohTlsConn> stack = kv.Value;
-                if (stack == null || stack.IsEmpty) continue;
+                if (stack == null || stack.IsEmpty)
+                {
+                    ConcurrentStack<PooledDohTlsConn> removedEmpty;
+                    DohTlsPool.TryRemove(kv.Key, out removedEmpty);
+                    continue;
+                }
                 var kept = new List<PooledDohTlsConn>(MaxPooledTlsPerEndpoint);
                 PooledDohTlsConn conn;
                 while (stack.TryPop(out conn))
@@ -5226,6 +5334,11 @@ namespace NetPulse.Bypass
                 for (int i = kept.Count - 1; i >= 0; i--)
                 {
                     stack.Push(kept[i]);
+                }
+                if (kept.Count == 0 && stack.IsEmpty)
+                {
+                    ConcurrentStack<PooledDohTlsConn> removedEmpty;
+                    DohTlsPool.TryRemove(kv.Key, out removedEmpty);
                 }
             }
         }

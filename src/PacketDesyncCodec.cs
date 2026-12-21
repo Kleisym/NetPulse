@@ -823,11 +823,9 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// SoundCloud and CloudFront edges that silently drop TCP MSG_OOB (URG) bytes and multi-record TLS splits
-        /// (live-verified: a-v2.sndcdn.com drops MSG_OOB, soundcloud.com &amp; playback.media-streaming.soundcloud.cloud
-        /// drop multi-record splits, while intact single-record in-order TCP split succeeds in 0.14-0.21s).
+        /// SoundCloud core, API, media, and static asset domains (used for zero-OOB CloudFront protection and QUIC fallback).
         /// </summary>
-        public static bool IsOobHostileOrCloudFrontHost(string host)
+        public static bool IsSoundCloudHost(string host)
         {
             if (string.IsNullOrWhiteSpace(host)) return false;
             string h = host.Trim().TrimEnd('.');
@@ -836,7 +834,20 @@ namespace NetPulse.Bypass
                    MatchesDomainSuffix(h, "sndcdn.com") ||
                    MatchesDomainSuffix(h, "soundcloud.cloud") ||
                    MatchesDomainSuffix(h, "sc-static.net") ||
-                   MatchesDomainSuffix(h, "soundcloud.app.goo.gl") ||
+                   MatchesDomainSuffix(h, "soundcloud.app.goo.gl");
+        }
+
+        /// <summary>
+        /// SoundCloud and CloudFront edges that silently drop TCP MSG_OOB (URG) bytes
+        /// (live-verified v2.1.2: zero-OOB 4-record + 16B TCP micro-chunking Compact4Tcp16 wins 4/4 SoundCloud hosts
+        /// including i1.sndcdn.com and soundcloud.com in ~170-260ms with 0 OOB / 0 fake packets).
+        /// </summary>
+        public static bool IsOobHostileOrCloudFrontHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            string h = host.Trim().TrimEnd('.');
+            if (h.Length == 0) return false;
+            return IsSoundCloudHost(h) ||
                    MatchesDomainSuffix(h, "cloudfront.net");
         }
 

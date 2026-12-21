@@ -30,7 +30,8 @@ namespace NetPulse.Bypass
         SldRecord3Tcp1BFlush = 2, // Intact TLS record TCP micro-chunks
         OobSniSplit = 3,          // 2-record SLD split + PolymorphicStealthCodec.NextNonZeroOobByte() URG
         Compact4Record = 4,       // v6.0: 4 compact TLS records (5/5 non-GGC in ~90-108ms)
-        Hdr2Sni2Bulk = 5          // v6.0: 1B + hdr@2B + bulk mid + SNI@2B + bulk tail (~42-60 recs, 125 Mbps GGC)
+        Hdr2Sni2Bulk = 5,         // v6.0: 1B + hdr@2B + bulk mid + SNI@2B + bulk tail (~42-60 recs, 125 Mbps GGC)
+        Compact4Tcp16 = 6         // v2.1.2: 4 compact <=512B TLS records concatenated & sent in 16B TCP chunks (0 OOB, 0 fake)
     }
 
     /// <summary>
@@ -95,6 +96,7 @@ namespace NetPulse.Bypass
                 case UserspaceDesyncStrategy.OobSniSplit: return "OobSniSplit";
                 case UserspaceDesyncStrategy.Compact4Record: return "Compact4Record";
                 case UserspaceDesyncStrategy.Hdr2Sni2Bulk: return "Hdr2Sni2Bulk";
+                case UserspaceDesyncStrategy.Compact4Tcp16: return "Compact4Tcp16";
                 default: return strategy.ToString();
             }
         }
@@ -790,9 +792,58 @@ namespace NetPulse.Bypass
             return detectedSni;
         }
 
+        public const int Compact4Tcp16ChunkBytes = 16;
+        public const int Compact4Tcp16FlushUs = 100;
+
         /// <summary>
-        /// Sends an initial TLS/HTTP packet over a connected userspace Socket using the v6.2 TSPU bypass ladder:
+        /// Live-proven zero-OOB, zero-fake 4-record + 16-byte TCP micro-chunking (rec_hdr5_tcp16):
+        /// Splits the TLS ClientHello into MSS-safe (&lt;=512B) RFC-legal records at [2, sni_pos, sld_mid] via
+        /// BuildCompact4Records, concatenates the record wire bytes, and transmits in 16-byte TCP chunks with
+        /// TCP_NODELAY and WaitMicroFlush(100) between chunks. Wins SoundCloud/CloudFront and youtubei.googleapis.com.
+        /// </summary>
+        public static string SendCompact4Tcp16(Socket socket, byte[] buf, int len)
+        {
+            if (buf == null || len <= 0) return null;
+            try { if (socket != null) socket.NoDelay = true; } catch { }
+
+            string detectedSni;
+            List<byte[]> recs = BuildCompact4Records(buf, 0, len, out detectedSni);
+            if (recs.Count == 0) return detectedSni;
+
+            int totalLen = 0;
+            for (int i = 0; i < recs.Count; i++)
+            {
+                totalLen += recs[i].Length;
+            }
+            if (totalLen <= 0 || socket == null) return detectedSni;
+
+            byte[] wire = new byte[totalLen];
+            int writePos = 0;
+            for (int i = 0; i < recs.Count; i++)
+            {
+                byte[] r = recs[i];
+                Buffer.BlockCopy(r, 0, wire, writePos, r.Length);
+                writePos += r.Length;
+            }
+
+            int pos = 0;
+            while (pos < totalLen)
+            {
+                int take = Math.Min(Compact4Tcp16ChunkBytes, totalLen - pos);
+                SendAllSocket(socket, wire, pos, take);
+                pos += take;
+                if (pos < totalLen)
+                {
+                    WaitMicroFlush(Compact4Tcp16FlushUs);
+                }
+            }
+            return detectedSni;
+        }
+
+        /// <summary>
+        /// Sends an initial TLS/HTTP packet over a connected userspace Socket using the v2.1.2 TSPU bypass ladder:
         /// - Compact4Record: compact &lt;= 512B TLS records (MSS-safe for 1850B PQ ClientHellos)
+        /// - Compact4Tcp16: 4 compact &lt;= 512B TLS records sent in 16B TCP micro-chunks with 100us flush (0 OOB, 0 fake)
         /// - Hdr2Sni2Bulk: 1B + hdr@2B + bulk mid + SNI@2B + bulk tail (~42-60 recs, 125 Mbps GGC)
         /// - Micro6SldFlush: bounded &lt;=128 recs (1B + hdr@2B + mid@24..32B + SNI@2B + tail@32B)
         /// - Micro4FullFlush: offset-2 grid TLS micro-records (non-SNI @24B)
@@ -823,6 +874,11 @@ namespace NetPulse.Bypass
             }
 
             string detectedSni = ExtractSniHostname(buf, len);
+            if (strategy == UserspaceDesyncStrategy.Compact4Tcp16 && len >= 64)
+            {
+                return SendCompact4Tcp16(socket, buf, len);
+            }
+
             if (strategy == UserspaceDesyncStrategy.Compact4Record && len >= 64)
             {
                 List<byte[]> compactRecs = BuildCompact4Records(buf, 0, len, out detectedSni);
@@ -854,7 +910,7 @@ namespace NetPulse.Bypass
                 if (!string.IsNullOrEmpty(effectiveOobHost) &&
                     PacketDesyncCodec.IsOobHostileOrCloudFrontHost(effectiveOobHost))
                 {
-                    return SendIntactTlsRecordTcpMicroChunks(socket, buf, len, false);
+                    return SendCompact4Tcp16(socket, buf, len);
                 }
                 byte[][] rec2 = SplitTlsRecordAtSni(buf, len, 2);
                 if (rec2 != null && rec2.Length == 2)

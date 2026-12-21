@@ -46,6 +46,8 @@ namespace NetPulse.Bypass
         private int _uacElevationInProgress;
         private int _autostartUpdateInFlight;
         private int _probeInFlight;
+        private int _vpnReconcilePending;
+        private string _lastDockStateKey = "";
         private readonly object _lifecycleLock = new object();
         private System.Threading.Timer _wintunWatchdogTimer;
         private int _wintunRecoveryBackoffSec;
@@ -1181,22 +1183,26 @@ namespace NetPulse.Bypass
             {
                 if (_exitingCleanly || IsDisposed) return;
                 if (_bypassActive &&
-                    fullTunnelVpnActive &&
-                    (IsWintunRunning() || SystemProxyManager.IsSystemProxyEnabledByUs) &&
-                    Volatile.Read(ref _transitionInFlight) == 0 &&
-                    Volatile.Read(ref _refreshInFlight) == 0)
+                    (Volatile.Read(ref _transitionInFlight) != 0 || Volatile.Read(ref _refreshInFlight) != 0))
+                {
+                    Interlocked.Exchange(ref _vpnReconcilePending, 1);
+                    return;
+                }
+                if (_bypassActive &&
+                    _vpnSyncActive &&
+                    (IsWintunRunning() || SystemProxyManager.IsSystemProxyEnabledByUs))
                 {
                     OnEngineLog("Подключён VPN (" + normalized + ") — остановка Wintun/NRPT во избежание конфликта...");
                     StartBypassAsync(isAutoResume: true);
                     return;
                 }
                 if (_bypassActive &&
-                    prevActive && !fullTunnelVpnActive &&
+                    !_vpnSyncActive &&
                     WinDivertNative.IsAdministrator() &&
-                    !IsFullParityEngineActive() &&
-                    Volatile.Read(ref _transitionInFlight) == 0 &&
-                    Volatile.Read(ref _refreshInFlight) == 0)
+                    !IsFullParityEngineActive())
                 {
+                    _wintunRecoveryBackoffSec = 0;
+                    Interlocked.Exchange(ref _nextWintunRecoveryTicks, 0);
                     OnEngineLog("VPN отключён — автоматический возврат Wintun...");
                     StartBypassAsync(isAutoResume: true);
                     return;
@@ -1493,10 +1499,9 @@ namespace NetPulse.Bypass
                 return;
             }
 
-            RefreshTelemetrySummary();
-            // Repaint ONLY the active dock (never redraw the entire window or cube needlessly)
-            if (_healthCardBounds.Width > 2 && _healthCardBounds.Height > 2)
+            if (RefreshTelemetrySummary() && _healthCardBounds.Width > 2 && _healthCardBounds.Height > 2)
             {
+                // Repaint active dock ONLY when displayed telemetry/state actually changed (zero idle GDI+ churn)
                 SafeInvalidate(_healthCardBounds);
             }
         }
@@ -1577,9 +1582,9 @@ namespace NetPulse.Bypass
             catch { }
         }
 
-        private void RefreshTelemetrySummary()
+        private bool RefreshTelemetrySummary()
         {
-            if (IsUiPaused) return;
+            if (IsUiPaused) return false;
 
             SyncVpnSnapshotLockFree();
             SyncGamesTelemetryTile();
@@ -1654,6 +1659,52 @@ namespace NetPulse.Bypass
                     }
                 }
             }
+
+            string dockKey = BuildActiveDockStateKey();
+            if (!string.Equals(_lastDockStateKey, dockKey, StringComparison.Ordinal))
+            {
+                _lastDockStateKey = dockKey;
+                return true;
+            }
+            return false;
+        }
+
+        private string BuildActiveDockStateKey()
+        {
+            if (_activeFace == NetPulseCubeFace.Settings)
+            {
+                return "S|" + _cachedWorkingSetMb + "|" + FormatUptimeShort(_cachedUptimeSeconds) + "|" + (_cachedDohProvider ?? "");
+            }
+            if (_activeFace == NetPulseCubeFace.WarpNet)
+            {
+                long cdSec = _cachedWarpSnap.LastFailCooldownRemainingMs > 0
+                    ? ((_cachedWarpSnap.LastFailCooldownRemainingMs + 999) / 1000)
+                    : 0;
+                return "W|" + (_bypassActive ? 1 : 0) + "|" + (_cachedWarpSnap.IsConnected ? 1 : 0) + "|" +
+                    _cachedWarpSnap.ActiveCarrierCount + "|" + _cachedWarpSnap.ActiveFlows + "|" +
+                    _cachedWarpSnap.ConsecutiveFailures + "|" + cdSec + "|" +
+                    (_cachedWarpSnap.StatusSummary ?? "") + "|" + (_cachedWarpSnap.ActiveEdgeIp ?? "") + "|" +
+                    (_cachedDohProvider ?? "");
+            }
+            if (_activeFace == NetPulseCubeFace.Shield)
+            {
+                return "H|" + (_bypassActive ? 1 : 0) + "|" + (_vpnSyncActive ? 1 : 0) + "|" +
+                    (IsWintunRunning() ? 1 : 0) + "|" + (_cachedDohProvider ?? "") + "|" +
+                    (_cachedWarpSnap.StatusSummary ?? "") + "|" +
+                    _tileYouTube.Health + "|" + _tileShorts.Health + "|" + _tileSoundCloud.Health + "|" +
+                    _tileDiscord.Health + "|" + _tileTelegram.Health + "|" + _tileYouTube.LatencyMs;
+            }
+            if (_activeFace == NetPulseCubeFace.Services)
+            {
+                return "V|" + _tileYouTube.StatusText + "|" + _tileShorts.StatusText + "|" +
+                    _tileSoundCloud.StatusText + "|" + _tileDiscord.StatusText + "|" + _tileTelegram.StatusText;
+            }
+            if (_activeFace == NetPulseCubeFace.Games)
+            {
+                return "G|" + (_bypassActive ? 1 : 0) + "|" + (_vpnSyncActive ? 1 : 0) + "|" +
+                    (IsWintunRunning() ? 1 : 0) + "|" + (_acceleratorEnabled ? 1 : 0) + "|" + (_tileGames.StatusText ?? "");
+            }
+            return "L|" + Volatile.Read(ref _totalLogEventsCount);
         }
 
         private static string FormatUptimeShort(long upSec)
@@ -1897,7 +1948,25 @@ namespace NetPulse.Bypass
                         _statusColor = statusClr;
                     }
 
-                    if (_bypassActive)
+                    if (_bypassActive && _vpnSyncActive)
+                    {
+                        _tileYouTube.Health = TelemetryTileHealth.Healthy;
+                        _tileYouTube.LatencyMs = 0;
+                        _tileYouTube.StatusText = "VPN";
+                        _tileShorts.Health = TelemetryTileHealth.Healthy;
+                        _tileShorts.LatencyMs = 0;
+                        _tileShorts.StatusText = "VPN";
+                        _tileSoundCloud.Health = TelemetryTileHealth.Healthy;
+                        _tileSoundCloud.LatencyMs = 0;
+                        _tileSoundCloud.StatusText = "VPN";
+                        _tileDiscord.Health = TelemetryTileHealth.Healthy;
+                        _tileDiscord.LatencyMs = 0;
+                        _tileDiscord.StatusText = "VPN";
+                        _tileTelegram.Health = TelemetryTileHealth.Healthy;
+                        _tileTelegram.LatencyMs = 0;
+                        _tileTelegram.StatusText = "VPN";
+                    }
+                    else if (_bypassActive)
                     {
                         _tileYouTube.Health = TelemetryTileHealth.Checking;
                         _tileYouTube.StatusText = "Проверка";
@@ -1928,7 +1997,18 @@ namespace NetPulse.Bypass
                     RefreshTelemetrySummary();
                     SafeInvalidate();
 
-                    if (_bypassActive)
+                    if (Interlocked.Exchange(ref _vpnReconcilePending, 0) != 0 && _bypassActive)
+                    {
+                        SyncVpnSnapshotLockFree();
+                        if ((_vpnSyncActive && (IsWintunRunning() || SystemProxyManager.IsSystemProxyEnabledByUs)) ||
+                            (!_vpnSyncActive && WinDivertNative.IsAdministrator() && !IsFullParityEngineActive()))
+                        {
+                            StartBypassAsync(isAutoResume: true);
+                            return;
+                        }
+                    }
+
+                    if (_bypassActive && !_vpnSyncActive)
                     {
                         ProbeServicesAsync(silent: true, initialDelayMs: 600);
                     }
@@ -2085,7 +2165,18 @@ namespace NetPulse.Bypass
                     RefreshTelemetrySummary();
                     SafeInvalidate();
 
-                    if (_bypassActive && string.IsNullOrEmpty(errMsg))
+                    if (Interlocked.Exchange(ref _vpnReconcilePending, 0) != 0 && _bypassActive)
+                    {
+                        SyncVpnSnapshotLockFree();
+                        if ((_vpnSyncActive && (IsWintunRunning() || SystemProxyManager.IsSystemProxyEnabledByUs)) ||
+                            (!_vpnSyncActive && WinDivertNative.IsAdministrator() && !IsFullParityEngineActive()))
+                        {
+                            StartBypassAsync(isAutoResume: true);
+                            return;
+                        }
+                    }
+
+                    if (_bypassActive && !_vpnSyncActive && string.IsNullOrEmpty(errMsg))
                     {
                         ProbeServicesAsync(silent: false, initialDelayMs: 180);
                     }
@@ -4035,6 +4126,11 @@ namespace NetPulse.Bypass
             {
                 string fp = IspFingerprinter.GetCurrentNetworkFingerprint();
                 IspFingerprinter.OnNetworkChanged(fp, null);
+            }
+            catch { }
+            try
+            {
+                NetworkAccelerator.TriggerVpnRefreshAsync(false);
             }
             catch { }
         }

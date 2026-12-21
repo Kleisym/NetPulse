@@ -122,7 +122,7 @@ namespace NetPulse.Bypass
         private const int CarrierScaleFlowThreshold = 2;
         private const int CarrierScaleTxQueueBytesThreshold = 32768;
         private const long CarrierScaleRxRateBytesThreshold = 524288L; // 512 KB/s (~4 Mbps) -> auto-scale next carrier
-        private const int MaxPooledRxRings = 16;
+        private const int MaxPooledRxRings = 4;            // Bounded 4 MB active cap; drained to 0 whenever WARP is idle!
         private const int FlowIdleTimeoutMs = 600000;      // 10 min idle flow reaper (preserves quiet DC1/3/5 MTProto/WS/SSE)
         private const int FlowHalfClosedTimeoutMs = 20000; // 20s half-closed flow reaper
         private const int CarrierWriteStallTimeoutMs = 8000; // 8s TX write-stall watchdog
@@ -167,6 +167,7 @@ namespace NetPulse.Bypass
         private int _isnSeed;
         private int _pooledRxRingsCount;
         private int _maintenanceRunning;
+        private long _carrierEpoch;
         private long _activeFlows;
         private long _bytesTransferred;
         private long _reapedIdleFlows;
@@ -180,6 +181,7 @@ namespace NetPulse.Bypass
         private int _suppressedFailureLogs;
         private string _lastConnectedEdgeIp = "";
         private int _disposed;
+        private readonly Action<bool, string> _vpnSymbiosisChangedHandler;
 
         internal Func<long> MonotonicMsOverrideForTest { get; set; }
         internal int MaintenanceTimerPeriodMsForTest { get { return Volatile.Read(ref _maintenanceTimerPeriodMs); } }
@@ -210,6 +212,50 @@ namespace NetPulse.Bypass
             _nextEphemeralPort = 49152 + (seed % 15000);
             _nextIpId = 1 + ((seed >> 8) % 30000);
             _isnSeed = BitConverter.ToInt32(rnd, 4) & 0x7FFFFFFF;
+
+            _vpnSymbiosisChangedHandler = OnVpnSymbiosisChanged;
+            try { NetworkAccelerator.OnVpnSymbiosisChanged += _vpnSymbiosisChangedHandler; } catch { }
+        }
+
+        private void OnVpnSymbiosisChanged(bool fullTunnelVpnActive, string activeVpnName)
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            if (fullTunnelVpnActive)
+            {
+                // Full-tunnel VPN active: suspend active MASQUE carriers cleanly without failure backoff or reconnect storm
+                SuspendForVpn();
+            }
+            else
+            {
+                // Returning from VPN to ISP: clear any prior backoff & stale carrier epoch so recovery is immediate
+                Interlocked.Increment(ref _carrierEpoch);
+                ResetEnrollmentBackoff();
+            }
+        }
+
+        private void SuspendForVpn()
+        {
+            Interlocked.Increment(ref _carrierEpoch);
+            H2Carrier[] old = new H2Carrier[MaxParallelCarriers];
+            lock (_carrierLock)
+            {
+                for (int i = 0; i < MaxParallelCarriers; i++)
+                {
+                    old[i] = _carriers[i];
+                    _carriers[i] = null;
+                }
+                Monitor.PulseAll(_carrierLock);
+            }
+            for (int i = 0; i < MaxParallelCarriers; i++)
+            {
+                if (old[i] != null)
+                {
+                    try { old[i].Close(); } catch { }
+                    CloseFlowsForCarrier(old[i]);
+                }
+            }
+            TrimIdleRxRingPool(0);
+            UpdateMaintenanceTimerCadence(false);
         }
 
         public bool IsConnected
@@ -582,6 +628,8 @@ namespace NetPulse.Bypass
         {
             if (ring == null || ring.Length != FlowRxRingCapacity) return;
             if (Volatile.Read(ref _disposed) != 0) return;
+            // Never hoard 1 MB LOH buffers in pool when WARP has no open carriers and no active flows
+            if (_flows.IsEmpty && ActiveCarrierCount == 0) return;
 
             while (true)
             {
@@ -592,6 +640,21 @@ namespace NetPulse.Bypass
                     _rxRingPool.Push(ring);
                     return;
                 }
+            }
+        }
+
+        internal void TrimIdleRxRingPool(int maxRetain)
+        {
+            int cap = maxRetain < 0 ? 0 : maxRetain;
+            byte[] dropped;
+            while (Volatile.Read(ref _pooledRxRingsCount) > cap && _rxRingPool.TryPop(out dropped))
+            {
+                int after = Interlocked.Decrement(ref _pooledRxRingsCount);
+                if (after < 0) Interlocked.CompareExchange(ref _pooledRxRingsCount, 0, after);
+            }
+            if (cap == 0 && _rxRingPool.IsEmpty)
+            {
+                Volatile.Write(ref _pooledRxRingsCount, 0);
             }
         }
 
@@ -933,6 +996,8 @@ namespace NetPulse.Bypass
             if (Volatile.Read(ref _disposed) != 0) return null;
             if (dstIpHostOrder == 0u || dstPort == 0) return null;
             if (ct.IsCancellationRequested) return null;
+            // VPN symbiosis: never dial MASQUE carriers or trigger failure backoff while a 3rd-party full-tunnel VPN owns default route
+            if (NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive) return null;
 
             int effectiveTimeout = Math.Max(1500, Math.Min(timeoutMs > 0 ? timeoutMs : 6000, 15000));
             long deadlineTicks = Stopwatch.GetTimestamp() + (long)((effectiveTimeout / 1000.0) * Stopwatch.Frequency);
@@ -1002,6 +1067,7 @@ namespace NetPulse.Bypass
 
         public void ResetCarrier()
         {
+            Interlocked.Increment(ref _carrierEpoch);
             H2Carrier[] old = new H2Carrier[MaxParallelCarriers];
             lock (_carrierLock)
             {
@@ -1020,6 +1086,7 @@ namespace NetPulse.Bypass
                     CloseFlowsForCarrier(old[i]);
                 }
             }
+            TrimIdleRxRingPool(0);
             UpdateMaintenanceTimerCadence(false);
             ResetEnrollmentBackoff();
         }
@@ -1027,6 +1094,15 @@ namespace NetPulse.Bypass
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            Interlocked.Increment(ref _carrierEpoch);
+            try
+            {
+                if (_vpnSymbiosisChangedHandler != null)
+                {
+                    NetworkAccelerator.OnVpnSymbiosisChanged -= _vpnSymbiosisChangedHandler;
+                }
+            }
+            catch { }
 
             Timer t;
             lock (_maintenanceTimerLock)
@@ -1305,21 +1381,28 @@ namespace NetPulse.Bypass
                 }
 
                 // Perform TLS/H2 handshake OUTSIDE _carrierLock so active carriers & parallel scale-ups never stall
+                long openEpoch = Interlocked.Read(ref _carrierEpoch);
                 int openBudgetMs = RemainingMs(deadlineTicks);
                 H2Carrier opened = null;
-                if (openBudgetMs > 200 && Volatile.Read(ref _disposed) == 0 && !ct.IsCancellationRequested)
+                if (openBudgetMs > 200 &&
+                    Volatile.Read(ref _disposed) == 0 &&
+                    !ct.IsCancellationRequested &&
+                    !NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive)
                 {
                     opened = OpenCarrierForSlot(slotToOpen, startEdgeIndex, Math.Min(openBudgetMs, 6500), ct);
                 }
 
                 H2Carrier discard = null;
                 H2Carrier chosen = null;
+                bool vpnNowActive = NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive;
+                bool epochCurrent = Interlocked.Read(ref _carrierEpoch) == openEpoch;
                 lock (_carrierLock)
                 {
                     _slotOpening[slotToOpen] = false;
                     _slotPendingFlows[slotToOpen] = Math.Max(0, _slotPendingFlows[slotToOpen] - 1);
 
-                    if (opened != null && opened.IsOpen && Volatile.Read(ref _disposed) == 0 && !ct.IsCancellationRequested)
+                    if (opened != null && opened.IsOpen && epochCurrent && !vpnNowActive &&
+                        Volatile.Read(ref _disposed) == 0 && !ct.IsCancellationRequested)
                     {
                         if (_carriers[slotToOpen] == null)
                         {
@@ -1337,7 +1420,7 @@ namespace NetPulse.Bypass
                         discard = opened;
                     }
 
-                    if (chosen == null && Volatile.Read(ref _disposed) == 0 && !ct.IsCancellationRequested)
+                    if (chosen == null && !vpnNowActive && Volatile.Read(ref _disposed) == 0 && !ct.IsCancellationRequested)
                     {
                         H2Carrier fallback = FindLeastLoadedOpenCarrierLocked();
                         if (fallback != null)
@@ -1467,6 +1550,12 @@ namespace NetPulse.Bypass
                 Monitor.PulseAll(_carrierLock);
             }
             CloseFlowsForCarrier(dead);
+            // 3. Reclaim 1 MB LOH RX rings promptly when WARP goes idle (0 pooled rings at 0 carriers!)
+            if (_flows.IsEmpty)
+            {
+                TrimIdleRxRingPool(ActiveCarrierCount > 0 ? 1 : 0);
+            }
+
             UpdateMaintenanceTimerCadence(false);
         }
 
@@ -1481,6 +1570,10 @@ namespace NetPulse.Bypass
             flow.ReleaseCarrierSlotOnce();
             if (_flows.IsEmpty)
             {
+                if (ActiveCarrierCount == 0)
+                {
+                    TrimIdleRxRingPool(0);
+                }
                 UpdateMaintenanceTimerCadence(false);
             }
         }
@@ -1666,6 +1759,12 @@ namespace NetPulse.Bypass
                         }
                     }
                 }
+            }
+
+            // 3. Reclaim 1 MB LOH RX rings promptly when WARP goes idle (0 pooled rings at 0 carriers!)
+            if (_flows.IsEmpty)
+            {
+                TrimIdleRxRingPool(ActiveCarrierCount > 0 ? 1 : 0);
             }
 
             UpdateMaintenanceTimerCadence(false);
@@ -1901,7 +2000,8 @@ namespace NetPulse.Bypass
                         return null;
                     }
                     MasqueIdentity id = new MasqueIdentity(key, pubSpki, peerSpki, ipBytes, accountId);
-                    id.EnsureClientCertContext();
+                    IntPtr warmCert = id.EnsureClientCertContext();
+                    if (warmCert != IntPtr.Zero) NativeSchannel.CertFreeCertificateContext(warmCert);
                     return id;
                 }
                 catch
@@ -2027,7 +2127,8 @@ namespace NetPulse.Bypass
                     throw new IOException("WARP masque peer SPKI invalid");
 
                 MasqueIdentity id = new MasqueIdentity(key, pubSpki, peerSpki, tunnelIp, accountId);
-                id.EnsureClientCertContext();
+                IntPtr warmCert = id.EnsureClientCertContext();
+                if (warmCert != IntPtr.Zero) NativeSchannel.CertFreeCertificateContext(warmCert);
                 return id;
             }
             catch
@@ -2367,7 +2468,7 @@ namespace NetPulse.Bypass
             if (dialMs <= 100 || ct.IsCancellationRequested)
                 throw new TimeoutException("TCP connect timeout to " + ipStr);
 
-            Socket raw = DialPhysicalTcp(IPAddress.Parse(ipStr), 443, dialMs, ct);
+            Socket raw = DialPhysicalTcp(IPAddress.Parse(ipStr), 443, dialMs, ct, false);
             if (raw == null)
                 throw new IOException("TCP connect timeout to " + ipStr);
 
@@ -2468,14 +2569,17 @@ namespace NetPulse.Bypass
             return DialPhysicalTcp(dstIp, dstPort, timeoutMs, CancellationToken.None);
         }
 
-        private static Socket DialPhysicalTcp(IPAddress dstIp, int dstPort, int timeoutMs, CancellationToken ct)
+        private static Socket DialPhysicalTcp(IPAddress dstIp, int dstPort, int timeoutMs, CancellationToken ct, bool bulkCarrier = true)
         {
             if (ct.IsCancellationRequested) return null;
             Socket s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             try
             {
                 try { s.NoDelay = true; } catch { }
-                try { s.ReceiveBufferSize = KernelSocketBufSize; s.SendBufferSize = KernelSocketBufSize; } catch { }
+                if (bulkCarrier)
+                {
+                    try { s.ReceiveBufferSize = KernelSocketBufSize; s.SendBufferSize = KernelSocketBufSize; } catch { }
+                }
                 try { s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
 
                 if (PhysicalInterfaceRouter.ActivePhysicalIpv4IfIndex > 0)
@@ -3075,7 +3179,7 @@ namespace NetPulse.Bypass
                 Interlocked.Increment(ref _resourceRefCount);
                 try
                 {
-                    Thread txThread = new Thread(TxLoop);
+                    Thread txThread = new Thread(TxLoop, 262144);
                     txThread.IsBackground = true;
                     txThread.Name = "NetPulse-WarpMasqueH2-Tx-" + SlotIndex;
                     txThread.Start();
@@ -3089,7 +3193,7 @@ namespace NetPulse.Bypass
                 Interlocked.Increment(ref _resourceRefCount);
                 try
                 {
-                    Thread rxThread = new Thread(ReadLoop);
+                    Thread rxThread = new Thread(ReadLoop, 262144);
                     rxThread.IsBackground = true;
                     rxThread.Name = "NetPulse-WarpMasqueH2-Rx-" + SlotIndex;
                     rxThread.Start();
@@ -3718,7 +3822,7 @@ namespace NetPulse.Bypass
                                 if (Volatile.Read(ref _pendingTxWindowUpdateDelta) > 0)
                                     continue;
                                 fcBlockedSinceMs = 0L;
-                                Monitor.Wait(_txQueueLock, 1000);
+                                Monitor.Wait(_txQueueLock, 5000);
                                 continue;
                             }
                             else
@@ -4365,7 +4469,14 @@ namespace NetPulse.Bypass
                     _capsuleOff += consumed;
                     _capsuleLen -= consumed;
                 }
-                if (_capsuleLen == 0) _capsuleOff = 0;
+                if (_capsuleLen == 0)
+                {
+                    _capsuleOff = 0;
+                    if (_capsuleBuf != null && _capsuleBuf.Length > 65536)
+                    {
+                        _capsuleBuf = new byte[65536];
+                    }
+                }
             }
 
             public void Dispose()
@@ -4378,6 +4489,12 @@ namespace NetPulse.Bypass
                 Interlocked.Exchange(ref _open, 0);
                 lock (_txQueueLock)
                 {
+                    Array.Clear(_txDataRing, 0, _txDataRing.Length);
+                    _txDataHead = 0;
+                    _txDataTail = 0;
+                    _txDataCount = 0;
+                    _txQueuedBytes = 0;
+                    _txCtrlQueue.Clear();
                     Monitor.PulseAll(_txQueueLock);
                 }
                 try { _sock.Close(); } catch { }
@@ -4405,6 +4522,11 @@ namespace NetPulse.Bypass
                             _hasCred = false;
                             try { NativeSchannel.FreeCredentialsHandle(ref _hCred); } catch { }
                         }
+                        _tlsRxBuf = null;
+                        _plainBuf = null;
+                        _capsuleBuf = null;
+                        _txEncScratch = null;
+                        _h2PayloadScratch = null;
                     }
                 }
             }
@@ -4653,7 +4775,7 @@ namespace NetPulse.Bypass
                         }
                         else
                         {
-                            Monitor.Wait(_lock, 250);
+                            Monitor.Wait(_lock, 1000);
                         }
                     }
 
@@ -5087,6 +5209,8 @@ namespace NetPulse.Bypass
                         _rxEof = true;
                         _closed = true;
                         _txUnacked.Clear();
+                        _rxOoo.Clear();
+                        _rxOooBytes = 0;
                         if (_rxCount == 0)
                         {
                             ringToReturn = DetachRxRingLocked();

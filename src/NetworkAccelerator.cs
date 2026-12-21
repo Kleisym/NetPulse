@@ -729,12 +729,85 @@ namespace NetPulse.Bypass
             return exeName;
         }
 
+        private static bool MatchesThirdPartyVpnOrTunnelKeyword(string combined)
+        {
+            return combined == "tun" ||
+                   combined == "wg0" ||
+                   combined == "wg1" ||
+                   combined == "awg0" ||
+                   combined == "awg1" ||
+                   combined.Contains("wintun") ||
+                   combined.Contains("wireguard") ||
+                   combined.Contains("amnezia") ||
+                   combined.Contains("tap-") ||
+                   combined.Contains("tap0") ||
+                   combined.Contains("tap ") ||
+                   combined.Contains("tap_") ||
+                   combined.Contains("tap_windows") ||
+                   combined.Contains("utun") ||
+                   combined.Contains("tun0") ||
+                   combined.Contains("tun-") ||
+                   combined.Contains("-tun") ||
+                   combined.Contains(" tun") ||
+                   combined.Contains("tun ") ||
+                   combined.Contains("(tun)") ||
+                   combined.Contains("tun_") ||
+                   combined.Contains("tun2socks") ||
+                   combined.Contains("tunnel") ||
+                   combined.Contains("hiddify") ||
+                   combined.Contains("sing-box") ||
+                   combined.Contains("singbox") ||
+                   combined.Contains("clash") ||
+                   combined.Contains("mihomo") ||
+                   combined.Contains("nekoray") ||
+                   combined.Contains("nekobox") ||
+                   combined.Contains("throne") ||
+                   combined.Contains("karing") ||
+                   combined.Contains("v2ray") ||
+                   combined.Contains("xray") ||
+                   combined.Contains("shadowsocks") ||
+                   combined.Contains("mullvad") ||
+                   combined.Contains("expressvpn") ||
+                   combined.Contains("windscribe") ||
+                   combined.Contains("surfshark") ||
+                   combined.Contains("adguard") ||
+                   combined.Contains("kaspersky") ||
+                   combined.Contains("openvpn") ||
+                   combined.Contains("ovpn") ||
+                   combined.Contains("softether") ||
+                   combined.Contains("pritunl") ||
+                   combined.Contains("anyconnect") ||
+                   combined.Contains("fortinet") ||
+                   combined.Contains("globalprotect") ||
+                   combined.Contains("pan-gp") ||
+                   combined.Contains("hamachi") ||
+                   combined.Contains("radmin") ||
+                   combined.Contains("zerotier") ||
+                   combined.Contains("tailscale") ||
+                   combined.Contains("outline") ||
+                   combined.Contains("nordlynx") ||
+                   combined.Contains("proton") ||
+                   combined.Contains("cloudflare") ||
+                   combined.Contains("warp") ||
+                   combined.Contains("happ") ||
+                   combined.Contains("psiphon") ||
+                   combined.Contains("lantern") ||
+                   combined.Contains("ivpn") ||
+                   combined.Contains("cyberghost") ||
+                   combined.Contains("goodbyedpi") ||
+                   combined.Contains("zapret") ||
+                   combined.Contains("byedpi") ||
+                   combined.Contains("sota") ||
+                   combined.Contains("notvpn") ||
+                   combined.Contains("vpnus") ||
+                   combined.Contains("vpn");
+        }
+
         public static bool IsIgnoredVirtualAdapter(string name, string description)
         {
             string combined = ((name ?? "") + " " + (description ?? "")).ToLowerInvariant();
             if (combined.Length == 0) return false;
-            return combined == "tun" ||
-                   combined.Contains("vethernet") ||
+            return combined.Contains("vethernet") ||
                    combined.Contains("hyper-v") ||
                    combined.Contains("wsl") ||
                    combined.Contains("docker") ||
@@ -747,61 +820,8 @@ namespace NetPulse.Bypass
                    combined.Contains("6to4") ||
                    combined.Contains("loopback") ||
                    combined.Contains("npcap") ||
-                   combined.Contains("radmin") ||
-                   combined.Contains("amnezia") ||
-                   combined.Contains("wireguard") ||
-                   combined.Contains("wintun") ||
                    combined.Contains("netpulse") ||
-                   combined.Contains("utun") ||
-                   combined.Contains("tun0") ||
-                   combined.Contains("tun-") ||
-                   combined.Contains("-tun") ||
-                   combined.Contains(" tun") ||
-                   combined.Contains("tun ") ||
-                   combined.Contains("(tun)") ||
-                   combined.Contains("tun_") ||
-                   combined.Contains("tunnel") ||
-                   combined.Contains("tap-") ||
-                   combined.Contains("tap0") ||
-                   combined.Contains("tap ") ||
-                   combined.Contains("tap_") ||
-                   combined.Contains("tap_windows") ||
-                   combined.Contains("hiddify") ||
-                   combined.Contains("sing-box") ||
-                   combined.Contains("singbox") ||
-                   combined.Contains("clash") ||
-                   combined.Contains("mihomo") ||
-                   combined.Contains("nekoray") ||
-                   combined.Contains("nekobox") ||
-                   combined.Contains("throne") ||
-                   combined.Contains("v2ray") ||
-                   combined.Contains("xray") ||
-                   combined.Contains("mullvad") ||
-                   combined.Contains("expressvpn") ||
-                   combined.Contains("windscribe") ||
-                   combined.Contains("surfshark") ||
-                   combined.Contains("adguard") ||
-                   combined.Contains("kaspersky") ||
-                   combined.Contains("openvpn") ||
-                   combined.Contains("softether") ||
-                   combined.Contains("pritunl") ||
-                   combined.Contains("anyconnect") ||
-                   combined.Contains("fortinet") ||
-                   combined.Contains("globalprotect") ||
-                   combined.Contains("pan-gp") ||
-                   combined.Contains("hamachi") ||
-                   combined.Contains("cloudflare") ||
-                   combined.Contains("warp") ||
-                   combined.Contains("happ") ||
-                   combined.Contains("zerotier") ||
-                   combined.Contains("tailscale") ||
-                   combined.Contains("nordlynx") ||
-                   combined.Contains("proton") ||
-                   combined.Contains("outline") ||
-                   combined.Contains("sota") ||
-                   combined.Contains("notvpn") ||
-                   combined.Contains("vpnus") ||
-                   combined.Contains("vpn");
+                   MatchesThirdPartyVpnOrTunnelKeyword(combined);
         }
 
         public static bool IsThirdPartyVpnAdapter(string name, string description)
@@ -824,67 +844,74 @@ namespace NetPulse.Bypass
                 combined.Contains("npcap"))
                 return false;
 
-            return combined == "tun" ||
-                   combined.Contains("wintun") ||
-                   combined.Contains("wireguard") ||
-                   combined.Contains("amnezia") ||
-                   combined.Contains("tap-") ||
-                   combined.Contains("tap0") ||
-                   combined.Contains("tap ") ||
-                   combined.Contains("tap_") ||
-                   combined.Contains("tap_windows") ||
-                   combined.Contains("utun") ||
-                   combined.Contains("tun0") ||
-                   combined.Contains("tun-") ||
-                   combined.Contains("-tun") ||
-                   combined.Contains(" tun") ||
-                   combined.Contains("tun ") ||
-                   combined.Contains("(tun)") ||
-                   combined.Contains("tun_") ||
-                   combined.Contains("tunnel") ||
-                   combined.Contains("hiddify") ||
-                   combined.Contains("sing-box") ||
-                   combined.Contains("singbox") ||
-                   combined.Contains("clash") ||
-                   combined.Contains("mihomo") ||
-                   combined.Contains("nekoray") ||
-                   combined.Contains("nekobox") ||
-                   combined.Contains("throne") ||
-                   combined.Contains("v2ray") ||
-                   combined.Contains("xray") ||
-                   combined.Contains("mullvad") ||
-                   combined.Contains("expressvpn") ||
-                   combined.Contains("windscribe") ||
-                   combined.Contains("surfshark") ||
-                   combined.Contains("adguard") ||
-                   combined.Contains("kaspersky") ||
-                   combined.Contains("openvpn") ||
-                   combined.Contains("softether") ||
-                   combined.Contains("pritunl") ||
-                   combined.Contains("anyconnect") ||
-                   combined.Contains("fortinet") ||
-                   combined.Contains("globalprotect") ||
-                   combined.Contains("pan-gp") ||
-                   combined.Contains("hamachi") ||
-                   combined.Contains("radmin") ||
-                   combined.Contains("zerotier") ||
-                   combined.Contains("tailscale") ||
-                   combined.Contains("outline") ||
-                   combined.Contains("nordlynx") ||
-                   combined.Contains("proton") ||
-                   combined.Contains("cloudflare") ||
-                   combined.Contains("warp") ||
-                   combined.Contains("happ") ||
-                   combined.Contains("sota") ||
-                   combined.Contains("notvpn") ||
-                   combined.Contains("vpnus") ||
-                   combined.Contains("vpn");
+            return MatchesThirdPartyVpnOrTunnelKeyword(combined);
         }
 
         public static bool IsOwnNetPulseTunnelAdapter(string name, string description)
         {
+            return IsOwnNetPulseTunnelAdapter(name, description, 0u);
+        }
+
+        public static bool IsOwnNetPulseTunnelAdapter(string name, string description, uint ipv4AddrHostOrder)
+        {
             string combined = ((name ?? "") + " " + (description ?? "")).ToLowerInvariant();
-            return combined.Length > 0 && combined.Contains("netpulse");
+            if (combined.Length > 0 && combined.Contains("netpulse"))
+                return true;
+            // Zero false positives even if Windows temporarily names our Wintun adapter "Ethernet N" before friendly-name propagation
+            if (ipv4AddrHostOrder == WintunHybridEngine.TunnelIpv4HostOrder &&
+                (combined.Length == 0 || combined.Contains("wintun") || combined.Contains("tunnel")))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        public static bool IsExternalDpiToolProcessName(string processName)
+        {
+            if (string.IsNullOrWhiteSpace(processName)) return false;
+            string p = processName.Trim().ToLowerInvariant();
+            if (p.EndsWith(".exe", StringComparison.Ordinal))
+            {
+                p = p.Substring(0, p.Length - 4);
+            }
+            return p == "goodbyedpi" ||
+                   p == "winws" ||
+                   p == "winws2" ||
+                   p == "byedpi" ||
+                   p == "ciadpi" ||
+                   p == "spoofdpi";
+        }
+
+        private static readonly string[] ExternalDpiToolNames = new string[]
+        {
+            "goodbyedpi", "winws", "winws2", "byedpi", "ciadpi", "spoofdpi"
+        };
+
+        /// <summary>
+        /// On-demand coexistence check for running external DPI bypass processes (GoodbyeDPI / Zapret / ByeDPI).
+        /// Never called on packet hot paths.
+        /// </summary>
+        public static string DetectRunningExternalDpiTool()
+        {
+            for (int i = 0; i < ExternalDpiToolNames.Length; i++)
+            {
+                string name = ExternalDpiToolNames[i];
+                try
+                {
+                    Process[] procs = Process.GetProcessesByName(name);
+                    bool found = procs != null && procs.Length > 0;
+                    if (procs != null)
+                    {
+                        for (int j = 0; j < procs.Length; j++)
+                        {
+                            try { procs[j].Dispose(); } catch { }
+                        }
+                    }
+                    if (found) return name;
+                }
+                catch { }
+            }
+            return "";
         }
 
         public static bool IsExcludedTunnelOrVpnAdapter(string name, string description)
@@ -920,6 +947,7 @@ namespace NetPulse.Bypass
             public uint Ipv4IfIndex;
             public uint Ipv6IfIndex;
             public bool HasDefaultGateway;
+            public uint Ipv4AddressHostOrder;
         }
 
         public sealed class VpnSymbiosisSnapshot
@@ -932,6 +960,8 @@ namespace NetPulse.Bypass
             public readonly uint[] ExcludedIfIndices;
             public readonly string ActiveVpnName;
             public readonly string FingerprintToken;
+
+            public bool SplitTunnelVpnActive => HasAnyThirdPartyVpn && !FullTunnelVpnActive;
 
             public VpnSymbiosisSnapshot(
                 bool fullTunnelVpnActive,
@@ -955,6 +985,7 @@ namespace NetPulse.Bypass
         private static string _lastNotifiedVpnName = "";
         private static int _vpnMonitorStarted;
         private static int _vpnRefreshInFlight;
+        private static int _vpnRefreshPending;
         private static int _vpnHasRefreshedOnce;
         private static long _vpnOsProbeCount;
         private static Timer _vpnRefreshTimer;
@@ -1031,17 +1062,32 @@ namespace NetPulse.Bypass
                 !WinDivertEngine.IsAnyInstanceRunning && !WintunHybridEngine.IsAnyInstanceRunning)
                 return;
             if (Interlocked.CompareExchange(ref _vpnRefreshInFlight, 1, 0) != 0)
+            {
+                // Coalesce rapid NetworkAddressChanged events during VPN connect/disconnect so the final settled route is never missed
+                if (!fromTimer)
+                {
+                    Interlocked.Exchange(ref _vpnRefreshPending, 1);
+                }
                 return;
+            }
 
             Task.Run(() =>
             {
                 try
                 {
-                    RefreshVpnSymbiosisSnapshotNow();
+                    int passes = 0;
+                    do
+                    {
+                        Interlocked.Exchange(ref _vpnRefreshPending, 0);
+                        RefreshVpnSymbiosisSnapshotNow();
+                        passes++;
+                    }
+                    while (passes < 3 && Volatile.Read(ref _vpnRefreshPending) != 0 && Volatile.Read(ref _testOverrideSnapshot) == null);
                 }
                 catch { }
                 finally
                 {
+                    Interlocked.Exchange(ref _vpnRefreshPending, 0);
                     Interlocked.Exchange(ref _vpnRefreshInFlight, 0);
                 }
             });
@@ -1077,8 +1123,13 @@ namespace NetPulse.Bypass
             fireName = nextFull ? nextName : "";
         }
 
-        private static void RaiseVpnSymbiosisChangedSafe(bool fullTunnel, string vpnName)
+        private static void RaiseVpnSymbiosisChangedSafe(bool fullTunnel, string vpnName, bool isRealOsTransition = false)
         {
+            if (isRealOsTransition)
+            {
+                // Refresh stale DoH sockets/caches cleanly without flushing Windows OS DNS cache
+                try { DohResolver.OnVpnTransition(fullTunnel); } catch { }
+            }
             Action<bool, string> handler = OnVpnSymbiosisChanged;
             if (handler != null)
             {
@@ -1112,7 +1163,7 @@ namespace NetPulse.Bypass
             }
             if (shouldFire)
             {
-                RaiseVpnSymbiosisChangedSafe(fireFull, fireName);
+                RaiseVpnSymbiosisChangedSafe(fireFull, fireName, isRealOsTransition: true);
             }
         }
 
@@ -1159,9 +1210,9 @@ namespace NetPulse.Bypass
                 {
                     VpnAdapterProbeInfo a = adapters[i];
                     if (!a.IsUp) continue;
-                    // NetPulse 7.0 (RC4): Never treat NetPulse's own Wintun TUN adapter as an external VPN
-                    // or bake its ifIndex into VpnSymbiosisSnapshot.FingerprintToken / ActiveVpnName!
-                    if (IsOwnNetPulseTunnelAdapter(a.Name, a.Description)) continue;
+                    // NetPulse 7.0 (RC4) + v2.1.2: Never treat NetPulse's own Wintun TUN adapter as an external VPN
+                    // or bake its ifIndex into VpnSymbiosisSnapshot.FingerprintToken / ActiveVpnName (even if Windows renames it)!
+                    if (IsOwnNetPulseTunnelAdapter(a.Name, a.Description, a.Ipv4AddressHostOrder)) continue;
                     bool isThirdParty = IsThirdPartyVpnAdapter(a.Name, a.Description);
                     bool isExcluded = isThirdParty || IsExcludedTunnelOrVpnAdapter(a.Name, a.Description);
                     if (!isExcluded) continue;
@@ -1261,7 +1312,7 @@ namespace NetPulse.Bypass
                         if (IsOwnNetPulseTunnelAdapter(ni.Name, ni.Description)) continue;
                         if (!IsExcludedTunnelOrVpnAdapter(ni.Name, ni.Description)) continue;
 
-                        uint v4If = 0, v6If = 0;
+                        uint v4If = 0, v6If = 0, v4Addr = 0;
                         bool hasGw = false;
                         IPInterfaceProperties props = ni.GetIPProperties();
                         if (props != null)
@@ -1278,9 +1329,31 @@ namespace NetPulse.Bypass
                                     v6If = (uint)props.GetIPv6Properties().Index;
                             }
                             catch { }
+                            if (props.UnicastAddresses != null)
+                            {
+                                foreach (UnicastIPAddressInformation ua in props.UnicastAddresses)
+                                {
+                                    if (ua.Address != null && ua.Address.AddressFamily == AddressFamily.InterNetwork)
+                                    {
+                                        byte[] ab = ua.Address.GetAddressBytes();
+                                        if (ab.Length == 4)
+                                        {
+                                            uint hOrder = ((uint)ab[0] << 24) | ((uint)ab[1] << 16) | ((uint)ab[2] << 8) | ab[3];
+                                            if (hOrder == WintunHybridEngine.TunnelIpv4HostOrder)
+                                            {
+                                                v4Addr = hOrder;
+                                                break;
+                                            }
+                                            if (v4Addr == 0u) v4Addr = hOrder;
+                                        }
+                                    }
+                                }
+                            }
                             if (props.GatewayAddresses != null && props.GatewayAddresses.Count > 0)
                                 hasGw = true;
                         }
+
+                        if (IsOwnNetPulseTunnelAdapter(ni.Name, ni.Description, v4Addr)) continue;
 
                         list.Add(new VpnAdapterProbeInfo
                         {
@@ -1289,7 +1362,8 @@ namespace NetPulse.Bypass
                             IsUp = true,
                             Ipv4IfIndex = v4If,
                             Ipv6IfIndex = v6If,
-                            HasDefaultGateway = hasGw
+                            HasDefaultGateway = hasGw,
+                            Ipv4AddressHostOrder = v4Addr
                         });
                     }
                     catch { }
@@ -1323,7 +1397,7 @@ namespace NetPulse.Bypass
             }
             if (shouldFire)
             {
-                RaiseVpnSymbiosisChangedSafe(fireFull, fireName);
+                RaiseVpnSymbiosisChangedSafe(fireFull, fireName, isRealOsTransition: true);
             }
         }
 
@@ -2341,9 +2415,12 @@ namespace NetPulse.Bypass
                 Interlocked.Exchange(ref _lastResumeUtcTicks, nowUtcTicks);
                 Interlocked.Increment(ref _dispatchCount);
 
+                try { NetworkAccelerator.InvalidateCanonicalFingerprintCache(); } catch { }
                 try { NetworkAccelerator.RefreshVpnSymbiosisSnapshotNow(); } catch { }
+                string resumeFp = null;
+                try { resumeFp = NetworkAccelerator.BuildCanonicalNetworkFingerprint(); } catch { }
                 try { DohResolver.OnPowerResume(); } catch { }
-                try { IspStrategyCore.OnPowerResume(); } catch { }
+                try { IspStrategyCore.OnPowerResume(resumeFp); } catch { }
                 try { TelegramWssFront.OnPowerResume(); } catch { }
 
                 Action[] snapshot;
