@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $OutExe = Join-Path $DistDir "NetPulse.exe"
-$OutZip = Join-Path $DistDir "NetPulse-v2.1.0-Portable.zip"
+$OutZip = Join-Path $DistDir "NetPulse-v2.1.1-Portable.zip"
 $GuideTxt = Join-Path $DistDir "HOW_TO_USE_RU.txt"
 $Manifest = Join-Path $SrcDir "app.manifest"
 $AppIcon = Join-Path $SrcDir "netpulse.ico"
@@ -190,7 +190,7 @@ function Invoke-NetPulseCompile {
 $StageExe = Join-Path $DistDir "NetPulse.stage.exe"
 if (Test-Path $StageExe) { Remove-Item -Force $StageExe -ErrorAction SilentlyContinue }
 
-Write-Host "Compiling clean standalone single-file NetPulse.exe v2.1.0.0 (requireAdministrator, zero UPX/obfuscation)..."
+Write-Host "Compiling clean standalone single-file NetPulse.exe v2.1.1.0 (requireAdministrator, zero UPX/obfuscation)..."
 Invoke-NetPulseCompile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe"
 
 if (Test-Path $OutExe) {
@@ -224,18 +224,24 @@ $FileInfo = Get-Item $OutExe
 $Sha256 = Get-Sha256Hex $OutExe
 Write-Host "Successfully built: $($FileInfo.FullName) ($($FileInfo.Length) bytes, SHA256=$Sha256)"
 
-# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v2.1.0
+# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v2.1.1
 $GuideLines = @(
     "======================================================================",
-    "  NetPulse v2.1.0 — Интерактивный 3D-куб, YouTube, SoundCloud и WARP",
+    "  NetPulse v2.1.1 — Discord Voice 104.29/19, быстрые Shorts и 3D-куб",
     "  (1 файл .exe · YouTube · Shorts · SoundCloud · Discord · Telegram · Игры)",
     "======================================================================",
     "",
-    "NetPulse 2.1 (NetPulse.exe) — строгая лёгкая утилита в одном файле для",
-    "Windows с интерактивным вращающимся 3D-кубом, быстрым обходом YouTube,",
-    "Shorts, SoundCloud, Discord и Telegram и минимальной нагрузкой на ПК.",
+    "NetPulse 2.1.1 (NetPulse.exe) — строгая лёгкая утилита в одном файле для",
+    "Windows с интерактивным вращающимся 3D-кубом, исправленным голосом Discord,",
+    "YouTube, Shorts, SoundCloud, Telegram и минимальной нагрузкой на ПК.",
     "",
-    "Главное в NetPulse 2.1:",
+    "Главное в NetPulse 2.1.1:",
+    "  • Исправлен Discord Voice (5000 мс / таймаут пинга):",
+    "    - Добавлен статический маршрут 104.29.128.0/19 (Cloudflare Spectrum Voice),",
+    "      так как Discord передаёт IP голосового сервера напрямую без DNS;",
+    "    - Проверенный отклик на 104.29.146.64:19302: 68–71 мс (5/5).",
+    "  • Ускорены YouTube Shorts при мёртвых узлах rr4/rr5 (95.181.16.15/.16):",
+    "    - Таймаут SYN снижен с 3.5с до 900 мс с быстрым RST failover на rr1–rr3.",
     "  • Интерактивный 3D-куб блокировки (чистый GDI+, 0% CPU в простое):",
     "    - Вращается мышью с инерцией и раскрывает грани при включении защиты;",
     "    - 6 граней: Защита, Сервисы, Игры 0мс, WARP/Сеть, Настройки, Журнал;",
@@ -273,7 +279,7 @@ $GuideLines = @(
 [System.IO.File]::WriteAllText($GuideTxt, ($GuideLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Successfully generated guide: $GuideTxt"
 
-# Package NetPulse-v2.1.0-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
+# Package NetPulse-v2.1.1-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
 if (Test-Path $OutZip) {
     Remove-Item -Force $OutZip
 }

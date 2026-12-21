@@ -24,7 +24,7 @@ namespace NetPulse.Bypass
             {
 
             log.WriteLine("==================================================================");
-            log.WriteLine(" NetPulse 2.1 (Windows PC) — Automated Self-Test Suite v2.1");
+            log.WriteLine(" NetPulse 2.1.1 (Windows PC) — Automated Self-Test Suite v2.1.1");
             log.WriteLine("==================================================================");
 
             // 1. TLS ClientHello SNI Multi-Splitter Test (Zero-Sleep 2-Record SNI Midpoint Split + 3-Record Aggressive)
@@ -448,7 +448,7 @@ namespace NetPulse.Bypass
                 string expectedRoot = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "NetPulse", "drivers", WinDivertNative.NativeCacheVersion);
-                if (WinDivertNative.NativeCacheVersion != "v2.1" ||
+                if (WinDivertNative.NativeCacheVersion != "v2.1.1" ||
                     string.IsNullOrEmpty(activeDir) ||
                     !activeDir.StartsWith(expectedRoot, StringComparison.OrdinalIgnoreCase))
                 {
@@ -1255,6 +1255,18 @@ namespace NetPulse.Bypass
             catch (Exception ex)
             {
                 log.WriteLine("[FAIL] 65. NetPulse V2.1 (3D Cube, YouTube GGC, SoundCloud No-OOB, WARP NoSni & Diet): " + ex.Message);
+                failed++;
+            }
+
+            // 66. NetPulse V2.1.1 (Discord Spectrum Voice 104.29.128.0/19 Static Route & Dead Local GGC SYN Fast-Fail)
+            try
+            {
+                RunTest66_NetPulseV211DiscordSpectrumAndDeadGgcFastFail(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 66. NetPulse V2.1.1 (Discord 104.29.128/19 Route & Dead GGC Fast-Fail): " + ex.Message);
                 failed++;
             }
 
@@ -6027,17 +6039,17 @@ namespace NetPulse.Bypass
             string manualPath = Path.Combine(projRoot, "dist", "HOW_TO_USE_RU.txt");
             if (buildPs1.Contains("Stop-Process"))
                 throw new Exception("build.ps1 still contains unsafe Stop-Process");
-            if (!programCs.Contains("[assembly: AssemblyVersion(\"2.1.0.0\")]") ||
-                (!mainFormCs.Contains("NetPulse 2.1") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
+            if (!programCs.Contains("[assembly: AssemblyVersion(\"2.1.1.0\")]") ||
+                (!mainFormCs.Contains("NetPulse 2.1.1") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
                 mainFormCs.Contains("ShowBalloonTip") ||
-                !buildPs1.Contains("NetPulse v2.1"))
+                !buildPs1.Contains("NetPulse v2.1.1"))
                 throw new Exception("AssemblyVersion / MainForm title / build.ps1 / zero-ShowBalloonTip check failed");
             bool runningUnderProjectTree = AppDomain.CurrentDomain.BaseDirectory.StartsWith(projRoot, StringComparison.OrdinalIgnoreCase);
             if (runningUnderProjectTree && File.Exists(manualPath))
             {
                 string manualText = File.ReadAllText(manualPath, Encoding.UTF8);
-                if (!manualText.Contains("v2.1") && !manualText.Contains("2.1"))
-                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v2.1 version notes");
+                if (!manualText.Contains("v2.1.1") && !manualText.Contains("2.1.1"))
+                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v2.1.1 version notes");
             }
 
             // 6. v6.4 LAN Router DNS capture + Fake-IP/VPN exclusion in DnsCaptureFilter, CompactFallbackFilter Discord voice,
@@ -6501,7 +6513,7 @@ namespace NetPulse.Bypass
                         int n;
                         while ((n = client.Receive(rx)) > 0) ms.Write(rx, 0, n);
                         string statusResp = Encoding.UTF8.GetString(ms.ToArray());
-                        if (!statusResp.Contains("\"version\":\"2.1.0.0\"") ||
+                        if (!statusResp.Contains("\"version\":\"2.1.1.0\"") ||
                             !statusResp.Contains("\"voiceDecoyTtls\":[") ||
                             !statusResp.Contains("\"strategySummary\":") ||
                             !statusResp.Contains("\"estimatedTspuHop\":"))
@@ -6514,9 +6526,9 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (Program.AppVersionString != "2.1.0.0" ||
+            if (Program.AppVersionString != "2.1.1.0" ||
                 string.IsNullOrEmpty(Program.ShutdownForUpgradeEventName))
-                throw new Exception("Program v2.1.0 upgrade constants missing");
+                throw new Exception("Program v2.1.1 upgrade constants missing");
 
             byte[] stunReq = LiveBenchmarkRunner.BuildStunBindingRequest(new byte[12]);
             if (stunReq.Length != 20 || !PacketDesyncCodec.IsStunPacket(stunReq, 0, stunReq.Length))
@@ -6875,13 +6887,13 @@ namespace NetPulse.Bypass
             }
 
             // 5. Version & Source Integrity Audit (Zero TTL=117, 3-Domain DNS Probe, >=32KB Throttle Probe, Build Manifest)
-            if (Program.AppVersionString != "2.1.0.0" ||
-                IspStrategyCore.CacheVersionString != "2.1" ||
-                WinDivertNative.NativeCacheVersion != "v2.1" ||
-                WintunNative.NativeCacheVersion != "v2.1" ||
-                NetPulseBuild.ShortVersion != "2.1" ||
-                NetPulseBuild.Version != "2.1.0.0")
-                throw new Exception("v2.1.0 version constant mismatch");
+            if (Program.AppVersionString != "2.1.1.0" ||
+                IspStrategyCore.CacheVersionString != "2.1.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.1.1" ||
+                WintunNative.NativeCacheVersion != "v2.1.1" ||
+                NetPulseBuild.ShortVersion != "2.1.1" ||
+                NetPulseBuild.Version != "2.1.1.0")
+                throw new Exception("v2.1.1.0 version constant mismatch");
 
             string[] srcCandidates = new string[]
             {
@@ -8232,9 +8244,9 @@ namespace NetPulse.Bypass
                 try
                 {
                     EngineHealthSnapshot snap = healthProxy.GetHealthSnapshot();
-                    if (snap == null || snap.Version != "2.1.0.0" || snap.WorkingSetMb <= 0 ||
+                    if (snap == null || snap.Version != "2.1.1.0" || snap.WorkingSetMb <= 0 ||
                         !snap.YoutubeShortsReady || string.IsNullOrEmpty(snap.ActiveStrategySummary) ||
-                        !snap.ActiveStrategySummary.StartsWith("v2.1", StringComparison.Ordinal))
+                        !snap.ActiveStrategySummary.StartsWith("v2.1.1", StringComparison.Ordinal))
                         throw new Exception("EngineHealthSnapshot v7.0 invariant failed: ver=" +
                             (snap != null ? snap.Version : "null") + ", sum=" + (snap != null ? snap.ActiveStrategySummary : "null"));
 
@@ -8293,12 +8305,12 @@ namespace NetPulse.Bypass
         private static void RunV64ZeroDegradationAndUnifiedEngineTests(TextWriter log)
         {
             // 1. Version & Driver Cache Constants (v7.0.0)
-            if (NetPulseBuild.ShortVersion != "2.1" ||
-                NetPulseBuild.Version != "2.1.0.0" ||
-                NetPulseBuild.SemVer != "2.1.0" ||
-                IspStrategyCore.CacheVersionString != "2.1" ||
-                WinDivertNative.NativeCacheVersion != "v2.1" ||
-                WintunNative.NativeCacheVersion != "v2.1")
+            if (NetPulseBuild.ShortVersion != "2.1.1" ||
+                NetPulseBuild.Version != "2.1.1.0" ||
+                NetPulseBuild.SemVer != "2.1.1" ||
+                IspStrategyCore.CacheVersionString != "2.1.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.1.1" ||
+                WintunNative.NativeCacheVersion != "v2.1.1")
             {
                 throw new Exception("NetPulse v7.0.0 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
                     ", ver=" + NetPulseBuild.Version + ", wd=" + WinDivertNative.NativeCacheVersion + ", wt=" + WintunNative.NativeCacheVersion);
@@ -8704,11 +8716,11 @@ namespace NetPulse.Bypass
 
         private static void RunV65FullParityAcceleratorVpnAndP0FixTests(TextWriter log)
         {
-            // 1. Version & Build Constants (strictly 2.1)
+            // 1. Version & Build Constants (strictly 2.1.1)
             string sv = NetPulseBuild.ShortVersion;
-            if (sv != "2.1" ||
-                NetPulseBuild.SemVer != sv + ".0" ||
-                NetPulseBuild.Version != sv + ".0.0" ||
+            if (sv != "2.1.1" ||
+                NetPulseBuild.SemVer != sv ||
+                NetPulseBuild.Version != sv + ".0" ||
                 IspStrategyCore.CacheVersionString != sv ||
                 WinDivertNative.NativeCacheVersion != "v" + sv ||
                 WintunNative.NativeCacheVersion != "v" + sv)
@@ -10169,9 +10181,9 @@ namespace NetPulse.Bypass
 
         private static void RunV67Tls13StackTest(TextWriter log)
         {
-            // Verify build version constants stay pinned to 2.1
+            // Verify build version constants stay pinned to 2.1.1
             string svTls = NetPulseBuild.ShortVersion;
-            if (svTls != "2.1" || NetPulseBuild.SemVer != svTls + ".0" || NetPulseBuild.Version != svTls + ".0.0")
+            if (svTls != "2.1.1" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
                 throw new Exception("Version drift detected: " + NetPulseBuild.Version);
 
             // Verify TLS 1.3 helper: Win11/Server2022+ enables Tls13 (12288) | Tls12; Win10/Win7 safely falls back to Tls12
@@ -14603,13 +14615,13 @@ namespace NetPulse.Bypass
 
         private static void RunTest64_NetPulseV2WarpSoundCloudAndUiRedesign(TextWriter log)
         {
-            // 1. Version & branding strictly NetPulse V2.1 (2.1 / 2.1.0.0 / v2.1)
-            if (NetPulseBuild.ShortVersion != "2.1" ||
-                NetPulseBuild.Version != "2.1.0.0" ||
-                NetPulseBuild.SemVer != "2.1.0" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.1" ||
-                WinDivertNative.NativeCacheVersion != "v2.1" ||
-                WintunNative.NativeCacheVersion != "v2.1")
+            // 1. Version & branding strictly NetPulse V2.1.1 (2.1.1 / 2.1.1.0 / v2.1.1)
+            if (NetPulseBuild.ShortVersion != "2.1.1" ||
+                NetPulseBuild.Version != "2.1.1.0" ||
+                NetPulseBuild.SemVer != "2.1.1" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.1.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.1.1" ||
+                WintunNative.NativeCacheVersion != "v2.1.1")
             {
                 throw new Exception("NetPulse V2 branding/version constants mismatch: " + NetPulseBuild.DisplayName + " / " + NetPulseBuild.Version);
             }
@@ -14801,6 +14813,62 @@ namespace NetPulse.Bypass
                 throw new Exception("3D Cube STA verification failed: " + (cubeEx != null ? cubeEx.Message : "timeout"));
 
             log.WriteLine("[PASS] 65. NetPulse V2.1 (3D DPI Cube, YouTube 4-Leg GGC, SoundCloud No-OOB, WARP NoSni Ladder, Game Routing & Idle Diet) verified");
+        }
+
+        private static void RunTest66_NetPulseV211DiscordSpectrumAndDeadGgcFastFail(TextWriter log)
+        {
+            // 1. Discord Cloudflare Spectrum Voice CIDR 104.29.128.0/19 MUST be in StaticSplitRoutesV4 with IsDiscordVoice=true
+            //    (Discord delivers 104.29.x.x as raw IP literals over WSS with zero DNS lookup, causing 5000ms voice timeouts if unrouted!)
+            bool has10429 = false;
+            for (int i = 0; i < WintunHybridEngine.StaticSplitRoutesV4.Length; i++)
+            {
+                var r = WintunHybridEngine.StaticSplitRoutesV4[i];
+                string cidr = PacketDesyncCodec.FormatIPv4(r.NetworkHostOrder) + "/" + r.PrefixLength;
+                if (cidr == "104.29.128.0/19" && r.IsDiscordVoice)
+                {
+                    has10429 = true;
+                }
+            }
+            if (!has10429)
+                throw new Exception("WintunHybridEngine.StaticSplitRoutesV4 missing Discord Spectrum Voice 104.29.128.0/19 (IsDiscordVoice=true)!");
+
+            uint[] liveDiscordSpectrumIps =
+            {
+                (104u << 24) | (29u << 16) | (136u << 8) | 194u,
+                (104u << 24) | (29u << 16) | (146u << 8) | 64u,
+                (104u << 24) | (29u << 16) | (149u << 8) | 20u,
+                (104u << 24) | (29u << 16) | (155u << 8) | 187u,
+                (104u << 24) | (29u << 16) | (159u << 8) | 130u
+            };
+            foreach (uint ip in liveDiscordSpectrumIps)
+            {
+                if (!WintunHybridEngine.IsCoveredByStaticSplitRoute(ip))
+                    throw new Exception("StaticSplitRoutesV4 failed to cover Discord Spectrum Voice IP " + PacketDesyncCodec.FormatIPv4(ip));
+                if (!PacketDesyncCodec.IsKnownDiscordSpectrumOrGcpVoiceIPv4(ip, 19302))
+                    throw new Exception("IsKnownDiscordSpectrumOrGcpVoiceIPv4 missed " + PacketDesyncCodec.FormatIPv4(ip) + ":19302");
+            }
+            if (WintunHybridEngine.IsCoveredByStaticSplitRoute((104u << 24) | (21u << 16) | (50u << 8) | 60u))
+                throw new Exception("104.29.128.0/19 illegally bled onto shared Cloudflare 104.21.50.60!");
+
+            // 2. Dead local ISP GGC (rr4/rr5 95.181.16.15/.16) fast SYN timeout (900ms) + 2-strike 45s fast-fail
+            if (WintunHybridEngine.LocalIspGgcSynTimeoutMs != 900)
+                throw new Exception("Expected LocalIspGgcSynTimeoutMs == 900, got " + WintunHybridEngine.LocalIspGgcSynTimeoutMs);
+
+            using (var wt66 = new WintunHybridEngine())
+            {
+                long fakeNow = DateTime.UtcNow.Ticks;
+                wt66.UtcNowTicksOverrideForTest = delegate() { return fakeNow; };
+                uint deadRr4 = (95u << 24) | (181u << 16) | (16u << 8) | 15u;
+                if (wt66.RecordGgcRaceFailure(deadRr4))
+                    throw new Exception("Single rr4 failure prematurely tripped 2-strike threshold");
+                if (!wt66.RecordGgcRaceFailure(deadRr4) || !wt66.IsDead443GgcIpForTest(deadRr4))
+                    throw new Exception("Two dead rr4 SYN timeouts failed to mark 95.181.16.15 dead-443");
+                fakeNow += TimeSpan.FromSeconds(46).Ticks;
+                if (wt66.ShouldFastFailDead443Ggc(deadRr4))
+                    throw new Exception("Local ISP GGC 95.181.16.15 stayed blacklisted beyond 45s TTL!");
+            }
+
+            log.WriteLine("[PASS] 66. NetPulse V2.1.1 (Discord Spectrum Voice 104.29.128.0/19 Static Route & Dead Local GGC 900ms SYN Fast-Fail) verified");
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)

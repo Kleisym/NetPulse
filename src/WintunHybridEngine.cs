@@ -196,9 +196,11 @@ namespace NetPulse.Bypass
 
         public static readonly SplitRoutePrefix[] StaticSplitRoutesV4 = new SplitRoutePrefix[]
         {
-            // Discord Voice AS49544 range + Finland GCP Voice 35.217.0.0/16 (strictly NOT blanket 35.216.0.0/14!)
+            // Discord Voice AS49544 (66.22.192.0/18), Finland GCP (35.217.0.0/16) & Cloudflare Spectrum Voice (104.29.128.0/19)
+            // Discord delivers 104.29.128.0/19 endpoints as raw IP literals over WSS (zero DNS query!), so static /19 route is required.
             new SplitRoutePrefix(66, 22, 192, 0, 18, true),
             new SplitRoutePrefix(35, 217, 0, 0, 16, true),
+            new SplitRoutePrefix(104, 29, 128, 0, 19, true),
 
             // Telegram DC IPv4 ranges (matches PacketDesyncCodec.IsTelegramDcIPv4)
             new SplitRoutePrefix(149, 154, 160, 0, 20, false),
@@ -321,6 +323,7 @@ namespace NetPulse.Bypass
         internal const int Dead443GgcProbeIntervalSeconds = 180;
         internal const int LocalIspGgcDead443TtlSeconds = 45;
         internal const int LocalIspGgcDead443ProbeIntervalSeconds = 20;
+        internal const int LocalIspGgcSynTimeoutMs = 900;
         internal const int GgcParallelRaceBudgetMs = 2200;
         internal const int CachedStrategyFastProbeTimeoutMs = 350;
         internal const int GlobalGgcWarmMasqueHedgeDelayMs = 180;
@@ -6220,9 +6223,20 @@ namespace NetPulse.Bypass
                 }
 
                 IPAddress dstIp = IPAddress.Parse(dstIpStr);
-                remoteSock = DialPhysicalOutboundTcp(dstIp, origDstPort, 3500);
+                bool isLocalGgcIp = WarpMasqueH2Client.IsLocalIspGgcIpv4(origDstIpHostOrder);
+                int synTimeoutMs = isLocalGgcIp ? LocalIspGgcSynTimeoutMs : 3500;
+                remoteSock = DialPhysicalOutboundTcp(dstIp, origDstPort, synTimeoutMs);
                 if (remoteSock == null)
                 {
+                    if (origDstPort == 443 && !fullVpnAtAccept && isLocalGgcIp)
+                    {
+                        // Local ISP GGC node (e.g. dead rr4/rr5 95.181.16.15/.16) timed out on TCP SYN:
+                        // track dead-443 fast-fail (45s TTL / 20s probe) so Shorts fail over in <1ms instead of hanging 3.5s x retries!
+                        RecordGgcRaceFailure(origDstIpHostOrder);
+                        Interlocked.Increment(ref _blackholedGgcFastFailsCount);
+                        tunStream.Abort();
+                        return;
+                    }
                     // Physical TCP SYN blackholed on foreign TCP:443 -> surgical WARP MASQUE H2 failover!
                     if (origDstPort == 443 && !fullVpnAtAccept)
                     {
