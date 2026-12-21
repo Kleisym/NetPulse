@@ -24,7 +24,7 @@ namespace NetPulse.Bypass
             {
 
             log.WriteLine("==================================================================");
-            log.WriteLine(" NetPulse 7.0 (Windows PC) — Automated Self-Test Suite v7.0");
+            log.WriteLine(" NetPulse 2.0 (Windows PC) — Automated Self-Test Suite v2.0");
             log.WriteLine("==================================================================");
 
             // 1. TLS ClientHello SNI Multi-Splitter Test (Zero-Sleep 2-Record SNI Midpoint Split + 3-Record Aggressive)
@@ -448,7 +448,7 @@ namespace NetPulse.Bypass
                 string expectedRoot = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "NetPulse", "drivers", WinDivertNative.NativeCacheVersion);
-                if (WinDivertNative.NativeCacheVersion != "v7.0" ||
+                if (WinDivertNative.NativeCacheVersion != "v2.0" ||
                     string.IsNullOrEmpty(activeDir) ||
                     !activeDir.StartsWith(expectedRoot, StringComparison.OrdinalIgnoreCase))
                 {
@@ -1231,6 +1231,18 @@ namespace NetPulse.Bypass
             catch (Exception ex)
             {
                 log.WriteLine("[FAIL] 63. v7.0.0 Regression Fixes (DC5, Host-Keyed CDN, Sinkhole, PAC, MASQUE Gate, AC): " + ex.Message);
+                failed++;
+            }
+
+            // 64. NetPulse V2 (WARP API Anycast Ordering + Backoff, SoundCloud 5-Domain Coverage & Matte UI Redesign)
+            try
+            {
+                RunTest64_NetPulseV2WarpSoundCloudAndUiRedesign(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 64. NetPulse V2 (WARP API, SoundCloud & Matte UI): " + ex.Message);
                 failed++;
             }
 
@@ -5996,17 +6008,17 @@ namespace NetPulse.Bypass
             string manualPath = Path.Combine(projRoot, "dist", "HOW_TO_USE_RU.txt");
             if (buildPs1.Contains("Stop-Process"))
                 throw new Exception("build.ps1 still contains unsafe Stop-Process");
-            if (!programCs.Contains("[assembly: AssemblyVersion(\"7.0.0.0\")]") ||
-                (!mainFormCs.Contains("NetPulse 7.0") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
+            if (!programCs.Contains("[assembly: AssemblyVersion(\"2.0.0.0\")]") ||
+                (!mainFormCs.Contains("NetPulse 2.0") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
                 mainFormCs.Contains("ShowBalloonTip") ||
-                !buildPs1.Contains("NetPulse v7.0"))
+                !buildPs1.Contains("NetPulse v2.0"))
                 throw new Exception("AssemblyVersion / MainForm title / build.ps1 / zero-ShowBalloonTip check failed");
             bool runningUnderProjectTree = AppDomain.CurrentDomain.BaseDirectory.StartsWith(projRoot, StringComparison.OrdinalIgnoreCase);
             if (runningUnderProjectTree && File.Exists(manualPath))
             {
                 string manualText = File.ReadAllText(manualPath, Encoding.UTF8);
-                if (!manualText.Contains("v7.0") && !manualText.Contains("7.0"))
-                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v7.0 version notes");
+                if (!manualText.Contains("v2.0") && !manualText.Contains("2.0"))
+                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v2.0 version notes");
             }
 
             // 6. v6.4 LAN Router DNS capture + Fake-IP/VPN exclusion in DnsCaptureFilter, CompactFallbackFilter Discord voice,
@@ -6470,7 +6482,7 @@ namespace NetPulse.Bypass
                         int n;
                         while ((n = client.Receive(rx)) > 0) ms.Write(rx, 0, n);
                         string statusResp = Encoding.UTF8.GetString(ms.ToArray());
-                        if (!statusResp.Contains("\"version\":\"7.0.0.0\"") ||
+                        if (!statusResp.Contains("\"version\":\"2.0.0.0\"") ||
                             !statusResp.Contains("\"voiceDecoyTtls\":[") ||
                             !statusResp.Contains("\"strategySummary\":") ||
                             !statusResp.Contains("\"estimatedTspuHop\":"))
@@ -6483,9 +6495,9 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (Program.AppVersionString != "7.0.0.0" ||
+            if (Program.AppVersionString != "2.0.0.0" ||
                 string.IsNullOrEmpty(Program.ShutdownForUpgradeEventName))
-                throw new Exception("Program v7.0.0 upgrade constants missing");
+                throw new Exception("Program v2.0.0 upgrade constants missing");
 
             byte[] stunReq = LiveBenchmarkRunner.BuildStunBindingRequest(new byte[12]);
             if (stunReq.Length != 20 || !PacketDesyncCodec.IsStunPacket(stunReq, 0, stunReq.Length))
@@ -6844,13 +6856,13 @@ namespace NetPulse.Bypass
             }
 
             // 5. Version & Source Integrity Audit (Zero TTL=117, 3-Domain DNS Probe, >=32KB Throttle Probe, Build Manifest)
-            if (Program.AppVersionString != "7.0.0.0" ||
-                IspStrategyCore.CacheVersionString != "7.0" ||
-                WinDivertNative.NativeCacheVersion != "v7.0" ||
-                WintunNative.NativeCacheVersion != "v7.0" ||
-                NetPulseBuild.ShortVersion != "7.0" ||
-                NetPulseBuild.Version != "7.0.0.0")
-                throw new Exception("v7.0.0 version constant mismatch");
+            if (Program.AppVersionString != "2.0.0.0" ||
+                IspStrategyCore.CacheVersionString != "2.0" ||
+                WinDivertNative.NativeCacheVersion != "v2.0" ||
+                WintunNative.NativeCacheVersion != "v2.0" ||
+                NetPulseBuild.ShortVersion != "2.0" ||
+                NetPulseBuild.Version != "2.0.0.0")
+                throw new Exception("v2.0.0 version constant mismatch");
 
             string[] srcCandidates = new string[]
             {
@@ -8201,9 +8213,9 @@ namespace NetPulse.Bypass
                 try
                 {
                     EngineHealthSnapshot snap = healthProxy.GetHealthSnapshot();
-                    if (snap == null || snap.Version != "7.0.0.0" || snap.WorkingSetMb <= 0 ||
+                    if (snap == null || snap.Version != "2.0.0.0" || snap.WorkingSetMb <= 0 ||
                         !snap.YoutubeShortsReady || string.IsNullOrEmpty(snap.ActiveStrategySummary) ||
-                        !snap.ActiveStrategySummary.StartsWith("v7.0", StringComparison.Ordinal))
+                        !snap.ActiveStrategySummary.StartsWith("v2.0", StringComparison.Ordinal))
                         throw new Exception("EngineHealthSnapshot v7.0 invariant failed: ver=" +
                             (snap != null ? snap.Version : "null") + ", sum=" + (snap != null ? snap.ActiveStrategySummary : "null"));
 
@@ -8262,12 +8274,12 @@ namespace NetPulse.Bypass
         private static void RunV64ZeroDegradationAndUnifiedEngineTests(TextWriter log)
         {
             // 1. Version & Driver Cache Constants (v7.0.0)
-            if (NetPulseBuild.ShortVersion != "7.0" ||
-                NetPulseBuild.Version != "7.0.0.0" ||
-                NetPulseBuild.SemVer != "7.0.0" ||
-                IspStrategyCore.CacheVersionString != "7.0" ||
-                WinDivertNative.NativeCacheVersion != "v7.0" ||
-                WintunNative.NativeCacheVersion != "v7.0")
+            if (NetPulseBuild.ShortVersion != "2.0" ||
+                NetPulseBuild.Version != "2.0.0.0" ||
+                NetPulseBuild.SemVer != "2.0.0" ||
+                IspStrategyCore.CacheVersionString != "2.0" ||
+                WinDivertNative.NativeCacheVersion != "v2.0" ||
+                WintunNative.NativeCacheVersion != "v2.0")
             {
                 throw new Exception("NetPulse v7.0.0 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
                     ", ver=" + NetPulseBuild.Version + ", wd=" + WinDivertNative.NativeCacheVersion + ", wt=" + WintunNative.NativeCacheVersion);
@@ -8673,9 +8685,9 @@ namespace NetPulse.Bypass
 
         private static void RunV65FullParityAcceleratorVpnAndP0FixTests(TextWriter log)
         {
-            // 1. Version & Build Constants (strictly 7.0)
+            // 1. Version & Build Constants (strictly 2.0)
             string sv = NetPulseBuild.ShortVersion;
-            if (sv != "7.0" ||
+            if (sv != "2.0" ||
                 NetPulseBuild.SemVer != sv + ".0" ||
                 NetPulseBuild.Version != sv + ".0.0" ||
                 IspStrategyCore.CacheVersionString != sv ||
@@ -10138,9 +10150,9 @@ namespace NetPulse.Bypass
 
         private static void RunV67Tls13StackTest(TextWriter log)
         {
-            // Verify build version constants stay pinned to 7.0
+            // Verify build version constants stay pinned to 2.0
             string svTls = NetPulseBuild.ShortVersion;
-            if (svTls != "7.0" || NetPulseBuild.SemVer != svTls + ".0" || NetPulseBuild.Version != svTls + ".0.0")
+            if (svTls != "2.0" || NetPulseBuild.SemVer != svTls + ".0" || NetPulseBuild.Version != svTls + ".0.0")
                 throw new Exception("Version drift detected: " + NetPulseBuild.Version);
 
             // Verify TLS 1.3 helper: Win11/Server2022+ enables Tls13 (12288) | Tls12; Win10/Win7 safely falls back to Tls12
@@ -14568,6 +14580,92 @@ namespace NetPulse.Bypass
                 throw new Exception("PacketDesyncCodec.IsAntiCheatDomain falsely matched non-AC host!");
 
             log.WriteLine("[PASS] 63. NetPulse 7.0.0 Regression Fixes (DC5 MASQUE, Host-Keyed Shared CDN Blackhole, 0.0.0.0 Sinkhole Reject, Smart PAC DIRECT, Surgical Foreign Gate & 8 AC Vendors) verified");
+        }
+
+        private static void RunTest64_NetPulseV2WarpSoundCloudAndUiRedesign(TextWriter log)
+        {
+            // 1. Version & branding strictly NetPulse V2 (2.0 / 2.0.0.0 / v2.0)
+            if (NetPulseBuild.ShortVersion != "2.0" ||
+                NetPulseBuild.Version != "2.0.0.0" ||
+                NetPulseBuild.SemVer != "2.0.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.0" ||
+                WinDivertNative.NativeCacheVersion != "v2.0" ||
+                WintunNative.NativeCacheVersion != "v2.0")
+            {
+                throw new Exception("NetPulse V2 branding/version constants mismatch: " + NetPulseBuild.DisplayName + " / " + NetPulseBuild.Version);
+            }
+
+            // 2. WARP Cloudflare API candidate ordering (verified anycast first, 162.159.x.x deprioritized to tail) + backoff
+            IPAddress[] fakeDoh = { IPAddress.Parse("162.159.143.174"), IPAddress.Parse("162.159.138.6") };
+            string[] cands = WarpMasqueH2Client.BuildCfApiCandidateIps("", fakeDoh);
+            if (cands == null || cands.Length < 5 ||
+                cands[0] != "104.16.24.84" || cands[1] != "104.16.192.82" || cands[2] != "172.66.3.170" ||
+                !WarpMasqueH2Client.IsDeprioritizedCfApiIp(cands[cands.Length - 1]))
+            {
+                throw new Exception("WARP CF API candidate ordering broken: " + string.Join(",", cands ?? new string[0]));
+            }
+            if (WarpMasqueH2Client.ComputeFailureBackoffMs(1) != 6000 ||
+                WarpMasqueH2Client.ComputeFailureBackoffMs(2) != 15000 ||
+                WarpMasqueH2Client.ComputeFailureBackoffMs(3) != 30000 ||
+                WarpMasqueH2Client.ComputeFailureBackoffMs(4) != 60000 ||
+                WarpMasqueH2Client.ComputeFailureBackoffMs(5) != 120000 ||
+                WarpMasqueH2Client.ComputeFailureBackoffMs(9) != 120000)
+            {
+                throw new Exception("WARP exponential backoff schedule mismatch");
+            }
+            using (var warp = new WarpMasqueH2Client())
+            {
+                warp.RecordFailureForTest("162.159.143.174", new System.Net.Sockets.SocketException(10054));
+                WarpHealthSnapshot ws = warp.GetHealthSnapshot();
+                if (!ws.IsLastInitFailed || ws.ConsecutiveFailures < 1 || ws.LastFailCooldownRemainingMs <= 0 ||
+                    string.IsNullOrEmpty(ws.StatusSummary))
+                    throw new Exception("WarpHealthSnapshot failure state invalid");
+                warp.ResetEnrollmentBackoff();
+                if (warp.LastFailCooldownRemainingMs != 0 || warp.ConsecutiveFailureCount != 0)
+                    throw new Exception("ResetEnrollmentBackoff did not clear cooldown/failure count");
+            }
+
+            // 3. SoundCloud 5-domain end-to-end coverage (DoH, SVCB-strip, Desync, Wintun NRPT, Smart PAC)
+            string[] scHosts =
+            {
+                "soundcloud.com",
+                "api-v2.soundcloud.com",
+                "a-v2.sndcdn.com",
+                "playback.media-streaming.soundcloud.cloud",
+                "sc-static.net",
+                "soundcloud.app.goo.gl"
+            };
+            string pac = BypassProxyEngine.BuildPacScript(10808, 10809, true);
+            foreach (string h in scHosts)
+            {
+                if (!DohResolver.NeedsDohOverride(h))
+                    throw new Exception("DohResolver.NeedsDohOverride missed SoundCloud host: " + h);
+                if (!DohResolver.ShouldStripSvcbHttpsRecord(h))
+                    throw new Exception("DohResolver.ShouldStripSvcbHttpsRecord missed SoundCloud host: " + h);
+                if (!PacketDesyncCodec.IsStrictTspuTargetHost(h))
+                    throw new Exception("PacketDesyncCodec.IsStrictTspuTargetHost missed SoundCloud host: " + h);
+            }
+            foreach (string suffix in new[] { "soundcloud.com", "sndcdn.com", "soundcloud.cloud", "sc-static.net", "soundcloud.app.goo.gl" })
+            {
+                if (!pac.Contains("'" + suffix + "'"))
+                    throw new Exception("Smart PAC missing SoundCloud suffix: " + suffix);
+            }
+
+            // 4. Matte Architectural NetPulse V2 UI invariants (zero gradient neon slop, flat carbon #0D0D0F, SoundCloud row)
+            if (NetPulse7Theme.BgTop != System.Drawing.Color.FromArgb(13, 13, 15) ||
+                NetPulse7Theme.BgBottom != System.Drawing.Color.FromArgb(13, 13, 15) ||
+                NetPulse7Theme.CardTop != NetPulse7Theme.CardBottom ||
+                NetPulse7Theme.WindowLogicalWidth != 480 ||
+                NetPulse7Theme.CompactLogicalHeight < 548 ||
+                NetPulse7Theme.ExpandedLogicalHeight < 832)
+            {
+                throw new Exception("NetPulse V2 flat matte UI theme/dimensions invariant failed");
+            }
+            var scTile = new TelemetryTileData(TelemetryTileKind.SoundCloud, "SoundCloud", "Сайт, API и аудио");
+            if (scTile.Kind != TelemetryTileKind.SoundCloud)
+                throw new Exception("TelemetryTileKind.SoundCloud missing");
+
+            log.WriteLine("[PASS] 64. NetPulse V2 (WARP API Anycast Ordering + Backoff, SoundCloud 5-Domain Coverage & Matte Carbon UI) verified");
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)

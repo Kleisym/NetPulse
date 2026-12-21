@@ -788,6 +788,9 @@ namespace NetPulse.Bypass
                    MatchesDomainSuffix(h, "meta.com") ||
                    MatchesDomainSuffix(h, "soundcloud.com") ||
                    MatchesDomainSuffix(h, "sndcdn.com") ||
+                   MatchesDomainSuffix(h, "soundcloud.cloud") ||
+                   MatchesDomainSuffix(h, "sc-static.net") ||
+                   MatchesDomainSuffix(h, "soundcloud.app.goo.gl") ||
                    MatchesDomainSuffix(h, "canva.com") ||
                    MatchesDomainSuffix(h, "discord.com") ||
                    MatchesDomainSuffix(h, "discordapp.com") ||

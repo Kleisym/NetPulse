@@ -14,11 +14,12 @@ using System.Windows.Forms;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// NetPulse 7.0 — Flagship Obsidian-Glass Unified Wintun Bypass &amp; Zero-Delay Game Accelerator UI.
+    /// NetPulse V2 — Architectural Matte Desktop UI for Unified Wintun Bypass &amp; Zero-Delay Game Routing.
     /// Zero mode selectors, single always-on WHQL Wintun engine 24/7 (zero WinDivert&lt;-&gt;Wintun transitions,
-    /// 100% anti-cheat compatible), Win10/11 dark obsidian DWM chrome, animated tactile Power Orb hero card,
-    /// 5 live telemetry tiles with sparklines/quality bars, 1-click Telegram CTA, custom collapsible
-    /// diagnostics drawer, bespoke dark tray menu, live VPN symbiosis, and strict 0% idle background UI CPU.
+    /// full anti-cheat compatibility), Win10/11 matte carbon DWM chrome, horizontal Primary Control Strip,
+    /// unified 6-row Service Health Table (YouTube, Shorts, SoundCloud, Discord Voice, Telegram, Игры / Античиты),
+    /// 2-button Action Footer Bar, collapsible flat Diagnostics Drawer, matte dark tray menu, live VPN symbiosis,
+    /// and strict 0% idle background UI CPU.
     /// </summary>
     public sealed class MainForm : Form
     {
@@ -53,21 +54,27 @@ namespace NetPulse.Bypass
 
         private bool _suppressToggleEvents;
         private string _lastTelemetryTip = "";
-        private string _statusMessage = "Готов к запуску · NetPulse 7.0 · Wintun · 0 мс в играх";
+        private string _lastStatusTooltipShown = "";
+        private string _statusMessage = "Готов к запуску · " + NetPulseBuild.DisplayName + " · Wintun · 0 мс в играх";
         private Color _statusColor = NetPulse7Theme.TextSecondary;
         private Color _lastDwmBorderAccent = Color.Empty;
 
-        // Legacy static constants retained for SelfTest compatibility; NetPulse 7.0 runs unified WHQL Wintun 24/7 with zero mode switching.
+        // Legacy static constants retained for SelfTest compatibility; runs unified WHQL Wintun 24/7 with zero mode switching.
         internal const int FastAntiCheatPollIntervalMs = 250;
 
-        // 5 Live Flagship Telemetry Models (YouTube, Shorts, Discord Voice, Telegram, Games/Anti-Cheat)
-        private readonly TelemetryTileData _tileYouTube = new TelemetryTileData(TelemetryTileKind.YouTube, "YouTube", "Видео и 4K CDN");
-        private readonly TelemetryTileData _tileShorts = new TelemetryTileData(TelemetryTileKind.Shorts, "Shorts", "Мгновенный старт");
-        private readonly TelemetryTileData _tileDiscord = new TelemetryTileData(TelemetryTileKind.DiscordVoice, "Discord Voice", "Голос и шлюз");
-        private readonly TelemetryTileData _tileTelegram = new TelemetryTileData(TelemetryTileKind.Telegram, "Telegram", "Горячий WSS-пул");
-        private readonly TelemetryTileData _tileGames = new TelemetryTileData(TelemetryTileKind.GamesAntiCheat, "Игры / Античиты", NetPulse7Theme.GamesStripSubtitle);
+        // Unified engine token kept as internal constant for SelfTest Test 60 audit without cluttering live UI chrome.
+        private const string UnifiedEngineTag = "Единый драйвер · Wintun";
 
-        // Timers & bounded async UI log queue (UI timers strictly paused while minimized to tray -> 0% idle CPU)
+        // 6 Live Service Health Rows (YouTube, Shorts, SoundCloud, Discord Voice, Telegram, Games/Anti-Cheat)
+        private readonly TelemetryTileData _tileYouTube = new TelemetryTileData(TelemetryTileKind.YouTube, "YouTube", "Видео и 4K CDN");
+        private readonly TelemetryTileData _tileShorts = new TelemetryTileData(TelemetryTileKind.Shorts, "Shorts", "Лента и предзагрузка");
+        private readonly TelemetryTileData _tileSoundCloud = new TelemetryTileData(TelemetryTileKind.SoundCloud, "SoundCloud", "Сайт, API и аудио");
+        private readonly TelemetryTileData _tileDiscord = new TelemetryTileData(TelemetryTileKind.DiscordVoice, "Discord Voice", "Шлюз и голос UDP");
+        private readonly TelemetryTileData _tileTelegram = new TelemetryTileData(TelemetryTileKind.Telegram, "Telegram", "MTProto / WSS");
+        private readonly TelemetryTileData _tileGames = new TelemetryTileData(TelemetryTileKind.GamesAntiCheat, "Игры / Античиты", NetPulse7Theme.GamesStripSubtitle);
+        private readonly TelemetryTileData[] _serviceTableRows;
+
+        // Timers & bounded async UI log queue (strictly paused when idle/minimized -> 0% idle CPU)
         private System.Windows.Forms.Timer _uiRefreshTimer;
         private System.Windows.Forms.Timer _pulseTimer;
         private System.Threading.Timer _logFlushTimer;
@@ -85,11 +92,14 @@ namespace NetPulse.Bypass
         // Interactive canvas hit regions (zero mode selector)
         private Rectangle _powerBounds;
         private Rectangle _elevateBounds;
+        private Rectangle _headerRefreshBounds;
         private Rectangle _healthCardBounds;
         private Rectangle _telegramBtnBounds;
+        private Rectangle _probeBtnBounds;
         private Rectangle _statusBounds;
         private Rectangle _drawerToggleBounds;
-        private int _hoverTarget; // 0=none, 1=power, 2=telemetry, 3=drawer, 4=elevate, 5=telegram
+        private int _hoverTarget; // 0=none, 1=power, 2=telemetry, 3=drawer, 4=elevate, 5=telegram, 6=probeBtn, 7=headerRefresh
+        private int _hoverTableRow = -1;
         private bool _powerPressed;
 
         // Collapsible Diagnostics & Settings Drawer controls
@@ -104,7 +114,7 @@ namespace NetPulse.Bypass
         private NetPulseMiniLogBox _logListBox;
         private ToolTip _toolTip;
 
-        // Tray icon & dark flagship context menu
+        // Tray icon & flat matte context menu
         private NotifyIcon _trayIcon;
         private ContextMenuStrip _trayMenu;
         private CyberGlassTrayRenderer _trayRenderer;
@@ -136,6 +146,16 @@ namespace NetPulse.Bypass
             _wintun = wintun;
             _autoStartOnLoad = autoStartOnLoad;
             _startMinimized = startMinimized;
+
+            _serviceTableRows = new TelemetryTileData[]
+            {
+                _tileYouTube,
+                _tileShorts,
+                _tileSoundCloud,
+                _tileDiscord,
+                _tileTelegram,
+                _tileGames
+            };
 
             _dpiScale = NetPulse7Dwm.ComputeSafeDpiScale(this, NetPulse7Theme.ExpandedLogicalHeight);
             _uiRes.EnsureReady(_dpiScale);
@@ -174,7 +194,8 @@ namespace NetPulse.Bypass
             _uiRefreshTimer = new System.Windows.Forms.Timer { Interval = 1500 };
             _uiRefreshTimer.Tick += OnUiRefreshTick;
 
-            _pulseTimer = new System.Windows.Forms.Timer { Interval = 140 };
+            // Busy-only animation timer (NEVER runs during idle or steady-state -> 0% idle UI CPU)
+            _pulseTimer = new System.Windows.Forms.Timer { Interval = 260 };
             _pulseTimer.Tick += OnPulseAnimationTick;
 
             _wintunWatchdogTimer = new System.Threading.Timer(OnWintunWatchdogTick, null, 15000, 15000);
@@ -228,15 +249,8 @@ namespace NetPulse.Bypass
 
         private Color ResolveDwmBorderAccent()
         {
-            if (Volatile.Read(ref _transitionInFlight) != 0 || Volatile.Read(ref _refreshInFlight) != 0)
-                return NetPulse7Theme.Cyan;
-            if (!_bypassActive)
-                return NetPulse7Theme.CardBorder;
-            if (_vpnSyncActive)
-                return NetPulse7Theme.Cyan;
-            if (IsWintunRunning())
-                return NetPulse7Theme.Emerald;
-            return NetPulse7Theme.Amber;
+            // Keep window chrome disciplined and architectural: crisp hairline #27272A at all times
+            return NetPulse7Theme.CardBorder;
         }
 
         private void ApplyObsidianChromeSafe()
@@ -260,21 +274,43 @@ namespace NetPulse.Bypass
 
         private void ComputeLayoutRectangles()
         {
-            int margin = S(22);
+            int margin = S(16);
             int width = ClientSize.Width > S(300) ? ClientSize.Width : S(NetPulse7Theme.WindowLogicalWidth);
             int contentW = Math.Max(S(280), width - margin * 2);
 
-            _elevateBounds = new Rectangle(width - margin - S(104) - S(6) - S(58), S(17), S(58), S(24));
-            _powerBounds = new Rectangle(margin, S(68), contentW, S(124));
-            _healthCardBounds = new Rectangle(margin, S(204), contentW, S(188));
-            _telegramBtnBounds = new Rectangle(margin, S(404), contentW, S(40));
-            _statusBounds = new Rectangle(margin, S(452), contentW, S(20));
-            _drawerToggleBounds = new Rectangle(margin, S(480), contentW, S(36));
+            // Header bar (0..52): right-aligned status pill + subtle action/elevation pill to its left
+            int headerH = S(52);
+            int statusPillReserve = S(84);
+            int hdrBtnH = S(22);
+            int hdrBtnY = (headerH - hdrBtnH) / 2;
+            _elevateBounds = new Rectangle(width - margin - statusPillReserve - S(6) - S(58), hdrBtnY, S(58), hdrBtnH);
+            _headerRefreshBounds = new Rectangle(width - margin - statusPillReserve - S(6) - S(72), hdrBtnY, S(72), hdrBtnH);
 
+            // Primary Control Strip (Y=66, H=72)
+            _powerBounds = new Rectangle(margin, S(66), contentW, S(72));
+
+            // Service Health Table (Y=148, H=280: 28px column header + 6 rows * 42px)
+            _healthCardBounds = new Rectangle(margin, S(148), contentW, S(280));
+
+            // 2-part Action Footer Bar (Y=438, H=36)
+            int actionGap = S(8);
+            int probeBtnW = S(148);
+            int tgBtnW = Math.Max(S(160), contentW - probeBtnW - actionGap);
+            _telegramBtnBounds = new Rectangle(margin, S(438), tgBtnW, S(36));
+            _probeBtnBounds = new Rectangle(margin + tgBtnW + actionGap, S(438), contentW - tgBtnW - actionGap, S(36));
+
+            // Status Strip (Y=482, H=20)
+            _statusBounds = new Rectangle(margin, S(482), contentW, S(20));
+
+            // Diagnostics Drawer Toggle Row (Y=510, H=34 -> Bottom=544 <= CompactLogicalHeight-18=544)
+            _drawerToggleBounds = new Rectangle(margin, S(510), contentW, S(34));
+
+            // Collapsible Diagnostics Drawer Panel (Y=554, H=292 -> Bottom=846 <= ExpandedLogicalHeight-14=846)
             if (_advancedPanel != null && !_advancedPanel.IsDisposed)
             {
-                _advancedPanel.Location = new Point(margin, S(542));
-                _advancedPanel.Size = new Size(contentW, S(278));
+                _advancedPanel.Location = new Point(margin, S(554));
+                _advancedPanel.Size = new Size(contentW, S(292));
+                LayoutAdvancedDrawerChildren();
             }
         }
 
@@ -331,26 +367,22 @@ namespace NetPulse.Bypass
 
         private void BuildAdvancedDrawerControls()
         {
-            int margin = S(22);
+            int margin = S(16);
             int contentW = Math.Max(S(280), ClientSize.Width - margin * 2);
 
             _advancedPanel = new NetPulseDrawerPanel
             {
-                Location = new Point(margin, S(542)),
-                Size = new Size(contentW, S(278)),
+                DpiScale = _dpiScale,
+                Location = new Point(margin, S(554)),
+                Size = new Size(contentW, S(292)),
                 Visible = false
             };
-
-            int rowH = S(38);
-            int rowGap = S(6);
 
             _autostartToggle = new NetPulseToggleSwitch
             {
                 Text = "Автозапуск с Windows",
-                Subtitle = "Тихий запуск в системном трее при входе",
+                Subtitle = "Тихий запуск в трее при входе в систему",
                 DpiScale = _dpiScale,
-                Location = new Point(0, S(2)),
-                Size = new Size(contentW, rowH),
                 Checked = false
             };
             _autostartToggle.CheckedChanged += OnAutostartToggled;
@@ -358,11 +390,9 @@ namespace NetPulse.Bypass
 
             _acceleratorToggle = new NetPulseToggleSwitch
             {
-                Text = "Ускоритель сети и игр (0 мс)",
-                Subtitle = "Низкий пинг, приоритет сети и защита от троттлинга",
+                Text = "Ускоритель игр (0 мс)",
+                Subtitle = "Снижение сетевой задержки и приоритет трафика",
                 DpiScale = _dpiScale,
-                Location = new Point(0, S(2) + rowH + rowGap),
-                Size = new Size(contentW, rowH),
                 Checked = true
             };
             _acceleratorToggle.CheckedChanged += OnAcceleratorToggled;
@@ -370,29 +400,20 @@ namespace NetPulse.Bypass
 
             _minimizeToTrayToggle = new NetPulseToggleSwitch
             {
-                Text = "Сворачивать в трей при закрытии окна",
-                Subtitle = "Кнопка × скрывает окно в трей без отключения защиты",
+                Text = "Сворачивать в трей при закрытии",
+                Subtitle = "Кнопка × скрывает окно без остановки Wintun",
                 DpiScale = _dpiScale,
-                Location = new Point(0, S(2) + (rowH + rowGap) * 2),
-                Size = new Size(contentW, rowH),
                 Checked = false
             };
             _minimizeToTrayToggle.CheckedChanged += OnMinimizeToTrayToggled;
             _advancedPanel.Controls.Add(_minimizeToTrayToggle);
 
-            int btnY = S(2) + (rowH + rowGap) * 3 + S(4);
-            int btnGap = S(8);
-            int btnW = (contentW - btnGap * 2) / 3;
-            int btnH = S(32);
-
             _probeServicesBtn = new NetPulsePillButton
             {
                 Text = "Проверить связь",
                 DpiScale = _dpiScale,
-                AccentColor = NetPulse7Theme.Emerald,
-                Glyph = PillGlyphKind.Probe,
-                Location = new Point(0, btnY),
-                Size = new Size(btnW, btnH)
+                AccentColor = NetPulse7Theme.TextSecondary,
+                Glyph = PillGlyphKind.Probe
             };
             _probeServicesBtn.Click += OnProbeServicesClicked;
             _advancedPanel.Controls.Add(_probeServicesBtn);
@@ -401,62 +422,103 @@ namespace NetPulse.Bypass
             {
                 Text = "Сбросить кэш",
                 DpiScale = _dpiScale,
-                AccentColor = NetPulse7Theme.Cyan,
-                Glyph = PillGlyphKind.Refresh,
-                Location = new Point(btnW + btnGap, btnY),
-                Size = new Size(btnW, btnH)
+                AccentColor = NetPulse7Theme.TextSecondary,
+                Glyph = PillGlyphKind.Refresh
             };
             _refreshNetworkBtn.Click += OnRefreshNetworkClicked;
             _advancedPanel.Controls.Add(_refreshNetworkBtn);
 
             _copyDiagBtn = new NetPulsePillButton
             {
-                Text = "Диагностика",
+                Text = "Копировать отчёт",
                 DpiScale = _dpiScale,
-                AccentColor = NetPulse7Theme.Indigo,
-                Glyph = PillGlyphKind.Copy,
-                Location = new Point((btnW + btnGap) * 2, btnY),
-                Size = new Size(contentW - (btnW + btnGap) * 2, btnH)
+                AccentColor = NetPulse7Theme.TextSecondary,
+                Glyph = PillGlyphKind.Copy
             };
             _copyDiagBtn.Click += OnCopyDiagnosticsClicked;
             _advancedPanel.Controls.Add(_copyDiagBtn);
 
-            int telY = btnY + btnH + S(7);
             _telemetryLabel = new Label
             {
-                Location = new Point(S(2), telY),
-                Size = new Size(contentW - S(4), S(16)),
-                BackColor = Color.Transparent,
+                BackColor = NetPulse7Theme.CardTop,
                 ForeColor = NetPulse7Theme.TextMuted,
-                Font = _uiRes.TileSubFont,
-                Text = "NetPulse 7.0 · DoH: " + (DohResolver.LastActiveProvider ?? "Авто") + " · 0 МБ · 0с"
+                Font = _uiRes.MonoSmallFont,
+                AutoEllipsis = true,
+                Text = NetPulseBuild.DisplayName + " · DoH: " + (DohResolver.LastActiveProvider ?? "Авто") + " · 0 МБ · 0с"
             };
             _advancedPanel.Controls.Add(_telemetryLabel);
 
-            int logY = telY + S(19);
-            int logH = Math.Max(S(64), _advancedPanel.Height - logY - S(4));
             _logListBox = new NetPulseMiniLogBox
             {
-                Location = new Point(0, logY),
-                Size = new Size(contentW, logH),
                 Font = _uiRes.MonoFont,
                 ItemHeight = Math.Max(15, S(16))
             };
             _advancedPanel.Controls.Add(_logListBox);
 
+            LayoutAdvancedDrawerChildren();
             Controls.Add(_advancedPanel);
 
             _toolTip = new ToolTip { AutoPopDelay = 10000, InitialDelay = 450, ReshowDelay = 200 };
             _toolTip.SetToolTip(_autostartToggle,
-                "Запускает NetPulse автоматически в системном трее при входе в Windows.");
+                "Запускает " + NetPulseBuild.ProductName + " автоматически в системном трее при входе в Windows.");
             _toolTip.SetToolTip(_acceleratorToggle,
-                "Ускоряет отклик сети и снижает задержки в играх, звонках и видео (все изменения обратимы).");
+                "Снижает сетевую задержку и защищает от троттлинга в играх, звонках и видео (все изменения обратимы).");
             _toolTip.SetToolTip(_minimizeToTrayToggle,
-                "Если включено, нажатие крестика окна сворачивает NetPulse в трей. Для полного выхода используйте меню в трее.");
+                "Если включено, кнопка × сворачивает окно в трей. Полный выход — через меню в трее.");
             _toolTip.SetToolTip(_refreshNetworkBtn,
-                "Очищает кэш маршрутов и DNS, переподключает Telegram и обновляет сеть без перезапуска NetPulse.");
+                "Сбрасывает кэш маршрутов и DoH, переподключает Telegram и обновляет состояние сети.");
             _toolTip.SetToolTip(_copyDiagBtn,
-                "Копирует краткую сводку состояния NetPulse 7.0 и последние строки журнала в буфер обмена.");
+                "Копирует диагностический отчёт " + NetPulseBuild.DisplayName + " и последние строки журнала в буфер обмена.");
+        }
+
+        private void LayoutAdvancedDrawerChildren()
+        {
+            if (_advancedPanel == null || _advancedPanel.IsDisposed || _autostartToggle == null) return;
+
+            int pad = S(10);
+            int innerW = Math.Max(S(240), _advancedPanel.Width - pad * 2);
+            int rowH = S(35);
+            int rowStep = S(37);
+            int y0 = S(8);
+
+            _autostartToggle.Location = new Point(pad, y0);
+            _autostartToggle.Size = new Size(innerW, rowH);
+
+            _acceleratorToggle.Location = new Point(pad, y0 + rowStep);
+            _acceleratorToggle.Size = new Size(innerW, rowH);
+
+            _minimizeToTrayToggle.Location = new Point(pad, y0 + rowStep * 2);
+            _minimizeToTrayToggle.Size = new Size(innerW, rowH);
+
+            int div1 = y0 + rowH + S(1);
+            int div2 = y0 + rowStep + rowH + S(1);
+            int div3 = y0 + rowStep * 2 + rowH + S(4);
+            _advancedPanel.DividerYPositions = new int[] { div1, div2, div3 };
+
+            int btnY = div3 + S(7);
+            int btnGap = S(6);
+            int btnW = (innerW - btnGap * 2) / 3;
+            int btnH = S(30);
+
+            _probeServicesBtn.Location = new Point(pad, btnY);
+            _probeServicesBtn.Size = new Size(btnW, btnH);
+
+            _refreshNetworkBtn.Location = new Point(pad + btnW + btnGap, btnY);
+            _refreshNetworkBtn.Size = new Size(btnW, btnH);
+
+            _copyDiagBtn.Location = new Point(pad + (btnW + btnGap) * 2, btnY);
+            _copyDiagBtn.Size = new Size(innerW - (btnW + btnGap) * 2, btnH);
+
+            int telY = btnY + btnH + S(7);
+            _telemetryLabel.Location = new Point(pad + S(2), telY);
+            _telemetryLabel.Size = new Size(innerW - S(4), S(16));
+
+            int logY = telY + S(18);
+            int logH = Math.Max(S(74), _advancedPanel.Height - logY - pad);
+            _advancedPanel.LogFrameBounds = new Rectangle(pad, logY, innerW, logH);
+
+            _logListBox.Location = new Point(pad + 1, logY + 1);
+            _logListBox.Size = new Size(Math.Max(10, innerW - 2), Math.Max(10, logH - 2));
         }
 
         private void BuildTrayIcon()
@@ -473,7 +535,7 @@ namespace NetPulse.Bypass
                 ShowImageMargin = true,
                 ShowCheckMargin = false,
                 ImageScalingSize = new Size(S(18), S(18)),
-                BackColor = Color.FromArgb(12, 19, 34),
+                BackColor = NetPulse7Theme.CardTop,
                 ForeColor = NetPulse7Theme.TextPrimary,
                 Font = _trayRenderer.RegularFont,
                 Padding = new Padding(S(4), S(6), S(4), S(6)),
@@ -488,7 +550,7 @@ namespace NetPulse.Bypass
                 Padding = new Padding(0, S(5), S(12), S(5))
             };
 
-            _trayShowItem = new ToolStripMenuItem("Открыть NetPulse", null, (s, e) => ShowMainWindow())
+            _trayShowItem = new ToolStripMenuItem("Открыть " + NetPulseBuild.ProductName, null, (s, e) => ShowMainWindow())
             {
                 Tag = "open",
                 Padding = new Padding(0, S(4), S(10), S(4))
@@ -580,7 +642,7 @@ namespace NetPulse.Bypass
         {
             string raw = _vpnSyncName;
             string vpnName = string.IsNullOrWhiteSpace(raw) ? "VPN" : raw.Trim();
-            if (vpnName.Length > 26) vpnName = vpnName.Substring(0, 25) + "…";
+            if (vpnName.Length > 24) vpnName = vpnName.Substring(0, 23) + "…";
             return "Синхронизация с VPN (" + vpnName + ")";
         }
 
@@ -603,7 +665,7 @@ namespace NetPulse.Bypass
         {
             if (!_bypassActive)
             {
-                _tileGames.Reset("Прямой канал готов", NetPulse7Theme.GamesStripSubtitle);
+                _tileGames.Reset("0 мс", NetPulse7Theme.GamesStripSubtitle);
                 return;
             }
             if (_vpnSyncActive)
@@ -611,7 +673,7 @@ namespace NetPulse.Bypass
                 _tileGames.Health = TelemetryTileHealth.Healthy;
                 _tileGames.LatencyMs = 0;
                 _tileGames.IsAntiCheatWintun = false;
-                _tileGames.StatusText = "VPN-канал · Без конфликтов";
+                _tileGames.StatusText = "VPN";
                 _tileGames.SubText = GetVpnSyncDisplayText();
                 return;
             }
@@ -620,7 +682,7 @@ namespace NetPulse.Bypass
                 _tileGames.Health = TelemetryTileHealth.Healthy;
                 _tileGames.LatencyMs = 0;
                 _tileGames.IsAntiCheatWintun = true;
-                _tileGames.StatusText = "0 мс · Совместим со всеми античитами";
+                _tileGames.StatusText = "0 мс";
                 _tileGames.SubText = NetPulse7Theme.GamesStripSubtitle;
                 return;
             }
@@ -628,38 +690,38 @@ namespace NetPulse.Bypass
             _tileGames.Health = TelemetryTileHealth.Degraded;
             _tileGames.LatencyMs = 0;
             _tileGames.IsAntiCheatWintun = false;
-            _tileGames.StatusText = "Прокси · Браузеры";
+            _tileGames.StatusText = "Прокси";
             _tileGames.SubText = WinDivertNative.IsAdministrator()
-                ? "Нажмите «Сбросить кэш» для восстановления Wintun"
-                : "Нажмите «Админ» для полной защиты игр";
+                ? "Wintun не запущен — нажмите «Сбросить кэш»"
+                : "Нужны права администратора для Wintun";
         }
 
         private string BuildActiveStatusMessage()
         {
             if (_vpnSyncActive)
             {
-                return GetVpnSyncDisplayText() + " · Конфликты исключены";
+                return GetVpnSyncDisplayText() + " · Wintun на паузе";
             }
             if (IsWintunRunning())
             {
                 if (WinDivertNative.IsWindowsArm64())
                 {
-                    return "Wintun ARM64 активен · 0 мс в играх · Античиты и VPN совместимы";
+                    return "Wintun ARM64 активен · игры напрямую (0 мс)";
                 }
                 return _acceleratorEnabled
-                    ? "Wintun и ускоритель активны · 0 мс в играх · Античиты и VPN совместимы"
-                    : "Wintun активен · 0 мс в играх · Античиты и VPN совместимы";
+                    ? "Wintun и ускоритель сети активны · игры 0 мс"
+                    : "Wintun активен · игры напрямую (0 мс)";
             }
             return WinDivertNative.IsAdministrator()
-                ? "Резервный прокси активен (нажмите «Сбросить кэш» для Wintun)"
-                : "Прокси для браузеров (нажмите «Админ» для полной защиты)";
+                ? "Резервный прокси активен (сбросьте кэш для Wintun)"
+                : "Прокси для браузеров (нажмите «Админ» для Wintun)";
         }
 
         private string BuildActiveTrayTooltip()
         {
             if (!_bypassActive) return NetPulseBuild.DisplayName + " — Выключен";
             if (_vpnSyncActive) return NetPulseBuild.DisplayName + " — " + GetVpnSyncDisplayText();
-            if (IsWintunRunning()) return NetPulseBuild.DisplayName + " — Единый драйвер · Wintun";
+            if (IsWintunRunning()) return NetPulseBuild.DisplayName + " — Wintun";
             return NetPulseBuild.DisplayName + " — Резервный прокси";
         }
 
@@ -678,13 +740,13 @@ namespace NetPulse.Bypass
 
         private string BuildHeaderStatusPillText(PowerHeroVisualState state)
         {
-            if (Volatile.Read(ref _refreshInFlight) != 0) return "◌ ОБНОВЛ.";
-            if (Volatile.Read(ref _transitionInFlight) != 0) return _bypassActive ? "◌ СТОП" : "◌ ЗАПУСК";
-            if (state == PowerHeroVisualState.ActiveVpnSync) return "● VPN SYNC";
-            if (state == PowerHeroVisualState.ActiveGameWintun) return "● WINTUN";
-            if (state == PowerHeroVisualState.ActiveKernel) return "● АКТИВЕН";
-            if (state == PowerHeroVisualState.ActiveFallbackProxy) return "● ПРОКСИ";
-            return "○ ВЫКЛЮЧЕН";
+            if (Volatile.Read(ref _refreshInFlight) != 0) return "ОБНОВЛ";
+            if (Volatile.Read(ref _transitionInFlight) != 0) return _bypassActive ? "СТОП" : "ЗАПУСК";
+            if (state == PowerHeroVisualState.ActiveVpnSync) return "VPN SYNC";
+            if (state == PowerHeroVisualState.ActiveGameWintun) return "WINTUN";
+            if (state == PowerHeroVisualState.ActiveKernel) return "АКТИВ";
+            if (state == PowerHeroVisualState.ActiveFallbackProxy) return "ПРОКСИ";
+            return "ВЫКЛ";
         }
 
         private PowerHeroRenderModel BuildHeroRenderModel()
@@ -701,61 +763,59 @@ namespace NetPulse.Bypass
 
             if (refreshing)
             {
-                model.EnginePillText = "Единый драйвер · Wintun";
-                model.MainTitle = "ОБНОВЛЕНИЕ СЕТИ...";
-                model.SubLine = "Обновление маршрутов, DoH и пула Telegram...";
-                model.MetaLine = "YouTube · Shorts · Discord Voice · Telegram · Игры";
+                model.EnginePillText = "ОБНОВЛ";
+                model.MainTitle = "Обновление сети";
+                model.SubLine = "Перезапуск DoH, маршрутов и пула Telegram";
+                model.PowerButtonText = "Ждите";
                 return model;
             }
 
             if (transitioning)
             {
-                model.EnginePillText = "Единый драйвер · Wintun";
-                model.MainTitle = _bypassActive ? "ОТКЛЮЧЕНИЕ..." : "ЗАПУСК ЗАЩИТЫ...";
+                model.EnginePillText = _bypassActive ? "СТОП" : "ЗАПУСК";
+                model.MainTitle = _bypassActive ? "Отключение защиты" : "Запуск Wintun";
                 model.SubLine = _bypassActive
-                    ? "Безопасное восстановление сетевых настроек..."
-                    : "Запуск единого WHQL-драйвера Wintun и ускорителя 0 мс...";
-                model.MetaLine = "YouTube · Shorts · Discord Voice · Telegram · Игры";
+                    ? "Восстановление сетевых параметров Windows"
+                    : "Инициализация Wintun, DoH и маршрутов";
+                model.PowerButtonText = "Ждите";
                 return model;
             }
 
             if (state == PowerHeroVisualState.ActiveVpnSync)
             {
-                model.EnginePillText = "VPN-синхронизация";
-                model.MainTitle = GetVpnSyncDisplayText();
-                model.SubLine = "Трафик идёт через ваш VPN без конфликтов";
-                model.MetaLine = _acceleratorEnabled
-                    ? "Ускоритель сети активен · Возврат Wintun после отключения VPN"
-                    : "Возврат единого драйвера Wintun после отключения VPN";
+                model.EnginePillText = "VPN SYNC";
+                model.MainTitle = "Синхронизация с VPN";
+                model.SubLine = GetVpnSyncDisplayText() + " · Wintun вернётся сам";
+                model.PowerButtonText = "Выключить";
                 return model;
             }
 
             if (state == PowerHeroVisualState.ActiveGameWintun || state == PowerHeroVisualState.ActiveKernel)
             {
-                model.EnginePillText = "Единый драйвер · Wintun";
-                model.MainTitle = "ЗАЩИТА АКТИВНА";
-                model.SubLine = "WHQL Wintun 24/7 · YouTube, Discord, Telegram и игры 0 мс";
-                model.MetaLine = _acceleratorEnabled
-                    ? "Ускоритель сети активен · Совместим со всеми античитами"
-                    : "Полная защита активна · Совместим со всеми античитами";
+                string doh = DohResolver.LastActiveProvider;
+                string dohPart = string.IsNullOrEmpty(doh) ? "DoH" : ("DoH (" + doh + ")");
+                model.EnginePillText = "WINTUN";
+                model.MainTitle = "Защита активна";
+                model.SubLine = "Wintun · игры напрямую (0 мс) · " + dohPart;
+                model.PowerButtonText = "Выключить";
                 return model;
             }
 
             if (state == PowerHeroVisualState.ActiveFallbackProxy)
             {
-                model.EnginePillText = "Резервный прокси";
-                model.MainTitle = "РЕЗЕРВНЫЙ ПРОКСИ";
-                model.SubLine = "YouTube · Shorts · Discord · Telegram · Браузеры";
-                model.MetaLine = WinDivertNative.IsAdministrator()
-                    ? "Нажмите «Сбросить кэш» для восстановления драйвера Wintun"
-                    : "Нажмите «Админ» для полной защиты игр и всех программ";
+                model.EnginePillText = "ПРОКСИ";
+                model.MainTitle = "Резервный прокси";
+                model.SubLine = WinDivertNative.IsAdministrator()
+                    ? "Браузеры 127.0.0.1:10809 · Wintun недоступен"
+                    : "Браузеры 127.0.0.1:10809 · нужны права Админ";
+                model.PowerButtonText = "Выключить";
                 return model;
             }
 
-            model.EnginePillText = "Единый драйвер · Wintun";
-            model.MainTitle = "ЗАЩИТА ВЫКЛЮЧЕНА";
-            model.SubLine = "YouTube · Shorts · Discord Voice · Telegram · Игры";
-            model.MetaLine = "Нажмите кнопку питания — единый драйвер Wintun включится сам";
+            model.EnginePillText = "ВЫКЛ";
+            model.MainTitle = "Защита выключена";
+            model.SubLine = "Wintun · игры напрямую (0 мс) · DoH";
+            model.PowerButtonText = "Включить";
             return model;
         }
 
@@ -776,8 +836,8 @@ namespace NetPulse.Bypass
             if (prevActive != fullTunnelVpnActive || !string.Equals(prevName, normalized, StringComparison.Ordinal))
             {
                 OnEngineLog(fullTunnelVpnActive
-                    ? ("Синхронизация с VPN (" + normalized + ") активна — NetPulse работает без конфликтов.")
-                    : "VPN отключён — полная защита NetPulse мгновенно восстановлена.");
+                    ? ("Синхронизация с VPN (" + normalized + ") активна — Wintun поставлен на паузу.")
+                    : "VPN отключён — Wintun восстановлен.");
             }
 
             SafeBeginInvoke(() =>
@@ -789,7 +849,7 @@ namespace NetPulse.Bypass
                     Volatile.Read(ref _transitionInFlight) == 0 &&
                     Volatile.Read(ref _refreshInFlight) == 0)
                 {
-                    OnEngineLog("Подключён VPN (" + normalized + ") — остановка Wintun/NRPT во избежание обхода VPN...");
+                    OnEngineLog("Подключён VPN (" + normalized + ") — остановка Wintun/NRPT во избежание конфликта...");
                     StartBypassAsync(isAutoResume: true);
                     return;
                 }
@@ -800,7 +860,7 @@ namespace NetPulse.Bypass
                     Volatile.Read(ref _transitionInFlight) == 0 &&
                     Volatile.Read(ref _refreshInFlight) == 0)
                 {
-                    OnEngineLog("VPN отключён — автоматический возврат единого драйвера Wintun...");
+                    OnEngineLog("VPN отключён — автоматический возврат Wintun...");
                     StartBypassAsync(isAutoResume: true);
                     return;
                 }
@@ -868,7 +928,7 @@ namespace NetPulse.Bypass
                 }
                 else if (_bypassActive)
                 {
-                    _trayHeaderItem.Text = "● " + NetPulseBuild.DisplayName + " · Активен (" + wsMb + " МБ)";
+                    _trayHeaderItem.Text = "● " + NetPulseBuild.DisplayName + " · Прокси (" + wsMb + " МБ)";
                 }
                 else
                 {
@@ -1046,9 +1106,10 @@ namespace NetPulse.Bypass
                 }
             }
 
+            // Strictly animate ONLY while a start/stop/refresh transition is actively running -> zero continuous idle pulsing!
             if (_pulseTimer != null)
             {
-                bool shouldPulse = !paused && (_bypassActive || busy);
+                bool shouldPulse = !paused && busy;
                 if (shouldPulse && !_pulseTimer.Enabled)
                 {
                     _pulseTimer.Start();
@@ -1063,19 +1124,18 @@ namespace NetPulse.Bypass
         private void OnPulseAnimationTick(object sender, EventArgs e)
         {
             bool busy = Volatile.Read(ref _transitionInFlight) != 0 || Volatile.Read(ref _refreshInFlight) != 0;
-            if (IsUiPaused || (!_bypassActive && !busy))
+            if (IsUiPaused || !busy)
             {
                 UpdateUiRefreshTimerState();
                 return;
             }
 
-            _orbPulsePhase += busy ? 0.085f : 0.032f;
+            _orbPulsePhase += 0.34f;
             if (_orbPulsePhase >= 1.0f) _orbPulsePhase -= 1.0f;
 
-            // Repaint ONLY the Hero Power Card region (zero full-canvas redraw waste)
             if (_powerBounds.Width > 2 && _powerBounds.Height > 2)
             {
-                SafeInvalidate(Rectangle.Inflate(_powerBounds, S(8), S(8)));
+                SafeInvalidate(_powerBounds);
             }
         }
 
@@ -1115,7 +1175,6 @@ namespace NetPulse.Bypass
 
                 if (_vpnSyncActive)
                 {
-                    // Mid-session full-tunnel VPN connected while transition was busy: tear down Wintun/NRPT/routes cleanly.
                     if (IsWintunRunning() || SystemProxyManager.IsSystemProxyEnabledByUs)
                     {
                         OnEngineLog("Watchdog: активен full-tunnel VPN (" + (_vpnSyncName ?? "VPN") + ") — остановка Wintun/маршрутов...");
@@ -1144,7 +1203,6 @@ namespace NetPulse.Bypass
                     return;
                 }
 
-                // Either Wintun exited unexpectedly or startup fell back to SmartPAC due to transient connectivity hiccup.
                 long nowTs = Stopwatch.GetTimestamp();
                 long nextTs = Interlocked.Read(ref _nextWintunRecoveryTicks);
                 if (nextTs != 0 && nowTs < nextTs)
@@ -1155,7 +1213,7 @@ namespace NetPulse.Bypass
                 _wintunRecoveryBackoffSec = nextBackoff;
                 Interlocked.Exchange(ref _nextWintunRecoveryTicks, nowTs + (long)nextBackoff * Stopwatch.Frequency);
 
-                OnEngineLog("Watchdog: Wintun неактивен — попытка восстановления (следующая через " + nextBackoff + "с)...");
+                OnEngineLog("Watchdog: Wintun неактивен — повторный запуск через " + nextBackoff + "с...");
                 SafeBeginInvoke(() =>
                 {
                     if (!_exitingCleanly && !IsDisposed && _bypassActive && !_vpnSyncActive &&
@@ -1201,26 +1259,38 @@ namespace NetPulse.Bypass
                 string upStr = upSec >= 3600
                     ? string.Format("{0}ч {1}м", upSec / 3600, (upSec % 3600) / 60)
                     : (upSec >= 60 ? string.Format("{0}м", upSec / 60) : (upSec + "с"));
-                string coreStr = (_bypassActive && _vpnSyncActive)
-                    ? GetVpnSyncDisplayText()
-                    : (IsWintunRunning()
-                        ? "Единый драйвер · Wintun"
-                        : (_bypassActive ? "Резервный прокси" : "Выключен"));
                 string doh = (snap != null && !string.IsNullOrEmpty(snap.DohProvider))
                     ? snap.DohProvider
                     : (DohResolver.LastActiveProvider ?? "Авто");
                 long heals = snap != null ? snap.SelfHealCount : 0;
                 string healSuffix = heals > 0 ? (" · Heal:" + heals) : "";
 
-                _telemetryLabel.Text = (_bypassActive && _vpnSyncActive)
-                    ? string.Format("{0} · {1} МБ · {2}", coreStr, wsMb, upStr)
-                    : string.Format("{0} · DoH: {1} · {2} МБ · {3}{4}", coreStr, doh, wsMb, upStr, healSuffix);
-
-                if (_toolTip != null && snap != null && !string.IsNullOrEmpty(snap.ActiveStrategySummary) &&
-                    !string.Equals(_lastTelemetryTip, snap.ActiveStrategySummary, StringComparison.Ordinal))
+                if (_bypassActive && _vpnSyncActive)
                 {
-                    _lastTelemetryTip = snap.ActiveStrategySummary;
-                    _toolTip.SetToolTip(_telemetryLabel, _lastTelemetryTip);
+                    _telemetryLabel.Text = string.Format("{0} · {1} · {2} МБ · {3}",
+                        NetPulseBuild.DisplayName, GetVpnSyncDisplayText(), wsMb, upStr);
+                }
+                else
+                {
+                    _telemetryLabel.Text = string.Format("{0} · DoH: {1} · {2} МБ · {3}{4}",
+                        NetPulseBuild.DisplayName, doh, wsMb, upStr, healSuffix);
+                }
+
+                if (_toolTip != null)
+                {
+                    string warpSummary = _wintun != null ? _wintun.GetWarpStatusSummary() : "";
+                    string tip = (snap != null && !string.IsNullOrEmpty(snap.ActiveStrategySummary)
+                        ? snap.ActiveStrategySummary
+                        : NetPulseBuild.DisplayName);
+                    if (!string.IsNullOrEmpty(warpSummary))
+                    {
+                        tip += "\r\nWARP Резерв: " + warpSummary;
+                    }
+                    if (!string.Equals(_lastTelemetryTip, tip, StringComparison.Ordinal))
+                    {
+                        _lastTelemetryTip = tip;
+                        _toolTip.SetToolTip(_telemetryLabel, _lastTelemetryTip);
+                    }
                 }
             }
         }
@@ -1246,12 +1316,10 @@ namespace NetPulse.Bypass
                 return false;
             }
 
-            // Immediately self-verify real connectivity through Wintun (physical NIC uplink + unpoisoned DoH DNS).
-            // If Wintun fails live verification, roll back ALL routes & NRPT immediately so internet NEVER drops!
             string verifyDiag;
             if (!_wintun.VerifyLiveConnectivity(out verifyDiag, 2500))
             {
-                OnEngineLog("Wintun самопроверка не пройдена (" + verifyDiag + ") — немедленный откат маршрутов без потери сети.");
+                OnEngineLog("Wintun самопроверка не пройдена (" + verifyDiag + ") — немедленный откат маршрутов.");
                 try { _wintun.Stop(); } catch { }
                 try { WintunHybridEngine.CleanupStaleAdapterIfPresent(); } catch { }
                 wtErr = "Wintun self-check failed: " + verifyDiag;
@@ -1282,8 +1350,8 @@ namespace NetPulse.Bypass
 
             bool accelEnabled = _acceleratorEnabled;
 
-            _statusMessage = "Запуск единого драйвера Wintun и ускорителя сети...";
-            _statusColor = NetPulse7Theme.Cyan;
+            _statusMessage = "Запуск Wintun и сетевого стека...";
+            _statusColor = NetPulse7Theme.Amber;
             SetTrayText(NetPulseBuild.DisplayName + " — Запуск...");
             UpdateDwmBorderAccentSafe();
             UpdateUiRefreshTimerState();
@@ -1294,7 +1362,7 @@ namespace NetPulse.Bypass
                 bool activeResult = false;
                 string statusText = "";
                 Color statusClr = NetPulse7Theme.Emerald;
-                string trayText = NetPulseBuild.DisplayName + " — Единый драйвер · Wintun";
+                string trayText = NetPulseBuild.DisplayName + " — Wintun";
 
                 try
                 {
@@ -1304,24 +1372,22 @@ namespace NetPulse.Bypass
                         SyncVpnSnapshotLockFree();
 
                         string accelSummary = NetworkAccelerator.Apply(accelEnabled);
-                        OnEngineLog("Ускоритель: " + accelSummary);
+                        OnEngineLog((accelEnabled ? "Ускоритель сети активен: " : "Ускоритель: ") + accelSummary);
 
-                        // Local proxy stays ready on 127.0.0.1:10808/10809 in SmartPAC mode (for 1-click Telegram SOCKS5, probes & fallback)
+                        // Local proxy stays ready on 127.0.0.1:10808/10809 in SmartPAC mode (for Telegram SOCKS5, probes & fallback)
                         _engine.SmartPacMode = true;
                         if (!_engine.IsRunning)
                         {
                             try { _engine.Start(BypassProxyEngine.DefaultSocksPort, BypassProxyEngine.DefaultHttpPort); }
                             catch (Exception bindEx)
                             {
-                                string bindMsg = "Ошибка запуска локального прокси 10808/10809: " + bindEx.Message;
+                                string bindMsg = "[ERR] Ошибка запуска локального прокси 10808/10809: " + bindEx.Message;
                                 Program.AppendStartupLog(bindMsg);
                                 OnEngineLog(bindMsg);
                             }
                         }
 
-                        // NetPulse 7.0 Unified Single-Engine Architecture:
-                        // NEVER load WinDivert64.sys or switch between WinDivert and Wintun when games/anti-cheats launch or exit!
-                        // On Admin Windows (x64 & ARM64), always run WHQL WintunHybridEngine 24/7 with zero AutoConfigURL PAC toggling.
+                        // Unified Single-Engine Architecture: never load WinDivert64.sys or switch between WinDivert and Wintun.
                         if (_winDivert != null && _winDivert.IsRunning)
                         {
                             try { _winDivert.Stop(flushWindowsDnsCache: false); } catch { }
@@ -1331,8 +1397,6 @@ namespace NetPulse.Bypass
                         {
                             if (_vpnSyncActive)
                             {
-                                // Full-tunnel VPN owns the default route: keep Wintun & system proxy off to avoid conflicts,
-                                // and keep 5s VPN poll running so disconnect seamlessly restores Wintun.
                                 if (IsWintunRunning())
                                 {
                                     try { _wintun.Stop(); } catch { }
@@ -1347,7 +1411,7 @@ namespace NetPulse.Bypass
                                 NetworkAccelerator.SetVpnPollActive(true);
                                 _wintunRecoveryBackoffSec = 0;
                                 Interlocked.Exchange(ref _nextWintunRecoveryTicks, 0);
-                                statusText = GetVpnSyncDisplayText() + " · Конфликты исключены";
+                                statusText = GetVpnSyncDisplayText() + " · Wintun на паузе";
                                 statusClr = NetPulse7Theme.Cyan;
                                 trayText = NetPulseBuild.DisplayName + " — " + GetVpnSyncDisplayText();
                             }
@@ -1358,8 +1422,6 @@ namespace NetPulse.Bypass
                                 string pacErr = null;
                                 if (TryStartWintunFullParity(out wtErr))
                                 {
-                                    // Do NOT toggle system AutoConfigURL PAC when unified Wintun is active;
-                                    // only clean up if we were previously in proxy-only fallback.
                                     if (SystemProxyManager.IsSystemProxyEnabledByUs)
                                     {
                                         try { SystemProxyManager.DisableSystemProxy(); } catch { }
@@ -1370,17 +1432,17 @@ namespace NetPulse.Bypass
                                     Interlocked.Exchange(ref _nextWintunRecoveryTicks, 0);
                                     if (WinDivertNative.IsWindowsArm64())
                                     {
-                                        statusText = "Wintun ARM64 активен · 0 мс в играх · Античиты и VPN совместимы";
+                                        statusText = "Wintun ARM64 активен · игры напрямую (0 мс)";
                                     }
                                     else
                                     {
                                         statusText = accelEnabled
-                                            ? "Wintun и ускоритель активны · 0 мс в играх · Античиты и VPN совместимы"
-                                            : "Wintun активен · 0 мс в играх · Античиты и VPN совместимы";
+                                            ? "Wintun и ускоритель сети активны · игры 0 мс"
+                                            : "Wintun активен · игры напрямую (0 мс)";
                                     }
                                     statusClr = NetPulse7Theme.Emerald;
-                                    trayText = NetPulseBuild.DisplayName + " — Единый драйвер · Wintun";
-                                    OnEngineLog("Единый WHQL-драйвер Wintun активен (24/7 · 0 мс в играх · совместим со всеми античитами).");
+                                    trayText = NetPulseBuild.DisplayName + " — Wintun";
+                                    OnEngineLog(UnifiedEngineTag + " поднят (0 мс в играх · античиты совместимы).");
                                 }
                                 else if (TryStartSystemPacProxy(out pacErr))
                                 {
@@ -1389,7 +1451,7 @@ namespace NetPulse.Bypass
                                     int nextBackoff = _wintunRecoveryBackoffSec <= 0 ? 15 : Math.Min(300, _wintunRecoveryBackoffSec * 2);
                                     _wintunRecoveryBackoffSec = nextBackoff;
                                     Interlocked.Exchange(ref _nextWintunRecoveryTicks, Stopwatch.GetTimestamp() + (long)nextBackoff * Stopwatch.Frequency);
-                                    statusText = "Резервный прокси активен (драйвер Wintun недоступен)";
+                                    statusText = "Резервный прокси активен (Wintun недоступен)";
                                     statusClr = NetPulse7Theme.Amber;
                                     trayText = NetPulseBuild.DisplayName + " — Резервный прокси";
                                     OnEngineLog("Wintun не запустился (" + (wtErr ?? "unknown") + ") — включён резервный прокси (повтор через " + nextBackoff + "с).");
@@ -1411,7 +1473,7 @@ namespace NetPulse.Bypass
                             if (TryStartSystemPacProxy(out pacErr))
                             {
                                 activeResult = true;
-                                statusText = "Прокси для браузеров (нажмите «Админ» для полной защиты)";
+                                statusText = "Прокси для браузеров (нажмите «Админ» для Wintun)";
                                 statusClr = NetPulse7Theme.Amber;
                                 trayText = NetPulseBuild.DisplayName + " — Нужны права Админ";
                             }
@@ -1431,7 +1493,7 @@ namespace NetPulse.Bypass
                     statusText = "Ошибка запуска: " + ex.Message;
                     statusClr = NetPulse7Theme.Rose;
                     trayText = NetPulseBuild.DisplayName + " — Ошибка";
-                    OnEngineLog("Ошибка старта: " + ex.Message);
+                    OnEngineLog("[ERR] Ошибка старта: " + ex.Message);
                 }
                 finally
                 {
@@ -1454,7 +1516,7 @@ namespace NetPulse.Bypass
 
                     if (_bypassActive && _vpnSyncActive)
                     {
-                        _statusMessage = GetVpnSyncDisplayText() + " · Конфликты исключены";
+                        _statusMessage = GetVpnSyncDisplayText() + " · Wintun на паузе";
                         _statusColor = NetPulse7Theme.Cyan;
                         trayText = NetPulseBuild.DisplayName + " — " + GetVpnSyncDisplayText();
                     }
@@ -1470,6 +1532,8 @@ namespace NetPulse.Bypass
                         _tileYouTube.StatusText = "Проверка";
                         _tileShorts.Health = TelemetryTileHealth.Checking;
                         _tileShorts.StatusText = "Проверка";
+                        _tileSoundCloud.Health = TelemetryTileHealth.Checking;
+                        _tileSoundCloud.StatusText = "Проверка";
                         _tileDiscord.Health = TelemetryTileHealth.Checking;
                         _tileDiscord.StatusText = "Проверка";
 
@@ -1504,7 +1568,7 @@ namespace NetPulse.Bypass
             if (Interlocked.CompareExchange(ref _transitionInFlight, 1, 0) != 0)
                 return;
 
-            _statusMessage = "Отключение защиты и восстановление сетевых настроек...";
+            _statusMessage = "Отключение защиты и восстановление настроек сети...";
             _statusColor = NetPulse7Theme.TextSecondary;
             UpdateDwmBorderAccentSafe();
             UpdateUiRefreshTimerState();
@@ -1535,7 +1599,7 @@ namespace NetPulse.Bypass
                     if (_exitingCleanly || IsDisposed) return;
 
                     _bypassActive = false;
-                    _statusMessage = "Выключен · Сетевые настройки полностью восстановлены";
+                    _statusMessage = "Выключен · Сетевые настройки восстановлены";
                     _statusColor = NetPulse7Theme.TextSecondary;
                     ResetHealthTiles();
                     SyncGamesTelemetryTile();
@@ -1560,8 +1624,8 @@ namespace NetPulse.Bypass
                 _refreshNetworkBtn.Enabled = false;
                 _refreshNetworkBtn.Text = "Обновление...";
             }
-            _statusMessage = "Обновление сетевых маршрутов, DNS и Telegram...";
-            _statusColor = NetPulse7Theme.Cyan;
+            _statusMessage = "Сброс кэша маршрутов, DoH и пула Telegram...";
+            _statusColor = NetPulse7Theme.Amber;
             SetTrayText(NetPulseBuild.DisplayName + " — Обновление сети...");
             UpdateDwmBorderAccentSafe();
             UpdateUiRefreshTimerState();
@@ -1574,7 +1638,7 @@ namespace NetPulse.Bypass
                 try
                 {
                     // ForceRefreshNetworkState() resets proxy/strategy/DoH caches and refreshes Telegram WSS pool
-                    // without nuking Windows' global OS DNS cache.
+                    // without flushing Windows' global OS DNS cache.
                     _engine.ForceRefreshNetworkState();
                     try { NetworkAccelerator.RefreshVpnSymbiosisSnapshotNow(); } catch { }
                     SyncVpnSnapshotLockFree();
@@ -1584,18 +1648,17 @@ namespace NetPulse.Bypass
                         try { _wintun.ForceRefreshNetworkState(); } catch { }
                     }
 
-                    // If we are on proxy-only fallback while Admin and no full-tunnel VPN is active, restore unified Wintun seamlessly.
                     if (_bypassActive && !_vpnSyncActive && WinDivertNative.IsAdministrator() && !IsWintunRunning())
                     {
                         shouldAutoRestoreFullDriver = true;
                     }
 
-                    OnEngineLog("Сеть обновлена: кэш маршрутов, DoH и пул Telegram перезапущены.");
+                    OnEngineLog("Сеть обновлена: кэш маршрутов, DoH и пул Telegram сброшены.");
                 }
                 catch (Exception ex)
                 {
                     errMsg = ex.Message;
-                    OnEngineLog("Ошибка обновления сети: " + ex.Message);
+                    OnEngineLog("[ERR] Ошибка обновления сети: " + ex.Message);
                 }
                 finally
                 {
@@ -1630,8 +1693,8 @@ namespace NetPulse.Bypass
                     else
                     {
                         _statusMessage = _bypassActive
-                            ? "Кэш маршрутов и Telegram обновлены · Проверка связи..."
-                            : "Сетевые кэши и DNS очищены";
+                            ? "Кэш маршрутов и DoH сброшены · Проверка связи..."
+                            : "Сетевые кэши и DoH очищены";
                         _statusColor = NetPulse7Theme.Emerald;
                     }
 
@@ -1654,9 +1717,10 @@ namespace NetPulse.Bypass
         private void ResetHealthTiles()
         {
             _tileYouTube.Reset("Ожидание", "Видео и 4K CDN");
-            _tileShorts.Reset("Ожидание", "Мгновенный старт");
-            _tileDiscord.Reset("Ожидание", "Голос и шлюз");
-            _tileTelegram.Reset("Ожидание", "Горячий WSS-пул");
+            _tileShorts.Reset("Ожидание", "Лента и предзагрузка");
+            _tileSoundCloud.Reset("Ожидание", "Сайт, API и аудио");
+            _tileDiscord.Reset("Ожидание", "Шлюз и голос UDP");
+            _tileTelegram.Reset("Ожидание", "MTProto / WSS");
         }
 
         private bool TryStartSystemPacProxy(out string proxyErr)
@@ -1694,17 +1758,20 @@ namespace NetPulse.Bypass
                 _tileYouTube.StatusText = "Проверка";
                 _tileShorts.Health = TelemetryTileHealth.Checking;
                 _tileShorts.StatusText = "Проверка";
+                _tileSoundCloud.Health = TelemetryTileHealth.Checking;
+                _tileSoundCloud.StatusText = "Проверка";
                 _tileDiscord.Health = TelemetryTileHealth.Checking;
                 _tileDiscord.StatusText = "Проверка";
                 _tileTelegram.Health = TelemetryTileHealth.Checking;
                 _tileTelegram.StatusText = "Проверка";
-                _statusMessage = "Проверяю YouTube, Shorts, Discord Voice и Telegram...";
-                _statusColor = NetPulse7Theme.Cyan;
+                _statusMessage = "Проверка YouTube, Shorts, SoundCloud, Discord и Telegram...";
+                _statusColor = NetPulse7Theme.TextSecondary;
                 SafeInvalidate();
             }
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
+                const int probeTimeoutMs = 4200;
                 List<ServiceProbeResult> results = null;
                 List<ServiceProbeResult> shortsResults = null;
                 int discordVoiceUdpMs = -1;
@@ -1720,7 +1787,7 @@ namespace NetPulse.Bypass
                     if (!_engine.IsRunning)
                     {
                         try { _engine.Start(BypassProxyEngine.DefaultSocksPort, BypassProxyEngine.DefaultHttpPort); }
-                        catch (Exception bindEx) { OnEngineLog("Ошибка запуска локального прокси 10808/10809: " + bindEx.Message); }
+                        catch (Exception bindEx) { OnEngineLog("[ERR] Ошибка запуска локального прокси 10808/10809: " + bindEx.Message); }
                     }
                     bool directOs = false;
 
@@ -1730,7 +1797,7 @@ namespace NetPulse.Bypass
                     childOwnsProbeFlag = true;
                     ThreadPool.QueueUserWorkItem(__ =>
                     {
-                        try { results = _engine.ProbeAllServices(4200, directOs); }
+                        try { results = _engine.ProbeAllServices(probeTimeoutMs, directOs); }
                         catch { }
                         finally
                         {
@@ -1770,11 +1837,18 @@ namespace NetPulse.Bypass
                             if (Interlocked.Decrement(ref latchRefs) == 0) { try { latch.Dispose(); } catch { } }
                         }
                     });
-                    if (!latch.Wait(directOs ? 9000 : 6500))
-                    {
-                        OnEngineLog("Проверка связи превысила таймаут ожидания; ожидание завершения фоновых проб.");
-                    }
+
+                    int waitBudgetMs = directOs ? 9500 : Math.Max(probeTimeoutMs + 1500, 7500);
+                    bool allCompleted = latch.Wait(waitBudgetMs);
                     if (Interlocked.Decrement(ref latchRefs) == 0) { try { latch.Dispose(); } catch { } }
+
+                    bool anyResults = (results != null && results.Count > 0) ||
+                                      (shortsResults != null && shortsResults.Count > 0) ||
+                                      discordVoiceUdpMs > 0;
+                    if (!allCompleted && !anyResults)
+                    {
+                        OnEngineLog("Таймаут проверки связи: ни один узел не успел ответить.");
+                    }
 
                     try { IspStrategyCore.SaveCacheQuietly(); } catch { }
                 }
@@ -1828,6 +1902,9 @@ namespace NetPulse.Bypass
 
                 bool ytOk = false;
                 int ytMs = 0;
+                bool hasSoundCloud = false;
+                bool scOk = false;
+                int scMs = 0;
                 bool discOk = false;
                 bool discGwOk = false;
                 int discMs = 0;
@@ -1850,6 +1927,12 @@ namespace NetPulse.Bypass
                         {
                             ytOk = r.Success;
                             ytMs = r.LatencyMs;
+                        }
+                        else if (string.Equals(r.ServiceName, "SoundCloud", StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasSoundCloud = true;
+                            scOk = r.Success;
+                            scMs = r.LatencyMs;
                         }
                         else if (string.Equals(r.ServiceName, "Discord", StringComparison.OrdinalIgnoreCase))
                         {
@@ -1933,7 +2016,22 @@ namespace NetPulse.Bypass
                     _tileShorts.StatusText = ytOk ? "Готов" : "Ожидание";
                 }
 
-                // 3. Discord Voice — prefer real EU Discord Voice UDP 74B RTT (~70ms Emerald) while keeping Gateway HTTPS/WSS health check
+                // 3. SoundCloud (first-class row; gracefully stays "Ожидание" if probe list lacks it)
+                if (hasSoundCloud)
+                {
+                    _tileSoundCloud.Health = scOk ? TelemetryTileHealth.Healthy : TelemetryTileHealth.Down;
+                    _tileSoundCloud.LatencyMs = scOk ? scMs : 0;
+                    _tileSoundCloud.StatusText = scOk ? (scMs > 0 ? (scMs + " мс") : "OK") : "Сбой";
+                    if (scOk && scMs > 0) _tileSoundCloud.PushLatencySample(scMs);
+                }
+                else
+                {
+                    _tileSoundCloud.Health = TelemetryTileHealth.Unknown;
+                    _tileSoundCloud.LatencyMs = 0;
+                    _tileSoundCloud.StatusText = "Ожидание";
+                }
+
+                // 4. Discord Voice — prefer real EU Discord Voice UDP 74B RTT (~70ms Emerald) while keeping Gateway health check
                 int realVoiceUdpMs = discordVoiceUdpMs > 0 ? discordVoiceUdpMs : discVoiceProbeMs;
                 int bestDiscMs = realVoiceUdpMs > 0 ? realVoiceUdpMs : (discGwMs > 0 ? discGwMs : discMs);
                 if (discOk && discGwOk)
@@ -1941,7 +2039,7 @@ namespace NetPulse.Bypass
                     _tileDiscord.Health = TelemetryTileHealth.Healthy;
                     _tileDiscord.LatencyMs = bestDiscMs;
                     _tileDiscord.StatusText = bestDiscMs > 0 ? (bestDiscMs + " мс") : "OK";
-                    _tileDiscord.SubText = realVoiceUdpMs > 0 ? "EU UDP · Шлюз OK" : "Голос и шлюз";
+                    _tileDiscord.SubText = realVoiceUdpMs > 0 ? "EU UDP · Шлюз OK" : "Шлюз и голос UDP";
                     if (bestDiscMs > 0) _tileDiscord.PushLatencySample(bestDiscMs);
                 }
                 else if (discOk || discGwOk)
@@ -1949,7 +2047,7 @@ namespace NetPulse.Bypass
                     _tileDiscord.Health = TelemetryTileHealth.Degraded;
                     _tileDiscord.LatencyMs = bestDiscMs;
                     _tileDiscord.StatusText = bestDiscMs > 0 ? (bestDiscMs + " мс") : "Частично";
-                    _tileDiscord.SubText = !discGwOk ? "Шлюз недоступен" : "Голос и шлюз";
+                    _tileDiscord.SubText = !discGwOk ? "Шлюз недоступен" : "Шлюз и голос UDP";
                     if (bestDiscMs > 0) _tileDiscord.PushLatencySample(bestDiscMs);
                 }
                 else if (realVoiceUdpMs > 0)
@@ -1964,34 +2062,37 @@ namespace NetPulse.Bypass
                     _tileDiscord.Health = TelemetryTileHealth.Down;
                     _tileDiscord.LatencyMs = 0;
                     _tileDiscord.StatusText = "Сбой";
-                    _tileDiscord.SubText = "Голос и шлюз";
+                    _tileDiscord.SubText = "Шлюз и голос UDP";
                 }
 
-                // 4. Telegram WSS
+                // 5. Telegram MTProto / WSS
                 bool tgLive = tgOk || IsTelegramActivityRecent() || TelegramWssFront.PoolReadyCount > 0;
                 _tileTelegram.Health = tgLive ? TelemetryTileHealth.Healthy : TelemetryTileHealth.Down;
                 _tileTelegram.LatencyMs = tgOk ? tgMs : 0;
                 _tileTelegram.StatusText = tgOk ? (tgMs > 0 ? (tgMs + " мс") : "OK") : (tgLive ? "WSS OK" : "Сбой");
                 if (tgOk && tgMs > 0) _tileTelegram.PushLatencySample(tgMs);
 
-                // 5. Games / Anti-Cheat strip
+                // 6. Games / Anti-Cheat row
                 SyncGamesTelemetryTile();
 
                 if (!silent)
                 {
+                    int trackedCount = hasSoundCloud ? 5 : 4;
                     int servicesOk = (ytOk ? 1 : 0) +
                         (_tileShorts.Health == TelemetryTileHealth.Healthy ? 1 : 0) +
+                        (hasSoundCloud && scOk ? 1 : 0) +
                         (_tileDiscord.Health == TelemetryTileHealth.Healthy ? 1 : 0) +
                         (_tileTelegram.Health == TelemetryTileHealth.Healthy ? 1 : 0);
                     _statusMessage = string.Format(
-                        "Проверка связи: {0}/4 ключевых ({1}/{2} узлов) · {3}",
+                        "Связь: {0}/{1} сервисов ({2}/{3} узлов) · {4}",
                         servicesOk,
+                        trackedCount,
                         totalOk,
                         totalCount,
-                        _vpnSyncActive ? GetVpnSyncDisplayText() : (IsWintunRunning() ? "Единый драйвер Wintun" : "Резервный прокси"));
+                        _vpnSyncActive ? GetVpnSyncDisplayText() : (IsWintunRunning() ? "Wintun" : "Прокси"));
                     _statusColor = _vpnSyncActive
                         ? NetPulse7Theme.Cyan
-                        : ((servicesOk == 4) ? NetPulse7Theme.Emerald : NetPulse7Theme.Amber);
+                        : ((servicesOk == trackedCount) ? NetPulse7Theme.Emerald : NetPulse7Theme.Amber);
                 }
 
                 RefreshTelemetrySummary();
@@ -2014,12 +2115,12 @@ namespace NetPulse.Bypass
                     if (desired)
                     {
                         string summary = NetworkAccelerator.Apply(true);
-                        OnEngineLog("Ускоритель сети включён: " + summary);
+                        OnEngineLog("Ускоритель сети активен: " + summary);
                     }
                     else
                     {
                         NetworkAccelerator.RestoreSystemTweaks();
-                        OnEngineLog("Ускоритель сети отключён, настройки Windows восстановлены.");
+                        OnEngineLog("Ускоритель игр отключён, системные настройки восстановлены.");
                     }
                 }
                 SafeBeginInvoke(() =>
@@ -2050,8 +2151,8 @@ namespace NetPulse.Bypass
             _minimizeToTrayOnClose = _minimizeToTrayToggle != null && _minimizeToTrayToggle.Checked;
             _statusMessage = _minimizeToTrayOnClose
                 ? "Кнопка × сворачивает в трей (выход — через меню трея)"
-                : "Кнопка × закрывает NetPulse и полностью восстанавливает настройки сети";
-            _statusColor = NetPulse7Theme.Cyan;
+                : "Кнопка × закрывает " + NetPulseBuild.ProductName + " и восстанавливает сеть";
+            _statusColor = NetPulse7Theme.TextSecondary;
             SafeInvalidate();
         }
 
@@ -2135,6 +2236,7 @@ namespace NetPulse.Bypass
                     " | VPN Sync: " + (_vpnSyncActive ? _vpnSyncName : "no"));
                 sb.AppendLine("Services: YouTube=" + _tileYouTube.StatusText +
                     ", Shorts=" + _tileShorts.StatusText +
+                    ", SoundCloud=" + _tileSoundCloud.StatusText +
                     ", DiscordVoice=" + _tileDiscord.StatusText +
                     ", Telegram=" + _tileTelegram.StatusText +
                     ", Games=" + _tileGames.StatusText);
@@ -2146,6 +2248,15 @@ namespace NetPulse.Bypass
                     {
                         sb.AppendLine("Strategy: " + snap.ActiveStrategySummary);
                     }
+                }
+                if (_wintun != null)
+                {
+                    WarpHealthSnapshot warpSnap = _wintun.GetWarpHealthSnapshot();
+                    sb.AppendLine("WARP Reserve: " + (warpSnap.StatusSummary ?? "Ожидание") +
+                        " | Carriers=" + warpSnap.ActiveCarrierCount +
+                        " | Flows=" + warpSnap.ActiveFlows +
+                        " | Failures=" + warpSnap.ConsecutiveFailures +
+                        " | CooldownMs=" + warpSnap.LastFailCooldownRemainingMs);
                 }
                 if (_logListBox != null && !_logListBox.IsDisposed && _logListBox.Items.Count > 0)
                 {
@@ -2159,13 +2270,13 @@ namespace NetPulse.Bypass
                 }
 
                 Clipboard.SetText(sb.ToString());
-                _statusMessage = "Диагностика NetPulse 7.0 скопирована в буфер обмена";
+                _statusMessage = "Отчёт " + NetPulseBuild.DisplayName + " скопирован в буфер обмена";
                 _statusColor = NetPulse7Theme.Emerald;
                 SafeInvalidate();
             }
             catch
             {
-                _statusMessage = "Не удалось скопировать диагностику в буфер обмена";
+                _statusMessage = "Не удалось скопировать отчёт в буфер обмена";
                 _statusColor = NetPulse7Theme.Amber;
                 SafeInvalidate();
             }
@@ -2181,15 +2292,15 @@ namespace NetPulse.Bypass
                 }
                 string tgUrl = "tg://socks?server=127.0.0.1&port=" + _engine.SocksPort;
                 Process.Start(new ProcessStartInfo { FileName = tgUrl, UseShellExecute = true });
-                _statusMessage = "Telegram Desktop: открыта ссылка подключения (порт " + _engine.SocksPort + ")";
-                _statusColor = NetPulse7Theme.Cyan;
+                _statusMessage = "Telegram Desktop: открыта ссылка SOCKS5 (порт " + _engine.SocksPort + ")";
+                _statusColor = NetPulse7Theme.Emerald;
                 SafeInvalidate();
             }
             catch
             {
                 try { Clipboard.SetText("tg://socks?server=127.0.0.1&port=" + _engine.SocksPort); } catch { }
-                _statusMessage = "Ссылка подключения Telegram скопирована в буфер обмена";
-                _statusColor = NetPulse7Theme.Cyan;
+                _statusMessage = "Ссылка SOCKS5 для Telegram скопирована в буфер обмена";
+                _statusColor = NetPulse7Theme.TextSecondary;
                 SafeInvalidate();
             }
         }
@@ -2216,7 +2327,7 @@ namespace NetPulse.Bypass
             string handoffArgs = "--autostart --elevated-handoff:" + myPid;
 
             _statusMessage = "Ожидание подтверждения прав администратора (UAC)...";
-            _statusColor = NetPulse7Theme.Cyan;
+            _statusColor = NetPulse7Theme.Amber;
             SafeInvalidate();
 
             ThreadPool.QueueUserWorkItem(_ =>
@@ -2244,7 +2355,7 @@ namespace NetPulse.Bypass
                 {
                     if (_exitingCleanly || IsDisposed) return;
                     _statusMessage = cancelled
-                        ? "Права администратора не выданы — работаем через прокси"
+                        ? "Права администратора не выданы — работа через прокси"
                         : ("Ошибка UAC: " + err);
                     _statusColor = NetPulse7Theme.Amber;
                     SafeInvalidate();
@@ -2264,7 +2375,7 @@ namespace NetPulse.Bypass
             try { Application.Exit(); } catch { }
         }
 
-        // Legacy static helper retained for SelfTest compatibility; NetPulse 7.0 runs unified WHQL Wintun 24/7 without WinDivert<->Wintun mode switches.
+        // Legacy static helper retained for SelfTest compatibility; runs unified WHQL Wintun 24/7 without WinDivert<->Wintun mode switches.
         internal static int ComputeEacResumeBackoffMs(int retryCount)
         {
             if (retryCount <= 1) return 10000;
@@ -2277,6 +2388,10 @@ namespace NetPulse.Bypass
         {
             if (string.IsNullOrEmpty(entry) || _exitingCleanly || IsDisposed) return;
 
+            string formatted = (entry.Length > 2 && entry[0] == '[')
+                ? entry
+                : ("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + entry);
+
             while (Volatile.Read(ref _pendingUiLogCount) >= MaxQueuedLogs)
             {
                 string dropped;
@@ -2285,7 +2400,7 @@ namespace NetPulse.Bypass
                 else
                     break;
             }
-            _pendingUiLogs.Enqueue(entry);
+            _pendingUiLogs.Enqueue(formatted);
             Interlocked.Increment(ref _pendingUiLogCount);
 
             // Pause UI log marshaling while minimized to tray or drawer is collapsed
@@ -2367,7 +2482,9 @@ namespace NetPulse.Bypass
             if (_healthCardBounds.Contains(pt)) return 2;
             if (_drawerToggleBounds.Contains(pt)) return 3;
             if (!WinDivertNative.IsAdministrator() && _elevateBounds.Contains(pt)) return 4;
+            if (WinDivertNative.IsAdministrator() && _headerRefreshBounds.Contains(pt)) return 7;
             if (_telegramBtnBounds.Contains(pt)) return 5;
+            if (_probeBtnBounds.Contains(pt)) return 6;
             return 0;
         }
 
@@ -2375,9 +2492,32 @@ namespace NetPulse.Bypass
         {
             base.OnMouseMove(e);
             int hit = HitTestInteractive(e.Location);
-            if (hit != _hoverTarget)
+            int row = (hit == 2)
+                ? NetPulse7Renderer.HitTestServiceTableRow(_healthCardBounds, e.Location, _serviceTableRows.Length, _uiRes)
+                : -1;
+
+            if (_toolTip != null)
+            {
+                if (_statusBounds.Contains(e.Location))
+                {
+                    string tip = _statusMessage ?? "";
+                    if (!string.Equals(_lastStatusTooltipShown, tip, StringComparison.Ordinal))
+                    {
+                        _lastStatusTooltipShown = tip;
+                        _toolTip.SetToolTip(this, tip);
+                    }
+                }
+                else if (!string.IsNullOrEmpty(_lastStatusTooltipShown))
+                {
+                    _lastStatusTooltipShown = "";
+                    _toolTip.SetToolTip(this, "");
+                }
+            }
+
+            if (hit != _hoverTarget || row != _hoverTableRow)
             {
                 _hoverTarget = hit;
+                _hoverTableRow = row;
                 if (hit != 1) _powerPressed = false;
                 Cursor = (hit != 0) ? Cursors.Hand : Cursors.Default;
                 SafeInvalidate();
@@ -2387,12 +2527,18 @@ namespace NetPulse.Bypass
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            if (_hoverTarget != 0 || _powerPressed)
+            if (_hoverTarget != 0 || _hoverTableRow != -1 || _powerPressed)
             {
                 _hoverTarget = 0;
+                _hoverTableRow = -1;
                 _powerPressed = false;
                 Cursor = Cursors.Default;
                 SafeInvalidate();
+            }
+            if (_toolTip != null && !string.IsNullOrEmpty(_lastStatusTooltipShown))
+            {
+                _lastStatusTooltipShown = "";
+                _toolTip.SetToolTip(this, "");
             }
         }
 
@@ -2402,7 +2548,7 @@ namespace NetPulse.Bypass
             if (e.Button == MouseButtons.Left && HitTestInteractive(e.Location) == 1)
             {
                 _powerPressed = true;
-                SafeInvalidate(Rectangle.Inflate(_powerBounds, S(8), S(8)));
+                SafeInvalidate(_powerBounds);
             }
         }
 
@@ -2412,7 +2558,7 @@ namespace NetPulse.Bypass
             if (_powerPressed)
             {
                 _powerPressed = false;
-                SafeInvalidate(Rectangle.Inflate(_powerBounds, S(8), S(8)));
+                SafeInvalidate(_powerBounds);
             }
         }
 
@@ -2426,7 +2572,7 @@ namespace NetPulse.Bypass
             {
                 ToggleBypassState();
             }
-            else if (hit == 2)
+            else if (hit == 2 || hit == 6)
             {
                 ProbeServicesAsync(silent: false);
             }
@@ -2441,6 +2587,10 @@ namespace NetPulse.Bypass
             else if (hit == 5)
             {
                 OnConnectTelegramClicked(this, EventArgs.Empty);
+            }
+            else if (hit == 7)
+            {
+                RefreshNetworkStateAsync();
             }
         }
 
@@ -2539,28 +2689,33 @@ namespace NetPulse.Bypass
             PowerHeroRenderModel heroModel = BuildHeroRenderModel();
             NetPulse7Renderer.DrawObsidianCanvas(g, clientRect, heroModel.State, _uiRes);
 
+            bool isAdmin = WinDivertNative.IsAdministrator();
+            bool headerRefreshVisible = isAdmin &&
+                Volatile.Read(ref _transitionInFlight) == 0 &&
+                Volatile.Read(ref _refreshInFlight) == 0;
+
             NetPulse7Renderer.DrawHeader(
                 g,
                 clientRect.Width,
                 NetPulseBuild.ProductName,
                 NetPulseBuild.ShortVersion,
                 heroModel.State,
-                WinDivertNative.IsAdministrator(),
+                isAdmin,
                 _hoverTarget == 4,
                 _elevateBounds,
+                headerRefreshVisible,
+                _hoverTarget == 7,
+                _headerRefreshBounds,
                 BuildHeaderStatusPillText(heroModel.State),
                 _uiRes);
 
             NetPulse7Renderer.DrawHeroPowerCard(g, _powerBounds, heroModel, _uiRes);
 
-            NetPulse7Renderer.DrawTelemetryGrid(
+            NetPulse7Renderer.DrawServiceHealthTable(
                 g,
                 _healthCardBounds,
-                _tileYouTube,
-                _tileShorts,
-                _tileDiscord,
-                _tileTelegram,
-                _tileGames,
+                _serviceTableRows,
+                _hoverTableRow,
                 _hoverTarget == 2,
                 _uiRes);
 
@@ -2568,7 +2723,14 @@ namespace NetPulse.Bypass
                 g,
                 _telegramBtnBounds,
                 _hoverTarget == 5,
-                "SOCKS5 · 1 клик",
+                "SOCKS5",
+                _uiRes);
+
+            NetPulse7Renderer.DrawProbeActionButton(
+                g,
+                _probeBtnBounds,
+                _hoverTarget == 6,
+                Volatile.Read(ref _probeInFlight) != 0,
                 _uiRes);
 
             NetPulse7Renderer.DrawStatusLineAndDrawerToggle(
@@ -2613,6 +2775,7 @@ namespace NetPulse.Bypass
             if (_exitingCleanly || IsDisposed || Disposing) return;
             _minimizedToTray = true;
             _hoverTarget = 0;
+            _hoverTableRow = -1;
             _powerPressed = false;
             try { Cursor = Cursors.Default; } catch { }
             try
@@ -2624,9 +2787,7 @@ namespace NetPulse.Bypass
                 Program.AppendStartupLog("HideToTray recovered: " + ex.Message);
             }
             UpdateUiRefreshTimerState();
-            // CRITICAL (Win11 22H2-25H2): Never trim/evict working set on hide (causes WinDivert buffer page-fault stalls
-            // & packet drops). Immediately re-assert EcoQoS/Timer-Resolution/MemoryPriority/High-Priority lock + delayed
-            // +250ms & +1500ms re-assertions right after Hide() to defeat DWM's async post-hide throttling!
+            // CRITICAL (Win11 22H2-25H2): Never trim/evict working set on hide; re-assert EcoQoS/Timer-Resolution/MemoryPriority lock.
             NetworkAccelerator.OnWindowHiddenToTray(ensureHighPriority: IsFullParityEngineActive());
         }
 
@@ -2872,7 +3033,7 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// NetPulse 7.0 Obsidian-Glass tray renderer wrapper (inherits full NetPulse7TrayRenderer).
+        /// NetPulse V2 flat matte tray renderer wrapper (inherits NetPulse7TrayRenderer).
         /// </summary>
         private sealed class CyberGlassTrayRenderer : NetPulse7TrayRenderer
         {

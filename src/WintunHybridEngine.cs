@@ -108,6 +108,9 @@ namespace NetPulse.Bypass
             ".scdn.co",
             ".soundcloud.com",
             ".sndcdn.com",
+            ".soundcloud.cloud",
+            ".sc-static.net",
+            ".soundcloud.app.goo.gl",
             ".patreon.com",
             ".notion.so",
             ".figma.com",
@@ -799,6 +802,33 @@ namespace NetPulse.Bypass
         public int ActiveTcpFlows => _tcpStack != null ? _tcpStack.ActiveFlowCount : 0;
         public int DynamicForeignRouteCount { get { lock (_dynamicRouteLock) return _dynamicRoutes.Count; } }
         public int DynamicVoiceRouteCount => DynamicForeignRouteCount;
+
+        public WarpHealthSnapshot GetWarpHealthSnapshot()
+        {
+            WarpMasqueH2Client cur = Volatile.Read(ref _masqueClient);
+            if (cur != null)
+            {
+                return cur.GetHealthSnapshot();
+            }
+            return new WarpHealthSnapshot
+            {
+                ActiveCarrierCount = 0,
+                ActiveFlows = 0L,
+                BytesTransferred = 0L,
+                IsConnected = false,
+                IsLastInitFailed = false,
+                ConsecutiveFailures = 0,
+                LastFailCooldownRemainingMs = 0L,
+                LastFailureReason = "",
+                ActiveEdgeIp = "",
+                StatusSummary = _running ? "Готов (резерв)" : "Отключён"
+            };
+        }
+
+        public string GetWarpStatusSummary()
+        {
+            return GetWarpHealthSnapshot().StatusSummary;
+        }
 
         public event Action<string> OnLogEvent;
 

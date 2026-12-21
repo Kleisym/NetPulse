@@ -139,6 +139,10 @@ namespace NetPulse.Bypass
             "gql.twitch.tv",
             "spotify.com",
             "apresolve.spotify.com",
+            "soundcloud.com",
+            "api-v2.soundcloud.com",
+            "a-v2.sndcdn.com",
+            "playback.media-streaming.soundcloud.cloud",
             "bhvrdbd.com",
             "prod.bhvrdbd.com",
             "steam.live.bhvrdbd.com",
@@ -237,6 +241,9 @@ namespace NetPulse.Bypass
             "twimg.com",
             "soundcloud.com",
             "sndcdn.com",
+            "soundcloud.cloud",
+            "sc-static.net",
+            "soundcloud.app.goo.gl",
             "canva.com",
             "rutracker.org",
             "ntc.party",
@@ -1071,6 +1078,12 @@ namespace NetPulse.Bypass
                    host.EndsWith(".soundcloud.com", StringComparison.OrdinalIgnoreCase) ||
                    host.Equals("sndcdn.com", StringComparison.OrdinalIgnoreCase) ||
                    host.EndsWith(".sndcdn.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("soundcloud.cloud", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".soundcloud.cloud", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("sc-static.net", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".sc-static.net", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("soundcloud.app.goo.gl", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".soundcloud.app.goo.gl", StringComparison.OrdinalIgnoreCase) ||
                    host.Equals("canva.com", StringComparison.OrdinalIgnoreCase) ||
                    host.EndsWith(".canva.com", StringComparison.OrdinalIgnoreCase) ||
                    host.Equals("cloudfront.net", StringComparison.OrdinalIgnoreCase) ||
@@ -2682,6 +2695,9 @@ namespace NetPulse.Bypass
             "viber.com",
             "soundcloud.com",
             "sndcdn.com",
+            "soundcloud.cloud",
+            "sc-static.net",
+            "soundcloud.app.goo.gl",
             "spotify.com",
             "scdn.co",
             "deezer.com",

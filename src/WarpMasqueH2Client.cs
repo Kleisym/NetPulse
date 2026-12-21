@@ -25,11 +25,32 @@ namespace NetPulse.Bypass
     /// physical-NIC IP_UNICAST_IF socket binding + ClientHello DPI splitting, RFC 9000 varint capsules,
     /// and a 1 MB ring-buffered RFC 7323 (WS=7) userspace TCP mux.
     /// </summary>
+    public struct WarpHealthSnapshot
+    {
+        public int ActiveCarrierCount;
+        public long ActiveFlows;
+        public long BytesTransferred;
+        public bool IsConnected;
+        public bool IsLastInitFailed;
+        public int ConsecutiveFailures;
+        public long LastFailCooldownRemainingMs;
+        public string LastFailureReason;
+        public string ActiveEdgeIp;
+        public string StatusSummary;
+    }
+
     public sealed class WarpMasqueH2Client : IDisposable
     {
         private const string EdgeSni = "consumer-masque.cloudflareclient.com";
         private const string CfApiHost = "api.cloudflareclient.com";
         private const string PersistedKspKeyName = "NetPulseWarpMasqueP256_v1";
+
+        internal enum ClientHelloDesyncMode
+        {
+            PreHeaderOob = 0,
+            MidSniOob = 1,
+            HelloRecordSplit = 2
+        }
 
         // Primary consumer-masque H2 (cf-connect-ip) edges first (all 4 verified SPKI-pinned + HTTP/2 200 OK),
         // followed by legacy fallback edges.
@@ -45,11 +66,34 @@ namespace NetPulse.Bypass
         };
         private const int PrimaryMasqueEdgeCount = 4;
 
+        // Verified working anycast IPs for api.cloudflareclient.com (0.33s TLS 1.3 + HTTP/1.1 with pre_oob and mid_sni_oob).
+        // Always prioritized ahead of 162.159.x.x DoH results, which TSPU RSTs (10054).
         private static readonly string[] CfApiFallbackIps = new string[]
         {
+            "104.16.24.84",
             "104.16.192.82",
-            "104.16.24.84"
+            "172.66.3.170"
         };
+
+        public static readonly int[] EnrollmentBackoffScheduleMs = new int[]
+        {
+            CarrierFailCooldownMs,
+            15000,
+            30000,
+            60000,
+            120000
+        };
+        public const int MaxEnrollmentBackoffMs = 120000;
+        private const int CfApiPerDialTimeoutMs = 1800;
+        private const int CfApiPerAttemptBudgetMs = 2200;
+        private const int EdgePerAttemptTimeoutMs = 2500;
+        private const int EdgeDialTimeoutMs = 1800;
+        private const int FailureLogRepeatIntervalMs = 120000;
+        private const long LastGoodCfApiTtlMs = 120000L;
+
+        private static string _lastGoodCfApiIp;
+        private static int _lastGoodCfApiMode;
+        private static long _lastGoodCfApiMs;
 
         // P-256 SubjectPublicKeyInfo fixed 27-byte DER header followed by raw 64-byte (X || Y)
         private static readonly byte[] P256SpkiPrefix = new byte[]
@@ -93,6 +137,7 @@ namespace NetPulse.Bypass
         private readonly string _credentialsPath;
         private readonly object _carrierLock = new object();
         private readonly object _identityLock = new object();
+        private readonly object _failLogLock = new object();
         private readonly ConcurrentDictionary<ulong, MasqueTcpTunnelStream> _flows =
             new ConcurrentDictionary<ulong, MasqueTcpTunnelStream>();
         private readonly H2Carrier[] _carriers = new H2Carrier[MaxParallelCarriers];
@@ -112,6 +157,14 @@ namespace NetPulse.Bypass
         private long _bytesTransferred;
         private long _reapedIdleFlows;
         private long _lastCarrierFailMs;
+        private long _nextRetryAllowedMs;
+        private int _consecutiveFailCount;
+        private int _lastInitFailed;
+        private string _lastFailureReason = "";
+        private string _lastLoggedFailureKey = "";
+        private long _lastFailureLogMs;
+        private int _suppressedFailureLogs;
+        private string _lastConnectedEdgeIp = "";
         private int _disposed;
 
         internal Func<long> MonotonicMsOverrideForTest { get; set; }
@@ -185,6 +238,318 @@ namespace NetPulse.Bypass
         public long PooledRxRingsCount
         {
             get { return Math.Max(0L, (long)Volatile.Read(ref _pooledRxRingsCount)); }
+        }
+
+        public bool IsLastInitFailed
+        {
+            get { return Volatile.Read(ref _lastInitFailed) != 0; }
+        }
+
+        public int ConsecutiveFailureCount
+        {
+            get { return Math.Max(0, Volatile.Read(ref _consecutiveFailCount)); }
+        }
+
+        public long LastFailCooldownRemainingMs
+        {
+            get
+            {
+                if (Volatile.Read(ref _disposed) != 0) return 0L;
+                long nextAllowed = Interlocked.Read(ref _nextRetryAllowedMs);
+                if (nextAllowed <= 0L) return 0L;
+                long rem = nextAllowed - GetNowMs();
+                return rem > 0L ? rem : 0L;
+            }
+        }
+
+        public string LastFailureReason
+        {
+            get { return Volatile.Read(ref _lastFailureReason) ?? ""; }
+        }
+
+        public string GetWarpStatusSummary()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return "Отключён";
+            int carriers = ActiveCarrierCount;
+            if (carriers > 0)
+                return carriers == 1 ? "Активен (1 тунн.)" : ("Активен (" + carriers + " тунн.)");
+            if (IsLastInitFailed)
+            {
+                long remMs = LastFailCooldownRemainingMs;
+                if (remMs > 0L)
+                {
+                    long sec = (remMs + 999L) / 1000L;
+                    return "Пауза " + sec + "с (повтор)";
+                }
+                return "Недоступен (повтор)";
+            }
+            return "Готов (резерв)";
+        }
+
+        public WarpHealthSnapshot GetHealthSnapshot()
+        {
+            int carriers = ActiveCarrierCount;
+            bool failed = IsLastInitFailed;
+            long remMs = LastFailCooldownRemainingMs;
+            string reason = LastFailureReason;
+            string edge = carriers > 0 ? GetFirstOpenCarrierEdgeIp() : (Volatile.Read(ref _lastConnectedEdgeIp) ?? "");
+            return new WarpHealthSnapshot
+            {
+                ActiveCarrierCount = carriers,
+                ActiveFlows = ActiveFlows,
+                BytesTransferred = BytesTransferred,
+                IsConnected = Volatile.Read(ref _disposed) == 0 && carriers > 0,
+                IsLastInitFailed = failed,
+                ConsecutiveFailures = ConsecutiveFailureCount,
+                LastFailCooldownRemainingMs = remMs,
+                LastFailureReason = reason,
+                ActiveEdgeIp = edge,
+                StatusSummary = GetWarpStatusSummary()
+            };
+        }
+
+        private string GetFirstOpenCarrierEdgeIp()
+        {
+            for (int i = 0; i < MaxParallelCarriers; i++)
+            {
+                H2Carrier c = Volatile.Read(ref _carriers[i]);
+                if (c != null && c.IsOpen) return c.EdgeIp ?? "";
+            }
+            return Volatile.Read(ref _lastConnectedEdgeIp) ?? "";
+        }
+
+        public void ResetEnrollmentBackoff()
+        {
+            Interlocked.Exchange(ref _lastCarrierFailMs, 0L);
+            Interlocked.Exchange(ref _nextRetryAllowedMs, 0L);
+            Volatile.Write(ref _consecutiveFailCount, 0);
+            Volatile.Write(ref _lastInitFailed, 0);
+            Volatile.Write(ref _lastFailureReason, "");
+            lock (_failLogLock)
+            {
+                _lastLoggedFailureKey = "";
+                _lastFailureLogMs = 0L;
+                _suppressedFailureLogs = 0;
+            }
+            Volatile.Write(ref _lastGoodCfApiIp, null);
+            Interlocked.Exchange(ref _lastGoodCfApiMs, 0L);
+        }
+
+        public static int ComputeFailureBackoffMs(int consecutiveFailures)
+        {
+            if (consecutiveFailures <= 0) return 0;
+            int idx = Math.Min(consecutiveFailures - 1, EnrollmentBackoffScheduleMs.Length - 1);
+            return EnrollmentBackoffScheduleMs[idx];
+        }
+
+        public static bool IsDeprioritizedCfApiIp(string ipStr)
+        {
+            if (string.IsNullOrWhiteSpace(ipStr)) return false;
+            IPAddress parsed;
+            if (IPAddress.TryParse(ipStr.Trim(), out parsed) && parsed.AddressFamily == AddressFamily.InterNetwork)
+            {
+                byte[] b = parsed.GetAddressBytes();
+                return b.Length == 4 && b[0] == 162 && b[1] == 159;
+            }
+            return ipStr.Trim().StartsWith("162.159.", StringComparison.Ordinal);
+        }
+
+        public static string[] BuildCfApiCandidateIps(string lastGoodIp, IPAddress[] dohResolved)
+        {
+            List<string> head = new List<string>(8);
+            List<string> tail = new List<string>(4);
+
+            string cleanLastGood = !string.IsNullOrWhiteSpace(lastGoodIp) ? lastGoodIp.Trim() : null;
+            if (!string.IsNullOrEmpty(cleanLastGood))
+            {
+                IPAddress parsedGood;
+                if (IPAddress.TryParse(cleanLastGood, out parsedGood) &&
+                    parsedGood.AddressFamily == AddressFamily.InterNetwork &&
+                    DohResolver.IsValidPublicUnicastIp(parsedGood))
+                {
+                    string canonical = parsedGood.ToString();
+                    if (IsDeprioritizedCfApiIp(canonical))
+                    {
+                        if (!tail.Contains(canonical)) tail.Add(canonical);
+                    }
+                    else
+                    {
+                        if (!head.Contains(canonical)) head.Add(canonical);
+                    }
+                }
+            }
+
+            // Always put verified working anycast IPs (104.16.24.84, 104.16.192.82, 172.66.3.170) ahead of DoH 162.159.x.x
+            for (int i = 0; i < CfApiFallbackIps.Length; i++)
+            {
+                string ip = CfApiFallbackIps[i];
+                if (!head.Contains(ip) && !tail.Contains(ip))
+                    head.Add(ip);
+            }
+
+            if (dohResolved != null)
+            {
+                for (int i = 0; i < dohResolved.Length; i++)
+                {
+                    IPAddress ip = dohResolved[i];
+                    if (ip == null || ip.AddressFamily != AddressFamily.InterNetwork || !DohResolver.IsValidPublicUnicastIp(ip))
+                        continue;
+                    string s = ip.ToString();
+                    if (head.Contains(s) || tail.Contains(s)) continue;
+                    if (IsDeprioritizedCfApiIp(s))
+                        tail.Add(s);
+                    else
+                        head.Add(s);
+                }
+            }
+
+            for (int i = 0; i < tail.Count; i++)
+            {
+                head.Add(tail[i]);
+            }
+            return head.ToArray();
+        }
+
+        internal static void ClearLastGoodCfApiCacheForTest()
+        {
+            Volatile.Write(ref _lastGoodCfApiIp, null);
+            Volatile.Write(ref _lastGoodCfApiMode, 0);
+            Interlocked.Exchange(ref _lastGoodCfApiMs, 0L);
+        }
+
+        internal void RecordFailureForTest(string stageKey, Exception ex)
+        {
+            RecordCarrierFailure(GetNowMs(), stageKey, ex, 0);
+        }
+
+        internal void RecordSuccessForTest(string edgeIp)
+        {
+            RecordCarrierSuccess(GetNowMs(), edgeIp);
+        }
+
+        private void RecordCarrierSuccess(long nowMs, string edgeIp)
+        {
+            Interlocked.Exchange(ref _lastCarrierFailMs, 0L);
+            Interlocked.Exchange(ref _nextRetryAllowedMs, 0L);
+            Volatile.Write(ref _consecutiveFailCount, 0);
+            Volatile.Write(ref _lastInitFailed, 0);
+            Volatile.Write(ref _lastFailureReason, "");
+            if (!string.IsNullOrEmpty(edgeIp))
+            {
+                Volatile.Write(ref _lastConnectedEdgeIp, edgeIp);
+            }
+            lock (_failLogLock)
+            {
+                _lastLoggedFailureKey = "";
+                _lastFailureLogMs = 0L;
+                _suppressedFailureLogs = 0;
+            }
+        }
+
+        private void RecordCarrierFailure(long nowMs, string stageKey, Exception ex, int slotIndex)
+        {
+            long stampedNow = Math.Max(1L, nowMs);
+            int fails = Interlocked.Increment(ref _consecutiveFailCount);
+            int backoffMs = ComputeFailureBackoffMs(fails);
+            string reason = SummarizeWarpErrorRu(ex);
+
+            Interlocked.Exchange(ref _lastCarrierFailMs, stampedNow);
+            Interlocked.Exchange(ref _nextRetryAllowedMs, stampedNow + backoffMs);
+            Volatile.Write(ref _lastInitFailed, 1);
+            Volatile.Write(ref _lastFailureReason, reason);
+
+            string dedupKey = (stageKey ?? "") + "|" + reason;
+            bool shouldLog = false;
+            int suppressed = 0;
+            lock (_failLogLock)
+            {
+                if (fails == 1 ||
+                    !string.Equals(_lastLoggedFailureKey, dedupKey, StringComparison.Ordinal) ||
+                    _lastFailureLogMs <= 0L ||
+                    (stampedNow - _lastFailureLogMs) >= FailureLogRepeatIntervalMs)
+                {
+                    shouldLog = true;
+                    suppressed = _suppressedFailureLogs;
+                    _suppressedFailureLogs = 0;
+                    _lastLoggedFailureKey = dedupKey;
+                    _lastFailureLogMs = stampedNow;
+                }
+                else
+                {
+                    _suppressedFailureLogs++;
+                }
+            }
+
+            if (shouldLog)
+            {
+                int backoffSec = Math.Max(1, backoffMs / 1000);
+                if (suppressed > 0)
+                {
+                    Log("WARP Резерв: недоступен (" + reason + "; пропущено повторов: " + suppressed + ") · повтор через " + backoffSec + "с");
+                }
+                else
+                {
+                    Log("WARP Резерв: недоступен (" + reason + ") · повтор через " + backoffSec + "с");
+                }
+            }
+        }
+
+        internal static string SummarizeWarpErrorRu(Exception ex)
+        {
+            if (ex == null) return "таймаут подключения";
+            Exception cur = ex;
+            int depth = 0;
+            while (cur != null && depth < 4)
+            {
+                SocketException se = cur as SocketException;
+                if (se != null)
+                {
+                    if (se.ErrorCode == 10054 || se.ErrorCode == 10053)
+                        return "сброс соединения провайдером";
+                    if (se.ErrorCode == 10060)
+                        return "таймаут подключения";
+                    if (se.ErrorCode == 10061)
+                        return "отказ шлюза";
+                    if (se.ErrorCode == 10051 || se.ErrorCode == 10065)
+                        return "нет маршрута к шлюзу";
+                }
+                if (cur is TimeoutException)
+                    return "таймаут подключения";
+
+                string msg = cur.Message ?? "";
+                if (msg.IndexOf("10054", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("reset", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("разорвано", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("прервано", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("EOF", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return "сброс соединения провайдером";
+                if (msg.IndexOf("timeout", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("таймаут", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("10060", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("не ответил", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return "таймаут подключения";
+                if (msg.IndexOf("SPKI", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return "ошибка проверки сертификата шлюза";
+                if (msg.IndexOf("ALPN", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return "шлюз не поддержал HTTP/2";
+                if (msg.IndexOf("CONNECT status=", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return "шлюз отклонил CONNECT-IP";
+                if (msg.IndexOf("Cloudflare WARP API HTTP 429", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return "лимит запросов API Cloudflare (429)";
+                if (msg.IndexOf("Cloudflare WARP API HTTP ", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    int idx = msg.IndexOf("HTTP ", StringComparison.OrdinalIgnoreCase);
+                    return "API Cloudflare " + msg.Substring(idx).Trim();
+                }
+                if (msg.IndexOf("API unreachable", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("enrollment", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return "API Cloudflare недоступен";
+
+                cur = cur.InnerException;
+                depth++;
+            }
+            return "временная недоступность шлюза";
         }
 
         internal byte[] RentRxRing()
@@ -640,7 +1005,7 @@ namespace NetPulse.Bypass
                     CloseFlowsForCarrier(old[i]);
                 }
             }
-            Interlocked.Exchange(ref _lastCarrierFailMs, 0L);
+            ResetEnrollmentBackoff();
         }
 
         public void Dispose()
@@ -885,8 +1250,8 @@ namespace NetPulse.Bypass
                     // 5. Auto-scale a new parallel carrier on next round-robin Cloudflare edge IP
                     if (freeSlot >= 0)
                     {
-                        long lastFail = Interlocked.Read(ref _lastCarrierFailMs);
-                        bool inCooldown = lastFail > 0L && (nowMs - lastFail) >= 0L && (nowMs - lastFail) < CarrierFailCooldownMs;
+                        long nextAllowed = Interlocked.Read(ref _nextRetryAllowedMs);
+                        bool inCooldown = nextAllowed > 0L && nowMs < nextAllowed;
                         if (inCooldown)
                         {
                             if (best != null)
@@ -976,61 +1341,76 @@ namespace NetPulse.Bypass
             long deadlineTicks = Stopwatch.GetTimestamp() + (long)((Math.Max(1500, timeoutMs) / 1000.0) * Stopwatch.Frequency);
             try
             {
-                int idBudget = Math.Min(RemainingMs(deadlineTicks), 6500);
+                int idBudget = Math.Min(RemainingMs(deadlineTicks), 5200);
                 if (idBudget <= 200)
                 {
-                    Interlocked.Exchange(ref _lastCarrierFailMs, Math.Max(1L, GetNowMs()));
+                    RecordCarrierFailure(GetNowMs(), "budget", null, slotIndex);
                     return null;
                 }
                 MasqueIdentity id = LoadOrEnrollIdentity(idBudget, ct);
                 if (id == null)
                 {
-                    Interlocked.Exchange(ref _lastCarrierFailMs, Math.Max(1L, GetNowMs()));
+                    RecordCarrierFailure(GetNowMs(), "enroll", null, slotIndex);
                     return null;
                 }
 
-                Exception lastErr = null;
+                // Order candidate MASQUE edges: cached healthy edge first (if any), then rotated primary verified edges (max 3 attempts, <=2.5s each)
+                List<string> edgeOrder = new List<string>(MasqueH2EdgeIps.Length);
+                string cachedEdge = Volatile.Read(ref _lastConnectedEdgeIp);
+                if (!string.IsNullOrEmpty(cachedEdge))
+                {
+                    for (int k = 0; k < MasqueH2EdgeIps.Length; k++)
+                    {
+                        if (string.Equals(MasqueH2EdgeIps[k], cachedEdge, StringComparison.Ordinal))
+                        {
+                            edgeOrder.Add(cachedEdge);
+                            break;
+                        }
+                    }
+                }
                 int primaryCount = Math.Min(PrimaryMasqueEdgeCount, MasqueH2EdgeIps.Length);
                 for (int i = 0; i < MasqueH2EdgeIps.Length; i++)
+                {
+                    int edgeIdx = (i < primaryCount)
+                        ? ((startEdgeIndex + i) % primaryCount)
+                        : i;
+                    string ip = MasqueH2EdgeIps[edgeIdx];
+                    if (!edgeOrder.Contains(ip)) edgeOrder.Add(ip);
+                }
+
+                Exception lastErr = null;
+                int maxEdgeAttempts = Math.Min(edgeOrder.Count, 3);
+                for (int i = 0; i < maxEdgeAttempts; i++)
                 {
                     if (Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested) return null;
                     int remMs = RemainingMs(deadlineTicks);
                     if (remMs <= 250) break;
-                    int perEdgeTimeout = Math.Min(remMs, 4000);
-                    int edgeIdx = (i < primaryCount)
-                        ? ((startEdgeIndex + i) % primaryCount)
-                        : i;
-                    string edgeIp = MasqueH2EdgeIps[edgeIdx];
+                    int perEdgeTimeout = Math.Min(remMs, EdgePerAttemptTimeoutMs);
+                    string edgeIp = edgeOrder[i];
                     try
                     {
-                        H2Carrier next = H2Carrier.Open(this, slotIndex, id, edgeIp, 443, perEdgeTimeout);
-                        Interlocked.Exchange(ref _lastCarrierFailMs, 0L);
+                        H2Carrier next = H2Carrier.Open(this, slotIndex, id, edgeIp, 443, perEdgeTimeout, ct);
+                        RecordCarrierSuccess(GetNowMs(), edgeIp);
                         EnsureMaintenanceTimerStarted();
-                        Log("WARP MASQUE H2: туннель #" + (slotIndex + 1) + " поднят (" + edgeIp + ":443 · " + FormatIpv4Bytes(id.TunnelIpv4) + ")");
+                        Log("WARP Резерв: туннель #" + (slotIndex + 1) + " поднят (" + edgeIp + ":443 · " + FormatIpv4Bytes(id.TunnelIpv4) + ")");
                         return next;
                     }
                     catch (Exception ex)
                     {
                         lastErr = ex;
-                        string msg = ex.Message ?? "";
-                        // If TLS already completed and failed SPKI/ALPN/CONNECT status on this edge, move to the next edge IP
-                        if (msg.IndexOf("SPKI", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            msg.IndexOf("ALPN", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            msg.IndexOf("CONNECT status=", StringComparison.OrdinalIgnoreCase) >= 0)
+                        if (string.Equals(edgeIp, cachedEdge, StringComparison.Ordinal))
                         {
-                            continue;
+                            Interlocked.CompareExchange(ref _lastConnectedEdgeIp, "", cachedEdge);
                         }
                     }
                 }
 
-                Interlocked.Exchange(ref _lastCarrierFailMs, Math.Max(1L, GetNowMs()));
-                Log("WARP MASQUE H2: не удалось подключиться к шлюзу #" + (slotIndex + 1) + " (" + (lastErr != null ? lastErr.Message : "timeout") + ")");
+                RecordCarrierFailure(GetNowMs(), "edge", lastErr, slotIndex);
                 return null;
             }
             catch (Exception ex)
             {
-                Interlocked.Exchange(ref _lastCarrierFailMs, Math.Max(1L, GetNowMs()));
-                Log("WARP MASQUE H2: ошибка инициализации #" + (slotIndex + 1) + " (" + ex.Message + ")");
+                RecordCarrierFailure(GetNowMs(), "init", ex, slotIndex);
                 return null;
             }
         }
@@ -1384,7 +1764,7 @@ namespace NetPulse.Bypass
                 }
 
                 if (ct.IsCancellationRequested) return null;
-                MasqueIdentity fresh = EnrollFreshIdentity(timeoutMs);
+                MasqueIdentity fresh = EnrollFreshIdentity(timeoutMs, ct);
                 if (fresh != null)
                 {
                     _identity = fresh;
@@ -1482,8 +1862,9 @@ namespace NetPulse.Bypass
             catch { }
         }
 
-        private MasqueIdentity EnrollFreshIdentity(int timeoutMs)
+        private MasqueIdentity EnrollFreshIdentity(int timeoutMs, CancellationToken ct)
         {
+            long enrollDeadlineTicks = Stopwatch.GetTimestamp() + (long)((Math.Max(2000, timeoutMs) / 1000.0) * Stopwatch.Frequency);
             CngKeyCreationParameters cp = new CngKeyCreationParameters();
             cp.ExportPolicy = CngExportPolicies.AllowPlaintextExport;
             cp.KeyUsage = CngKeyUsages.Signing;
@@ -1513,8 +1894,8 @@ namespace NetPulse.Bypass
                     + "\"tunnel_type\":\"wireguard\""
                     + "}";
 
-                int apiTimeout = Math.Max(2500, Math.Min(timeoutMs, 5000));
-                string regResp = CallCloudflareApi("POST", "/v0a4471/reg", null, regBody, apiTimeout);
+                int postBudget = Math.Max(1800, Math.Min(RemainingMs(enrollDeadlineTicks), 3200));
+                string regResp = CallCloudflareApi("POST", "/v0a4471/reg", null, regBody, postBudget, ct);
                 string accountId = ExtractJsonString(regResp, "id");
                 string token = ExtractJsonString(regResp, "token");
                 if (string.IsNullOrEmpty(accountId) || string.IsNullOrEmpty(token))
@@ -1525,7 +1906,8 @@ namespace NetPulse.Bypass
                     + "\"key_type\":\"secp256r1\","
                     + "\"tunnel_type\":\"masque\""
                     + "}";
-                string patchResp = CallCloudflareApi("PATCH", "/v0a4471/reg/" + accountId, token, patchBody, apiTimeout);
+                int patchBudget = Math.Max(1500, Math.Min(RemainingMs(enrollDeadlineTicks), 3000));
+                string patchResp = CallCloudflareApi("PATCH", "/v0a4471/reg/" + accountId, token, patchBody, patchBudget, ct);
 
                 string tunnelV4Str = null;
                 int addrIdx = patchResp.IndexOf("\"addresses\"", StringComparison.Ordinal);
@@ -1577,32 +1959,9 @@ namespace NetPulse.Bypass
             return spki;
         }
 
-        private static string CallCloudflareApi(string method, string path, string bearer, string jsonBody, int timeoutMs)
+        private static string CallCloudflareApi(string method, string path, string bearer, string jsonBody, int timeoutMs, CancellationToken ct)
         {
-            List<string> candidateIps = new List<string>(4);
-            try
-            {
-                IPAddress[] resolved = DohResolver.Resolve(CfApiHost, 1500);
-                if (resolved != null)
-                {
-                    for (int i = 0; i < resolved.Length; i++)
-                    {
-                        if (resolved[i] != null && resolved[i].AddressFamily == AddressFamily.InterNetwork)
-                        {
-                            string s = resolved[i].ToString();
-                            if (!candidateIps.Contains(s)) candidateIps.Add(s);
-                        }
-                    }
-                }
-            }
-            catch { }
-
-            for (int i = 0; i < CfApiFallbackIps.Length; i++)
-            {
-                if (!candidateIps.Contains(CfApiFallbackIps[i]))
-                    candidateIps.Add(CfApiFallbackIps[i]);
-            }
-
+            long totalDeadlineTicks = Stopwatch.GetTimestamp() + (long)((Math.Max(1200, timeoutMs) / 1000.0) * Stopwatch.Frequency);
             byte[] bodyBytes = Encoding.UTF8.GetBytes(jsonBody);
             StringBuilder reqSb = new StringBuilder(320);
             reqSb.Append(method).Append(' ').Append(path).Append(" HTTP/1.1\r\n");
@@ -1619,59 +1978,343 @@ namespace NetPulse.Bypass
             byte[] reqHdr = Encoding.ASCII.GetBytes(reqSb.ToString());
 
             Exception lastErr = null;
-            int maxIps = Math.Min(candidateIps.Count, 3);
-            for (int i = 0; i < maxIps; i++)
+
+            // Fast-path: reuse fresh verified _lastGoodCfApiIp (< 120s old, non-162.159.x.x) in 1 single 0.33s RTT (e.g. PATCH right after POST)
+            string cachedGoodIp = Volatile.Read(ref _lastGoodCfApiIp);
+            long cachedGoodMs = Interlocked.Read(ref _lastGoodCfApiMs);
+            long nowMono = MonotonicMs();
+            if (!string.IsNullOrEmpty(cachedGoodIp) &&
+                !IsDeprioritizedCfApiIp(cachedGoodIp) &&
+                cachedGoodMs > 0L &&
+                (nowMono - cachedGoodMs) >= 0L &&
+                (nowMono - cachedGoodMs) <= LastGoodCfApiTtlMs &&
+                !ct.IsCancellationRequested)
             {
-                string ipStr = candidateIps[i];
-                for (int mode = 0; mode < 2; mode++)
+                ClientHelloDesyncMode cachedMode = (ClientHelloDesyncMode)Volatile.Read(ref _lastGoodCfApiMode);
+                int fastBudget = Math.Min(RemainingMs(totalDeadlineTicks), CfApiPerAttemptBudgetMs);
+                if (fastBudget > 300)
                 {
-                    bool useOob = (mode == 0);
-                    Socket raw = null;
                     try
                     {
-                        raw = DialPhysicalTcp(IPAddress.Parse(ipStr), 443, Math.Min(timeoutMs, 3000));
-                        if (raw == null) continue;
-                        raw.ReceiveTimeout = timeoutMs;
-                        raw.SendTimeout = timeoutMs;
-
-                        using (var splitStream = new SplitClientHelloStream(raw, CfApiHost, useOob))
-                        using (var ssl = new SslStream(splitStream, false))
-                        {
-                            SslProtocols protos = SslProtocols.Tls12 | (SslProtocols)12288; // TLS 1.2 + TLS 1.3
-                            try
-                            {
-                                ssl.AuthenticateAsClient(CfApiHost, null, protos, false);
-                            }
-                            catch (ArgumentException)
-                            {
-                                ssl.AuthenticateAsClient(CfApiHost, null, SslProtocols.Tls12, false);
-                            }
-                            ssl.Write(reqHdr, 0, reqHdr.Length);
-                            ssl.Write(bodyBytes, 0, bodyBytes.Length);
-                            ssl.Flush();
-                            return ReadHttp1ResponseBody(ssl);
-                        }
+                        string fastResp = ExecuteCfApiSingle(cachedGoodIp, cachedMode, reqHdr, bodyBytes, fastBudget, ct);
+                        Interlocked.Exchange(ref _lastGoodCfApiMs, MonotonicMs());
+                        return fastResp;
                     }
                     catch (Exception ex)
                     {
                         lastErr = ex;
-                        string msg = ex.Message ?? "";
-                        // If TLS already completed and failed SPKI/ALPN/CONNECT status, retrying HelloRecordSplit on the same IP is futile
-                        if (msg.IndexOf("SPKI", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            msg.IndexOf("ALPN", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            msg.IndexOf("CONNECT status=", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            break;
-                        }
-                    }
-                    finally
-                    {
-                        if (raw != null) { try { raw.Close(); } catch { } }
+                        Interlocked.CompareExchange(ref _lastGoodCfApiIp, null, cachedGoodIp);
+                        Interlocked.Exchange(ref _lastGoodCfApiMs, 0L);
                     }
                 }
             }
 
+            // Pull cached DoH results with 0ms wait; verified working anycast IPs (104.16.24.84, 104.16.192.82, 172.66.3.170)
+            // ALWAYS lead Wave 1 ahead of any 162.159.x.x DoH results.
+            IPAddress[] cachedDoh = null;
+            try { DohResolver.TryGetCachedAddresses(CfApiHost, out cachedDoh); } catch { }
+            string[] candidates = BuildCfApiCandidateIps(null, cachedDoh);
+
+            // Wave 1: Race top 3 candidates in parallel covering BOTH pre_oob=true and mid_sni_oob cleanly,
+            // staggering legs 2 & 3 by 220ms so when candidate #1 completes TCP+TLS in ~150-330ms we don't triple POST /reg into HTTP 429,
+            // while if candidate #1 is RST'd or blackholed, legs 2 & 3 fire immediately in parallel and win in <0.5s!
+            int wave1Count = Math.Min(candidates.Length, 3);
+            if (wave1Count > 0 && !ct.IsCancellationRequested)
+            {
+                int wave1Budget = Math.Min(RemainingMs(totalDeadlineTicks), CfApiPerAttemptBudgetMs);
+                if (wave1Budget > 250)
+                {
+                    string[] wave1Ips = new string[wave1Count];
+                    ClientHelloDesyncMode[] wave1Primary = new ClientHelloDesyncMode[wave1Count];
+                    ClientHelloDesyncMode[] wave1Secondary = new ClientHelloDesyncMode[wave1Count];
+                    int[] wave1StaggerMs = new int[wave1Count];
+                    for (int i = 0; i < wave1Count; i++)
+                    {
+                        wave1Ips[i] = candidates[i];
+                        if (i == 0)
+                        {
+                            wave1Primary[i] = ClientHelloDesyncMode.PreHeaderOob;
+                            wave1Secondary[i] = ClientHelloDesyncMode.MidSniOob;
+                            wave1StaggerMs[i] = 0;
+                        }
+                        else if (i == 1)
+                        {
+                            wave1Primary[i] = ClientHelloDesyncMode.MidSniOob;
+                            wave1Secondary[i] = ClientHelloDesyncMode.PreHeaderOob;
+                            wave1StaggerMs[i] = 180;
+                        }
+                        else
+                        {
+                            wave1Primary[i] = ClientHelloDesyncMode.PreHeaderOob;
+                            wave1Secondary[i] = ClientHelloDesyncMode.HelloRecordSplit;
+                            wave1StaggerMs[i] = 280;
+                        }
+                    }
+
+                    Exception wave1Err;
+                    string wave1Resp = RaceCloudflareApiWave(
+                        wave1Ips, wave1Primary, wave1Secondary, wave1StaggerMs, reqHdr, bodyBytes, wave1Budget, ct, out wave1Err);
+                    if (wave1Resp != null)
+                        return wave1Resp;
+                    if (wave1Err != null)
+                    {
+                        lastErr = wave1Err;
+                        // Never hammer Cloudflare with Wave 2 if Cloudflare explicitly answered HTTP 429
+                        if ((wave1Err.Message ?? "").IndexOf("HTTP 429", StringComparison.OrdinalIgnoreCase) >= 0)
+                            throw wave1Err;
+                    }
+                }
+            }
+
+            // Wave 2: Only if Wave 1 failed AND budget remains, query DoH + try HelloRecordSplit / untried candidates (162.159.x.x at tail)
+            int remWave2 = RemainingMs(totalDeadlineTicks);
+            if (remWave2 > 550 && !ct.IsCancellationRequested)
+            {
+                IPAddress[] freshDoh = null;
+                try { freshDoh = DohResolver.Resolve(CfApiHost, Math.Min(remWave2 / 2, 700)); } catch { }
+                string[] fullCandidates = BuildCfApiCandidateIps(null, freshDoh);
+
+                List<string> wave2Ips = new List<string>(3);
+                List<ClientHelloDesyncMode> wave2Primary = new List<ClientHelloDesyncMode>(3);
+                List<ClientHelloDesyncMode> wave2Secondary = new List<ClientHelloDesyncMode>(3);
+
+                // Always include 0-OOB HelloRecordSplit on top verified anycast IP in case an ISP blocks all TCP URG/OOB
+                if (fullCandidates.Length > 0)
+                {
+                    wave2Ips.Add(fullCandidates[0]);
+                    wave2Primary.Add(ClientHelloDesyncMode.HelloRecordSplit);
+                    wave2Secondary.Add(ClientHelloDesyncMode.MidSniOob);
+                }
+
+                for (int i = 0; i < fullCandidates.Length && wave2Ips.Count < 3; i++)
+                {
+                    string ip = fullCandidates[i];
+                    bool alreadyInWave1 = false;
+                    for (int j = 0; j < wave1Count; j++)
+                    {
+                        if (string.Equals(candidates[j], ip, StringComparison.Ordinal))
+                        {
+                            alreadyInWave1 = true;
+                            break;
+                        }
+                    }
+                    if (!alreadyInWave1 && !wave2Ips.Contains(ip))
+                    {
+                        wave2Ips.Add(ip);
+                        wave2Primary.Add(ClientHelloDesyncMode.PreHeaderOob);
+                        wave2Secondary.Add(ClientHelloDesyncMode.HelloRecordSplit);
+                    }
+                }
+
+                int remRun2 = RemainingMs(totalDeadlineTicks);
+                if (wave2Ips.Count > 0 && remRun2 > 250)
+                {
+                    int[] wave2Stagger = new int[wave2Ips.Count];
+                    for (int i = 1; i < wave2Stagger.Length; i++) wave2Stagger[i] = i * 150;
+                    Exception wave2Err;
+                    string wave2Resp = RaceCloudflareApiWave(
+                        wave2Ips.ToArray(), wave2Primary.ToArray(), wave2Secondary.ToArray(), wave2Stagger,
+                        reqHdr, bodyBytes, Math.Min(remRun2, CfApiPerAttemptBudgetMs), ct, out wave2Err);
+                    if (wave2Resp != null)
+                        return wave2Resp;
+                    if (wave2Err != null)
+                        lastErr = wave2Err;
+                }
+            }
+
             throw lastErr != null ? lastErr : new IOException("Cloudflare WARP API unreachable");
+        }
+
+        private static string RaceCloudflareApiWave(
+            string[] ips,
+            ClientHelloDesyncMode[] primaryModes,
+            ClientHelloDesyncMode[] secondaryModes,
+            int[] staggerMs,
+            byte[] reqHdr,
+            byte[] bodyBytes,
+            int waveBudgetMs,
+            CancellationToken outerCt,
+            out Exception lastErr)
+        {
+            lastErr = null;
+            int count = ips != null ? ips.Length : 0;
+            if (count <= 0) return null;
+
+            long waveDeadlineTicks = Stopwatch.GetTimestamp() + (long)((Math.Max(300, waveBudgetMs) / 1000.0) * Stopwatch.Frequency);
+            object raceLock = new object();
+            string winnerBody = null;
+            Exception capturedErr = null;
+            bool raceDone = false;
+            int remaining = count;
+            int eventRefs = count + 1;
+            ManualResetEventSlim doneEvt = new ManualResetEventSlim(false);
+            ManualResetEventSlim fastFailEvt = new ManualResetEventSlim(false);
+            CancellationTokenSource waveCts = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
+            CancellationToken waveToken = waveCts.Token;
+
+            for (int i = 0; i < count; i++)
+            {
+                string ipStr = ips[i];
+                ClientHelloDesyncMode pMode = primaryModes[i];
+                ClientHelloDesyncMode sMode = secondaryModes[i];
+                int delayMs = (staggerMs != null && i < staggerMs.Length) ? staggerMs[i] : 0;
+                ThreadPool.QueueUserWorkItem(delegate(object state)
+                {
+                    try
+                    {
+                        if (delayMs > 0)
+                        {
+                            try { fastFailEvt.Wait(delayMs, waveToken); } catch (OperationCanceledException) { return; }
+                            if (waveToken.IsCancellationRequested) return;
+                            lock (raceLock) { if (raceDone) return; }
+                        }
+
+                        for (int step = 0; step < 2; step++)
+                        {
+                            if (waveToken.IsCancellationRequested) return;
+                            lock (raceLock) { if (raceDone) return; }
+                            int rem = RemainingMs(waveDeadlineTicks);
+                            if (rem < (step == 0 ? 250 : 650)) return;
+
+                            ClientHelloDesyncMode mode = (step == 0) ? pMode : sMode;
+                            try
+                            {
+                                string body = ExecuteCfApiSingle(ipStr, mode, reqHdr, bodyBytes, Math.Min(rem, CfApiPerAttemptBudgetMs), waveToken);
+                                bool iWon = false;
+                                lock (raceLock)
+                                {
+                                    if (!raceDone)
+                                    {
+                                        raceDone = true;
+                                        winnerBody = body;
+                                        iWon = true;
+                                    }
+                                }
+                                if (iWon)
+                                {
+                                    if (!IsDeprioritizedCfApiIp(ipStr))
+                                    {
+                                        Volatile.Write(ref _lastGoodCfApiIp, ipStr);
+                                        Volatile.Write(ref _lastGoodCfApiMode, (int)mode);
+                                        Interlocked.Exchange(ref _lastGoodCfApiMs, MonotonicMs());
+                                    }
+                                    try { waveCts.Cancel(); } catch { }
+                                    try { doneEvt.Set(); } catch { }
+                                }
+                                return;
+                            }
+                            catch (Exception ex)
+                            {
+                                // Wake staggered sibling legs immediately when leg #0 hits an instant RST/error
+                                try { fastFailEvt.Set(); } catch { }
+                                lock (raceLock)
+                                {
+                                    if (!raceDone && capturedErr == null) capturedErr = ex;
+                                }
+                                // If TCP dial timed out or HTTP error returned, retrying a second TLS mode on the same IP is futile
+                                string msg = ex.Message ?? "";
+                                if (msg.IndexOf("TCP connect timeout", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    msg.IndexOf("Cloudflare WARP API HTTP ", StringComparison.OrdinalIgnoreCase) >= 0)
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (Interlocked.Decrement(ref remaining) == 0)
+                        {
+                            try { doneEvt.Set(); } catch { }
+                        }
+                        if (Interlocked.Decrement(ref eventRefs) == 0)
+                        {
+                            try { doneEvt.Dispose(); } catch { }
+                            try { fastFailEvt.Dispose(); } catch { }
+                            try { waveCts.Dispose(); } catch { }
+                        }
+                    }
+                });
+            }
+
+            try
+            {
+                doneEvt.Wait(Math.Max(200, RemainingMs(waveDeadlineTicks)), outerCt);
+            }
+            catch (OperationCanceledException) { }
+
+            lock (raceLock)
+            {
+                if (!raceDone) raceDone = true;
+            }
+            try { waveCts.Cancel(); } catch { }
+
+            string result;
+            lock (raceLock)
+            {
+                result = winnerBody;
+                lastErr = capturedErr;
+            }
+
+            if (Interlocked.Decrement(ref eventRefs) == 0)
+            {
+                try { doneEvt.Dispose(); } catch { }
+                try { fastFailEvt.Dispose(); } catch { }
+                try { waveCts.Dispose(); } catch { }
+            }
+            return result;
+        }
+
+        private static string ExecuteCfApiSingle(
+            string ipStr,
+            ClientHelloDesyncMode mode,
+            byte[] reqHdr,
+            byte[] bodyBytes,
+            int attemptBudgetMs,
+            CancellationToken ct)
+        {
+            long deadlineTicks = Stopwatch.GetTimestamp() + (long)((Math.Max(300, attemptBudgetMs) / 1000.0) * Stopwatch.Frequency);
+            int dialMs = Math.Min(RemainingMs(deadlineTicks), CfApiPerDialTimeoutMs);
+            if (dialMs <= 100 || ct.IsCancellationRequested)
+                throw new TimeoutException("TCP connect timeout to " + ipStr);
+
+            Socket raw = DialPhysicalTcp(IPAddress.Parse(ipStr), 443, dialMs, ct);
+            if (raw == null)
+                throw new IOException("TCP connect timeout to " + ipStr);
+
+            try
+            {
+                int remIo = Math.Max(200, RemainingMs(deadlineTicks));
+                using (var ioCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                using (ioCts.Token.Register(delegate() { try { raw.Close(); } catch { } }))
+                {
+                    ioCts.CancelAfter(remIo);
+                    raw.ReceiveTimeout = remIo;
+                    raw.SendTimeout = remIo;
+
+                    using (var splitStream = new SplitClientHelloStream(raw, CfApiHost, mode))
+                    using (var ssl = new SslStream(splitStream, false))
+                    {
+                        SslProtocols protos = SslProtocols.Tls12 | (SslProtocols)12288; // TLS 1.2 + TLS 1.3
+                        try
+                        {
+                            ssl.AuthenticateAsClient(CfApiHost, null, protos, false);
+                        }
+                        catch (ArgumentException)
+                        {
+                            ssl.AuthenticateAsClient(CfApiHost, null, SslProtocols.Tls12, false);
+                        }
+                        ssl.Write(reqHdr, 0, reqHdr.Length);
+                        ssl.Write(bodyBytes, 0, bodyBytes.Length);
+                        ssl.Flush();
+                        return ReadHttp1ResponseBody(ssl);
+                    }
+                }
+            }
+            finally
+            {
+                try { raw.Close(); } catch { }
+            }
         }
 
         private static string ReadHttp1ResponseBody(Stream stream)
@@ -1733,6 +2376,12 @@ namespace NetPulse.Bypass
 
         private static Socket DialPhysicalTcp(IPAddress dstIp, int dstPort, int timeoutMs)
         {
+            return DialPhysicalTcp(dstIp, dstPort, timeoutMs, CancellationToken.None);
+        }
+
+        private static Socket DialPhysicalTcp(IPAddress dstIp, int dstPort, int timeoutMs, CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested) return null;
             Socket s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             try
             {
@@ -1759,17 +2408,25 @@ namespace NetPulse.Bypass
                     }
                 }
 
-                IAsyncResult ar = s.BeginConnect(dstIp, dstPort, null, null);
-                using (WaitHandle wh = ar.AsyncWaitHandle)
+                using (ct.Register(delegate() { try { s.Close(); } catch { } }))
                 {
-                    if (!wh.WaitOne(timeoutMs))
+                    IAsyncResult ar = s.BeginConnect(dstIp, dstPort, null, null);
+                    using (WaitHandle wh = ar.AsyncWaitHandle)
+                    {
+                        if (!wh.WaitOne(Math.Max(150, timeoutMs)))
+                        {
+                            try { s.Close(); } catch { }
+                            return null;
+                        }
+                    }
+                    if (ct.IsCancellationRequested)
                     {
                         try { s.Close(); } catch { }
                         return null;
                     }
+                    s.EndConnect(ar);
+                    return s;
                 }
-                s.EndConnect(ar);
-                return s;
             }
             catch
             {
@@ -1779,6 +2436,13 @@ namespace NetPulse.Bypass
         }
 
         private static void SendDesyncedClientHello(Socket s, byte[] data, int off, int len, string sni, bool usePreHeaderOob)
+        {
+            SendDesyncedClientHello(
+                s, data, off, len, sni,
+                usePreHeaderOob ? ClientHelloDesyncMode.PreHeaderOob : ClientHelloDesyncMode.HelloRecordSplit);
+        }
+
+        internal static void SendDesyncedClientHello(Socket s, byte[] data, int off, int len, string sni, ClientHelloDesyncMode mode)
         {
             if (len >= 9 && data[off] == 0x16 && data[off + 1] == 0x03 && data[off + 5] == 0x01)
             {
@@ -1793,19 +2457,24 @@ namespace NetPulse.Bypass
                         int idx = IndexOfBytes(data, off + 5, off + endRec, hostBytes);
                         if (idx >= off + 5)
                         {
-                            cut = (idx - off) + Math.Max(1, hostBytes.Length / 2);
+                            int sldMid = TlsDpiSplitter.FindSldMidpoint(data, idx, idx + hostBytes.Length);
+                            int relCut = sldMid - off;
+                            if (relCut > 5 && relCut < endRec)
+                            {
+                                cut = relCut;
+                            }
+                            else
+                            {
+                                cut = (idx - off) + Math.Max(1, hostBytes.Length / 2);
+                            }
                         }
                     }
 
                     byte vMaj = data[off + 1];
                     byte vMin = data[off + 2];
 
-                    if (usePreHeaderOob)
+                    if (mode == ClientHelloDesyncMode.PreHeaderOob || mode == ClientHelloDesyncMode.MidSniOob)
                     {
-                        byte oobByte = PolymorphicStealthCodec.NextNonZeroOobByte();
-                        s.Send(new byte[] { oobByte }, 0, 1, SocketFlags.OutOfBand);
-                        TlsDpiSplitter.WaitMicroFlush(250);
-
                         int len1 = cut - 5;
                         int len2 = endRec - cut;
                         byte[] r1 = new byte[5 + len1];
@@ -1823,13 +2492,35 @@ namespace NetPulse.Bypass
                             Buffer.BlockCopy(data, off + endRec, r2, 5 + len2, trailing);
                         }
 
-                        SendAllRaw(s, r1, 0, r1.Length);
-                        SendAllRaw(s, r2, 0, r2.Length);
+                        byte oobByte = PolymorphicStealthCodec.NextNonZeroOobByte();
+                        if (mode == ClientHelloDesyncMode.PreHeaderOob)
+                        {
+                            s.Send(new byte[] { oobByte }, 0, 1, SocketFlags.OutOfBand);
+                            TlsDpiSplitter.WaitMicroFlush(250);
+                            SendAllRaw(s, r1, 0, r1.Length);
+                            SendAllRaw(s, r2, 0, r2.Length);
+                        }
+                        else
+                        {
+                            // MidSniOob (pre_oob=false): 2B TLS prefix + rest of rec1, then 1B OOB at SLD midpoint, then rec2
+                            if (r1.Length > 2)
+                            {
+                                SendAllRaw(s, r1, 0, 2);
+                                SendAllRaw(s, r1, 2, r1.Length - 2);
+                            }
+                            else
+                            {
+                                SendAllRaw(s, r1, 0, r1.Length);
+                            }
+                            s.Send(new byte[] { oobByte }, 0, 1, SocketFlags.OutOfBand);
+                            TlsDpiSplitter.WaitMicroFlush(200);
+                            SendAllRaw(s, r2, 0, r2.Length);
+                        }
                         return;
                     }
                     else
                     {
-                        // HelloRecordSplit fallback (<=128B TLS records + exact SNI midpoint cut, 0 OOB)
+                        // HelloRecordSplit fallback (<=128B TLS records + exact SNI/SLD midpoint cut, 0 OOB)
                         for (int start = 5; start < endRec; )
                         {
                             int end = Math.Min(start + 128, endRec);
@@ -1869,14 +2560,14 @@ namespace NetPulse.Bypass
         {
             private readonly Socket _sock;
             private readonly string _sni;
-            private readonly bool _useOob;
+            private readonly ClientHelloDesyncMode _mode;
             private bool _firstDone;
 
-            public SplitClientHelloStream(Socket sock, string sni, bool useOob)
+            public SplitClientHelloStream(Socket sock, string sni, ClientHelloDesyncMode mode)
             {
                 _sock = sock;
                 _sni = sni;
-                _useOob = useOob;
+                _mode = mode;
             }
 
             public override bool CanRead { get { return true; } }
@@ -1891,7 +2582,7 @@ namespace NetPulse.Bypass
                 if (!_firstDone)
                 {
                     _firstDone = true;
-                    SendDesyncedClientHello(_sock, buffer, offset, count, _sni, _useOob);
+                    SendDesyncedClientHello(_sock, buffer, offset, count, _sni, _mode);
                     return;
                 }
                 SendAllRaw(_sock, buffer, offset, count);
@@ -2130,22 +2821,34 @@ namespace NetPulse.Bypass
             }
 
             public static H2Carrier Open(
-                WarpMasqueH2Client owner, int slotIndex, MasqueIdentity id, string edgeIp, int port, int timeoutMs)
+                WarpMasqueH2Client owner, int slotIndex, MasqueIdentity id, string edgeIp, int port, int timeoutMs, CancellationToken ct)
             {
-                Exception lastErr = null;
-                for (int mode = 0; mode < 2; mode++)
+                long edgeDeadlineTicks = Stopwatch.GetTimestamp() + (long)((Math.Max(500, timeoutMs) / 1000.0) * Stopwatch.Frequency);
+                ClientHelloDesyncMode[] modes = new ClientHelloDesyncMode[]
                 {
-                    bool useOob = (mode == 0);
+                    ClientHelloDesyncMode.PreHeaderOob,
+                    ClientHelloDesyncMode.MidSniOob,
+                    ClientHelloDesyncMode.HelloRecordSplit
+                };
+                Exception lastErr = null;
+                for (int i = 0; i < modes.Length; i++)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    int remMs = RemainingMs(edgeDeadlineTicks);
+                    if (i > 0 && remMs < 650) break;
+                    if (remMs <= 200) break;
                     try
                     {
-                        return OpenWithMode(owner, slotIndex, id, edgeIp, port, timeoutMs, useOob);
+                        return OpenWithMode(owner, slotIndex, id, edgeIp, port, remMs, modes[i], ct);
                     }
                     catch (Exception ex)
                     {
                         lastErr = ex;
                         string msg = ex.Message ?? "";
-                        // If TLS already completed and failed SPKI/ALPN/CONNECT status, retrying HelloRecordSplit on the same IP is futile
-                        if (msg.IndexOf("SPKI", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        // If TCP connect itself failed, or TLS already completed and failed SPKI/ALPN/CONNECT status,
+                        // retrying another ClientHello split mode on the same dead/incompatible edge IP is futile -> fail fast!
+                        if (msg.IndexOf("TCP connect timeout", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            msg.IndexOf("SPKI", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             msg.IndexOf("ALPN", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             msg.IndexOf("CONNECT status=", StringComparison.OrdinalIgnoreCase) >= 0)
                         {
@@ -2157,7 +2860,7 @@ namespace NetPulse.Bypass
             }
 
             private static H2Carrier OpenWithMode(
-                WarpMasqueH2Client owner, int slotIndex, MasqueIdentity id, string edgeIp, int port, int timeoutMs, bool useOob)
+                WarpMasqueH2Client owner, int slotIndex, MasqueIdentity id, string edgeIp, int port, int timeoutMs, ClientHelloDesyncMode mode, CancellationToken ct)
             {
                 IntPtr pCert = id.EnsureClientCertContext();
                 NativeSchannel.SecHandle hCred = default(NativeSchannel.SecHandle);
@@ -2204,28 +2907,42 @@ namespace NetPulse.Bypass
                         Marshal.FreeHGlobal(paCred);
                     }
 
-                    sock = DialPhysicalTcp(IPAddress.Parse(edgeIp), port, Math.Min(timeoutMs, 3000));
+                    long attemptDeadlineTicks = Stopwatch.GetTimestamp() + (long)((Math.Max(400, timeoutMs) / 1000.0) * Stopwatch.Frequency);
+                    sock = DialPhysicalTcp(IPAddress.Parse(edgeIp), port, Math.Min(timeoutMs, EdgeDialTimeoutMs), ct);
                     if (sock == null)
                         throw new IOException("TCP connect timeout to " + edgeIp + ":" + port);
-                    sock.ReceiveTimeout = timeoutMs;
-                    sock.SendTimeout = timeoutMs;
 
-                    byte[] rxBuf = new byte[65536];
-                    int rxLen = 0;
-                    RunSchannelClientHandshake(sock, ref hCred, ref hCtx, ref hasCtx, rxBuf, ref rxLen, EdgeSni, "h2", useOob);
+                    int remHandshake = Math.Max(250, RemainingMs(attemptDeadlineTicks));
+                    sock.ReceiveTimeout = remHandshake;
+                    sock.SendTimeout = remHandshake;
 
-                    // Verify ALPN "h2" and pinned peer SPKI
-                    VerifyNegotiatedAlpn(ref hCtx, "h2");
-                    VerifyRemoteCertSpkiPin(ref hCtx, id.PeerSpki);
+                    Socket handshakeSock = sock;
+                    using (var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    using (handshakeCts.Token.Register(delegate()
+                    {
+                        try { handshakeSock.Close(); } catch { }
+                    }))
+                    {
+                        handshakeCts.CancelAfter(Math.Max(300, RemainingMs(attemptDeadlineTicks)));
 
-                    NativeSchannel.SecPkgContext_StreamSizes sizes = QueryStreamSizes(ref hCtx);
+                        byte[] rxBuf = new byte[65536];
+                        int rxLen = 0;
+                        RunSchannelClientHandshake(sock, ref hCred, ref hCtx, ref hasCtx, rxBuf, ref rxLen, EdgeSni, "h2", mode);
 
-                    carrier = new H2Carrier(owner, slotIndex, edgeIp, sock, id.TunnelIpv4, hCred, hCtx, sizes, rxBuf, rxLen);
-                    hasCred = false; // ownership transferred
-                    hasCtx = false;
-                    sock = null;
+                        // Verify ALPN "h2" and pinned peer SPKI
+                        VerifyNegotiatedAlpn(ref hCtx, "h2");
+                        VerifyRemoteCertSpkiPin(ref hCtx, id.PeerSpki);
 
-                    carrier.PerformH2ConnectIp(timeoutMs);
+                        NativeSchannel.SecPkgContext_StreamSizes sizes = QueryStreamSizes(ref hCtx);
+
+                        carrier = new H2Carrier(owner, slotIndex, edgeIp, sock, id.TunnelIpv4, hCred, hCtx, sizes, rxBuf, rxLen);
+                        hasCred = false; // ownership transferred
+                        hasCtx = false;
+                        sock = null;
+
+                        int remConnectIp = Math.Max(300, RemainingMs(attemptDeadlineTicks));
+                        carrier.PerformH2ConnectIp(remConnectIp);
+                    }
 
                     try
                     {
@@ -2301,7 +3018,7 @@ namespace NetPulse.Bypass
                 ref int rxLen,
                 string targetSni,
                 string alpnProto,
-                bool useOob,
+                ClientHelloDesyncMode desyncMode,
                 bool allowSplit = true)
             {
                 byte[] alpnBuf = BuildAlpnSecBuffer(alpnProto);
@@ -2427,7 +3144,7 @@ namespace NetPulse.Bypass
                                 if (firstSend && allowSplit)
                                 {
                                     firstSend = false;
-                                    SendDesyncedClientHello(sock, token, 0, token.Length, targetSni, useOob);
+                                    SendDesyncedClientHello(sock, token, 0, token.Length, targetSni, desyncMode);
                                 }
                                 else
                                 {
@@ -3214,7 +3931,7 @@ namespace NetPulse.Bypass
                 bool hasCtx = true;
                 lock (_writeLock)
                 {
-                    RunSchannelClientHandshake(_sock, ref _hCred, ref _hCtx, ref hasCtx, _tlsRxBuf, ref _tlsRxLen, EdgeSni, "h2", false, false);
+                    RunSchannelClientHandshake(_sock, ref _hCred, ref _hCtx, ref hasCtx, _tlsRxBuf, ref _tlsRxLen, EdgeSni, "h2", ClientHelloDesyncMode.HelloRecordSplit, false);
                 }
             }
 

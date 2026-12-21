@@ -1,4 +1,4 @@
-name: Build & Verify NetPulse 7.0.0
+name: Build & Verify NetPulse V2 (2.0.0)
 
 on:
   push:
@@ -34,7 +34,7 @@ jobs:
         shell: pwsh
         run: |
           Test-Path dist\NetPulse.exe
-          Test-Path dist\NetPulse-v7.0.0-Portable.zip
+          Test-Path dist\NetPulse-v2.0.0-Portable.zip
           Test-Path dist\SHA256SUMS.txt
           Test-Path dist\HOW_TO_USE_RU.txt
           Get-Content dist\SHA256SUMS.txt
@@ -42,10 +42,10 @@ jobs:
       - name: Upload portable artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: NetPulse-v7.0.0-Windows
+          name: NetPulse-v2.0.0-Windows
           path: |
             dist/NetPulse.exe
-            dist/NetPulse-v7.0.0-Portable.zip
+            dist/NetPulse-v2.0.0-Portable.zip
             dist/SHA256SUMS.txt
             dist/HOW_TO_USE_RU.txt
           if-no-files-found: error
@@ -56,6 +56,6 @@ jobs:
         with:
           files: |
             dist/NetPulse.exe
-            dist/NetPulse-v7.0.0-Portable.zip
+            dist/NetPulse-v2.0.0-Portable.zip
             dist/SHA256SUMS.txt
             dist/HOW_TO_USE_RU.txt

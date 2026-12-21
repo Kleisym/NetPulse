@@ -3556,7 +3556,8 @@ namespace NetPulse.Bypass
                 "                   'telegram.org','t.me','web.telegram.org','telesco.pe',\r\n" +
                 "                   'instagram.com','cdninstagram.com','fbcdn.net','facebook.com','meta.com','threads.net','whatsapp.com','whatsapp.net',\r\n" +
                 "                   'twitter.com','x.com','twimg.com','openai.com','chatgpt.com','claude.ai','anthropic.com','gemini.google.com','perplexity.ai','grok.com',\r\n" +
-                "                   'spotify.com','scdn.co','soundcloud.com','patreon.com','notion.so','figma.com','canva.com','linkedin.com','medium.com',\r\n" +
+                "                   'spotify.com','scdn.co','soundcloud.com','sndcdn.com','soundcloud.cloud','sc-static.net','soundcloud.app.goo.gl',\r\n" +
+                "                   'patreon.com','notion.so','figma.com','canva.com','linkedin.com','medium.com',\r\n" +
                 "                   'rutracker.org','ntc.party','proton.me','bbc.com','archive.org','rezka.ag','hdrezka.ag','flibusta.is',\r\n" +
                 "                   'nexusmods.com','modrinth.com','curseforge.com','chess.com','crunchyroll.com','pornhub.com'];\r\n" +
                 "    for (var i = 0; i < targets.length; i++) {\r\n" +
@@ -5883,20 +5884,31 @@ namespace NetPulse.Bypass
             return -1;
         }
 
+        private static int RemainingProbeBudgetMs(long deadlineTicks)
+        {
+            long rem = deadlineTicks - Stopwatch.GetTimestamp();
+            if (rem <= 0L) return 0;
+            return (int)((rem * 1000.0) / Stopwatch.Frequency);
+        }
+
         /// <summary>
         /// Tests real HTTPS connectivity (with REAL SNIs — no spoofed test SNI shortcuts!) across
-        /// Discord, Discord Gateway, real EU Discord Voice UDP (74B IP Discovery), YouTube, Instagram, X, and Telegram.
+        /// Discord, Discord Gateway, real EU Discord Voice UDP (74B IP Discovery), YouTube, SoundCloud, Instagram, X, and Telegram.
         /// When directOsPath=true (WinDivert Kernel mode active), connects directly over Windows sockets
         /// to prove system-wide OS/app bypass; otherwise probes through local 127.0.0.1:10808/10809 proxy.
         /// </summary>
         public List<ServiceProbeResult> ProbeAllServices(int timeoutMs = 4500, bool directOsPath = false)
         {
+            int effectiveTimeoutMs = Math.Max(1000, timeoutMs);
+            long deadlineTicks = Stopwatch.GetTimestamp() + (long)((effectiveTimeoutMs / 1000.0) * Stopwatch.Frequency);
+
             var targets = new[]
             {
                 new { Name = "Discord", Host = "discord.com", Path = "/api/v10/gateway", UseSocks = false },
                 new { Name = "Discord GW", Host = "gateway.discord.gg", Path = "/", UseSocks = false },
                 new { Name = "Discord Voice", Host = "104.29.149.20:19300", Path = "", UseSocks = false },
                 new { Name = "YouTube", Host = "www.youtube.com", Path = "/generate_204", UseSocks = false },
+                new { Name = "SoundCloud", Host = "soundcloud.com", Path = "/", UseSocks = false },
                 new { Name = "Instagram", Host = "instagram.com", Path = "/", UseSocks = false },
                 new { Name = "X", Host = "x.com", Path = "/", UseSocks = false },
                 new { Name = "Telegram", Host = "api.telegram.org", Path = "/", UseSocks = true }
@@ -5916,10 +5928,22 @@ namespace NetPulse.Bypass
                     try
                     {
                         ServiceProbeResult res;
-                        if (string.Equals(t.Name, "Discord Voice", StringComparison.OrdinalIgnoreCase))
+                        int remMs = RemainingProbeBudgetMs(deadlineTicks);
+                        if (remMs <= 150)
+                        {
+                            res = new ServiceProbeResult
+                            {
+                                ServiceName = t.Name,
+                                Host = t.Host,
+                                Success = false,
+                                LatencyMs = -1,
+                                Detail = "Таймаут (" + effectiveTimeoutMs + " мс)"
+                            };
+                        }
+                        else if (string.Equals(t.Name, "Discord Voice", StringComparison.OrdinalIgnoreCase))
                         {
                             string matchedPop;
-                            int voiceUdpRtt = ProbeDiscordVoiceUdpResult(Math.Min(timeoutMs, 1500), out matchedPop);
+                            int voiceUdpRtt = ProbeDiscordVoiceUdpResult(Math.Min(remMs, 1500), out matchedPop);
                             bool voiceOk = voiceUdpRtt > 0;
                             res = new ServiceProbeResult
                             {
@@ -5936,26 +5960,50 @@ namespace NetPulse.Bypass
                         }
                         else if (string.Equals(t.Name, "Telegram", StringComparison.OrdinalIgnoreCase))
                         {
-                            // v6.7: Measure real 1-RTT MTProto req_pq_multi -> resPQ over the live PrewarmedWsPool
+                            // Measure real 1-RTT MTProto req_pq_multi -> resPQ over the live PrewarmedWsPool
                             // TLS 1.3 WSS path (exact transport Telegram Desktop uses; falls back to api.telegram.org warm HTTPS).
-                            res = TelegramWssFront.ProbeLiveMtprotoOverHotWss(2, Math.Min(timeoutMs, 2600));
+                            int wssBudget = Math.Min(remMs, Math.Max(1200, (effectiveTimeoutMs * 55) / 100));
+                            res = TelegramWssFront.ProbeLiveMtprotoOverHotWss(2, wssBudget);
                             if (res == null || !res.Success)
                             {
-                                res = directOsPath
-                                    ? ProbeSingleServiceDirectOsWithRetry(t.Name, t.Host, 443, t.Path, timeoutMs)
-                                    : ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, t.UseSocks, t.Host, t.Host, timeoutMs, t.Path);
+                                int fbRem = RemainingProbeBudgetMs(deadlineTicks);
+                                if (fbRem > 350)
+                                {
+                                    res = directOsPath
+                                        ? ProbeSingleServiceDirectOsWithRetry(t.Name, t.Host, 443, t.Path, fbRem)
+                                        : ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, t.UseSocks, t.Host, t.Host, fbRem, t.Path);
+                                }
+                                else if (res == null)
+                                {
+                                    res = new ServiceProbeResult
+                                    {
+                                        ServiceName = t.Name,
+                                        Host = t.Host,
+                                        Success = false,
+                                        LatencyMs = -1,
+                                        Detail = "Таймаут (" + effectiveTimeoutMs + " мс)"
+                                    };
+                                }
                             }
                         }
                         else
                         {
                             res = directOsPath
-                                ? ProbeSingleServiceDirectOsWithRetry(t.Name, t.Host, 443, t.Path, timeoutMs)
-                                : ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, t.UseSocks, t.Host, t.Host, timeoutMs, t.Path);
+                                ? ProbeSingleServiceDirectOsWithRetry(t.Name, t.Host, 443, t.Path, remMs)
+                                : ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, t.UseSocks, t.Host, t.Host, remMs, t.Path);
                         }
                         if (!res.Success && !directOsPath && t.UseSocks)
                         {
-                            Thread.Sleep(250);
-                            res = ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, t.UseSocks, t.Host, t.Host, timeoutMs, t.Path);
+                            int retryRem = RemainingProbeBudgetMs(deadlineTicks);
+                            if (retryRem > 650)
+                            {
+                                Thread.Sleep(150);
+                                retryRem = RemainingProbeBudgetMs(deadlineTicks);
+                                if (retryRem > 450)
+                                {
+                                    res = ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, t.UseSocks, t.Host, t.Host, retryRem, t.Path);
+                                }
+                            }
                         }
                         results[idx] = res;
                     }
@@ -5984,7 +6032,7 @@ namespace NetPulse.Bypass
                 });
             }
 
-            int waitBudgetMs = directOsPath ? Math.Max(timeoutMs + 1500, 7800) : (timeoutMs + 1500);
+            int waitBudgetMs = Math.Max(300, RemainingProbeBudgetMs(deadlineTicks) + 400);
             latch.Wait(waitBudgetMs);
             if (Interlocked.Decrement(ref latchRefs) == 0)
             {
@@ -6001,7 +6049,7 @@ namespace NetPulse.Bypass
                         Host = targets[i].Host,
                         Success = false,
                         LatencyMs = -1,
-                        Detail = "Таймаут (" + timeoutMs + " мс)"
+                        Detail = "Таймаут (" + effectiveTimeoutMs + " мс)"
                     };
                 }
             }
@@ -6014,6 +6062,9 @@ namespace NetPulse.Bypass
         /// </summary>
         public List<ServiceProbeResult> ProbeYouTubeShorts(int timeoutMs = 4500, bool directOsPath = false)
         {
+            int effectiveTimeoutMs = Math.Max(1000, timeoutMs);
+            long deadlineTicks = Stopwatch.GetTimestamp() + (long)((effectiveTimeoutMs / 1000.0) * Stopwatch.Frequency);
+
             var targets = new[]
             {
                 new { Name = "Shorts API", Host = "youtubei.googleapis.com", Path = "/generate_204" },
@@ -6032,18 +6083,31 @@ namespace NetPulse.Bypass
                 {
                     try
                     {
-                        if (directOsPath)
+                        int remMs = RemainingProbeBudgetMs(deadlineTicks);
+                        if (remMs <= 150)
                         {
-                            results[idx] = ProbeSingleServiceDirectOsWithRetry(t.Name, t.Host, 443, t.Path, timeoutMs);
+                            results[idx] = new ServiceProbeResult { ServiceName = t.Name, Host = t.Host, Success = false, LatencyMs = -1, Detail = "Таймаут (" + effectiveTimeoutMs + " мс)" };
+                        }
+                        else if (directOsPath)
+                        {
+                            results[idx] = ProbeSingleServiceDirectOsWithRetry(t.Name, t.Host, 443, t.Path, remMs);
                         }
                         else
                         {
-                            int proxyAttemptMs = Math.Max(1800, Math.Min(timeoutMs, 3200));
-                            ServiceProbeResult res = ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, false, t.Host, t.Host, proxyAttemptMs, t.Path);
+                            int firstAttemptMs = Math.Min(remMs, Math.Max(1400, (effectiveTimeoutMs * 60) / 100));
+                            ServiceProbeResult res = ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, false, t.Host, t.Host, firstAttemptMs, t.Path);
                             if (!res.Success)
                             {
-                                Thread.Sleep(150);
-                                res = ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, false, t.Host, t.Host, proxyAttemptMs, t.Path);
+                                int retryRem = RemainingProbeBudgetMs(deadlineTicks);
+                                if (retryRem > 550)
+                                {
+                                    Thread.Sleep(120);
+                                    retryRem = RemainingProbeBudgetMs(deadlineTicks);
+                                    if (retryRem > 400)
+                                    {
+                                        res = ProbeSingleServiceThroughLocalProxy(t.Name, t.Host, 443, false, t.Host, t.Host, retryRem, t.Path);
+                                    }
+                                }
                             }
                             results[idx] = res;
                         }
@@ -6059,13 +6123,13 @@ namespace NetPulse.Bypass
                     }
                 });
             }
-            int shortsWaitMs = Math.Max(timeoutMs + 1000, 7800);
+            int shortsWaitMs = Math.Max(300, RemainingProbeBudgetMs(deadlineTicks) + 400);
             latch.Wait(shortsWaitMs);
             if (Interlocked.Decrement(ref refs) == 0) { try { latch.Dispose(); } catch { } }
             for (int i = 0; i < targets.Length; i++)
             {
                 if (results[i] == null)
-                    results[i] = new ServiceProbeResult { ServiceName = targets[i].Name, Host = targets[i].Host, Success = false, LatencyMs = -1, Detail = "Таймаут (" + timeoutMs + " мс)" };
+                    results[i] = new ServiceProbeResult { ServiceName = targets[i].Name, Host = targets[i].Host, Success = false, LatencyMs = -1, Detail = "Таймаут (" + effectiveTimeoutMs + " мс)" };
             }
             return new List<ServiceProbeResult>(results);
         }
@@ -6091,14 +6155,36 @@ namespace NetPulse.Bypass
         public static ServiceProbeResult ProbeSingleServiceDirectOsWithRetry(
             string serviceName, string host, int port, string path = "/", int timeoutMs = 4500, int maxRetries = 2)
         {
-            // v6.5.1: When Attempt #1 fails on a TSPU-blackholed 4-tuple (triggering a 1-shot strategy rotation),
-            // perform 1-2 fast retries on fresh sockets (brand-new TCP 4-tuples, 2200ms each) so the rotated strategy
-            // is verified immediately instead of prematurely reporting "Сбой".
-            int perAttemptMs = Math.Max(1500, Math.Min(timeoutMs, 2200));
-            return RunDirectOsProbeWithRetries(
-                attempt => ProbeSingleServiceDirectOs(serviceName, host, port, path, perAttemptMs, attempt),
-                maxRetries,
-                120);
+            // When Attempt #1 fails on a TSPU-blackholed 4-tuple (triggering a 1-shot strategy rotation),
+            // perform fast retries on fresh sockets strictly within the caller's total timeoutMs budget.
+            int effectiveTimeoutMs = Math.Max(800, timeoutMs);
+            long deadlineTicks = Stopwatch.GetTimestamp() + (long)((effectiveTimeoutMs / 1000.0) * Stopwatch.Frequency);
+            int perAttemptCapMs = Math.Max(1000, Math.Min(effectiveTimeoutMs, 2200));
+            ServiceProbeResult last = null;
+            int totalAttempts = 1 + Math.Max(0, maxRetries);
+            for (int attempt = 0; attempt < totalAttempts; attempt++)
+            {
+                int remMs = RemainingProbeBudgetMs(deadlineTicks);
+                if (attempt > 0)
+                {
+                    if (remMs < 450) break;
+                    Thread.Sleep(100);
+                    remMs = RemainingProbeBudgetMs(deadlineTicks);
+                    if (remMs < 350) break;
+                }
+                int attemptBudget = Math.Min(remMs, perAttemptCapMs);
+                last = ProbeSingleServiceDirectOs(serviceName, host, port, path, attemptBudget, attempt);
+                if (last != null && last.Success)
+                    return last;
+            }
+            return last ?? new ServiceProbeResult
+            {
+                ServiceName = serviceName,
+                Host = host,
+                Success = false,
+                LatencyMs = -1,
+                Detail = "Таймаут (" + effectiveTimeoutMs + " мс)"
+            };
         }
 
         public static ServiceProbeResult ProbeSingleServiceDirectOs(string serviceName, string host, int port, string path = "/", int timeoutMs = 4500)
@@ -6120,6 +6206,8 @@ namespace NetPulse.Bypass
 
         private static ServiceProbeResult ProbeSingleServiceDirectOs(string serviceName, string host, int port, string path, int timeoutMs, int attemptIndex)
         {
+            int effectiveTimeoutMs = Math.Max(400, timeoutMs);
+            long deadlineTicks = Stopwatch.GetTimestamp() + (long)((effectiveTimeoutMs / 1000.0) * Stopwatch.Frequency);
             var sw = new Stopwatch();
             IPAddress targetIp = null;
             int tcpRttMs = -1;
@@ -6129,14 +6217,22 @@ namespace NetPulse.Bypass
                 IPAddress[] ips = null;
                 if (!DohResolver.TryGetCachedAddresses(host, out ips) || ips == null || ips.Length == 0)
                 {
-                    ips = DohResolver.Resolve(host, timeoutMs);
+                    int dnsBudget = Math.Min(RemainingProbeBudgetMs(deadlineTicks), Math.Max(500, effectiveTimeoutMs / 2));
+                    if (dnsBudget > 100)
+                    {
+                        ips = DohResolver.Resolve(host, dnsBudget);
+                    }
                 }
-                if (ips == null || ips.Length == 0)
+                if ((ips == null || ips.Length == 0) && RemainingProbeBudgetMs(deadlineTicks) > 200)
                 {
                     try { ips = Dns.GetHostAddresses(host); } catch { }
                 }
                 if (ips == null || ips.Length == 0)
                     throw new IOException("DNS не вернул IP-адрес");
+
+                int remConnect = RemainingProbeBudgetMs(deadlineTicks);
+                if (remConnect <= 80)
+                    throw new TimeoutException("Таймаут (" + effectiveTimeoutMs + " мс)");
 
                 var validV4s = new List<IPAddress>(ips.Length);
                 foreach (var ip in ips)
@@ -6151,10 +6247,12 @@ namespace NetPulse.Bypass
                     : ips[attemptIndex % ips.Length];
 
                 using (var sock = new Socket(targetIp.AddressFamily, SocketType.Stream, ProtocolType.Tcp))
+                using (var deadlineCts = new CancellationTokenSource(remConnect))
+                using (deadlineCts.Token.Register(() => { try { sock.Close(); } catch { } }))
                 {
                     sock.NoDelay = true;
-                    sock.ReceiveTimeout = timeoutMs;
-                    sock.SendTimeout = timeoutMs;
+                    sock.ReceiveTimeout = remConnect;
+                    sock.SendTimeout = remConnect;
                     PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, targetIp);
 
                     // Start honest end-to-end TCP+TLS+HTTP timer right at SYN (excludes cold DNS, never fakes/subtracts wire RTT)
@@ -6162,7 +6260,7 @@ namespace NetPulse.Bypass
                     IAsyncResult ar = sock.BeginConnect(targetIp, port, null, null);
                     using (WaitHandle wh = ar.AsyncWaitHandle)
                     {
-                        if (!wh.WaitOne(timeoutMs))
+                        if (!wh.WaitOne(remConnect))
                         {
                             try { sock.Close(); } catch { }
                             if (targetIp.AddressFamily == AddressFamily.InterNetwork)
@@ -6183,10 +6281,22 @@ namespace NetPulse.Bypass
                         DohResolver.RecordPopHealthFeedback(hv4, tcpRttMs, false);
                     }
 
+                    int remTls = RemainingProbeBudgetMs(deadlineTicks);
+                    if (remTls <= 80)
+                        throw new TimeoutException("TLS таймаут (" + targetIp + ")");
+                    sock.ReceiveTimeout = remTls;
+                    sock.SendTimeout = remTls;
+
                     using (var ns = new NetworkStream(sock, false))
                     using (var ssl = new SslStream(ns, false))
                     {
                         ssl.AuthenticateAsClient(host, null, DohResolver.SafeClientSslProtocols, false);
+                        int remHttp = RemainingProbeBudgetMs(deadlineTicks);
+                        if (remHttp <= 60)
+                            throw new TimeoutException("HTTP таймаут (" + targetIp + ")");
+                        sock.ReceiveTimeout = remHttp;
+                        sock.SendTimeout = remHttp;
+
                         string ua = PolymorphicStealthCodec.PickBrowserUserAgent();
                         string req1 = "HEAD " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: " + ua + "\r\nConnection: keep-alive\r\n\r\n";
                         byte[] req1Bytes = Encoding.ASCII.GetBytes(req1);
@@ -6203,11 +6313,14 @@ namespace NetPulse.Bypass
                         bool warmMeasured = false;
 
                         // Measure genuine steady-state 1-RTT HTTPS round-trip on the SAME live TLS 1.3 keep-alive socket
-                        // (reflects real browser/app HTTP/2 keep-alive latency without cold 3-RTT handshake inflation, NEVER fabricated).
-                        if (ok && !serverClosed)
+                        // only when sufficient budget remains so probes never stall past timeoutMs.
+                        int remWarm = RemainingProbeBudgetMs(deadlineTicks);
+                        if (ok && !serverClosed && remWarm >= 350)
                         {
                             try
                             {
+                                sock.ReceiveTimeout = Math.Min(remWarm, 900);
+                                sock.SendTimeout = Math.Min(remWarm, 900);
                                 string req2 = "HEAD " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: " + ua + "\r\nConnection: close\r\n\r\n";
                                 byte[] req2Bytes = Encoding.ASCII.GetBytes(req2);
                                 var warmSw = Stopwatch.StartNew();
@@ -6358,6 +6471,8 @@ namespace NetPulse.Bypass
         public ServiceProbeResult ProbeSingleServiceThroughLocalProxy(string serviceName, string host, int port, bool viaSocks5,
             string tlsSni = null, string verifySan = null, int timeoutMs = 4500, string path = "/")
         {
+            int effectiveTimeoutMs = Math.Max(400, timeoutMs);
+            long deadlineTicks = Stopwatch.GetTimestamp() + (long)((effectiveTimeoutMs / 1000.0) * Stopwatch.Frequency);
             var sw = Stopwatch.StartNew();
             string sniToUse = string.IsNullOrEmpty(tlsSni) ? host : tlsSni;
             string sanToVerify = string.IsNullOrEmpty(verifySan) ? host : verifySan;
@@ -6365,14 +6480,21 @@ namespace NetPulse.Bypass
             {
                 int localPort = viaSocks5 ? SocksPort : HttpPort;
                 using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                using (var deadlineCts = new CancellationTokenSource(effectiveTimeoutMs))
+                using (deadlineCts.Token.Register(() => { try { sock.Close(); } catch { } }))
                 {
                     sock.NoDelay = true;
-                    sock.ReceiveTimeout = timeoutMs;
-                    sock.SendTimeout = timeoutMs;
+                    sock.ReceiveTimeout = effectiveTimeoutMs;
+                    sock.SendTimeout = effectiveTimeoutMs;
                     sock.Connect(IPAddress.Loopback, localPort);
 
                     using (var ns = new NetworkStream(sock, false))
                     {
+                        int remConnect = RemainingProbeBudgetMs(deadlineTicks);
+                        if (remConnect <= 80) throw new TimeoutException("Таймаут (" + effectiveTimeoutMs + " мс)");
+                        sock.ReceiveTimeout = remConnect;
+                        sock.SendTimeout = remConnect;
+
                         if (viaSocks5)
                         {
                             if (!L3RelayManager.PerformSegmentedSocks5Connect(sock, ns, host, port, "", "", 0))
@@ -6384,10 +6506,20 @@ namespace NetPulse.Bypass
                                 throw new IOException("Local HTTP CONNECT handshake failed");
                         }
 
+                        int remTls = RemainingProbeBudgetMs(deadlineTicks);
+                        if (remTls <= 80) throw new TimeoutException("Таймаут (" + effectiveTimeoutMs + " мс)");
+                        sock.ReceiveTimeout = remTls;
+                        sock.SendTimeout = remTls;
+
                         using (var ssl = new SslStream(ns, false, (sender, cert, chain, errors) =>
                             VerifyProxyProbeCertificate(cert, errors, sanToVerify)))
                         {
                             ssl.AuthenticateAsClient(sniToUse, null, DohResolver.SafeClientSslProtocols, false);
+                            int remHttp = RemainingProbeBudgetMs(deadlineTicks);
+                            if (remHttp <= 60) throw new TimeoutException("Таймаут (" + effectiveTimeoutMs + " мс)");
+                            sock.ReceiveTimeout = remHttp;
+                            sock.SendTimeout = remHttp;
+
                             string ua = PolymorphicStealthCodec.PickBrowserUserAgent();
                             string req1 = "HEAD " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: " + ua + "\r\nConnection: keep-alive\r\n\r\n";
                             byte[] req1Bytes = Encoding.ASCII.GetBytes(req1);
@@ -6403,10 +6535,13 @@ namespace NetPulse.Bypass
                             int measured1RttMs = coldTotalMs;
                             bool warmMeasured = false;
 
-                            if (ok && !serverClosed)
+                            int remWarm = RemainingProbeBudgetMs(deadlineTicks);
+                            if (ok && !serverClosed && remWarm >= 350)
                             {
                                 try
                                 {
+                                    sock.ReceiveTimeout = Math.Min(remWarm, 900);
+                                    sock.SendTimeout = Math.Min(remWarm, 900);
                                     string req2 = "HEAD " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: " + ua + "\r\nConnection: close\r\n\r\n";
                                     byte[] req2Bytes = Encoding.ASCII.GetBytes(req2);
                                     var warmSw = Stopwatch.StartNew();

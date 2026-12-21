@@ -8,55 +8,61 @@ using System.Windows.Forms;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// NetPulse 7.0 Flagship Obsidian-Glass Design System &amp; Palette.
-    /// High-contrast dark obsidian surfaces with luminous emerald/cyan accents.
+    /// NetPulse V2 Architectural Matte Carbon Design System &amp; Palette.
+    /// Swiss / Linear-inspired flat desktop engineering surfaces with 1px structural hairlines
+    /// and restrained signal colors reserved strictly for live states, dots, and telemetry bars.
     /// </summary>
     public static class NetPulse7Theme
     {
-        // Obsidian Canvas Gradient (#090D16 -> #0F1624)
-        public static readonly Color BgTop = Color.FromArgb(9, 13, 22);
-        public static readonly Color BgMid = Color.FromArgb(12, 18, 30);
-        public static readonly Color BgBottom = Color.FromArgb(15, 22, 36);
+        // Flat Matte Carbon Canvas (#0D0D0F)
+        public static readonly Color BgTop = Color.FromArgb(13, 13, 15);
+        public static readonly Color BgMid = Color.FromArgb(13, 13, 15);
+        public static readonly Color BgBottom = Color.FromArgb(13, 13, 15);
 
-        // Glass Card Surfaces
-        public static readonly Color CardTop = Color.FromArgb(19, 28, 46);
-        public static readonly Color CardBottom = Color.FromArgb(14, 21, 36);
-        public static readonly Color CardHoverTop = Color.FromArgb(25, 37, 61);
-        public static readonly Color CardHoverBottom = Color.FromArgb(18, 28, 48);
-        public static readonly Color CardSubtle = Color.FromArgb(13, 20, 34);
-        public static readonly Color LogSurface = Color.FromArgb(8, 13, 24);
+        // Flat Structural Surfaces (ZERO gradients, ZERO glass sheen)
+        public static readonly Color CardTop = Color.FromArgb(20, 20, 22);
+        public static readonly Color CardBottom = Color.FromArgb(20, 20, 22);
+        public static readonly Color CardHoverTop = Color.FromArgb(28, 28, 32);
+        public static readonly Color CardHoverBottom = Color.FromArgb(28, 28, 32);
+        public static readonly Color CardSubtle = Color.FromArgb(20, 20, 22);
+        public static readonly Color LogSurface = Color.FromArgb(10, 10, 12);
 
-        // Luminous 1px Borders & Specular Sheen
-        public static readonly Color CardBorder = Color.FromArgb(34, 49, 78);
-        public static readonly Color CardBorderHover = Color.FromArgb(58, 88, 136);
-        public static readonly Color Divider = Color.FromArgb(28, 41, 66);
-        public static readonly Color TopSheen = Color.FromArgb(32, 255, 255, 255);
+        // Structural 1px Hairlines
+        public static readonly Color CardBorder = Color.FromArgb(39, 39, 42);
+        public static readonly Color CardBorderHover = Color.FromArgb(63, 63, 70);
+        public static readonly Color Divider = Color.FromArgb(39, 39, 42);
+        public static readonly Color RowDivider = Color.FromArgb(32, 32, 36);
+        public static readonly Color TopSheen = Color.FromArgb(0, 0, 0, 0);
 
-        // Signature Neon Accents
-        public static readonly Color Emerald = Color.FromArgb(0, 230, 168);
-        public static readonly Color EmeraldDeep = Color.FromArgb(10, 56, 48);
-        public static readonly Color Cyan = Color.FromArgb(56, 189, 248);
-        public static readonly Color CyanDeep = Color.FromArgb(13, 42, 68);
-        public static readonly Color Indigo = Color.FromArgb(129, 140, 248);
-        public static readonly Color Amber = Color.FromArgb(251, 191, 36);
-        public static readonly Color Rose = Color.FromArgb(251, 113, 133);
-        public static readonly Color SoftRose = Color.FromArgb(253, 164, 175);
+        // Restrained Signal Colors (states, dots, bars ONLY — never background soup)
+        public static readonly Color Emerald = Color.FromArgb(34, 197, 94);
+        public static readonly Color EmeraldDeep = Color.FromArgb(15, 36, 24);
+        public static readonly Color EmeraldBorder = Color.FromArgb(27, 67, 43);
+        public static readonly Color Cyan = Color.FromArgb(96, 165, 250);
+        public static readonly Color CyanDeep = Color.FromArgb(17, 27, 46);
+        public static readonly Color CyanBorder = Color.FromArgb(30, 58, 95);
+        public static readonly Color Indigo = Color.FromArgb(161, 161, 170);
+        public static readonly Color Amber = Color.FromArgb(245, 158, 11);
+        public static readonly Color AmberDeep = Color.FromArgb(33, 26, 11);
+        public static readonly Color AmberBorder = Color.FromArgb(77, 57, 18);
+        public static readonly Color Rose = Color.FromArgb(239, 68, 68);
+        public static readonly Color SoftRose = Color.FromArgb(248, 113, 113);
 
-        // Typography Hierarchy
-        public static readonly Color TextPrimary = Color.FromArgb(241, 245, 249);
-        public static readonly Color TextSecondary = Color.FromArgb(156, 172, 194);
-        public static readonly Color TextMuted = Color.FromArgb(100, 116, 139);
+        // Typography Inks (Zinc Scale)
+        public static readonly Color TextPrimary = Color.FromArgb(244, 244, 245);
+        public static readonly Color TextSecondary = Color.FromArgb(161, 161, 170);
+        public static readonly Color TextMuted = Color.FromArgb(113, 113, 122);
 
         // Window Logical Dimensions (96 DPI)
-        public const int WindowLogicalWidth = 496;
-        public const int CompactLogicalHeight = 548;
-        public const int ExpandedLogicalHeight = 832;
+        public const int WindowLogicalWidth = 480;
+        public const int CompactLogicalHeight = 562;
+        public const int ExpandedLogicalHeight = 860;
 
-        // Compact Games/Anti-Cheat strip subtitle (149px <= 176px available width at 96 DPI — zero truncation)
+        // Compact Games/Anti-Cheat strip subtitle (149px <= available column width at 96/120/144 DPI — zero truncation)
         public const string GamesStripSubtitle = "EAC · BattlEye · Vanguard · Steam";
 
         /// <summary>
-        /// Latency quality color mapping: &lt;80ms emerald, 80-150ms cyan, &gt;150ms amber.
+        /// Latency quality color mapping: &lt;80ms emerald, 80-150ms steel-blue, &gt;150ms amber.
         /// </summary>
         public static Color GetLatencyQualityColor(int rttMs, TelemetryTileHealth health)
         {
@@ -101,7 +107,8 @@ namespace NetPulse.Bypass
         Shorts = 1,
         DiscordVoice = 2,
         Telegram = 3,
-        GamesAntiCheat = 4
+        GamesAntiCheat = 4,
+        SoundCloud = 5
     }
 
     public enum PowerHeroVisualState
@@ -124,7 +131,7 @@ namespace NetPulse.Bypass
     }
 
     /// <summary>
-    /// Live telemetry model for each service card with bounded zero-allocation sparkline history.
+    /// Live telemetry model for each service row with bounded zero-allocation sparkline history.
     /// </summary>
     public sealed class TelemetryTileData
     {
@@ -203,7 +210,7 @@ namespace NetPulse.Bypass
     }
 
     /// <summary>
-    /// Snapshot model rendered into the Hero Protection Card.
+    /// Snapshot model rendered into the Primary Control Strip.
     /// </summary>
     public sealed class PowerHeroRenderModel
     {
@@ -212,6 +219,7 @@ namespace NetPulse.Bypass
         public string EnginePillText { get; set; }
         public string SubLine { get; set; }
         public string MetaLine { get; set; }
+        public string PowerButtonText { get; set; }
         public float PulsePhase { get; set; }
         public bool IsHovered { get; set; }
         public bool IsPressed { get; set; }
@@ -219,16 +227,17 @@ namespace NetPulse.Bypass
         public PowerHeroRenderModel()
         {
             State = PowerHeroVisualState.Off;
-            MainTitle = "ЗАЩИТА ВЫКЛЮЧЕНА";
-            EnginePillText = "Единый драйвер · Wintun";
-            SubLine = "YouTube · Shorts · Discord · Telegram · Игры";
-            MetaLine = "Нажмите для мгновенного запуска без задержек";
+            MainTitle = "Защита выключена";
+            EnginePillText = "WINTUN";
+            SubLine = "Wintun · YouTube, SoundCloud, Discord, Telegram";
+            MetaLine = "";
+            PowerButtonText = "Включить";
             PulsePhase = 0f;
         }
     }
 
     /// <summary>
-    /// Safe Windows 10/11 DWM dark titlebar, caption color, dynamic border accent &amp; DPI helpers.
+    /// Safe Windows 10/11 DWM dark titlebar, seamless matte carbon caption color &amp; DPI helpers.
     /// Never throws on older Windows builds or headless test sessions.
     /// </summary>
     public static class NetPulse7Dwm
@@ -253,7 +262,7 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// Applies dark titlebar, seamless obsidian caption color, rounded corners and luminous border accent on Windows 10/11.
+        /// Applies dark titlebar, seamless matte carbon caption color, rounded corners and restrained hairline border on Windows 10/11.
         /// </summary>
         public static void ApplyObsidianWindowChrome(IntPtr hwnd, Color borderAccent)
         {
@@ -369,11 +378,19 @@ namespace NetPulse.Bypass
         public Font StatusFont { get; private set; }
         public Font DrawerToggleFont { get; private set; }
         public Font MonoFont { get; private set; }
+        public Font MonoSmallFont { get; private set; }
+        public Font MonoBadgeFont { get; private set; }
+        public Font TableHeaderFont { get; private set; }
 
         // Cached Brushes
+        public SolidBrush CanvasBrush { get; private set; }
+        public SolidBrush CardSurfaceBrush { get; private set; }
+        public SolidBrush CardHoverBrush { get; private set; }
+        public SolidBrush LogSurfaceBrush { get; private set; }
         public SolidBrush TextPrimaryBrush { get; private set; }
         public SolidBrush TextSecondaryBrush { get; private set; }
         public SolidBrush TextMutedBrush { get; private set; }
+        public SolidBrush DarkInkBrush { get; private set; }
         public SolidBrush EmeraldBrush { get; private set; }
         public SolidBrush CyanBrush { get; private set; }
         public SolidBrush IndigoBrush { get; private set; }
@@ -385,11 +402,13 @@ namespace NetPulse.Bypass
         public SolidBrush AmberGlowBrush { get; private set; }
         public SolidBrush RoseGlowBrush { get; private set; }
         public SolidBrush CardSubtleBrush { get; private set; }
+        public SolidBrush InactiveBarBrush { get; private set; }
 
         // Cached Pens
         public Pen CardBorderPen { get; private set; }
         public Pen CardBorderHoverPen { get; private set; }
         public Pen DividerPen { get; private set; }
+        public Pen RowDividerPen { get; private set; }
         public Pen TopSheenPen { get; private set; }
 
         // Cached StringFormats
@@ -430,16 +449,16 @@ namespace NetPulse.Bypass
         {
             try
             {
-                Font f = new Font("Cascadia Mono", pt, FontStyle.Regular);
-                if (string.Equals(f.Name, "Cascadia Mono", StringComparison.OrdinalIgnoreCase))
+                Font f = new Font("Consolas", pt, FontStyle.Regular);
+                if (string.Equals(f.Name, "Consolas", StringComparison.OrdinalIgnoreCase))
                     return f;
                 f.Dispose();
             }
             catch { }
             try
             {
-                Font f = new Font("Consolas", pt, FontStyle.Regular);
-                if (string.Equals(f.Name, "Consolas", StringComparison.OrdinalIgnoreCase))
+                Font f = new Font("Cascadia Mono", pt, FontStyle.Regular);
+                if (string.Equals(f.Name, "Cascadia Mono", StringComparison.OrdinalIgnoreCase))
                     return f;
                 f.Dispose();
             }
@@ -457,40 +476,50 @@ namespace NetPulse.Bypass
             _scale = clamped;
 
             float fMul = _scale < 1.0f ? _scale : 1.0f;
-            TitleFont = CreateUiFont(14.5f * fMul, FontStyle.Bold, false);
-            VersionBadgeFont = CreateUiFont(7.6f * fMul, FontStyle.Regular, true);
-            SubtitleFont = CreateUiFont(7.9f * fMul, FontStyle.Regular, false);
-            HeroTitleFont = CreateUiFont(12.2f * fMul, FontStyle.Bold, false);
-            HeroTitleCompactFont = CreateUiFont(10.2f * fMul, FontStyle.Bold, false);
+            TitleFont = CreateUiFont(11.4f * fMul, FontStyle.Regular, true);
+            VersionBadgeFont = CreateMonoFont(7.6f * fMul);
+            SubtitleFont = CreateUiFont(7.8f * fMul, FontStyle.Regular, false);
+            HeroTitleFont = CreateUiFont(11.5f * fMul, FontStyle.Regular, true);
+            HeroTitleCompactFont = CreateUiFont(9.8f * fMul, FontStyle.Regular, true);
             HeroPillFont = CreateUiFont(7.4f * fMul, FontStyle.Regular, true);
-            HeroSubFont = CreateUiFont(8.15f * fMul, FontStyle.Regular, false);
-            HeroMetaFont = CreateUiFont(7.45f * fMul, FontStyle.Regular, false);
+            HeroSubFont = CreateUiFont(8.1f * fMul, FontStyle.Regular, false);
+            HeroMetaFont = CreateUiFont(7.4f * fMul, FontStyle.Regular, false);
             TileNameFont = CreateUiFont(8.55f * fMul, FontStyle.Regular, true);
-            TileLatencyFont = CreateUiFont(8.2f * fMul, FontStyle.Regular, true);
+            TileLatencyFont = CreateMonoFont(8.15f * fMul);
             TileSubFont = CreateUiFont(7.25f * fMul, FontStyle.Regular, false);
-            CtaFont = CreateUiFont(8.8f * fMul, FontStyle.Regular, true);
-            StatusFont = CreateUiFont(8.1f * fMul, FontStyle.Regular, false);
-            DrawerToggleFont = CreateUiFont(8.35f * fMul, FontStyle.Regular, true);
-            MonoFont = CreateMonoFont(7.9f * fMul);
+            CtaFont = CreateUiFont(8.55f * fMul, FontStyle.Regular, true);
+            StatusFont = CreateUiFont(7.85f * fMul, FontStyle.Regular, false);
+            DrawerToggleFont = CreateUiFont(8.25f * fMul, FontStyle.Regular, true);
+            MonoFont = CreateMonoFont(7.85f * fMul);
+            MonoSmallFont = CreateMonoFont(7.35f * fMul);
+            MonoBadgeFont = CreateMonoFont(7.45f * fMul);
+            TableHeaderFont = CreateMonoFont(7.15f * fMul);
 
+            CanvasBrush = new SolidBrush(NetPulse7Theme.BgTop);
+            CardSurfaceBrush = new SolidBrush(NetPulse7Theme.CardTop);
+            CardHoverBrush = new SolidBrush(NetPulse7Theme.CardHoverTop);
+            LogSurfaceBrush = new SolidBrush(NetPulse7Theme.LogSurface);
             TextPrimaryBrush = new SolidBrush(NetPulse7Theme.TextPrimary);
             TextSecondaryBrush = new SolidBrush(NetPulse7Theme.TextSecondary);
             TextMutedBrush = new SolidBrush(NetPulse7Theme.TextMuted);
+            DarkInkBrush = new SolidBrush(NetPulse7Theme.BgTop);
             EmeraldBrush = new SolidBrush(NetPulse7Theme.Emerald);
             CyanBrush = new SolidBrush(NetPulse7Theme.Cyan);
             IndigoBrush = new SolidBrush(NetPulse7Theme.Indigo);
             AmberBrush = new SolidBrush(NetPulse7Theme.Amber);
             RoseBrush = new SolidBrush(NetPulse7Theme.Rose);
-            EmeraldGlowBrush = new SolidBrush(Color.FromArgb(46, 0, 230, 168));
-            CyanGlowBrush = new SolidBrush(Color.FromArgb(46, 56, 189, 248));
-            IndigoGlowBrush = new SolidBrush(Color.FromArgb(48, 129, 140, 248));
-            AmberGlowBrush = new SolidBrush(Color.FromArgb(46, 251, 191, 36));
-            RoseGlowBrush = new SolidBrush(Color.FromArgb(46, 251, 113, 133));
+            EmeraldGlowBrush = new SolidBrush(NetPulse7Theme.EmeraldDeep);
+            CyanGlowBrush = new SolidBrush(NetPulse7Theme.CyanDeep);
+            IndigoGlowBrush = new SolidBrush(Color.FromArgb(28, 28, 32));
+            AmberGlowBrush = new SolidBrush(NetPulse7Theme.AmberDeep);
+            RoseGlowBrush = new SolidBrush(Color.FromArgb(44, 18, 18));
             CardSubtleBrush = new SolidBrush(NetPulse7Theme.CardSubtle);
+            InactiveBarBrush = new SolidBrush(NetPulse7Theme.CardBorder);
 
             CardBorderPen = new Pen(NetPulse7Theme.CardBorder, SF(1.0f));
             CardBorderHoverPen = new Pen(NetPulse7Theme.CardBorderHover, SF(1.0f));
             DividerPen = new Pen(NetPulse7Theme.Divider, SF(1.0f));
+            RowDividerPen = new Pen(NetPulse7Theme.RowDivider, SF(1.0f));
             TopSheenPen = new Pen(NetPulse7Theme.TopSheen, SF(1.0f));
 
             CenterFormat = new StringFormat
@@ -541,7 +570,6 @@ namespace NetPulse.Bypass
         {
             if (c == NetPulse7Theme.Emerald) return EmeraldGlowBrush;
             if (c == NetPulse7Theme.Cyan) return CyanGlowBrush;
-            if (c == NetPulse7Theme.Indigo) return IndigoGlowBrush;
             if (c == NetPulse7Theme.Amber) return AmberGlowBrush;
             if (c == NetPulse7Theme.Rose) return RoseGlowBrush;
             return null;
@@ -574,10 +602,18 @@ namespace NetPulse.Bypass
             SafeDispose(StatusFont); StatusFont = null;
             SafeDispose(DrawerToggleFont); DrawerToggleFont = null;
             SafeDispose(MonoFont); MonoFont = null;
+            SafeDispose(MonoSmallFont); MonoSmallFont = null;
+            SafeDispose(MonoBadgeFont); MonoBadgeFont = null;
+            SafeDispose(TableHeaderFont); TableHeaderFont = null;
 
+            SafeDispose(CanvasBrush); CanvasBrush = null;
+            SafeDispose(CardSurfaceBrush); CardSurfaceBrush = null;
+            SafeDispose(CardHoverBrush); CardHoverBrush = null;
+            SafeDispose(LogSurfaceBrush); LogSurfaceBrush = null;
             SafeDispose(TextPrimaryBrush); TextPrimaryBrush = null;
             SafeDispose(TextSecondaryBrush); TextSecondaryBrush = null;
             SafeDispose(TextMutedBrush); TextMutedBrush = null;
+            SafeDispose(DarkInkBrush); DarkInkBrush = null;
             SafeDispose(EmeraldBrush); EmeraldBrush = null;
             SafeDispose(CyanBrush); CyanBrush = null;
             SafeDispose(IndigoBrush); IndigoBrush = null;
@@ -589,10 +625,12 @@ namespace NetPulse.Bypass
             SafeDispose(AmberGlowBrush); AmberGlowBrush = null;
             SafeDispose(RoseGlowBrush); RoseGlowBrush = null;
             SafeDispose(CardSubtleBrush); CardSubtleBrush = null;
+            SafeDispose(InactiveBarBrush); InactiveBarBrush = null;
 
             SafeDispose(CardBorderPen); CardBorderPen = null;
             SafeDispose(CardBorderHoverPen); CardBorderHoverPen = null;
             SafeDispose(DividerPen); DividerPen = null;
+            SafeDispose(RowDividerPen); RowDividerPen = null;
             SafeDispose(TopSheenPen); TopSheenPen = null;
 
             SafeDispose(CenterFormat); CenterFormat = null;
@@ -610,7 +648,7 @@ namespace NetPulse.Bypass
     }
 
     /// <summary>
-    /// Crisp DPI-aware vector icons &amp; dynamic tray icon generator.
+    /// Crisp DPI-aware geometric vector icons &amp; flat matte dynamic tray icon generator.
     /// Every GraphicsPath/Pen/Brush is strictly disposed.
     /// </summary>
     public static class NetPulse7Icons
@@ -644,8 +682,8 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// Generates a crisp 32x32 anti-aliased NetPulse 7.0 tray/window icon:
-        /// 0 = Idle, 1 = Active Emerald, 2 = VPN Sync Cyan, 3 = Anti-Cheat Game Mode (Wintun Indigo/Emerald).
+        /// Generates a crisp 32x32 flat matte carbon tray/window icon:
+        /// 0 = Idle, 1 = Active Emerald, 2 = VPN Sync Steel-Blue, 3 = Active Wintun Emerald.
         /// </summary>
         public static Icon CreatePulseStatusIcon(int visualState)
         {
@@ -658,7 +696,7 @@ namespace NetPulse.Bypass
 
                 Color borderColor;
                 Color waveColor;
-                if (visualState == 1)
+                if (visualState == 1 || visualState == 3)
                 {
                     borderColor = NetPulse7Theme.Emerald;
                     waveColor = NetPulse7Theme.Emerald;
@@ -668,26 +706,17 @@ namespace NetPulse.Bypass
                     borderColor = NetPulse7Theme.Cyan;
                     waveColor = NetPulse7Theme.Cyan;
                 }
-                else if (visualState == 3)
-                {
-                    borderColor = NetPulse7Theme.Indigo;
-                    waveColor = NetPulse7Theme.Emerald;
-                }
                 else
                 {
-                    borderColor = NetPulse7Theme.TextMuted;
+                    borderColor = NetPulse7Theme.CardBorderHover;
                     waveColor = NetPulse7Theme.TextSecondary;
                 }
 
                 Rectangle box = new Rectangle(2, 2, 28, 28);
-                using (GraphicsPath path = CreateRoundedPath(box, 8))
-                using (LinearGradientBrush bg = new LinearGradientBrush(
-                    box,
-                    Color.FromArgb(16, 26, 46),
-                    Color.FromArgb(8, 13, 24),
-                    LinearGradientMode.ForwardDiagonal))
-                using (Pen border = new Pen(borderColor, 2.0f))
-                using (Pen wavePen = new Pen(waveColor, 2.5f))
+                using (GraphicsPath path = CreateRoundedPath(box, 6))
+                using (SolidBrush bg = new SolidBrush(NetPulse7Theme.CardTop))
+                using (Pen border = new Pen(borderColor, 1.8f))
+                using (Pen wavePen = new Pen(waveColor, 2.3f))
                 {
                     g.FillPath(bg, path);
                     g.DrawPath(border, path);
@@ -696,12 +725,12 @@ namespace NetPulse.Bypass
                     wavePen.LineJoin = LineJoin.Round;
                     g.DrawLines(wavePen, new PointF[]
                     {
-                        new PointF(6f, 17.5f),
-                        new PointF(10.8f, 17.5f),
-                        new PointF(13.8f, 8.8f),
-                        new PointF(18.0f, 23.5f),
-                        new PointF(21.4f, 14.5f),
-                        new PointF(26.0f, 14.5f)
+                        new PointF(6.5f, 17.0f),
+                        new PointF(10.8f, 17.0f),
+                        new PointF(13.8f, 9.0f),
+                        new PointF(18.0f, 23.0f),
+                        new PointF(21.2f, 15.0f),
+                        new PointF(25.5f, 15.0f)
                     });
                 }
 
@@ -750,17 +779,17 @@ namespace NetPulse.Bypass
             PointF[] plane = new PointF[]
             {
                 new PointF(x, cy + 0.2f * scale),
-                new PointF(x + 13.8f * scale, cy - 5.6f * scale),
-                new PointF(x + 11.2f * scale, cy + 5.6f * scale),
-                new PointF(x + 5.8f * scale, cy + 2.0f * scale)
+                new PointF(x + 12.8f * scale, cy - 5.2f * scale),
+                new PointF(x + 10.4f * scale, cy + 5.2f * scale),
+                new PointF(x + 5.4f * scale, cy + 1.9f * scale)
             };
             using (SolidBrush br = new SolidBrush(fillColor))
-            using (Pen crease = new Pen(creaseColor, Math.Max(1.0f, 1.1f * scale)))
+            using (Pen crease = new Pen(creaseColor, Math.Max(1.0f, 1.0f * scale)))
             {
                 g.FillPolygon(br, plane);
                 g.DrawLine(crease,
-                    x + 5.8f * scale, cy + 2.0f * scale,
-                    x + 11.4f * scale, cy - 3.3f * scale);
+                    x + 5.4f * scale, cy + 1.9f * scale,
+                    x + 10.6f * scale, cy - 3.0f * scale);
             }
         }
 
@@ -772,17 +801,17 @@ namespace NetPulse.Bypass
 
             if (kind == TelemetryTileKind.YouTube)
             {
-                RectangleF box = new RectangleF(r.X + 0.5f * scale, r.Y + 2.0f * scale, r.Width - 1.0f * scale, r.Height - 4.0f * scale);
-                using (GraphicsPath bp = CreateRoundedPathF(box, 3.0f * scale))
-                using (Pen pen = new Pen(accent, 1.35f * scale))
+                RectangleF box = new RectangleF(r.X + 0.6f * scale, r.Y + 2.0f * scale, r.Width - 1.2f * scale, r.Height - 4.0f * scale);
+                using (GraphicsPath bp = CreateRoundedPathF(box, 2.5f * scale))
+                using (Pen pen = new Pen(accent, 1.25f * scale))
                 using (SolidBrush br = new SolidBrush(accent))
                 {
                     g.DrawPath(pen, bp);
                     PointF[] tri = new PointF[]
                     {
-                        new PointF(cx - 1.7f * scale, cy - 2.4f * scale),
-                        new PointF(cx - 1.7f * scale, cy + 2.4f * scale),
-                        new PointF(cx + 2.7f * scale, cy)
+                        new PointF(cx - 1.6f * scale, cy - 2.2f * scale),
+                        new PointF(cx - 1.6f * scale, cy + 2.2f * scale),
+                        new PointF(cx + 2.5f * scale, cy)
                     };
                     g.FillPolygon(br, tri);
                 }
@@ -791,49 +820,67 @@ namespace NetPulse.Bypass
 
             if (kind == TelemetryTileKind.Shorts)
             {
-                using (SolidBrush br = new SolidBrush(accent))
+                using (Pen pen = new Pen(accent, 1.25f * scale))
                 {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    pen.LineJoin = LineJoin.Round;
                     PointF[] bolt = new PointF[]
                     {
-                        new PointF(cx + 1.2f * scale, r.Y + 1.2f * scale),
-                        new PointF(cx - 3.8f * scale, cy + 0.6f * scale),
-                        new PointF(cx + 0.2f * scale, cy + 0.6f * scale),
-                        new PointF(cx - 1.4f * scale, r.Bottom - 1.2f * scale),
-                        new PointF(cx + 3.8f * scale, cy - 0.8f * scale),
-                        new PointF(cx - 0.2f * scale, cy - 0.8f * scale)
+                        new PointF(cx + 1.2f * scale, r.Y + 1.4f * scale),
+                        new PointF(cx - 3.2f * scale, cy + 0.4f * scale),
+                        new PointF(cx + 0.2f * scale, cy + 0.4f * scale),
+                        new PointF(cx - 1.2f * scale, r.Bottom - 1.4f * scale),
+                        new PointF(cx + 3.2f * scale, cy - 0.6f * scale),
+                        new PointF(cx - 0.2f * scale, cy - 0.6f * scale)
                     };
-                    g.FillPolygon(br, bolt);
+                    g.DrawPolygon(pen, bolt);
+                }
+                return;
+            }
+
+            if (kind == TelemetryTileKind.SoundCloud)
+            {
+                // Crisp geometric waveform bars + arc (SoundCloud acoustic bars)
+                using (Pen pen = new Pen(accent, 1.35f * scale))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    float baseY = r.Bottom - 2.4f * scale;
+                    g.DrawLine(pen, r.X + 1.6f * scale, baseY - 2.4f * scale, r.X + 1.6f * scale, baseY);
+                    g.DrawLine(pen, r.X + 4.3f * scale, baseY - 5.2f * scale, r.X + 4.3f * scale, baseY);
+                    g.DrawLine(pen, r.X + 7.0f * scale, baseY - 7.8f * scale, r.X + 7.0f * scale, baseY);
+                    g.DrawLine(pen, r.X + 9.7f * scale, baseY - 6.0f * scale, r.X + 9.7f * scale, baseY);
+                    g.DrawLine(pen, r.X + 12.4f * scale, baseY - 3.6f * scale, r.X + 12.4f * scale, baseY);
                 }
                 return;
             }
 
             if (kind == TelemetryTileKind.DiscordVoice)
             {
-                using (Pen pen = new Pen(accent, 1.45f * scale))
+                using (Pen pen = new Pen(accent, 1.3f * scale))
                 {
                     pen.StartCap = LineCap.Round;
                     pen.EndCap = LineCap.Round;
-                    // Headset arc + mic dot
-                    float rad = r.Width * 0.36f;
+                    float rad = r.Width * 0.35f;
                     g.DrawArc(pen, cx - rad, cy - rad, rad * 2f, rad * 2f, 185f, 170f);
-                    g.DrawLine(pen, cx - rad, cy + 0.2f * scale, cx - rad, cy + 3.2f * scale);
-                    g.DrawLine(pen, cx + rad, cy + 0.2f * scale, cx + rad, cy + 3.2f * scale);
-                    // Voice waves center
-                    g.DrawLine(pen, cx, cy - 1.2f * scale, cx, cy + 3.8f * scale);
-                    g.DrawLine(pen, cx - 2.3f * scale, cy + 0.4f * scale, cx - 2.3f * scale, cy + 2.4f * scale);
-                    g.DrawLine(pen, cx + 2.3f * scale, cy + 0.4f * scale, cx + 2.3f * scale, cy + 2.4f * scale);
+                    g.DrawLine(pen, cx - rad, cy + 0.2f * scale, cx - rad, cy + 3.0f * scale);
+                    g.DrawLine(pen, cx + rad, cy + 0.2f * scale, cx + rad, cy + 3.0f * scale);
+                    g.DrawLine(pen, cx, cy - 1.0f * scale, cx, cy + 3.5f * scale);
+                    g.DrawLine(pen, cx - 2.1f * scale, cy + 0.5f * scale, cx - 2.1f * scale, cy + 2.3f * scale);
+                    g.DrawLine(pen, cx + 2.1f * scale, cy + 0.5f * scale, cx + 2.1f * scale, cy + 2.3f * scale);
                 }
                 return;
             }
 
             if (kind == TelemetryTileKind.Telegram)
             {
-                DrawTelegramPlane(g, r.X + 0.5f * scale, cy, 0.88f * scale, accent, NetPulse7Theme.CardBottom);
+                DrawTelegramPlane(g, r.X + 0.6f * scale, cy, 0.84f * scale, accent, NetPulse7Theme.CardTop);
                 return;
             }
 
-            // GamesAntiCheat: crisp Shield + Spark
-            using (Pen pen = new Pen(accent, 1.45f * scale))
+            // GamesAntiCheat: crisp minimalist Shield + Check
+            using (Pen pen = new Pen(accent, 1.3f * scale))
             {
                 pen.StartCap = LineCap.Round;
                 pen.EndCap = LineCap.Round;
@@ -841,19 +888,18 @@ namespace NetPulse.Bypass
                 PointF[] shield = new PointF[]
                 {
                     new PointF(cx, r.Y + 1.0f * scale),
-                    new PointF(r.Right - 1.6f * scale, r.Y + 3.2f * scale),
-                    new PointF(r.Right - 2.2f * scale, cy + 1.8f * scale),
+                    new PointF(r.Right - 1.8f * scale, r.Y + 3.1f * scale),
+                    new PointF(r.Right - 2.3f * scale, cy + 1.6f * scale),
                     new PointF(cx, r.Bottom - 1.0f * scale),
-                    new PointF(r.X + 2.2f * scale, cy + 1.8f * scale),
-                    new PointF(r.X + 1.6f * scale, r.Y + 3.2f * scale)
+                    new PointF(r.X + 2.3f * scale, cy + 1.6f * scale),
+                    new PointF(r.X + 1.8f * scale, r.Y + 3.1f * scale)
                 };
                 g.DrawPolygon(pen, shield);
-                // Small check/bolt inside shield
                 g.DrawLines(pen, new PointF[]
                 {
-                    new PointF(cx - 2.2f * scale, cy + 0.3f * scale),
-                    new PointF(cx - 0.5f * scale, cy + 2.0f * scale),
-                    new PointF(cx + 2.6f * scale, cy - 1.6f * scale)
+                    new PointF(cx - 2.0f * scale, cy + 0.3f * scale),
+                    new PointF(cx - 0.4f * scale, cy + 1.9f * scale),
+                    new PointF(cx + 2.4f * scale, cy - 1.5f * scale)
                 });
             }
         }
@@ -863,11 +909,11 @@ namespace NetPulse.Bypass
             if (g == null || kind == PillGlyphKind.None) return;
             if (kind == PillGlyphKind.Telegram)
             {
-                DrawTelegramPlane(g, cx - 6.0f * scale, cy, 0.82f * scale, color, NetPulse7Theme.CardBottom);
+                DrawTelegramPlane(g, cx - 5.6f * scale, cy, 0.78f * scale, color, NetPulse7Theme.CardTop);
                 return;
             }
 
-            using (Pen pen = new Pen(color, 1.45f * scale))
+            using (Pen pen = new Pen(color, 1.35f * scale))
             {
                 pen.StartCap = LineCap.Round;
                 pen.EndCap = LineCap.Round;
@@ -877,36 +923,36 @@ namespace NetPulse.Bypass
                 {
                     g.DrawLines(pen, new PointF[]
                     {
-                        new PointF(cx - 5.5f * scale, cy + 0.8f * scale),
-                        new PointF(cx - 2.4f * scale, cy + 0.8f * scale),
-                        new PointF(cx - 0.6f * scale, cy - 4.0f * scale),
-                        new PointF(cx + 1.6f * scale, cy + 3.8f * scale),
-                        new PointF(cx + 3.4f * scale, cy - 0.8f * scale),
-                        new PointF(cx + 5.5f * scale, cy - 0.8f * scale)
+                        new PointF(cx - 5.0f * scale, cy + 0.6f * scale),
+                        new PointF(cx - 2.2f * scale, cy + 0.6f * scale),
+                        new PointF(cx - 0.5f * scale, cy - 3.6f * scale),
+                        new PointF(cx + 1.4f * scale, cy + 3.4f * scale),
+                        new PointF(cx + 3.1f * scale, cy - 0.6f * scale),
+                        new PointF(cx + 5.0f * scale, cy - 0.6f * scale)
                     });
                 }
                 else if (kind == PillGlyphKind.Refresh)
                 {
-                    float r = 4.5f * scale;
+                    float r = 4.2f * scale;
                     g.DrawArc(pen, cx - r, cy - r, r * 2f, r * 2f, -45f, 285f);
                     g.DrawLines(pen, new PointF[]
                     {
-                        new PointF(cx + 1.6f * scale, cy - 5.0f * scale),
-                        new PointF(cx + 4.7f * scale, cy - 3.8f * scale),
-                        new PointF(cx + 3.3f * scale, cy - 0.8f * scale)
+                        new PointF(cx + 1.5f * scale, cy - 4.7f * scale),
+                        new PointF(cx + 4.4f * scale, cy - 3.5f * scale),
+                        new PointF(cx + 3.1f * scale, cy - 0.7f * scale)
                     });
                 }
                 else if (kind == PillGlyphKind.Copy)
                 {
-                    float s = 4.2f * scale;
-                    g.DrawRectangle(pen, cx - s, cy - s + 1.4f * scale, s * 1.45f, s * 1.65f);
+                    float s = 3.9f * scale;
+                    g.DrawRectangle(pen, cx - s, cy - s + 1.3f * scale, s * 1.45f, s * 1.65f);
                     g.DrawLines(pen, new PointF[]
                     {
-                        new PointF(cx - s + 2.2f * scale, cy - s + 1.4f * scale),
-                        new PointF(cx - s + 2.2f * scale, cy - s - 0.6f * scale),
+                        new PointF(cx - s + 2.0f * scale, cy - s + 1.3f * scale),
+                        new PointF(cx - s + 2.0f * scale, cy - s - 0.6f * scale),
                         new PointF(cx + s, cy - s - 0.6f * scale),
                         new PointF(cx + s, cy + s - 0.4f * scale),
-                        new PointF(cx + s - 1.8f * scale, cy + s - 0.4f * scale)
+                        new PointF(cx + s - 1.6f * scale, cy + s - 0.4f * scale)
                     });
                 }
             }
@@ -915,26 +961,26 @@ namespace NetPulse.Bypass
         public static void DrawSlidersGlyph(Graphics g, float cx, float cy, Color color, float scale)
         {
             if (g == null) return;
-            using (Pen pen = new Pen(color, 1.35f * scale))
+            using (Pen pen = new Pen(color, 1.3f * scale))
             using (SolidBrush br = new SolidBrush(color))
             {
                 pen.StartCap = LineCap.Round;
                 pen.EndCap = LineCap.Round;
-                float hw = 5.2f * scale;
-                float y1 = cy - 2.6f * scale;
-                float y2 = cy + 2.6f * scale;
+                float hw = 4.8f * scale;
+                float y1 = cy - 2.4f * scale;
+                float y2 = cy + 2.4f * scale;
                 g.DrawLine(pen, cx - hw, y1, cx + hw, y1);
                 g.DrawLine(pen, cx - hw, y2, cx + hw, y2);
-                float d = 3.2f * scale;
-                g.FillEllipse(br, cx - 2.6f * scale - d * 0.5f, y1 - d * 0.5f, d, d);
-                g.FillEllipse(br, cx + 2.4f * scale - d * 0.5f, y2 - d * 0.5f, d, d);
+                float d = 3.0f * scale;
+                g.FillEllipse(br, cx - 2.3f * scale - d * 0.5f, y1 - d * 0.5f, d, d);
+                g.FillEllipse(br, cx + 2.2f * scale - d * 0.5f, y2 - d * 0.5f, d, d);
             }
         }
     }
 
     /// <summary>
-    /// High-craft GDI+ Renderer for NetPulse 7.0 main canvas components.
-    /// Every geometry helper validates positive bounds before constructing gradients (0x0 safe).
+    /// Flat Swiss / Linear-inspired GDI+ Renderer for NetPulse V2 main canvas components.
+    /// Zero gradients, zero glass sheen, zero glow halos. Strictly 0x0 bounds-safe.
     /// </summary>
     public static class NetPulse7Renderer
     {
@@ -943,13 +989,21 @@ namespace NetPulse.Bypass
             if (g == null || r.Width <= 1 || r.Height <= 1) return;
             using (GraphicsPath path = NetPulse7Icons.CreateRoundedPath(r, radius))
             using (SolidBrush brush = new SolidBrush(fill))
-            using (Pen pen = new Pen(border, borderWidth))
             {
                 g.FillPath(brush, path);
-                g.DrawPath(pen, path);
+                if (border.A > 0 && borderWidth > 0f)
+                {
+                    using (Pen pen = new Pen(border, borderWidth))
+                    {
+                        g.DrawPath(pen, path);
+                    }
+                }
             }
         }
 
+        /// <summary>
+        /// Retained for API compatibility; renders flat matte surface with crisp 1px border (zero gradient/sheen).
+        /// </summary>
         public static void FillRoundedGradient(
             Graphics g,
             Rectangle r,
@@ -961,20 +1015,7 @@ namespace NetPulse.Bypass
             bool drawTopSheen,
             Pen sheenPen)
         {
-            if (g == null || r.Width <= 1 || r.Height <= 1) return;
-            using (GraphicsPath path = NetPulse7Icons.CreateRoundedPath(r, radius))
-            using (LinearGradientBrush grad = new LinearGradientBrush(r, topColor, bottomColor, LinearGradientMode.Vertical))
-            using (Pen pen = new Pen(borderColor, borderWidth))
-            {
-                g.FillPath(grad, path);
-                g.DrawPath(pen, path);
-            }
-
-            if (drawTopSheen && sheenPen != null && r.Width > radius * 2 + 4)
-            {
-                int inset = Math.Max(6, radius);
-                g.DrawLine(sheenPen, r.X + inset, r.Y + 1, r.Right - inset, r.Y + 1);
-            }
+            FillRoundedSolid(g, r, radius, topColor, borderColor, borderWidth);
         }
 
         public static void DrawObsidianCanvas(
@@ -984,57 +1025,7 @@ namespace NetPulse.Bypass
             NetPulse7ResourceCache res)
         {
             if (g == null || res == null || !res.IsReady || clientRect.Width <= 1 || clientRect.Height <= 1) return;
-
-            using (LinearGradientBrush bgBrush = new LinearGradientBrush(
-                clientRect,
-                NetPulse7Theme.BgTop,
-                NetPulse7Theme.BgBottom,
-                LinearGradientMode.Vertical))
-            {
-                ColorBlend blend = new ColorBlend(3);
-                blend.Colors = new Color[] { NetPulse7Theme.BgTop, NetPulse7Theme.BgMid, NetPulse7Theme.BgBottom };
-                blend.Positions = new float[] { 0.0f, 0.45f, 1.0f };
-                bgBrush.InterpolationColors = blend;
-                g.FillRectangle(bgBrush, clientRect);
-            }
-
-            // Ambient radial top aurora glow matching current engine state
-            Rectangle glowRect = new Rectangle(-res.S(48), -res.S(95), clientRect.Width + res.S(96), res.S(230));
-            if (glowRect.Width > 2 && glowRect.Height > 2)
-            {
-                Color aurora;
-                if (heroState == PowerHeroVisualState.ActiveKernel)
-                {
-                    aurora = Color.FromArgb(30, 0, 230, 168);
-                }
-                else if (heroState == PowerHeroVisualState.ActiveGameWintun)
-                {
-                    aurora = Color.FromArgb(32, 92, 168, 255);
-                }
-                else if (heroState == PowerHeroVisualState.ActiveVpnSync || heroState == PowerHeroVisualState.Busy)
-                {
-                    aurora = Color.FromArgb(28, 56, 189, 248);
-                }
-                else if (heroState == PowerHeroVisualState.ActiveFallbackProxy)
-                {
-                    aurora = Color.FromArgb(24, 251, 191, 36);
-                }
-                else
-                {
-                    aurora = Color.FromArgb(18, 56, 189, 248);
-                }
-
-                using (GraphicsPath gp = new GraphicsPath())
-                {
-                    gp.AddEllipse(glowRect);
-                    using (PathGradientBrush pgb = new PathGradientBrush(gp))
-                    {
-                        pgb.CenterColor = aurora;
-                        pgb.SurroundColors = new Color[] { Color.FromArgb(0, 9, 13, 22) };
-                        g.FillPath(pgb, gp);
-                    }
-                }
-            }
+            g.FillRectangle(res.CanvasBrush, clientRect);
         }
 
         public static void DrawHeader(
@@ -1049,119 +1040,165 @@ namespace NetPulse.Bypass
             string statusPillText,
             NetPulse7ResourceCache res)
         {
+            DrawHeader(
+                g,
+                clientWidth,
+                productName,
+                shortVersion,
+                heroState,
+                isAdmin,
+                elevateHovered,
+                elevateBounds,
+                false,
+                false,
+                Rectangle.Empty,
+                statusPillText,
+                res);
+        }
+
+        public static void DrawHeader(
+            Graphics g,
+            int clientWidth,
+            string productName,
+            string shortVersion,
+            PowerHeroVisualState heroState,
+            bool isAdmin,
+            bool elevateHovered,
+            Rectangle elevateBounds,
+            bool refreshVisible,
+            bool refreshHovered,
+            Rectangle refreshBounds,
+            string statusPillText,
+            NetPulse7ResourceCache res)
+        {
             if (g == null || res == null || !res.IsReady || clientWidth <= res.S(120)) return;
 
-            int margin = res.S(22);
-            bool activeEmerald = (heroState == PowerHeroVisualState.ActiveKernel);
-            bool activeGame = (heroState == PowerHeroVisualState.ActiveGameWintun);
-            bool activeCyan = (heroState == PowerHeroVisualState.ActiveVpnSync || heroState == PowerHeroVisualState.Busy);
-            bool activeAmber = (heroState == PowerHeroVisualState.ActiveFallbackProxy);
-            bool isRunning = (heroState != PowerHeroVisualState.Off);
+            int margin = res.S(16);
+            int headerH = res.S(52);
+            bool activeWintun = (heroState == PowerHeroVisualState.ActiveKernel || heroState == PowerHeroVisualState.ActiveGameWintun);
+            bool activeVpn = (heroState == PowerHeroVisualState.ActiveVpnSync);
+            bool activeAmber = (heroState == PowerHeroVisualState.ActiveFallbackProxy || heroState == PowerHeroVisualState.Busy);
 
-            Color accent = activeEmerald
+            Color waveColor = activeWintun
                 ? NetPulse7Theme.Emerald
-                : (activeGame
-                    ? NetPulse7Theme.Indigo
-                    : (activeAmber ? NetPulse7Theme.Amber : NetPulse7Theme.Cyan));
+                : (activeVpn
+                    ? NetPulse7Theme.Cyan
+                    : (activeAmber ? NetPulse7Theme.Amber : NetPulse7Theme.TextSecondary));
 
-            // Glowing vector pulse emblem
-            Rectangle logoRect = new Rectangle(margin, res.S(16), res.S(34), res.S(34));
-            if (isRunning)
-            {
-                Rectangle halo = Rectangle.Inflate(logoRect, res.S(3), res.S(3));
-                using (GraphicsPath hp = NetPulse7Icons.CreateRoundedPath(halo, res.S(12)))
-                using (Pen hPen = new Pen(Color.FromArgb(44, accent.R, accent.G, accent.B), res.SF(2.5f)))
-                {
-                    g.DrawPath(hPen, hp);
-                }
-            }
+            // 1px bottom structural hairline separating header from workspace
+            g.DrawLine(res.DividerPen, 0, headerH - 1, clientWidth, headerH - 1);
 
-            FillRoundedSolid(
-                g,
-                logoRect,
-                res.S(10),
-                Color.FromArgb(isRunning ? 32 : 22, accent.R, accent.G, accent.B),
-                isRunning ? accent : NetPulse7Theme.CardBorderHover,
-                res.SF(1.2f));
+            // Geometric flat pulse emblem (24x24)
+            int logoSz = res.S(24);
+            Rectangle logoRect = new Rectangle(margin, (headerH - logoSz) / 2, logoSz, logoSz);
+            FillRoundedSolid(g, logoRect, res.S(5), NetPulse7Theme.CardTop, NetPulse7Theme.CardBorder, res.SF(1.0f));
             NetPulse7Icons.DrawPulseWave(
                 g,
-                new RectangleF(logoRect.X + res.SF(3.5f), logoRect.Y + res.SF(3.5f), logoRect.Width - res.SF(7f), logoRect.Height - res.SF(7f)),
-                isRunning ? accent : NetPulse7Theme.Cyan,
-                res.SF(2.0f));
+                new RectangleF(logoRect.X + res.SF(3.0f), logoRect.Y + res.SF(3.0f), logoRect.Width - res.SF(6.0f), logoRect.Height - res.SF(6.0f)),
+                waveColor,
+                res.SF(1.75f));
 
+            // Brand wordmark + crisp monospace version tag
             string title = string.IsNullOrEmpty(productName) ? "NetPulse" : productName;
-            string ver = string.IsNullOrEmpty(shortVersion) ? "7.0" : shortVersion;
-            int textX = margin + res.S(44);
-            g.DrawString(title, res.TitleFont, res.TextPrimaryBrush, textX, res.S(12));
+            string rawVer = string.IsNullOrEmpty(shortVersion) ? "2.0" : shortVersion;
+            string ver = rawVer.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? rawVer : ("v" + rawVer);
 
-            int titleW = (int)Math.Ceiling(g.MeasureString(title, res.TitleFont).Width);
-            Rectangle verPill = new Rectangle(textX + titleW + res.S(4), res.S(17), res.S(36), res.S(19));
-            FillRoundedSolid(
-                g,
-                verPill,
-                res.S(9),
-                Color.FromArgb(28, accent.R, accent.G, accent.B),
-                Color.FromArgb(110, accent.R, accent.G, accent.B),
-                res.SF(1.0f));
-            g.DrawString(ver, res.VersionBadgeFont, res.ResolveBrushForColor(accent), verPill, res.CenterFormat);
+            int textX = logoRect.Right + res.S(9);
+            SizeF titleSz = g.MeasureString(title, res.TitleFont);
+            int titleW = (int)Math.Ceiling(titleSz.Width);
+            g.DrawString(title, res.TitleFont, res.TextPrimaryBrush,
+                new RectangleF(textX, 0, titleW + res.S(4), headerH), res.LeftMidTrimFormat);
 
-            g.DrawString(
-                "0 мс в играх · YouTube, Discord и Telegram без задержек",
-                res.SubtitleFont,
-                res.TextMutedBrush,
-                new RectangleF(textX, res.S(39), Math.Max(res.S(120), clientWidth - margin - textX), res.S(18)),
-                res.LeftTrimFormat);
+            SizeF verSz = g.MeasureString(ver, res.VersionBadgeFont);
+            int verW = Math.Max(res.S(34), (int)Math.Ceiling(verSz.Width) + res.S(10));
+            int verH = res.S(18);
+            Rectangle verPill = new Rectangle(textX + titleW + res.S(4), (headerH - verH) / 2, verW, verH);
+            FillRoundedSolid(g, verPill, res.S(4), NetPulse7Theme.CardTop, NetPulse7Theme.CardBorder, res.SF(1.0f));
+            g.DrawString(ver, res.VersionBadgeFont, res.TextMutedBrush, verPill, res.CenterFormat);
 
-            // Admin elevation pill (ONLY shown when running without Administrator rights)
-            if (!isAdmin && elevateBounds.Width > 2 && elevateBounds.Height > 2)
-            {
-                Color elevFill = elevateHovered ? Color.FromArgb(72, 52, 18) : Color.FromArgb(48, 35, 14);
-                FillRoundedSolid(g, elevateBounds, res.S(11), elevFill, NetPulse7Theme.Amber, res.SF(1.0f));
-                g.DrawString("Админ", res.VersionBadgeFont, res.AmberBrush, elevateBounds, res.CenterFormat);
-            }
+            // Right-aligned compact status badge (WINTUN / VPN SYNC / ВЫКЛ / ПРОКСИ)
+            string cleanPill = string.IsNullOrEmpty(statusPillText) ? "ВЫКЛ" : statusPillText;
+            SizeF pillSz = g.MeasureString(cleanPill, res.MonoBadgeFont);
+            int dotSz = res.S(6);
+            int pillW = Math.Max(res.S(76), (int)Math.Ceiling(pillSz.Width) + dotSz + res.S(22));
+            int pillH = res.S(22);
+            Rectangle statusPill = new Rectangle(clientWidth - margin - pillW, (headerH - pillH) / 2, pillW, pillH);
 
-            // Right-aligned live status pill
-            int pillW = res.S(104);
-            Rectangle statusPill = new Rectangle(clientWidth - margin - pillW, res.S(17), pillW, res.S(24));
             Color pillFill;
             Color pillBorder;
-            Brush pillBrush;
+            Color dotColor;
+            Brush pillTextBrush;
 
-            if (activeCyan)
+            if (activeWintun)
             {
-                pillFill = Color.FromArgb(34, 56, 189, 248);
-                pillBorder = NetPulse7Theme.Cyan;
-                pillBrush = res.CyanBrush;
+                pillFill = NetPulse7Theme.EmeraldDeep;
+                pillBorder = NetPulse7Theme.EmeraldBorder;
+                dotColor = NetPulse7Theme.Emerald;
+                pillTextBrush = res.EmeraldBrush;
             }
-            else if (activeGame)
+            else if (activeVpn)
             {
-                pillFill = Color.FromArgb(36, 129, 140, 248);
-                pillBorder = NetPulse7Theme.Indigo;
-                pillBrush = res.IndigoBrush;
-            }
-            else if (activeEmerald)
-            {
-                pillFill = Color.FromArgb(34, 0, 230, 168);
-                pillBorder = NetPulse7Theme.Emerald;
-                pillBrush = res.EmeraldBrush;
+                pillFill = NetPulse7Theme.CyanDeep;
+                pillBorder = NetPulse7Theme.CyanBorder;
+                dotColor = NetPulse7Theme.Cyan;
+                pillTextBrush = res.CyanBrush;
             }
             else if (activeAmber)
             {
-                pillFill = Color.FromArgb(34, 251, 191, 36);
-                pillBorder = NetPulse7Theme.Amber;
-                pillBrush = res.AmberBrush;
+                pillFill = NetPulse7Theme.AmberDeep;
+                pillBorder = NetPulse7Theme.AmberBorder;
+                dotColor = NetPulse7Theme.Amber;
+                pillTextBrush = res.AmberBrush;
             }
             else
             {
-                pillFill = Color.FromArgb(24, 100, 116, 139);
+                pillFill = NetPulse7Theme.CardTop;
                 pillBorder = NetPulse7Theme.CardBorder;
-                pillBrush = res.TextSecondaryBrush;
+                dotColor = NetPulse7Theme.TextMuted;
+                pillTextBrush = res.TextSecondaryBrush;
             }
 
-            FillRoundedSolid(g, statusPill, res.S(12), pillFill, pillBorder, res.SF(1.1f));
-            g.DrawString(statusPillText ?? "○ ВЫКЛЮЧЕН", res.VersionBadgeFont, pillBrush, statusPill, res.CenterFormat);
+            FillRoundedSolid(g, statusPill, res.S(4), pillFill, pillBorder, res.SF(1.0f));
+            float pillDotX = statusPill.X + res.S(9);
+            float pillDotY = statusPill.Y + (statusPill.Height - dotSz) * 0.5f;
+            g.FillEllipse(res.ResolveBrushForColor(dotColor), pillDotX, pillDotY, dotSz, dotSz);
+            g.DrawString(
+                cleanPill,
+                res.MonoBadgeFont,
+                pillTextBrush,
+                new RectangleF(pillDotX + dotSz + res.S(5), statusPill.Y, Math.Max(res.S(20), statusPill.Right - (pillDotX + dotSz + res.S(8))), statusPill.Height),
+                res.LeftMidTrimFormat);
+
+            // Admin elevation pill (non-admin) OR subtle header Refresh button (admin)
+            if (!isAdmin && elevateBounds.Width > 2 && elevateBounds.Height > 2)
+            {
+                int elevRight = Math.Min(elevateBounds.Right, statusPill.Left - res.S(6));
+                Rectangle elevRect = new Rectangle(elevRight - elevateBounds.Width, elevateBounds.Y, elevateBounds.Width, elevateBounds.Height);
+                Color elevFill = elevateHovered ? Color.FromArgb(46, 35, 14) : NetPulse7Theme.AmberDeep;
+                Color elevBorder = elevateHovered ? NetPulse7Theme.Amber : NetPulse7Theme.AmberBorder;
+                FillRoundedSolid(g, elevRect, res.S(4), elevFill, elevBorder, res.SF(1.0f));
+                g.DrawString("Админ", res.MonoBadgeFont, res.AmberBrush, elevRect, res.CenterFormat);
+            }
+            else if (isAdmin && refreshVisible && refreshBounds.Width > 2 && refreshBounds.Height > 2)
+            {
+                int rfRight = Math.Min(refreshBounds.Right, statusPill.Left - res.S(6));
+                Rectangle rfRect = new Rectangle(rfRight - refreshBounds.Width, refreshBounds.Y, refreshBounds.Width, refreshBounds.Height);
+                Color rfFill = refreshHovered ? NetPulse7Theme.CardHoverTop : NetPulse7Theme.CardTop;
+                Color rfBorder = refreshHovered ? NetPulse7Theme.CardBorderHover : NetPulse7Theme.CardBorder;
+                FillRoundedSolid(g, rfRect, res.S(4), rfFill, rfBorder, res.SF(1.0f));
+                g.DrawString(
+                    "Обновить",
+                    res.HeroMetaFont,
+                    refreshHovered ? res.TextPrimaryBrush : res.TextSecondaryBrush,
+                    rfRect,
+                    res.CenterFormat);
+            }
         }
 
+        /// <summary>
+        /// Draws the flat horizontal Primary Control Strip: crisp 8px status dot + bold headline +
+        /// concise 1-line technical subtitle on left; flat monochrome rectangular Power Button on right.
+        /// </summary>
         public static void DrawHeroPowerCard(
             Graphics g,
             Rectangle bounds,
@@ -1173,209 +1210,99 @@ namespace NetPulse.Bypass
             bool hover = model.IsHovered;
             bool busy = (model.State == PowerHeroVisualState.Busy);
             bool vpnSync = (model.State == PowerHeroVisualState.ActiveVpnSync);
-            bool gameWintun = (model.State == PowerHeroVisualState.ActiveGameWintun);
+            bool activeWintun = (model.State == PowerHeroVisualState.ActiveGameWintun || model.State == PowerHeroVisualState.ActiveKernel);
             bool fallbackProxy = (model.State == PowerHeroVisualState.ActiveFallbackProxy);
-            bool activeKernel = (model.State == PowerHeroVisualState.ActiveKernel);
             bool isOn = (model.State != PowerHeroVisualState.Off && !busy);
 
-            Color accent;
-            Color gradTop;
-            Color gradBottom;
+            // Flat structural card surface (#141416) with crisp 1px border (#27272A)
+            Color cardBorder = hover ? NetPulse7Theme.CardBorderHover : NetPulse7Theme.CardBorder;
+            FillRoundedSolid(g, bounds, res.S(8), NetPulse7Theme.CardTop, cardBorder, res.SF(1.0f));
 
-            if (busy || vpnSync)
+            // Right-side flat rectangular monochrome Power Button (rounded 6px)
+            int btnW = res.S(108);
+            int btnH = res.S(34);
+            int padX = res.S(16);
+            int btnY = bounds.Y + (bounds.Height - btnH) / 2 + (model.IsPressed ? 1 : 0);
+            Rectangle btnRect = new Rectangle(bounds.Right - padX - btnW, btnY, btnW, btnH);
+
+            string btnLabel = !string.IsNullOrEmpty(model.PowerButtonText)
+                ? model.PowerButtonText
+                : (busy ? "Подождите" : (isOn ? "Выключить" : "Включить"));
+
+            if (busy)
             {
-                accent = NetPulse7Theme.Cyan;
-                gradTop = hover ? Color.FromArgb(17, 50, 76) : Color.FromArgb(13, 39, 60);
-                gradBottom = Color.FromArgb(9, 23, 40);
+                int dots = ((int)Math.Floor(model.PulsePhase * 3.0f)) % 3 + 1;
+                string suffix = dots == 1 ? "." : (dots == 2 ? ".." : "...");
+                FillRoundedSolid(g, btnRect, res.S(6), NetPulse7Theme.CardHoverTop, NetPulse7Theme.CardBorder, res.SF(1.0f));
+                g.DrawString(btnLabel + suffix, res.CtaFont, res.TextSecondaryBrush, btnRect, res.CenterFormat);
             }
-            else if (gameWintun)
+            else if (isOn)
             {
-                accent = NetPulse7Theme.Emerald;
-                gradTop = hover ? Color.FromArgb(22, 46, 74) : Color.FromArgb(17, 37, 60);
-                gradBottom = Color.FromArgb(11, 24, 42);
-            }
-            else if (activeKernel)
-            {
-                accent = NetPulse7Theme.Emerald;
-                gradTop = hover ? Color.FromArgb(15, 64, 56) : Color.FromArgb(12, 50, 45);
-                gradBottom = Color.FromArgb(9, 28, 32);
-            }
-            else if (fallbackProxy)
-            {
-                accent = NetPulse7Theme.Amber;
-                gradTop = hover ? Color.FromArgb(52, 42, 22) : Color.FromArgb(40, 33, 18);
-                gradBottom = Color.FromArgb(20, 20, 28);
+                // Active state -> neutral dark outlined "Выключить" button
+                Color bFill = model.IsPressed
+                    ? NetPulse7Theme.CardTop
+                    : (hover ? Color.FromArgb(36, 36, 42) : NetPulse7Theme.CardHoverTop);
+                Color bBorder = hover ? Color.FromArgb(82, 82, 91) : NetPulse7Theme.CardBorderHover;
+                FillRoundedSolid(g, btnRect, res.S(6), bFill, bBorder, res.SF(1.0f));
+                g.DrawString(btnLabel, res.CtaFont, res.TextPrimaryBrush, btnRect, res.CenterFormat);
             }
             else
             {
-                accent = hover ? NetPulse7Theme.Cyan : NetPulse7Theme.TextSecondary;
-                gradTop = hover ? NetPulse7Theme.CardHoverTop : NetPulse7Theme.CardTop;
-                gradBottom = hover ? NetPulse7Theme.CardHoverBottom : NetPulse7Theme.CardBottom;
+                // Off state -> solid high-contrast monochrome white #F4F4F5 with #0D0D0F ink
+                Color bFill = model.IsPressed
+                    ? Color.FromArgb(212, 212, 216)
+                    : (hover ? Color.FromArgb(255, 255, 255) : NetPulse7Theme.TextPrimary);
+                FillRoundedSolid(g, btnRect, res.S(6), bFill, bFill, res.SF(1.0f));
+                g.DrawString(btnLabel, res.CtaFont, res.DarkInkBrush, btnRect, res.CenterFormat);
             }
 
-            // Soft dual luminous outer halo when protection is active
-            if (isOn)
+            // Left status block: 8px live dot + headline + 1-line technical subtitle
+            int leftX = bounds.X + padX;
+            int textAvailW = Math.Max(res.S(110), btnRect.Left - leftX - res.S(14));
+
+            Color dotColor = activeWintun
+                ? NetPulse7Theme.Emerald
+                : (vpnSync
+                    ? NetPulse7Theme.Cyan
+                    : ((busy || fallbackProxy) ? NetPulse7Theme.Amber : NetPulse7Theme.TextMuted));
+
+            int headlineY = bounds.Y + res.S(15);
+            int headlineH = res.S(22);
+            int dotSz = res.S(8);
+            float dotX = leftX + res.S(2);
+            float dotY = headlineY + (headlineH - dotSz) * 0.5f;
+
+            // Subtle flat backing tint ring ONLY for live active states (zero neon blur!)
+            if (activeWintun || vpnSync || fallbackProxy || busy)
             {
-                Color haloTint = gameWintun ? NetPulse7Theme.Indigo : accent;
-                Rectangle outerHalo = Rectangle.Inflate(bounds, res.S(5), res.S(5));
-                using (GraphicsPath hp1 = NetPulse7Icons.CreateRoundedPath(outerHalo, res.S(23)))
-                using (Pen p1 = new Pen(Color.FromArgb(22, haloTint.R, haloTint.G, haloTint.B), res.SF(5.0f)))
+                SolidBrush tint = res.ResolveGlowBrushForColor(dotColor);
+                if (tint != null)
                 {
-                    g.DrawPath(p1, hp1);
-                }
-                Rectangle innerHalo = Rectangle.Inflate(bounds, res.S(2), res.S(2));
-                using (GraphicsPath hp2 = NetPulse7Icons.CreateRoundedPath(innerHalo, res.S(20)))
-                using (Pen p2 = new Pen(Color.FromArgb(48, accent.R, accent.G, accent.B), res.SF(2.0f)))
-                {
-                    g.DrawPath(p2, hp2);
-                }
-            }
-
-            Color cardBorder = (isOn || busy) ? accent : (hover ? NetPulse7Theme.Cyan : NetPulse7Theme.CardBorder);
-            FillRoundedGradient(
-                g,
-                bounds,
-                res.S(18),
-                gradTop,
-                gradBottom,
-                cardBorder,
-                res.SF(isOn ? 1.55f : 1.1f),
-                true,
-                res.TopSheenPen);
-
-            // Tactile Animated Power Orb on the left
-            int orbSize = res.S(70);
-            int orbPadX = res.S(20);
-            int orbY = bounds.Y + (bounds.Height - orbSize) / 2;
-            if (model.IsPressed) orbY += 1;
-            Rectangle orb = new Rectangle(bounds.X + orbPadX, orbY, orbSize, orbSize);
-
-            // Subtle breathing radial pulse ring when active (zero CPU when idle/minimized)
-            if (isOn || busy)
-            {
-                float phase = model.PulsePhase;
-                if (phase < 0f) phase = 0f;
-                if (phase > 1f) phase = phase - (float)Math.Floor(phase);
-
-                float expand = res.SF(3.0f + phase * 10.0f);
-                int pulseAlpha = (int)Math.Round((1.0f - phase) * 85.0f);
-                if (pulseAlpha > 4)
-                {
-                    RectangleF pulseRect = new RectangleF(
-                        orb.X - expand,
-                        orb.Y - expand,
-                        orb.Width + expand * 2f,
-                        orb.Height + expand * 2f);
-                    using (Pen pulsePen = new Pen(Color.FromArgb(pulseAlpha, accent.R, accent.G, accent.B), res.SF(1.6f)))
-                    {
-                        g.DrawEllipse(pulsePen, pulseRect);
-                    }
+                    float ringPad = res.SF(3.0f);
+                    g.FillEllipse(tint, dotX - ringPad, dotY - ringPad, dotSz + ringPad * 2f, dotSz + ringPad * 2f);
                 }
             }
+            g.FillEllipse(res.ResolveBrushForColor(dotColor), dotX, dotY, dotSz, dotSz);
 
-            // Ambient orb glow aura
-            if (isOn || hover || busy)
-            {
-                Rectangle aura = Rectangle.Inflate(orb, res.S(6), res.S(6));
-                using (GraphicsPath auraPath = new GraphicsPath())
-                {
-                    auraPath.AddEllipse(aura);
-                    using (PathGradientBrush pgb = new PathGradientBrush(auraPath))
-                    {
-                        pgb.CenterColor = Color.FromArgb(hover ? 76 : 56, accent.R, accent.G, accent.B);
-                        pgb.SurroundColors = new Color[] { Color.FromArgb(0, accent.R, accent.G, accent.B) };
-                        g.FillPath(pgb, auraPath);
-                    }
-                }
-            }
-
-            // Orb body with subtle metallic radial depth
-            Color orbTop = isOn
-                ? Color.FromArgb(56, accent.R, accent.G, accent.B)
-                : (hover ? Color.FromArgb(36, 56, 189, 248) : Color.FromArgb(24, 40, 66));
-            Color orbBot = isOn
-                ? Color.FromArgb(22, accent.R, accent.G, accent.B)
-                : Color.FromArgb(14, 22, 38);
-
-            using (LinearGradientBrush orbBg = new LinearGradientBrush(orb, orbTop, orbBot, LinearGradientMode.Vertical))
-            using (Pen orbRing = new Pen(isOn || busy ? accent : (hover ? NetPulse7Theme.Cyan : NetPulse7Theme.CardBorderHover), res.SF(2.2f)))
-            {
-                g.FillEllipse(orbBg, orb);
-                g.DrawEllipse(orbRing, orb);
-            }
-
-            // Inner specular ring
-            Rectangle innerOrb = Rectangle.Inflate(orb, -res.S(4), -res.S(4));
-            using (Pen innerPen = new Pen(Color.FromArgb(28, 255, 255, 255), res.SF(1.0f)))
-            {
-                g.DrawEllipse(innerPen, innerOrb);
-            }
-
-            // Rotating busy indicator arc OR crisp Power Symbol
-            using (Pen symPen = new Pen(isOn || busy ? accent : (hover ? NetPulse7Theme.Cyan : NetPulse7Theme.TextPrimary), res.SF(2.4f)))
-            {
-                symPen.StartCap = LineCap.Round;
-                symPen.EndCap = LineCap.Round;
-                Rectangle arcRect = new Rectangle(orb.X + res.S(19), orb.Y + res.S(20), res.S(32), res.S(32));
-                if (busy)
-                {
-                    float startAngle = (model.PulsePhase * 360f) % 360f;
-                    g.DrawArc(symPen, arcRect, startAngle, 250f);
-                }
-                else
-                {
-                    g.DrawArc(symPen, arcRect, -56f, 292f);
-                    float stemX = orb.X + orb.Width * 0.5f;
-                    g.DrawLine(symPen, stemX, orb.Y + res.S(15), stemX, orb.Y + res.S(32));
-                }
-            }
-
-            // Right Content Block inside Hero Card
-            int textX = orb.Right + res.S(18);
-            int textW = Math.Max(res.S(140), bounds.Right - textX - res.S(16));
-
-            // Sleek Engine Pill (e.g. "Единый драйвер · Wintun" / "VPN-синхронизация")
-            string pillText = string.IsNullOrEmpty(model.EnginePillText) ? "Единый драйвер · Wintun" : model.EnginePillText;
-            SizeF pillMeasure = g.MeasureString(pillText, res.HeroPillFont);
-            int pillW = Math.Min(textW, (int)Math.Ceiling(pillMeasure.Width) + res.S(20));
-            Rectangle enginePill = new Rectangle(textX, bounds.Y + res.S(16), pillW, res.S(20));
-            Color pillAccent = gameWintun ? NetPulse7Theme.Indigo : (isOn || busy ? accent : NetPulse7Theme.TextSecondary);
-
-            FillRoundedSolid(
-                g,
-                enginePill,
-                res.S(10),
-                Color.FromArgb(isOn || busy ? 30 : 20, pillAccent.R, pillAccent.G, pillAccent.B),
-                Color.FromArgb(isOn || busy ? 115 : 64, pillAccent.R, pillAccent.G, pillAccent.B),
-                res.SF(1.0f));
-            g.DrawString(pillText, res.HeroPillFont, res.ResolveBrushForColor(pillAccent), enginePill, res.CenterFormat);
-
-            // Main Hero Status Headline
-            string mainTitle = model.MainTitle ?? "ЗАЩИТА ВЫКЛЮЧЕНА";
-            Font titleFont = (g.MeasureString(mainTitle, res.HeroTitleFont).Width <= textW)
+            int titleX = leftX + res.S(18);
+            int titleW = Math.Max(res.S(90), btnRect.Left - titleX - res.S(12));
+            string mainTitle = string.IsNullOrEmpty(model.MainTitle) ? "Защита выключена" : model.MainTitle;
+            Font titleFont = (g.MeasureString(mainTitle, res.HeroTitleFont).Width <= titleW)
                 ? res.HeroTitleFont
                 : res.HeroTitleCompactFont;
-            Brush titleBrush = (isOn || busy) ? res.ResolveBrushForColor(accent) : res.TextPrimaryBrush;
-            g.DrawString(mainTitle, titleFont, titleBrush,
-                new RectangleF(textX, bounds.Y + res.S(42), textW, res.S(26)), res.LeftMidTrimFormat);
+            g.DrawString(mainTitle, titleFont, res.TextPrimaryBrush,
+                new RectangleF(titleX, headlineY, titleW, headlineH), res.LeftMidTrimFormat);
 
-            // SubLine + MetaLine
             string subLine = model.SubLine ?? "";
-            Font subFont = (g.MeasureString(subLine, res.HeroSubFont).Width <= textW)
+            Font subFont = (g.MeasureString(subLine, res.HeroSubFont).Width <= textAvailW)
                 ? res.HeroSubFont
                 : res.HeroMetaFont;
             g.DrawString(subLine, subFont, res.TextSecondaryBrush,
-                new RectangleF(textX, bounds.Y + res.S(70), textW, res.S(19)), res.LeftMidTrimFormat);
-
-            string metaLine = model.MetaLine ?? "";
-            Brush metaBrush = isOn ? res.CyanBrush : res.TextMutedBrush;
-            g.DrawString(metaLine, res.HeroMetaFont, metaBrush,
-                new RectangleF(textX, bounds.Y + res.S(91), textW, res.S(18)), res.LeftMidTrimFormat);
+                new RectangleF(leftX, bounds.Y + res.S(42), textAvailW, res.S(18)), res.LeftMidTrimFormat);
         }
 
         /// <summary>
-        /// Draws the 5 flagship telemetry tiles: 2x2 live service cards (YouTube, Shorts, Discord Voice, Telegram)
-        /// with sparklines/quality bars + full-width bottom Games/Anti-Cheat live strip.
+        /// Backwards-compatible 5-service entry point forwarding to the flat Swiss Service Health Table.
         /// </summary>
         public static void DrawTelemetryGrid(
             Graphics g,
@@ -1388,103 +1315,190 @@ namespace NetPulse.Bypass
             bool isHovered,
             NetPulse7ResourceCache res)
         {
-            if (g == null || res == null || !res.IsReady || gridBounds.Width <= 20 || gridBounds.Height <= 20) return;
-
-            int gap = res.S(9);
-            int stripH = res.S(44);
-            int topGridH = Math.Max(res.S(80), gridBounds.Height - stripH - gap);
-            int tileH = Math.Max(res.S(36), (topGridH - gap) / 2);
-            int colW = (gridBounds.Width - gap) / 2;
-            int rightW = gridBounds.Width - colW - gap;
-
-            Rectangle rYt = new Rectangle(gridBounds.X, gridBounds.Y, colW, tileH);
-            Rectangle rShorts = new Rectangle(gridBounds.X + colW + gap, gridBounds.Y, rightW, tileH);
-            Rectangle rDisc = new Rectangle(gridBounds.X, gridBounds.Y + tileH + gap, colW, tileH);
-            Rectangle rTg = new Rectangle(gridBounds.X + colW + gap, gridBounds.Y + tileH + gap, rightW, tileH);
-            Rectangle rGames = new Rectangle(gridBounds.X, gridBounds.Y + topGridH + gap, gridBounds.Width, stripH);
-
-            DrawServiceTelemetryTile(g, rYt, yt, isHovered, res);
-            DrawServiceTelemetryTile(g, rShorts, shorts, isHovered, res);
-            DrawServiceTelemetryTile(g, rDisc, discordVoice, isHovered, res);
-            DrawServiceTelemetryTile(g, rTg, telegram, isHovered, res);
-            DrawGamesAntiCheatStrip(g, rGames, gamesStrip, isHovered, res);
+            DrawServiceHealthTable(
+                g,
+                gridBounds,
+                new TelemetryTileData[] { yt, shorts, discordVoice, telegram, gamesStrip },
+                -1,
+                isHovered,
+                res);
         }
 
-        private static void DrawServiceTelemetryTile(
+        public static int HitTestServiceTableRow(Rectangle tableBounds, Point pt, int rowCount, NetPulse7ResourceCache res)
+        {
+            if (res == null || !res.IsReady || rowCount <= 0 || !tableBounds.Contains(pt)) return -1;
+            int headerH = res.S(28);
+            if (pt.Y < tableBounds.Y + headerH) return -1;
+            int bodyH = Math.Max(1, tableBounds.Height - headerH);
+            int rowH = Math.Max(1, bodyH / rowCount);
+            int idx = (pt.Y - (tableBounds.Y + headerH)) / rowH;
+            if (idx < 0) return -1;
+            if (idx >= rowCount) return rowCount - 1;
+            return idx;
+        }
+
+        /// <summary>
+        /// Draws the unified flat Service Health Table (#141416 container, 1px horizontal row dividers,
+        /// crisp column rhythm: glyph + Name/Subtitle left, inline sparkline + 4-bar meter + dot + tabular monospace RTT right).
+        /// </summary>
+        public static void DrawServiceHealthTable(
+            Graphics g,
+            Rectangle tableBounds,
+            TelemetryTileData[] rows,
+            int hoveredRowIndex,
+            bool tableHovered,
+            NetPulse7ResourceCache res)
+        {
+            if (g == null || res == null || !res.IsReady || rows == null || rows.Length == 0 ||
+                tableBounds.Width <= 20 || tableBounds.Height <= 40)
+            {
+                return;
+            }
+
+            int radius = res.S(8);
+            int headerH = res.S(28);
+            int bodyH = Math.Max(res.S(40), tableBounds.Height - headerH);
+            int rowCount = rows.Length;
+            int baseRowH = bodyH / rowCount;
+
+            // Clip inner row fills cleanly inside the flat rounded container
+            using (GraphicsPath containerPath = NetPulse7Icons.CreateRoundedPath(tableBounds, radius))
+            {
+                g.FillPath(res.CardSurfaceBrush, containerPath);
+
+                GraphicsState saved = g.Save();
+                try
+                {
+                    g.SetClip(containerPath, CombineMode.Intersect);
+
+                    // Subtle uppercase table column header
+                    int padL = res.S(12);
+                    int padR = res.S(14);
+                    Rectangle hdrRect = new Rectangle(tableBounds.X, tableBounds.Y, tableBounds.Width, headerH);
+                    g.DrawString("СЕРВИСЫ", res.TableHeaderFont, res.TextMutedBrush,
+                        new RectangleF(hdrRect.X + padL, hdrRect.Y, res.S(140), headerH), res.LeftMidTrimFormat);
+                    g.DrawString("ОТКЛИК", res.TableHeaderFont, res.TextMutedBrush,
+                        new RectangleF(hdrRect.Right - padR - res.S(100), hdrRect.Y, res.S(100), headerH), res.RightMidTrimFormat);
+                    g.DrawLine(res.DividerPen, tableBounds.X, tableBounds.Y + headerH - 1, tableBounds.Right, tableBounds.Y + headerH - 1);
+
+                    // Rows
+                    int curY = tableBounds.Y + headerH;
+                    for (int i = 0; i < rowCount; i++)
+                    {
+                        int rh = (i == rowCount - 1) ? Math.Max(res.S(24), tableBounds.Bottom - curY) : baseRowH;
+                        Rectangle rowRect = new Rectangle(tableBounds.X, curY, tableBounds.Width, rh);
+                        bool rowHovered = (hoveredRowIndex == i);
+
+                        if (rowHovered)
+                        {
+                            g.FillRectangle(res.CardHoverBrush, rowRect);
+                        }
+
+                        if (i > 0)
+                        {
+                            g.DrawLine(res.RowDividerPen, tableBounds.X + 1, curY, tableBounds.Right - 1, curY);
+                        }
+
+                        DrawServiceTableRow(g, rowRect, rows[i], rowHovered, res);
+                        curY += rh;
+                    }
+                }
+                finally
+                {
+                    g.Restore(saved);
+                }
+
+                // Crisp 1px outer structural border
+                Pen borderPen = tableHovered ? res.CardBorderHoverPen : res.CardBorderPen;
+                g.DrawPath(borderPen, containerPath);
+            }
+        }
+
+        private static void DrawServiceTableRow(
             Graphics g,
             Rectangle r,
             TelemetryTileData data,
             bool hovered,
             NetPulse7ResourceCache res)
         {
-            if (data == null || r.Width <= 4 || r.Height <= 4) return;
+            if (data == null || r.Width <= 20 || r.Height <= 10) return;
 
+            int padL = res.S(12);
+            int padR = res.S(14);
             Color qualityColor = NetPulse7Theme.GetLatencyQualityColor(data.LatencyMs, data.Health);
-            Color borderColor = hovered
-                ? NetPulse7Theme.CardBorderHover
-                : (data.Health == TelemetryTileHealth.Healthy
-                    ? Color.FromArgb(58, qualityColor.R, qualityColor.G, qualityColor.B)
-                    : NetPulse7Theme.CardBorder);
 
-            FillRoundedGradient(
-                g,
-                r,
-                res.S(13),
-                hovered ? NetPulse7Theme.CardHoverTop : NetPulse7Theme.CardTop,
-                hovered ? NetPulse7Theme.CardHoverBottom : NetPulse7Theme.CardBottom,
-                borderColor,
-                res.SF(1.0f),
-                true,
-                res.TopSheenPen);
-
-            int padX = res.S(11);
-            int padY = res.S(9);
-
-            // Service vector icon + title on top-left
-            RectangleF iconRect = new RectangleF(r.X + padX, r.Y + padY + res.SF(1f), res.SF(15f), res.SF(15f));
-            NetPulse7Icons.DrawServiceGlyph(g, data.Kind, iconRect, qualityColor, res.Scale);
-
-            // Status glowing dot + latency text aligned tightly on top-right
-            string statusStr = data.StatusText ?? "Ожидание";
-            SizeF statusSz = g.MeasureString(statusStr, res.TileLatencyFont);
-            int textW = Math.Min(r.Width / 2, (int)Math.Ceiling(statusSz.Width) + res.S(2));
+            // Right-side fixed architectural column grid:
+            // [sparkline 40px] [gap 8px] [4-bars 18px] [gap 9px] [dot 6px] [gap 5px] [mono RTT 60px]
+            int rttW = res.S(60);
             int dotSz = res.S(6);
-            int dotGap = res.S(6);
-            int badgeW = dotSz + dotGap + textW;
-            Rectangle badgeRect = new Rectangle(r.Right - padX - badgeW, r.Y + padY - res.S(1), badgeW, res.S(19));
+            int dotGap = res.S(5);
+            int barsW = res.S(18);
+            int barsGap = res.S(9);
+            int sparkW = res.S(40);
+            int sparkGap = res.S(8);
 
-            int nameX = r.X + padX + res.S(20);
-            int nameW = Math.Max(res.S(40), badgeRect.Left - nameX - res.S(6));
-            g.DrawString(data.Title ?? "", res.TileNameFont, res.TextPrimaryBrush,
-                new RectangleF(nameX, r.Y + padY - res.S(1), nameW, res.S(19)), res.LeftMidTrimFormat);
+            int rttX = r.Right - padR - rttW;
+            int dotX = rttX - dotGap - dotSz;
+            int barsX = dotX - barsGap - barsW;
+            int sparkX = barsX - sparkGap - sparkW;
 
-            float dotX = badgeRect.X;
-            float dotY = badgeRect.Y + (badgeRect.Height - dotSz) * 0.5f;
-            SolidBrush glow = res.ResolveGlowBrushForColor(qualityColor);
-            if (glow != null && data.Health != TelemetryTileHealth.Unknown)
-            {
-                float hp = res.SF(2.5f);
-                g.FillEllipse(glow, dotX - hp, dotY - hp, dotSz + hp * 2f, dotSz + hp * 2f);
-            }
-            g.FillEllipse(res.ResolveBrushForColor(qualityColor), dotX, dotY, dotSz, dotSz);
-            g.DrawString(statusStr, res.TileLatencyFont, res.ResolveBrushForColor(qualityColor),
-                new RectangleF(dotX + dotSz + dotGap, badgeRect.Y, Math.Max(res.S(20), badgeRect.Right - (dotX + dotSz + dotGap)), badgeRect.Height),
+            // Left service icon (subtle zinc monochrome; never neon soup)
+            float iconSz = res.SF(14f);
+            RectangleF iconRect = new RectangleF(r.X + padL, r.Y + (r.Height - iconSz) * 0.5f, iconSz, iconSz);
+            Color glyphColor = hovered
+                ? NetPulse7Theme.TextPrimary
+                : (data.Health == TelemetryTileHealth.Down ? NetPulse7Theme.SoftRose : NetPulse7Theme.TextSecondary);
+            NetPulse7Icons.DrawServiceGlyph(g, data.Kind, iconRect, glyphColor, res.Scale);
+
+            // Left Name + Subtitle
+            int nameX = r.X + padL + res.S(22);
+            int nameW = Math.Max(res.S(80), sparkX - nameX - res.S(8));
+            int topY = r.Y + Math.Max(res.S(4), (r.Height - res.S(31)) / 2);
+
+            g.DrawString(
+                data.Title ?? "",
+                res.TileNameFont,
+                res.TextPrimaryBrush,
+                new RectangleF(nameX, topY, nameW, res.S(16)),
                 res.LeftMidTrimFormat);
 
-            // Bottom strip: subtle caption left + micro-sparkline / quality bars right
-            int bottomY = r.Bottom - res.S(21);
-            int vizW = res.S(64);
-            int vizH = res.S(13);
-            Rectangle vizRect = new Rectangle(r.Right - padX - vizW, bottomY + res.S(1), vizW, vizH);
+            g.DrawString(
+                data.SubText ?? "",
+                res.TileSubFont,
+                res.TextMutedBrush,
+                new RectangleF(nameX, topY + res.S(16), nameW, res.S(15)),
+                res.LeftMidTrimFormat);
 
-            int subW = Math.Max(res.S(40), vizRect.Left - (r.X + padX) - res.S(6));
-            g.DrawString(data.SubText ?? "", res.TileSubFont, res.TextMutedBrush,
-                new RectangleF(r.X + padX, bottomY, subW, res.S(16)), res.LeftMidTrimFormat);
+            // Inline sparkline (crisp flat 1.25px stroke, zero gradient area fill)
+            int vizH = res.S(12);
+            int vizY = r.Y + (r.Height - vizH) / 2;
+            Rectangle sparkRect = new Rectangle(sparkX, vizY, sparkW, vizH);
+            DrawInlineSparkline(g, sparkRect, data, qualityColor, res.Scale);
 
-            DrawSparklineOrQualityBars(g, vizRect, data, qualityColor, res.Scale);
+            // 4-bar latency quality meter
+            Rectangle barsRect = new Rectangle(barsX, vizY, barsW, vizH);
+            DrawFourBarMeter(g, barsRect, data, qualityColor, res);
+
+            // Crisp 6px status dot (zero neon halo)
+            float dotY = r.Y + (r.Height - dotSz) * 0.5f;
+            g.FillEllipse(res.ResolveBrushForColor(qualityColor), dotX, dotY, dotSz, dotSz);
+
+            // Tabular monospace RTT / status text
+            string statusStr = string.IsNullOrEmpty(data.StatusText) ? "Ожидание" : data.StatusText;
+            Brush statusBrush = (data.Health == TelemetryTileHealth.Unknown)
+                ? res.TextMutedBrush
+                : (data.Health == TelemetryTileHealth.Healthy
+                    ? res.TextPrimaryBrush
+                    : res.ResolveBrushForColor(qualityColor));
+            g.DrawString(
+                statusStr,
+                res.TileLatencyFont,
+                statusBrush,
+                new RectangleF(rttX, r.Y, rttW, r.Height),
+                res.RightMidTrimFormat);
         }
 
-        private static void DrawSparklineOrQualityBars(
+        private static void DrawInlineSparkline(
             Graphics g,
             Rectangle r,
             TelemetryTileData data,
@@ -1492,86 +1506,68 @@ namespace NetPulse.Bypass
             float scale)
         {
             if (r.Width <= 8 || r.Height <= 4) return;
+            if (data.SampleCount < 2 || data.Health == TelemetryTileHealth.Unknown || data.Health == TelemetryTileHealth.Down)
+                return;
 
-            if (data.SampleCount >= 2 && data.Health != TelemetryTileHealth.Unknown && data.Health != TelemetryTileHealth.Down)
+            int[] samples = new int[TelemetryTileData.MaxSparklineSamples];
+            int n = data.CopyRecentSamples(samples);
+            if (n < 2) return;
+
+            int minV = samples[0];
+            int maxV = samples[0];
+            for (int i = 1; i < n; i++)
             {
-                int[] samples = new int[TelemetryTileData.MaxSparklineSamples];
-                int n = data.CopyRecentSamples(samples);
-                if (n >= 2)
-                {
-                    int minV = samples[0];
-                    int maxV = samples[0];
-                    for (int i = 1; i < n; i++)
-                    {
-                        if (samples[i] < minV) minV = samples[i];
-                        if (samples[i] > maxV) maxV = samples[i];
-                    }
-                    int span = Math.Max(25, maxV - minV);
-                    PointF[] pts = new PointF[n];
-                    for (int i = 0; i < n; i++)
-                    {
-                        float t = (float)i / (n - 1);
-                        float norm = (samples[i] - minV) / (float)span;
-                        // Lower latency = higher curve (better)
-                        float py = r.Bottom - 2f - (1.0f - norm * 0.72f) * (r.Height - 4f);
-                        pts[i] = new PointF(r.X + t * (r.Width - 2f) + 1f, py);
-                    }
-
-                    using (GraphicsPath area = new GraphicsPath())
-                    {
-                        area.AddLines(pts);
-                        area.AddLine(pts[n - 1].X, r.Bottom, pts[0].X, r.Bottom);
-                        area.CloseFigure();
-                        using (LinearGradientBrush fill = new LinearGradientBrush(
-                            r,
-                            Color.FromArgb(62, qualityColor.R, qualityColor.G, qualityColor.B),
-                            Color.FromArgb(4, qualityColor.R, qualityColor.G, qualityColor.B),
-                            LinearGradientMode.Vertical))
-                        {
-                            g.FillPath(fill, area);
-                        }
-                    }
-
-                    using (Pen linePen = new Pen(qualityColor, Math.Max(1.2f, 1.45f * scale)))
-                    {
-                        linePen.StartCap = LineCap.Round;
-                        linePen.EndCap = LineCap.Round;
-                        linePen.LineJoin = LineJoin.Round;
-                        g.DrawLines(linePen, pts);
-                    }
-                    return;
-                }
+                if (samples[i] < minV) minV = samples[i];
+                if (samples[i] > maxV) maxV = samples[i];
+            }
+            int span = Math.Max(25, maxV - minV);
+            PointF[] pts = new PointF[n];
+            for (int i = 0; i < n; i++)
+            {
+                float t = (float)i / (n - 1);
+                float norm = (samples[i] - minV) / (float)span;
+                float py = r.Bottom - 1.5f - (1.0f - norm * 0.75f) * (r.Height - 3f);
+                pts[i] = new PointF(r.X + t * (r.Width - 2f) + 1f, py);
             }
 
-            // Sleek 4-segment latency quality bars
+            using (Pen linePen = new Pen(Color.FromArgb(190, qualityColor.R, qualityColor.G, qualityColor.B), Math.Max(1.1f, 1.25f * scale)))
+            {
+                linePen.StartCap = LineCap.Round;
+                linePen.EndCap = LineCap.Round;
+                linePen.LineJoin = LineJoin.Round;
+                g.DrawLines(linePen, pts);
+            }
+        }
+
+        private static void DrawFourBarMeter(
+            Graphics g,
+            Rectangle r,
+            TelemetryTileData data,
+            Color qualityColor,
+            NetPulse7ResourceCache res)
+        {
+            if (r.Width <= 6 || r.Height <= 4) return;
             int bars = 4;
             int activeBars = NetPulse7Theme.GetLatencyQualityBars(data.LatencyMs, data.Health);
-            int barGap = Math.Max(2, (int)Math.Round(3f * scale));
-            int barW = Math.Max(4, (r.Width - barGap * (bars - 1)) / bars);
+            int barGap = Math.Max(1, res.S(2));
+            int barW = Math.Max(2, (r.Width - barGap * (bars - 1)) / bars);
             int totalW = barW * bars + barGap * (bars - 1);
             int startX = r.Right - totalW;
 
-            using (SolidBrush inactiveBr = new SolidBrush(Color.FromArgb(32, 100, 116, 139)))
-            using (SolidBrush activeBr = new SolidBrush(qualityColor))
+            Brush activeBr = res.ResolveBrushForColor(qualityColor);
+            for (int i = 0; i < bars; i++)
             {
-                for (int i = 0; i < bars; i++)
-                {
-                    float frac = 0.36f + (i * 0.21f);
-                    int bh = Math.Max(3, (int)Math.Round(r.Height * frac));
-                    int bx = startX + i * (barW + barGap);
-                    int by = r.Bottom - bh;
-                    Rectangle br = new Rectangle(bx, by, barW, bh);
-                    using (GraphicsPath bp = NetPulse7Icons.CreateRoundedPath(br, Math.Max(1, (int)Math.Round(2f * scale))))
-                    {
-                        g.FillPath(i < activeBars ? activeBr : inactiveBr, bp);
-                    }
-                }
+                float frac = 0.34f + (i * 0.22f);
+                int bh = Math.Max(3, (int)Math.Round(r.Height * frac));
+                int bx = startX + i * (barW + barGap);
+                int by = r.Bottom - bh;
+                g.FillRectangle(i < activeBars ? activeBr : res.InactiveBarBrush, bx, by, barW, bh);
             }
         }
 
         /// <summary>
-        /// Computes the exact available pixel width for the Games/Anti-Cheat strip title and subtitle
-        /// given the strip bounds and right-aligned status badge text.
+        /// Computes the exact available pixel width for the Games/Anti-Cheat row title and subtitle
+        /// given the table bounds and right-aligned status badge text.
         /// </summary>
         public static int ComputeGamesStripAvailableTitleWidth(
             Graphics g,
@@ -1580,89 +1576,14 @@ namespace NetPulse.Bypass
             NetPulse7ResourceCache res)
         {
             if (g == null || res == null || !res.IsReady || stripBounds.Width <= 10) return 0;
-            int padX = res.S(12);
-            string effectiveBadge = badgeText ?? "0 мс · Прямой канал";
+            int padL = res.S(12);
+            int padR = res.S(14);
+            string effectiveBadge = badgeText ?? "0 мс";
             SizeF badgeSz = g.MeasureString(effectiveBadge, res.HeroPillFont);
-            int badgeW = Math.Min(stripBounds.Width / 2 + res.S(56), (int)Math.Ceiling(badgeSz.Width) + res.S(28));
-            int badgeLeft = stripBounds.Right - padX - badgeW;
-            int titleX = stripBounds.X + padX + res.S(24);
+            int badgeW = Math.Min(stripBounds.Width / 2 + res.S(20), (int)Math.Ceiling(badgeSz.Width) + res.S(16));
+            int badgeLeft = stripBounds.Right - padR - badgeW;
+            int titleX = stripBounds.X + padL + res.S(22);
             return Math.Max(res.S(60), badgeLeft - titleX - res.S(8));
-        }
-
-        private static void DrawGamesAntiCheatStrip(
-            Graphics g,
-            Rectangle r,
-            TelemetryTileData data,
-            bool hovered,
-            NetPulse7ResourceCache res)
-        {
-            if (data == null || r.Width <= 10 || r.Height <= 6) return;
-
-            bool isAcWintun = data.IsAntiCheatWintun;
-            Color accent = isAcWintun
-                ? NetPulse7Theme.Indigo
-                : NetPulse7Theme.GetLatencyQualityColor(data.LatencyMs, data.Health);
-
-            Color borderColor = hovered
-                ? NetPulse7Theme.CardBorderHover
-                : (data.Health == TelemetryTileHealth.Healthy
-                    ? Color.FromArgb(72, accent.R, accent.G, accent.B)
-                    : NetPulse7Theme.CardBorder);
-
-            FillRoundedGradient(
-                g,
-                r,
-                res.S(12),
-                hovered ? NetPulse7Theme.CardHoverTop : NetPulse7Theme.CardTop,
-                hovered ? NetPulse7Theme.CardHoverBottom : NetPulse7Theme.CardBottom,
-                borderColor,
-                res.SF(1.0f),
-                true,
-                res.TopSheenPen);
-
-            int padX = res.S(12);
-            RectangleF iconRect = new RectangleF(r.X + padX, r.Y + (r.Height - res.SF(18f)) * 0.5f, res.SF(18f), res.SF(18f));
-            NetPulse7Icons.DrawServiceGlyph(g, TelemetryTileKind.GamesAntiCheat, iconRect, accent, res.Scale);
-
-            string badgeText = data.StatusText ?? "0 мс · Прямой канал";
-            SizeF badgeSz = g.MeasureString(badgeText, res.HeroPillFont);
-            int badgeW = Math.Min(r.Width / 2 + res.S(56), (int)Math.Ceiling(badgeSz.Width) + res.S(28));
-            Rectangle badgeRect = new Rectangle(r.Right - padX - badgeW, r.Y + (r.Height - res.S(24)) / 2, badgeW, res.S(24));
-
-            FillRoundedSolid(
-                g,
-                badgeRect,
-                res.S(11),
-                Color.FromArgb(data.Health == TelemetryTileHealth.Unknown ? 18 : 30, accent.R, accent.G, accent.B),
-                Color.FromArgb(data.Health == TelemetryTileHealth.Unknown ? 54 : 112, accent.R, accent.G, accent.B),
-                res.SF(1.0f));
-
-            int dotSz = res.S(6);
-            float dotX = badgeRect.X + res.S(9);
-            float dotY = badgeRect.Y + (badgeRect.Height - dotSz) * 0.5f;
-            g.FillEllipse(res.ResolveBrushForColor(accent), dotX, dotY, dotSz, dotSz);
-
-            g.DrawString(
-                badgeText,
-                res.HeroPillFont,
-                res.ResolveBrushForColor(accent),
-                new RectangleF(dotX + dotSz + res.S(5), badgeRect.Y, Math.Max(res.S(30), badgeRect.Right - (dotX + dotSz + res.S(9))), badgeRect.Height),
-                res.LeftMidTrimFormat);
-
-            int titleX = r.X + padX + res.S(24);
-            int titleW = Math.Max(res.S(60), badgeRect.Left - titleX - res.S(8));
-            g.DrawString(
-                data.Title ?? "Игры / Античиты",
-                res.TileNameFont,
-                res.TextPrimaryBrush,
-                new RectangleF(titleX, r.Y + res.S(5), titleW, res.S(17)),
-                res.LeftMidTrimFormat);
-            g.DrawString(
-                data.SubText ?? NetPulse7Theme.GamesStripSubtitle,
-                res.TileSubFont,
-                res.TextMutedBrush,
-                new RectangleF(titleX, r.Y + res.S(22), titleW, res.S(15)),
-                res.LeftMidTrimFormat);
         }
 
         public static void DrawTelegramCtaButton(
@@ -1674,55 +1595,73 @@ namespace NetPulse.Bypass
         {
             if (g == null || res == null || !res.IsReady || bounds.Width <= 4 || bounds.Height <= 4) return;
 
-            Color fillTop = hovered ? Color.FromArgb(20, 58, 102) : Color.FromArgb(14, 38, 70);
-            Color fillBot = hovered ? Color.FromArgb(14, 42, 76) : Color.FromArgb(10, 27, 50);
-            Color border = hovered ? NetPulse7Theme.Cyan : Color.FromArgb(46, 102, 162);
+            Color fill = hovered ? NetPulse7Theme.CardHoverTop : NetPulse7Theme.CardTop;
+            Color border = hovered ? NetPulse7Theme.CardBorderHover : NetPulse7Theme.CardBorder;
+            FillRoundedSolid(g, bounds, res.S(6), fill, border, res.SF(1.0f));
 
-            if (hovered)
-            {
-                Rectangle glow = Rectangle.Inflate(bounds, res.S(2), res.S(2));
-                using (GraphicsPath gp = NetPulse7Icons.CreateRoundedPath(glow, res.S(15)))
-                using (Pen gPen = new Pen(Color.FromArgb(42, 56, 189, 248), res.SF(3.0f)))
-                {
-                    g.DrawPath(gPen, gp);
-                }
-            }
-
-            FillRoundedGradient(g, bounds, res.S(13), fillTop, fillBot, border, res.SF(hovered ? 1.3f : 1.05f), true, res.TopSheenPen);
-
-            string label = "Подключить Telegram";
-            SizeF labelSz = g.MeasureString(label, res.CtaFont);
-            int iconW = res.S(16);
-            int gap = res.S(9);
             float cy = bounds.Y + bounds.Height * 0.5f;
+            int padL = res.S(12);
+            int padR = res.S(10);
 
-            bool showHint = !string.IsNullOrEmpty(rightHint) && bounds.Width >= res.S(340);
-            int hintPillW = showHint
-                ? Math.Max(res.S(92), (int)Math.Ceiling(g.MeasureString(rightHint, res.HeroPillFont).Width) + res.S(18))
-                : 0;
-            int hintReserve = showHint ? (hintPillW + res.S(14)) : 0;
-            float contentW = iconW + gap + labelSz.Width;
-            float startX = bounds.X + Math.Max(res.S(16), (bounds.Width - hintReserve - contentW) * 0.5f);
+            bool showHint = !string.IsNullOrEmpty(rightHint) && bounds.Width >= res.S(210);
+            int hintW = 0;
+            if (showHint)
+            {
+                SizeF hSz = g.MeasureString(rightHint, res.MonoSmallFont);
+                hintW = (int)Math.Ceiling(hSz.Width) + res.S(10);
+                Rectangle hintRect = new Rectangle(bounds.Right - padR - hintW, bounds.Y + (bounds.Height - res.S(18)) / 2, hintW, res.S(18));
+                FillRoundedSolid(g, hintRect, res.S(4), NetPulse7Theme.BgTop, NetPulse7Theme.CardBorder, res.SF(1.0f));
+                g.DrawString(rightHint, res.MonoSmallFont, res.TextMutedBrush, hintRect, res.CenterFormat);
+            }
 
             NetPulse7Icons.DrawTelegramPlane(
                 g,
-                startX,
+                bounds.X + padL,
                 cy,
-                res.Scale,
-                hovered ? NetPulse7Theme.Cyan : Color.FromArgb(220, 56, 189, 248),
-                fillBot);
+                res.Scale * 0.92f,
+                hovered ? NetPulse7Theme.TextPrimary : NetPulse7Theme.TextSecondary,
+                fill);
 
-            float textX = startX + iconW + gap;
-            float availW = Math.Max(res.S(60), bounds.Right - hintReserve - textX - res.S(8));
-            g.DrawString(label, res.CtaFont, res.TextPrimaryBrush,
+            int textX = bounds.X + padL + res.S(19);
+            int rightLimit = showHint ? (bounds.Right - padR - hintW - res.S(6)) : (bounds.Right - padR);
+            int availW = Math.Max(res.S(60), rightLimit - textX);
+            g.DrawString("Подключить Telegram", res.CtaFont, res.TextPrimaryBrush,
                 new RectangleF(textX, bounds.Y, availW, bounds.Height), res.LeftMidTrimFormat);
+        }
 
-            if (showHint)
-            {
-                Rectangle hintPill = new Rectangle(bounds.Right - res.S(12) - hintPillW, bounds.Y + (bounds.Height - res.S(22)) / 2, hintPillW, res.S(22));
-                FillRoundedSolid(g, hintPill, res.S(11), Color.FromArgb(32, 56, 189, 248), Color.FromArgb(88, 56, 189, 248), res.SF(1.0f));
-                g.DrawString(rightHint, res.HeroPillFont, res.CyanBrush, hintPill, res.CenterFormat);
-            }
+        public static void DrawProbeActionButton(
+            Graphics g,
+            Rectangle bounds,
+            bool hovered,
+            bool busy,
+            NetPulse7ResourceCache res)
+        {
+            if (g == null || res == null || !res.IsReady || bounds.Width <= 4 || bounds.Height <= 4) return;
+
+            Color fill = (!busy && hovered) ? NetPulse7Theme.CardHoverTop : NetPulse7Theme.CardTop;
+            Color border = (!busy && hovered) ? NetPulse7Theme.CardBorderHover : NetPulse7Theme.CardBorder;
+            FillRoundedSolid(g, bounds, res.S(6), fill, border, res.SF(1.0f));
+
+            string label = busy ? "Проверка..." : "Проверить связь";
+            SizeF textSz = g.MeasureString(label, res.CtaFont);
+            int glyphW = res.S(12);
+            int gap = res.S(6);
+            float totalW = glyphW + gap + textSz.Width;
+            float startX = bounds.X + Math.Max(res.S(8), (bounds.Width - totalW) * 0.5f);
+            float cy = bounds.Y + bounds.Height * 0.5f;
+
+            Color glyphColor = busy
+                ? NetPulse7Theme.TextMuted
+                : (hovered ? NetPulse7Theme.TextPrimary : NetPulse7Theme.TextSecondary);
+            NetPulse7Icons.DrawButtonGlyph(g, PillGlyphKind.Probe, startX + glyphW * 0.5f, cy, glyphColor, res.Scale);
+
+            float textX = startX + glyphW + gap;
+            float availW = Math.Max(res.S(36), bounds.Right - textX - res.S(6));
+            Brush textBr = busy
+                ? res.TextMutedBrush
+                : (hovered ? res.TextPrimaryBrush : res.TextSecondaryBrush);
+            g.DrawString(label, res.CtaFont, textBr,
+                new RectangleF(textX, bounds.Y, availW, bounds.Height), res.LeftMidTrimFormat);
         }
 
         public static void DrawStatusLineAndDrawerToggle(
@@ -1739,59 +1678,50 @@ namespace NetPulse.Bypass
 
             if (statusBounds.Width > 8 && statusBounds.Height > 4)
             {
-                Brush stBrush = res.ResolveBrushForColor(statusColor);
+                Brush dotBrush = res.ResolveBrushForColor(statusColor);
                 int dotSz = res.S(6);
                 float dotY = statusBounds.Y + (statusBounds.Height - dotSz) * 0.5f;
-                SolidBrush glow = res.ResolveGlowBrushForColor(statusColor);
-                if (glow != null)
-                {
-                    float hp = res.SF(2.5f);
-                    g.FillEllipse(glow, statusBounds.X + res.S(2) - hp, dotY - hp, dotSz + hp * 2f, dotSz + hp * 2f);
-                }
-                g.FillEllipse(stBrush, statusBounds.X + res.S(2), dotY, dotSz, dotSz);
+                g.FillEllipse(dotBrush, statusBounds.X + res.S(2), dotY, dotSz, dotSz);
+
+                // Keep status text calm & readable (#A1A1AA normally; restrained Amber/Rose only on warnings/errors)
+                Brush textBrush = (statusColor == NetPulse7Theme.Rose || statusColor == NetPulse7Theme.Amber)
+                    ? dotBrush
+                    : res.TextSecondaryBrush;
 
                 g.DrawString(
                     statusMessage ?? "",
                     res.StatusFont,
-                    stBrush,
-                    new RectangleF(statusBounds.X + res.S(15), statusBounds.Y, Math.Max(res.S(40), statusBounds.Width - res.S(16)), statusBounds.Height),
+                    textBrush,
+                    new RectangleF(statusBounds.X + res.S(14), statusBounds.Y, Math.Max(res.S(40), statusBounds.Width - res.S(16)), statusBounds.Height),
                     res.LeftMidTrimFormat);
             }
 
             if (drawerBounds.Width > 8 && drawerBounds.Height > 4)
             {
-                FillRoundedGradient(
-                    g,
-                    drawerBounds,
-                    res.S(12),
-                    drawerHovered ? NetPulse7Theme.CardHoverTop : NetPulse7Theme.CardTop,
-                    drawerHovered ? NetPulse7Theme.CardHoverBottom : NetPulse7Theme.CardBottom,
-                    drawerHovered ? NetPulse7Theme.CardBorderHover : NetPulse7Theme.CardBorder,
-                    res.SF(1.0f),
-                    true,
-                    res.TopSheenPen);
+                Color fill = drawerHovered ? NetPulse7Theme.CardHoverTop : NetPulse7Theme.CardTop;
+                Color border = drawerHovered ? NetPulse7Theme.CardBorderHover : NetPulse7Theme.CardBorder;
+                FillRoundedSolid(g, drawerBounds, res.S(6), fill, border, res.SF(1.0f));
 
                 float cy = drawerBounds.Y + drawerBounds.Height * 0.5f;
-                Color iconColor = drawerHovered ? NetPulse7Theme.Cyan : NetPulse7Theme.TextSecondary;
-                NetPulse7Icons.DrawSlidersGlyph(g, drawerBounds.X + res.S(18), cy, iconColor, res.Scale);
+                Color iconColor = drawerHovered ? NetPulse7Theme.TextPrimary : NetPulse7Theme.TextMuted;
+                NetPulse7Icons.DrawSlidersGlyph(g, drawerBounds.X + res.S(17), cy, iconColor, res.Scale);
 
                 string label = drawerExpanded ? "Скрыть диагностику и настройки" : "Диагностика и настройки";
                 g.DrawString(
                     label,
                     res.DrawerToggleFont,
                     drawerHovered ? res.TextPrimaryBrush : res.TextSecondaryBrush,
-                    new RectangleF(drawerBounds.X + res.S(34), drawerBounds.Y, Math.Max(res.S(60), drawerBounds.Width - res.S(68)), drawerBounds.Height),
+                    new RectangleF(drawerBounds.X + res.S(32), drawerBounds.Y, Math.Max(res.S(60), drawerBounds.Width - res.S(62)), drawerBounds.Height),
                     res.LeftMidTrimFormat);
 
-                // Crisp vector chevron on the right
-                using (Pen chevPen = new Pen(iconColor, res.SF(1.6f)))
+                using (Pen chevPen = new Pen(iconColor, res.SF(1.5f)))
                 {
                     chevPen.StartCap = LineCap.Round;
                     chevPen.EndCap = LineCap.Round;
                     chevPen.LineJoin = LineJoin.Round;
-                    float cx = drawerBounds.Right - res.S(18);
-                    float dx = res.SF(4.2f);
-                    float dy = res.SF(2.3f);
+                    float cx = drawerBounds.Right - res.S(16);
+                    float dx = res.SF(3.8f);
+                    float dy = res.SF(2.1f);
                     if (drawerExpanded)
                     {
                         g.DrawLines(chevPen, new PointF[]
@@ -1816,7 +1746,7 @@ namespace NetPulse.Bypass
     }
 
     /// <summary>
-    /// Sleek custom double-buffered dark-glass pill toggle switch (zero flicker, zero GDI leaks).
+    /// Flat matte monochrome toggle row switch (crisp white thumb on #27272A / #22C55E track, zero GDI leaks).
     /// </summary>
     public sealed class NetPulseToggleSwitch : Control
     {
@@ -1892,8 +1822,8 @@ namespace NetPulse.Bypass
             if (_titleFont != null) { try { _titleFont.Dispose(); } catch { } }
             if (_subFont != null) { try { _subFont.Dispose(); } catch { } }
             float fMul = _dpiScale < 1.0f ? _dpiScale : 1.0f;
-            _titleFont = NetPulse7ResourceCache.CreateUiFont(8.4f * fMul, FontStyle.Regular, true);
-            _subFont = NetPulse7ResourceCache.CreateUiFont(7.25f * fMul, FontStyle.Regular, false);
+            _titleFont = NetPulse7ResourceCache.CreateUiFont(8.3f * fMul, FontStyle.Regular, true);
+            _subFont = NetPulse7ResourceCache.CreateUiFont(7.2f * fMul, FontStyle.Regular, false);
         }
 
         private int S(int px) { return (int)Math.Round(px * _dpiScale); }
@@ -1941,36 +1871,43 @@ namespace NetPulse.Bypass
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
             Rectangle row = new Rectangle(0, 0, Width - 1, Height - 1);
-            Color bg = _hovered && Enabled ? Color.FromArgb(24, 36, 58) : NetPulse7Theme.CardSubtle;
-            Color border = _hovered && Enabled ? NetPulse7Theme.CardBorderHover : NetPulse7Theme.CardBorder;
-            NetPulse7Renderer.FillRoundedSolid(g, row, S(10), bg, border, SF(1.0f));
+            Color bg = _hovered && Enabled ? NetPulse7Theme.CardHoverTop : NetPulse7Theme.CardTop;
+            if (_hovered && Enabled)
+            {
+                NetPulse7Renderer.FillRoundedSolid(g, row, S(5), bg, Color.Transparent, 0f);
+            }
+            else
+            {
+                using (SolidBrush br = new SolidBrush(bg))
+                {
+                    g.FillRectangle(br, 0, 0, Width, Height);
+                }
+            }
 
-            // Pill switch on the right
-            int swW = S(38);
-            int swH = S(20);
-            Rectangle swRect = new Rectangle(Width - S(12) - swW, (Height - swH) / 2, swW, swH);
+            // Crisp pill track on right (#27272A off, #22C55E on) + solid white thumb (#F4F4F5)
+            int swW = S(34);
+            int swH = S(18);
+            Rectangle swRect = new Rectangle(Width - S(8) - swW, (Height - swH) / 2, swW, swH);
 
             Color trackFill = !Enabled
-                ? Color.FromArgb(26, 36, 54)
-                : (_checked ? Color.FromArgb(46, 0, 230, 168) : Color.FromArgb(22, 34, 56));
+                ? NetPulse7Theme.RowDivider
+                : (_checked ? NetPulse7Theme.Emerald : NetPulse7Theme.CardBorder);
             Color trackBorder = !Enabled
                 ? NetPulse7Theme.CardBorder
                 : (_checked ? NetPulse7Theme.Emerald : (_hovered ? NetPulse7Theme.CardBorderHover : NetPulse7Theme.CardBorder));
-            NetPulse7Renderer.FillRoundedSolid(g, swRect, swH / 2, trackFill, trackBorder, SF(1.1f));
+            NetPulse7Renderer.FillRoundedSolid(g, swRect, swH / 2, trackFill, trackBorder, SF(1.0f));
 
             int thumbSz = swH - S(6);
             int thumbX = _checked ? (swRect.Right - thumbSz - S(3)) : (swRect.X + S(3));
             int thumbY = swRect.Y + (swH - thumbSz) / 2;
-            Color thumbColor = !Enabled
-                ? NetPulse7Theme.TextMuted
-                : (_checked ? NetPulse7Theme.Emerald : NetPulse7Theme.TextSecondary);
+            Color thumbColor = Enabled ? NetPulse7Theme.TextPrimary : NetPulse7Theme.TextMuted;
             using (SolidBrush tb = new SolidBrush(thumbColor))
             {
                 g.FillEllipse(tb, thumbX, thumbY, thumbSz, thumbSz);
             }
 
-            // Title + optional subtitle on the left
-            int textX = S(11);
+            // Title + clean 1-line subtitle
+            int textX = S(6);
             int textW = Math.Max(S(40), swRect.Left - textX - S(10));
             bool hasSub = !string.IsNullOrEmpty(_subtitle);
 
@@ -1980,8 +1917,8 @@ namespace NetPulse.Bypass
             {
                 if (hasSub)
                 {
-                    g.DrawString(Text ?? "", _titleFont, primaryBr, new RectangleF(textX, S(4), textW, S(17)), sf);
-                    g.DrawString(_subtitle, _subFont, subBr, new RectangleF(textX, S(21), textW, S(14)), sf);
+                    g.DrawString(Text ?? "", _titleFont, primaryBr, new RectangleF(textX, S(3), textW, S(16)), sf);
+                    g.DrawString(_subtitle, _subFont, subBr, new RectangleF(textX, S(19), textW, S(14)), sf);
                 }
                 else
                 {
@@ -2002,14 +1939,14 @@ namespace NetPulse.Bypass
     }
 
     /// <summary>
-    /// Sleek custom double-buffered rounded glass action button for drawer quick actions.
+    /// Flat matte architectural toolbar button for drawer actions (zero gradients, zero sheen).
     /// </summary>
     public sealed class NetPulsePillButton : Control
     {
         private bool _hovered;
         private bool _pressed;
         private float _dpiScale = 1.0f;
-        private Color _accentColor = NetPulse7Theme.Cyan;
+        private Color _accentColor = NetPulse7Theme.TextSecondary;
         private PillGlyphKind _glyph = PillGlyphKind.None;
         private Font _labelFont;
 
@@ -2028,7 +1965,7 @@ namespace NetPulse.Bypass
             ForeColor = NetPulse7Theme.TextPrimary;
             Cursor = Cursors.Hand;
             TabStop = true;
-            _labelFont = NetPulse7ResourceCache.CreateUiFont(8.15f, FontStyle.Regular, true);
+            _labelFont = NetPulse7ResourceCache.CreateUiFont(8.0f, FontStyle.Regular, true);
         }
 
         public float DpiScale
@@ -2042,7 +1979,7 @@ namespace NetPulse.Bypass
                     _dpiScale = clamped;
                     if (_labelFont != null) { try { _labelFont.Dispose(); } catch { } }
                     float fMul = _dpiScale < 1.0f ? _dpiScale : 1.0f;
-                    _labelFont = NetPulse7ResourceCache.CreateUiFont(8.15f * fMul, FontStyle.Regular, true);
+                    _labelFont = NetPulse7ResourceCache.CreateUiFont(8.0f * fMul, FontStyle.Regular, true);
                     Invalidate();
                 }
             }
@@ -2123,66 +2060,51 @@ namespace NetPulse.Bypass
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
             Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
-            Color top;
-            Color bot;
+            Color fill;
             Color border;
 
             if (!Enabled)
             {
-                top = Color.FromArgb(14, 21, 35);
-                bot = Color.FromArgb(11, 17, 29);
-                border = NetPulse7Theme.Divider;
+                fill = NetPulse7Theme.BgTop;
+                border = NetPulse7Theme.RowDivider;
             }
             else if (_pressed)
             {
-                top = Color.FromArgb(
-                    Math.Min(255, 12 + _accentColor.R / 5),
-                    Math.Min(255, 19 + _accentColor.G / 5),
-                    Math.Min(255, 34 + _accentColor.B / 5));
-                bot = Color.FromArgb(10, 17, 30);
-                border = _accentColor;
+                fill = NetPulse7Theme.BgTop;
+                border = NetPulse7Theme.CardBorderHover;
             }
             else if (_hovered)
             {
-                top = Color.FromArgb(
-                    Math.Min(255, 18 + _accentColor.R / 7),
-                    Math.Min(255, 28 + _accentColor.G / 7),
-                    Math.Min(255, 48 + _accentColor.B / 7));
-                bot = Color.FromArgb(14, 24, 42);
-                border = _accentColor;
+                fill = Color.FromArgb(36, 36, 42);
+                border = NetPulse7Theme.CardBorderHover;
             }
             else
             {
-                top = Color.FromArgb(
-                    Math.Min(255, 14 + _accentColor.R / 11),
-                    Math.Min(255, 22 + _accentColor.G / 11),
-                    Math.Min(255, 38 + _accentColor.B / 11));
-                bot = Color.FromArgb(11, 18, 32);
-                border = Color.FromArgb(90, _accentColor.R, _accentColor.G, _accentColor.B);
+                fill = NetPulse7Theme.CardHoverTop;
+                border = NetPulse7Theme.CardBorder;
             }
 
-            using (Pen sheen = new Pen(NetPulse7Theme.TopSheen, SF(1.0f)))
-            {
-                NetPulse7Renderer.FillRoundedGradient(g, r, S(10), top, bot, border, SF(_hovered && Enabled ? 1.2f : 1.0f), true, sheen);
-            }
+            NetPulse7Renderer.FillRoundedSolid(g, r, S(6), fill, border, SF(1.0f));
 
             string label = Text ?? "";
             SizeF textSz = g.MeasureString(label, _labelFont);
             bool hasGlyph = (_glyph != PillGlyphKind.None);
-            int glyphW = hasGlyph ? S(13) : 0;
-            int gap = hasGlyph ? S(6) : 0;
+            int glyphW = hasGlyph ? S(12) : 0;
+            int gap = hasGlyph ? S(5) : 0;
             float totalW = glyphW + gap + textSz.Width;
-            float startX = Math.Max(S(7), (Width - totalW) * 0.5f);
+            float startX = Math.Max(S(6), (Width - totalW) * 0.5f);
             float cy = Height * 0.5f + (_pressed ? 0.5f : 0f);
 
             if (hasGlyph)
             {
-                Color gColor = Enabled ? (_hovered ? _accentColor : Color.FromArgb(215, _accentColor.R, _accentColor.G, _accentColor.B)) : NetPulse7Theme.TextMuted;
+                Color gColor = !Enabled
+                    ? NetPulse7Theme.TextMuted
+                    : (_hovered ? NetPulse7Theme.TextPrimary : NetPulse7Theme.TextSecondary);
                 NetPulse7Icons.DrawButtonGlyph(g, _glyph, startX + glyphW * 0.5f, cy, gColor, _dpiScale);
             }
 
             float textX = startX + glyphW + gap;
-            float availW = Math.Max(S(24), Width - textX - S(6));
+            float availW = Math.Max(S(24), Width - textX - S(5));
             using (SolidBrush tb = new SolidBrush(Enabled ? NetPulse7Theme.TextPrimary : NetPulse7Theme.TextMuted))
             using (StringFormat sf = new StringFormat { LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
             {
@@ -2201,25 +2123,106 @@ namespace NetPulse.Bypass
     }
 
     /// <summary>
-    /// Double-buffered transparent container panel for flicker-free collapsible drawer rendering.
+    /// Flat matte #141416 diagnostics container panel with crisp 1px #27272A border, toggle row hairlines,
+    /// and a recessed 1px #27272A frame around the monospace log console.
     /// </summary>
     public sealed class NetPulseDrawerPanel : Panel
     {
+        private float _dpiScale = 1.0f;
+        private Rectangle _logFrameBounds = Rectangle.Empty;
+        private int[] _dividerYPositions;
+
         public NetPulseDrawerPanel()
         {
             SetStyle(
                 ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
                 ControlStyles.OptimizedDoubleBuffer |
                 ControlStyles.ResizeRedraw |
                 ControlStyles.SupportsTransparentBackColor,
                 true);
             UpdateStyles();
-            BackColor = Color.Transparent;
+            BackColor = NetPulse7Theme.BgTop;
+        }
+
+        public float DpiScale
+        {
+            get { return _dpiScale; }
+            set
+            {
+                _dpiScale = Math.Max(0.75f, Math.Min(2.25f, value));
+                Invalidate();
+            }
+        }
+
+        public Rectangle LogFrameBounds
+        {
+            get { return _logFrameBounds; }
+            set
+            {
+                _logFrameBounds = value;
+                Invalidate();
+            }
+        }
+
+        public int[] DividerYPositions
+        {
+            get { return _dividerYPositions; }
+            set
+            {
+                _dividerYPositions = value;
+                Invalidate();
+            }
+        }
+
+        private int S(int px) { return (int)Math.Round(px * _dpiScale); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (e == null || e.Graphics == null || Width <= 4 || Height <= 4) return;
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            using (SolidBrush canvas = new SolidBrush(NetPulse7Theme.BgTop))
+            {
+                g.FillRectangle(canvas, 0, 0, Width, Height);
+            }
+
+            Rectangle outer = new Rectangle(0, 0, Width - 1, Height - 1);
+            NetPulse7Renderer.FillRoundedSolid(g, outer, S(8), NetPulse7Theme.CardTop, NetPulse7Theme.CardBorder, 1.0f);
+
+            if (_dividerYPositions != null && _dividerYPositions.Length > 0)
+            {
+                using (Pen p = new Pen(NetPulse7Theme.RowDivider, 1.0f))
+                {
+                    int inset = S(10);
+                    for (int i = 0; i < _dividerYPositions.Length; i++)
+                    {
+                        int y = _dividerYPositions[i];
+                        if (y > 2 && y < Height - 2)
+                        {
+                            g.DrawLine(p, inset, y, Width - inset, y);
+                        }
+                    }
+                }
+            }
+
+            if (_logFrameBounds.Width > 4 && _logFrameBounds.Height > 4)
+            {
+                g.SmoothingMode = SmoothingMode.None;
+                using (SolidBrush logBg = new SolidBrush(NetPulse7Theme.LogSurface))
+                using (Pen logBorder = new Pen(NetPulse7Theme.CardBorder, 1.0f))
+                {
+                    g.FillRectangle(logBg, _logFrameBounds);
+                    g.DrawRectangle(logBorder, _logFrameBounds.X, _logFrameBounds.Y, _logFrameBounds.Width - 1, _logFrameBounds.Height - 1);
+                }
+            }
         }
     }
 
     /// <summary>
-    /// Color-coded dark obsidian monospace log viewer for the NetPulse 7.0 diagnostics drawer.
+    /// Crisp severity-colored monospace log console (#0A0A0C surface, muted #71717A timestamps).
     /// </summary>
     public sealed class NetPulseMiniLogBox : ListBox
     {
@@ -2227,8 +2230,8 @@ namespace NetPulse.Bypass
         {
             DrawMode = DrawMode.OwnerDrawFixed;
             BackColor = NetPulse7Theme.LogSurface;
-            ForeColor = Color.FromArgb(168, 200, 238);
-            BorderStyle = BorderStyle.FixedSingle;
+            ForeColor = NetPulse7Theme.TextSecondary;
+            BorderStyle = BorderStyle.None;
             IntegralHeight = false;
             ItemHeight = 16;
             SelectionMode = SelectionMode.One;
@@ -2238,7 +2241,7 @@ namespace NetPulse.Bypass
         {
             if (e == null || e.Graphics == null || e.Bounds.Width <= 0 || e.Bounds.Height <= 0) return;
             bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
-            Color bg = selected ? Color.FromArgb(24, 40, 68) : NetPulse7Theme.LogSurface;
+            Color bg = selected ? NetPulse7Theme.CardHoverTop : NetPulse7Theme.LogSurface;
 
             using (SolidBrush bgBrush = new SolidBrush(bg))
             {
@@ -2252,55 +2255,70 @@ namespace NetPulse.Bypass
 
             Color fg = ClassifyLogColor(line);
             Rectangle textRect = new Rectangle(e.Bounds.X + 6, e.Bounds.Y, Math.Max(1, e.Bounds.Width - 10), e.Bounds.Height);
-            TextRenderer.DrawText(
-                e.Graphics,
-                line,
-                Font,
-                textRect,
-                fg,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+
+            // Render leading [HH:mm:ss] / [timestamp] prefix in muted zinc #71717A
+            if (line.Length > 4 && line[0] == '[')
+            {
+                int closeIdx = line.IndexOf(']');
+                if (closeIdx > 1 && closeIdx <= 24 && closeIdx + 1 < line.Length)
+                {
+                    string prefix = line.Substring(0, closeIdx + 1) + " ";
+                    string rest = line.Substring(closeIdx + 1).TrimStart();
+                    Size prefixSz = TextRenderer.MeasureText(e.Graphics, prefix, Font, Size.Empty, TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+                    if (prefixSz.Width < textRect.Width - 16)
+                    {
+                        TextRenderer.DrawText(e.Graphics, prefix, Font, textRect, NetPulse7Theme.TextMuted, flags);
+                        Rectangle restRect = new Rectangle(textRect.X + prefixSz.Width, textRect.Y, Math.Max(1, textRect.Width - prefixSz.Width), textRect.Height);
+                        TextRenderer.DrawText(e.Graphics, rest, Font, restRect, fg, flags);
+                        return;
+                    }
+                }
+            }
+
+            TextRenderer.DrawText(e.Graphics, line, Font, textRect, fg, flags);
         }
 
         private static Color ClassifyLogColor(string line)
         {
-            if (line.IndexOf("Ошибка", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            if (line.IndexOf("[ERR]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("ошибка", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 line.IndexOf("сбой", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 line.IndexOf("FAIL", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return NetPulse7Theme.SoftRose;
             }
-            if (line.IndexOf("Wintun", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                line.IndexOf("античит", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                line.IndexOf("VPN", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                return NetPulse7Theme.Cyan;
-            }
-            if (line.IndexOf("не пройдена", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            if (line.IndexOf("[WARN]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("таймаут", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("повтор", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("предупр", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("не пройдена", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 line.IndexOf("резерв", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 line.IndexOf("откат", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return NetPulse7Theme.Amber;
             }
-            if (line.IndexOf("актив", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            if (line.IndexOf("поднят", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("актив", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 line.IndexOf("восстановлен", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 line.IndexOf("обновлен", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 line.IndexOf("OK", StringComparison.Ordinal) >= 0)
             {
                 return NetPulse7Theme.Emerald;
             }
-            return Color.FromArgb(165, 196, 232);
+            return NetPulse7Theme.TextSecondary;
         }
     }
 
     // =========================================================================
-    // Flagship Obsidian-Glass Right-Click System Tray Context Menu Renderer (7.0)
+    // Flat Matte Carbon Right-Click System Tray Context Menu Renderer (V2)
     // =========================================================================
 
     public sealed class NetPulse7TrayColorTable : ProfessionalColorTable
     {
-        private static readonly Color Surface = Color.FromArgb(12, 19, 34);
-        private static readonly Color Border = Color.FromArgb(38, 56, 88);
-        private static readonly Color Hover = Color.FromArgb(24, 38, 64);
+        private static readonly Color Surface = Color.FromArgb(20, 20, 22);
+        private static readonly Color Border = Color.FromArgb(39, 39, 42);
+        private static readonly Color Hover = Color.FromArgb(34, 34, 39);
 
         public NetPulse7TrayColorTable()
         {
@@ -2326,19 +2344,18 @@ namespace NetPulse.Bypass
     }
 
     /// <summary>
-    /// Flagship Dark Obsidian Tray Menu Renderer for NetPulse 7.0.
-    /// Zero GDI leaks, zero white/gray strips, crisp vector icons, status header card &amp; rounded hover accents.
+    /// Flat Matte Carbon Tray Menu Renderer for NetPulse V2 (#141416 background, #27272A border,
+    /// #222227 hover row, zero neon glow, zero gradients, zero GDI leaks).
     /// </summary>
     public class NetPulse7TrayRenderer : ToolStripProfessionalRenderer, IDisposable
     {
-        private static readonly Color SurfaceTop = Color.FromArgb(15, 24, 42);
-        private static readonly Color SurfaceBottom = Color.FromArgb(10, 16, 29);
-        private static readonly Color HeaderFill = Color.FromArgb(19, 30, 52);
-        private static readonly Color HoverBg = Color.FromArgb(25, 40, 68);
-        private static readonly Color DangerHoverBg = Color.FromArgb(52, 22, 38);
-        private static readonly Color OuterBorder = Color.FromArgb(40, 58, 92);
-        private static readonly Color SepColor = Color.FromArgb(30, 44, 72);
-        private static readonly Color SecondaryText = Color.FromArgb(203, 213, 225);
+        private static readonly Color SurfaceFlat = Color.FromArgb(20, 20, 22);
+        private static readonly Color HeaderFill = Color.FromArgb(24, 24, 28);
+        private static readonly Color HoverBg = Color.FromArgb(34, 34, 39);
+        private static readonly Color DangerHoverBg = Color.FromArgb(44, 22, 24);
+        private static readonly Color OuterBorder = Color.FromArgb(39, 39, 42);
+        private static readonly Color SepColor = Color.FromArgb(39, 39, 42);
+        private static readonly Color SecondaryText = Color.FromArgb(212, 212, 216);
 
         private readonly Func<bool> _isActiveProvider;
         private readonly Func<bool> _isVpnSyncProvider;
@@ -2346,18 +2363,16 @@ namespace NetPulse.Bypass
         private readonly float _scale;
         private readonly Font _fSemibold;
         private readonly Font _fRegular;
+        private readonly SolidBrush _bSurface;
         private readonly SolidBrush _bHeaderFill;
         private readonly SolidBrush _bHover;
         private readonly SolidBrush _bDangerHover;
         private readonly SolidBrush _bEmerald;
         private readonly SolidBrush _bCyan;
         private readonly SolidBrush _bRose;
+        private readonly SolidBrush _bZincAccent;
         private readonly Pen _pBorder;
-        private readonly Pen _pSheen;
         private readonly Pen _pSep;
-        private readonly Pen _pEmeraldHeaderBorder;
-        private readonly Pen _pCyanHeaderBorder;
-        private readonly Pen _pIndigoHeaderBorder;
         private bool _disposed;
 
         public NetPulse7TrayRenderer(
@@ -2373,20 +2388,18 @@ namespace NetPulse.Bypass
             _scale = Math.Max(1.0f, dpiScale);
             RoundedEdges = false;
 
-            _fSemibold = NetPulse7ResourceCache.CreateUiFont(9.0f, FontStyle.Regular, true);
-            _fRegular = NetPulse7ResourceCache.CreateUiFont(8.85f, FontStyle.Regular, false);
+            _fSemibold = NetPulse7ResourceCache.CreateUiFont(8.85f, FontStyle.Regular, true);
+            _fRegular = NetPulse7ResourceCache.CreateUiFont(8.75f, FontStyle.Regular, false);
+            _bSurface = new SolidBrush(SurfaceFlat);
             _bHeaderFill = new SolidBrush(HeaderFill);
             _bHover = new SolidBrush(HoverBg);
             _bDangerHover = new SolidBrush(DangerHoverBg);
             _bEmerald = new SolidBrush(NetPulse7Theme.Emerald);
             _bCyan = new SolidBrush(NetPulse7Theme.Cyan);
             _bRose = new SolidBrush(NetPulse7Theme.Rose);
+            _bZincAccent = new SolidBrush(NetPulse7Theme.TextPrimary);
             _pBorder = new Pen(OuterBorder, 1.0f);
-            _pSheen = new Pen(Color.FromArgb(28, 255, 255, 255), 1.0f);
             _pSep = new Pen(SepColor, 1.0f);
-            _pEmeraldHeaderBorder = new Pen(Color.FromArgb(80, 0, 230, 168), 1.0f);
-            _pCyanHeaderBorder = new Pen(Color.FromArgb(82, 56, 189, 248), 1.0f);
-            _pIndigoHeaderBorder = new Pen(Color.FromArgb(88, 129, 140, 248), 1.0f);
         }
 
         public Font RegularFont { get { return _fRegular; } }
@@ -2400,11 +2413,7 @@ namespace NetPulse.Bypass
             if (_disposed || e == null || e.Graphics == null || e.ToolStrip == null) return;
             Rectangle bounds = new Rectangle(Point.Empty, e.ToolStrip.Size);
             if (bounds.Width <= 1 || bounds.Height <= 1) return;
-
-            using (LinearGradientBrush bg = new LinearGradientBrush(bounds, SurfaceTop, SurfaceBottom, LinearGradientMode.Vertical))
-            {
-                e.Graphics.FillRectangle(bg, bounds);
-            }
+            e.Graphics.FillRectangle(_bSurface, bounds);
         }
 
         protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
@@ -2418,7 +2427,6 @@ namespace NetPulse.Bypass
             if (e.ToolStrip.Width <= 1 || e.ToolStrip.Height <= 1) return;
             Rectangle r = new Rectangle(0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
             e.Graphics.DrawRectangle(_pBorder, r);
-            e.Graphics.DrawLine(_pSheen, 1, 1, Math.Max(1, e.ToolStrip.Width - 2), 1);
         }
 
         protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
@@ -2426,7 +2434,7 @@ namespace NetPulse.Bypass
             if (_disposed || e == null || e.Graphics == null || e.Item == null || e.ToolStrip == null) return;
             if (e.ToolStrip.Width <= 2 || e.Item.Height <= 0) return;
             int y = e.Item.ContentRectangle.Height / 2;
-            int inset = P(10);
+            int inset = P(8);
             int x1 = Math.Max(0, inset - e.Item.Bounds.Left);
             int x2 = Math.Max(x1 + 1, x1 + e.ToolStrip.Width - inset * 2);
             e.Graphics.DrawLine(_pSep, x1, y, x2, y);
@@ -2434,7 +2442,7 @@ namespace NetPulse.Bypass
 
         protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
         {
-            // Custom vector check/toggle rendered in OnRenderMenuItemBackground
+            // Custom vector check rendered in OnRenderMenuItemBackground
         }
 
         protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
@@ -2450,22 +2458,17 @@ namespace NetPulse.Bypass
             bool vpnSync = _isVpnSyncProvider != null && _isVpnSyncProvider();
             bool gameWintun = _isGameWintunProvider != null && _isGameWintunProvider();
 
-            int sideInset = P(5);
+            int sideInset = P(4);
             int localX = Math.Max(0, sideInset - e.Item.Bounds.Left);
             int localW = Math.Max(8, e.ToolStrip.Width - sideInset * 2);
-            Rectangle itemRect = new Rectangle(localX, P(2), localW, Math.Max(8, e.Item.Height - P(4)));
+            Rectangle itemRect = new Rectangle(localX, P(1), localW, Math.Max(8, e.Item.Height - P(2)));
 
             if (tag == "header")
             {
-                using (GraphicsPath hp = NetPulse7Icons.CreateRoundedPath(itemRect, P(7)))
+                using (GraphicsPath hp = NetPulse7Icons.CreateRoundedPath(itemRect, P(5)))
                 {
                     g.FillPath(_bHeaderFill, hp);
-                    Pen hdrBorder = _pSep;
-                    if (active)
-                    {
-                        hdrBorder = vpnSync ? _pCyanHeaderBorder : (gameWintun ? _pIndigoHeaderBorder : _pEmeraldHeaderBorder);
-                    }
-                    g.DrawPath(hdrBorder, hp);
+                    g.DrawPath(_pSep, hp);
                 }
                 DrawTrayGlyph(g, tag, e.Item.Height, active, vpnSync, gameWintun, false, false);
                 return;
@@ -2476,7 +2479,7 @@ namespace NetPulse.Bypass
 
             if (selected)
             {
-                using (GraphicsPath hp = NetPulse7Icons.CreateRoundedPath(itemRect, P(7)))
+                using (GraphicsPath hp = NetPulse7Icons.CreateRoundedPath(itemRect, P(5)))
                 {
                     g.FillPath(isDanger ? _bDangerHover : _bHover, hp);
                 }
@@ -2484,13 +2487,10 @@ namespace NetPulse.Bypass
                 Brush barBrush;
                 if (isDanger || (tag == "toggle" && active)) barBrush = _bRose;
                 else if (tag == "toggle" || tag == "autostart") barBrush = _bEmerald;
-                else barBrush = _bCyan;
+                else barBrush = _bZincAccent;
 
-                Rectangle bar = new Rectangle(itemRect.X + 1, itemRect.Y + P(4), Math.Max(2, P(3)), Math.Max(6, itemRect.Height - P(8)));
-                using (GraphicsPath bp = NetPulse7Icons.CreateRoundedPath(bar, Math.Max(1, P(2))))
-                {
-                    g.FillPath(barBrush, bp);
-                }
+                Rectangle bar = new Rectangle(itemRect.X + 1, itemRect.Y + P(5), Math.Max(2, P(2)), Math.Max(6, itemRect.Height - P(10)));
+                g.FillRectangle(barBrush, bar);
             }
 
             bool isChecked = mi != null && mi.Checked;
@@ -2499,22 +2499,22 @@ namespace NetPulse.Bypass
 
         private void DrawTrayGlyph(Graphics g, string tag, int itemHeight, bool active, bool vpnSync, bool gameWintun, bool selected, bool isChecked)
         {
-            int cx = P(17);
+            int cx = P(16);
             int cy = itemHeight / 2;
 
             if (tag == "header")
             {
                 Color c = active
-                    ? (vpnSync ? NetPulse7Theme.Cyan : (gameWintun ? NetPulse7Theme.Indigo : NetPulse7Theme.Emerald))
+                    ? (vpnSync ? NetPulse7Theme.Cyan : NetPulse7Theme.Emerald)
                     : NetPulse7Theme.TextMuted;
-                NetPulse7Icons.DrawPulseWave(g, new RectangleF(cx - PF(7.5f), cy - PF(6.5f), PF(15f), PF(13f)), c, PF(1.7f));
+                NetPulse7Icons.DrawPulseWave(g, new RectangleF(cx - PF(7.0f), cy - PF(6.0f), PF(14f), PF(12f)), c, PF(1.65f));
                 return;
             }
 
             if (tag == "toggle")
             {
                 Color c = active ? NetPulse7Theme.Rose : NetPulse7Theme.Emerald;
-                using (Pen pen = new Pen(c, PF(1.75f)))
+                using (Pen pen = new Pen(c, PF(1.65f)))
                 {
                     pen.StartCap = LineCap.Round;
                     pen.EndCap = LineCap.Round;
@@ -2529,29 +2529,29 @@ namespace NetPulse.Bypass
             {
                 NetPulse7Icons.DrawTelegramPlane(
                     g,
-                    cx - PF(6.2f),
+                    cx - PF(5.8f),
                     cy,
-                    _scale * 0.90f,
-                    selected ? NetPulse7Theme.Cyan : Color.FromArgb(210, 56, 189, 248),
-                    SurfaceBottom);
+                    _scale * 0.86f,
+                    selected ? NetPulse7Theme.TextPrimary : NetPulse7Theme.TextSecondary,
+                    selected ? HoverBg : SurfaceFlat);
                 return;
             }
 
             if (tag == "probe")
             {
-                NetPulse7Icons.DrawButtonGlyph(g, PillGlyphKind.Probe, cx, cy, selected ? NetPulse7Theme.Cyan : SecondaryText, _scale);
+                NetPulse7Icons.DrawButtonGlyph(g, PillGlyphKind.Probe, cx, cy, selected ? NetPulse7Theme.TextPrimary : NetPulse7Theme.TextSecondary, _scale);
                 return;
             }
 
             if (tag == "refresh")
             {
-                NetPulse7Icons.DrawButtonGlyph(g, PillGlyphKind.Refresh, cx, cy, selected ? NetPulse7Theme.Emerald : NetPulse7Theme.Cyan, _scale);
+                NetPulse7Icons.DrawButtonGlyph(g, PillGlyphKind.Refresh, cx, cy, selected ? NetPulse7Theme.TextPrimary : NetPulse7Theme.TextSecondary, _scale);
                 return;
             }
 
             if (tag == "open")
             {
-                using (Pen pen = new Pen(selected ? NetPulse7Theme.TextPrimary : NetPulse7Theme.TextMuted, PF(1.4f)))
+                using (Pen pen = new Pen(selected ? NetPulse7Theme.TextPrimary : NetPulse7Theme.TextMuted, PF(1.35f)))
                 {
                     int sz = P(10);
                     Rectangle box = new Rectangle(cx - sz / 2, cy - sz / 2, sz, sz);
@@ -2572,9 +2572,9 @@ namespace NetPulse.Bypass
                 {
                     if (isChecked)
                     {
-                        using (SolidBrush fill = new SolidBrush(Color.FromArgb(38, 0, 230, 168)))
-                        using (Pen border = new Pen(NetPulse7Theme.Emerald, PF(1.3f)))
-                        using (Pen chk = new Pen(NetPulse7Theme.Emerald, PF(1.85f)))
+                        using (SolidBrush fill = new SolidBrush(NetPulse7Theme.EmeraldDeep))
+                        using (Pen border = new Pen(NetPulse7Theme.Emerald, PF(1.2f)))
+                        using (Pen chk = new Pen(NetPulse7Theme.Emerald, PF(1.75f)))
                         {
                             g.FillPath(fill, bp);
                             g.DrawPath(border, bp);
@@ -2591,7 +2591,7 @@ namespace NetPulse.Bypass
                     }
                     else
                     {
-                        using (Pen border = new Pen(selected ? SecondaryText : NetPulse7Theme.TextMuted, PF(1.25f)))
+                        using (Pen border = new Pen(selected ? SecondaryText : NetPulse7Theme.TextMuted, PF(1.2f)))
                         {
                             g.DrawPath(border, bp);
                         }
@@ -2602,11 +2602,11 @@ namespace NetPulse.Bypass
 
             if (tag == "danger")
             {
-                using (Pen pen = new Pen(selected ? NetPulse7Theme.Rose : Color.FromArgb(195, 251, 113, 133), PF(1.65f)))
+                using (Pen pen = new Pen(selected ? NetPulse7Theme.SoftRose : NetPulse7Theme.TextMuted, PF(1.55f)))
                 {
                     pen.StartCap = LineCap.Round;
                     pen.EndCap = LineCap.Round;
-                    float d = PF(4.2f);
+                    float d = PF(4.0f);
                     g.DrawLine(pen, cx - d, cy - d, cx + d, cy + d);
                     g.DrawLine(pen, cx + d, cy - d, cx - d, cy + d);
                 }
@@ -2621,7 +2621,6 @@ namespace NetPulse.Bypass
             string tag = (e.Item.Tag as string) ?? "";
             bool active = _isActiveProvider != null && _isActiveProvider();
             bool vpnSync = _isVpnSyncProvider != null && _isVpnSyncProvider();
-            bool gameWintun = _isGameWintunProvider != null && _isGameWintunProvider();
             bool selected = e.Item.Selected && e.Item.Enabled;
 
             Font font = (tag == "header" || tag == "toggle") ? _fSemibold : _fRegular;
@@ -2659,11 +2658,11 @@ namespace NetPulse.Bypass
                 Color dotColor;
                 if (e.Text[0] == '●')
                 {
-                    dotColor = vpnSync ? NetPulse7Theme.Cyan : (gameWintun ? NetPulse7Theme.Indigo : NetPulse7Theme.Emerald);
+                    dotColor = vpnSync ? NetPulse7Theme.Cyan : NetPulse7Theme.Emerald;
                 }
                 else if (e.Text[0] == '◌')
                 {
-                    dotColor = NetPulse7Theme.Cyan;
+                    dotColor = NetPulse7Theme.Amber;
                 }
                 else
                 {
@@ -2694,18 +2693,16 @@ namespace NetPulse.Bypass
             _disposed = true;
             SafeDispose(_fSemibold);
             SafeDispose(_fRegular);
+            SafeDispose(_bSurface);
             SafeDispose(_bHeaderFill);
             SafeDispose(_bHover);
             SafeDispose(_bDangerHover);
             SafeDispose(_bEmerald);
             SafeDispose(_bCyan);
             SafeDispose(_bRose);
+            SafeDispose(_bZincAccent);
             SafeDispose(_pBorder);
-            SafeDispose(_pSheen);
             SafeDispose(_pSep);
-            SafeDispose(_pEmeraldHeaderBorder);
-            SafeDispose(_pCyanHeaderBorder);
-            SafeDispose(_pIndigoHeaderBorder);
         }
     }
 }

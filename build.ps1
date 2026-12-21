@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $OutExe = Join-Path $DistDir "NetPulse.exe"
-$OutZip = Join-Path $DistDir "NetPulse-v7.0.0-Portable.zip"
+$OutZip = Join-Path $DistDir "NetPulse-v2.0.0-Portable.zip"
 $GuideTxt = Join-Path $DistDir "HOW_TO_USE_RU.txt"
 $Manifest = Join-Path $SrcDir "app.manifest"
 $AppIcon = Join-Path $SrcDir "netpulse.ico"
@@ -54,7 +54,7 @@ if (Test-Path $LegacyLockedDir) {
     }
 }
 
-foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip", "NetPulse-v6.6.0-Portable.zip", "NetPulse-v6.7.0-Portable.zip")) {
+foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip", "NetPulse-v6.6.0-Portable.zip", "NetPulse-v6.7.0-Portable.zip", "NetPulse-v7.0.0-Portable.zip")) {
     $p = Join-Path $DistDir $oldArtifact
     if (Test-Path $p) {
         try {
@@ -190,7 +190,7 @@ function Invoke-NetPulseCompile {
 $StageExe = Join-Path $DistDir "NetPulse.stage.exe"
 if (Test-Path $StageExe) { Remove-Item -Force $StageExe -ErrorAction SilentlyContinue }
 
-Write-Host "Compiling clean standalone single-file NetPulse.exe v7.0.0.0 (requireAdministrator, zero UPX/obfuscation)..."
+Write-Host "Compiling clean standalone single-file NetPulse.exe v2.0.0.0 (requireAdministrator, zero UPX/obfuscation)..."
 Invoke-NetPulseCompile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe"
 
 if (Test-Path $OutExe) {
@@ -224,35 +224,31 @@ $FileInfo = Get-Item $OutExe
 $Sha256 = Get-Sha256Hex $OutExe
 Write-Host "Successfully built: $($FileInfo.FullName) ($($FileInfo.Length) bytes, SHA256=$Sha256)"
 
-# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v7.0.0
+# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v2.0.0
 $GuideLines = @(
     "======================================================================",
-    "  NetPulse v7.0.0 — Новый интерфейс, 0 мс в играх и мгновенный отклик",
-    "  (1 файл .exe · YouTube и Shorts · Discord · Telegram · Игры · Все сайты)",
+    "  NetPulse v2.0.0 — Новый матовый дизайн, SoundCloud и быстрый WARP",
+    "  (1 файл .exe · YouTube · Shorts · SoundCloud · Discord · Telegram · Игры)",
     "======================================================================",
     "",
-    "NetPulse 7.0 (NetPulse.exe) — простая программа в одном файле для Windows,",
-    "которая убирает блокировки и задержки: игры запускаются и заходят в матчи",
-    "сразу, YouTube и Shorts открываются с первого раза, Discord и Telegram",
-    "отвечают мгновенно — без выбора режимов и сложных настроек.",
+    "NetPulse 2.0 (NetPulse.exe) — строгая лёгкая утилита в одном файле для",
+    "Windows: игры запускаются и работают без задержек (0 мс), YouTube, Shorts,",
+    "SoundCloud, Discord и Telegram открываются сразу без выбора режимов.",
     "",
-    "Главное в NetPulse 7.0:",
-    "  • Игры без задержек при запуске и в матче:",
-    "    - Игровой трафик (Dead by Daylight, Roblox, Steam/CS2, Valorant и др.)",
-    "      идёт напрямую (0 мс лишней задержки), вход в игру не подвисает;",
-    "    - При запуске античитов (EAC, BattlEye, Vanguard, FACEIT) защита",
-    "      мгновенно перестраивается без обрыва связи и ошибок запуска.",
-    "  • Новый интерфейс 7.0 с живым откликом всех сервисов:",
-    "    - Одна главная кнопка включения, живой пинг YouTube, Shorts, Discord,",
-    "      Telegram и статус игр/античитов прямо на экране;",
-    "    - Кнопка «Подключить Telegram» в 1 клик и аккуратное тёмное меню в трее.",
-    "  • Стабильный YouTube, Shorts, Discord и мгновенный Telegram 24/7:",
-    "    - Ролики и голос работают ровно даже при сворачивании в трей Windows 11;",
-    "    - Сообщения и медиа в Telegram уходят сразу без 2–3-секундных пауз.",
-    "  • Умная работа с VPN и российскими сайтами:",
-    "    - Российские сайты и банки открываются напрямую, как обычно;",
-    "    - При включении любого VPN автоматически синхронизируется с ним и",
-    "      сразу возвращает полную защиту после отключения VPN.",
+    "Главное в NetPulse 2.0:",
+    "  • Новый строгий интерфейс NetPulse V2 (матовый графит без лишних эффектов):",
+    "    - Компактная горизонтальная панель управления и единая таблица сервисов;",
+    "    - Живой отклик YouTube, Shorts, SoundCloud, Discord Voice, Telegram и игр;",
+    "    - Сдержанный тёмный трей и цветная консоль диагностики по типам событий.",
+    "  • Полная поддержка SoundCloud (сайт, API, стримы и статика):",
+    "    - soundcloud.com, sndcdn.com, soundcloud.cloud, sc-static.net,",
+    "      soundcloud.app.goo.gl включены в DoH, PAC, Wintun NRPT и проверку связи.",
+    "  • Быстрый и тихий WARP MASQUE H2 (без спама ошибок):",
+    "    - Проверенные IP Cloudflare API опрашиваются параллельно в первую очередь;",
+    "    - Экспоненциальный backoff (6→15→30→60→120с) и дедупликация сообщений.",
+    "  • Игры без задержек (0 мс) и умная работа с VPN:",
+    "    - Российские сайты и банки идут напрямую, игры/античиты совместимы,",
+    "      а при включении своего VPN защита автоматически синхронизируется.",
     "",
     "----------------------------------------------------------------------",
     "БЫСТРЫЙ СТАРТ (3 ШАГА)",
@@ -271,7 +267,7 @@ $GuideLines = @(
 [System.IO.File]::WriteAllText($GuideTxt, ($GuideLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Successfully generated guide: $GuideTxt"
 
-# Package NetPulse-v7.0.0-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
+# Package NetPulse-v2.0.0-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
 if (Test-Path $OutZip) {
     Remove-Item -Force $OutZip
 }
