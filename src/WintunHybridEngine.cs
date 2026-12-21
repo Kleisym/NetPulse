@@ -279,7 +279,7 @@ namespace NetPulse.Bypass
         internal const int ActiveBridgeIdleTimeoutMinutes = 45;
         internal const int ActiveMasqueBridgeHalfClosedTimeoutSeconds = 60;
         internal const int ActiveMasqueBridgeIdleTimeoutMinutes = 15;
-        internal const int AutoRescuedDeadGgcMasqueIdleTimeoutMinutes = 2;
+        internal const int AutoRescuedDeadGgcMasqueIdleTimeoutMinutes = 15;
         internal const int MidStreamThrottleConfirmThreshold = 2;
         internal const int MidStreamThrottleConfirmWindowSeconds = 60;
         private static readonly long MidStreamThrottleConfirmWindowTicks = TimeSpan.FromSeconds(MidStreamThrottleConfirmWindowSeconds).Ticks;
@@ -368,18 +368,22 @@ namespace NetPulse.Bypass
         internal const int GameParallelRaceBudgetMs = 1400;
         internal const int SingleRecordOnlyHostTtlMinutes = 30;
         internal const int NonGgcWarmMasqueHedgeDelayMs = 900;
-        internal const int PostTlsStallThresholdMs = 1800;
+        internal const int PostTlsStallThresholdMs = 2600;
         internal const long PostTlsStallMaxRxBytes = 65536;
-        internal const int PostTlsStallMaxGlobalCallbacks = 16;
-        internal const int LocalIspGgcPostTlsStallThresholdMs = 850;
-        internal const int LocalIspGgcRetryStallThresholdMs = 450;
+        internal const int PostTlsStallMaxGlobalCallbacks = 6;
+        internal const int LocalIspGgcPostTlsStallThresholdMs = 2200;
+        internal const int LocalIspGgcRetryStallThresholdMs = 1400;
+        internal const int LocalIspGgcReusedPostTlsStallThresholdMs = 3500;
+        internal const long LocalIspGgcReusedMinRxBytes = 262144;
+        internal const int LocalIspGgcReusedMinResponses = 4;
         internal const int LocalIspGgcRetryStallWindowMs = 2000;
         internal const int LocalIspGgcRetryStallCountThreshold = 2;
-        internal const int LocalIspGgcMinRequestBytesForStall = 96;
-        internal const int LocalIspGgcMinWriteBytesForStall = 32;
+        internal const int LocalIspGgcMinRequestBytesForStall = 160;
+        internal const int LocalIspGgcMinWriteBytesForStall = 96;
         private const long PostTlsStallThresholdTicks = PostTlsStallThresholdMs * TimeSpan.TicksPerMillisecond;
         private const long LocalIspGgcPostTlsStallThresholdTicks = LocalIspGgcPostTlsStallThresholdMs * TimeSpan.TicksPerMillisecond;
         private const long LocalIspGgcRetryStallThresholdTicks = LocalIspGgcRetryStallThresholdMs * TimeSpan.TicksPerMillisecond;
+        private const long LocalIspGgcReusedPostTlsStallThresholdTicks = LocalIspGgcReusedPostTlsStallThresholdMs * TimeSpan.TicksPerMillisecond;
         private const long LocalIspGgcRetryStallWindowTicks = LocalIspGgcRetryStallWindowMs * TimeSpan.TicksPerMillisecond;
         private static readonly long SingleRecordOnlyHostTtlTicks = TimeSpan.FromMinutes(SingleRecordOnlyHostTtlMinutes).Ticks;
         private static readonly long Dead443ClusterParentTtlTicks = TimeSpan.FromMinutes(30).Ticks;
@@ -566,6 +570,8 @@ namespace NetPulse.Bypass
         private long _surgicalMasqueFallbacks;
         private long _postTlsStallPromotions;
         private long _clientCertRejectSelfHeals;
+        private long _tunRingFullDrops;
+        private long _lazyClientHelloBypasses;
         private int _activeAsyncTcpBridges;
         [ThreadStatic]
         private static int _tlsWorkerAntiThrottleEpochPlusOne;
@@ -579,6 +585,8 @@ namespace NetPulse.Bypass
         public long SurgicalMasqueFallbacks { get { return Interlocked.Read(ref _surgicalMasqueFallbacks); } }
         public long PostTlsStallPromotions { get { return Interlocked.Read(ref _postTlsStallPromotions); } }
         public long ClientCertRejectSelfHeals { get { return Interlocked.Read(ref _clientCertRejectSelfHeals); } }
+        internal long TunRingFullDropsForTest { get { return Interlocked.Read(ref _tunRingFullDrops); } }
+        internal long LazyClientHelloBypassesForTest { get { return Interlocked.Read(ref _lazyClientHelloBypasses); } }
         public int ActiveAsyncTcpBridges { get { return Volatile.Read(ref _activeAsyncTcpBridges); } }
 
         private static void SyncWorkerThreadAntiThrottle()
@@ -882,6 +890,31 @@ namespace NetPulse.Bypass
         private int _pendingTunDnsPhysicalQueries;
         private long _tunDnsHandledCount;
         internal const int MaxConcurrentMasqueBridges = 32;
+        internal const int MaxConcurrentTlsRaceLegs = 24;
+        internal const int WintunRingFullMaxRetries = 64;
+        private static readonly SemaphoreSlim _tlsRaceLegSemaphore =
+            new SemaphoreSlim(MaxConcurrentTlsRaceLegs, MaxConcurrentTlsRaceLegs);
+        private static int _tlsRaceLegsActive;
+        private static long _tlsRaceInlineFallbacks;
+        internal static int ActiveTlsRaceLegsForTest => Volatile.Read(ref _tlsRaceLegsActive);
+        internal static long TlsRaceInlineFallbacksForTest => Interlocked.Read(ref _tlsRaceInlineFallbacks);
+
+        internal static bool TryAcquireTlsRaceLegSlot()
+        {
+            if (_tlsRaceLegSemaphore.Wait(0))
+            {
+                Interlocked.Increment(ref _tlsRaceLegsActive);
+                return true;
+            }
+            return false;
+        }
+
+        internal static void ReleaseTlsRaceLegSlot()
+        {
+            Interlocked.Decrement(ref _tlsRaceLegsActive);
+            _tlsRaceLegSemaphore.Release();
+        }
+
         private int _activeMasqueBridgeSlots;
         private int _ggcBridgesAwaitingRemoteCount;
         private long _backgroundDeadGgcProbesTriggered;
@@ -4213,8 +4246,8 @@ namespace NetPulse.Bypass
             Interlocked.Increment(ref _postTlsStallPromotions);
             bool isLocalIspGgc = IsLocalIspOrNonGoogleGgc(dstIpHostOrder, strategyKey);
             // Local ISP GGC cold SABR cache misses (e.g. 95.181.16.12 hanging 9s on uncached Short):
-            // abort ONLY the stalled request at 850ms (450ms on retry within 2s) and NEVER evict its healthy strategy cache
-            // or blacklist its IP (hot videos stream at 240-340 Mbps on the exact same cached strategy!).
+            // abort ONLY the stalled request at 2200ms (1400ms on retry within 2s, 3500ms on heavily-reused streams)
+            // and NEVER evict its healthy strategy cache or blacklist its IP (hot videos stream at 240-340 Mbps on the same cached strategy!).
             if (!isLocalIspGgc && !string.IsNullOrEmpty(strategyKey))
             {
                 EvictTunStrategyCache(strategyKey);
@@ -4252,6 +4285,13 @@ namespace NetPulse.Bypass
                 }
                 return false;
             }
+        }
+
+        internal static bool IsMidStreamThrottleSocketError(SocketError err)
+        {
+            return err == SocketError.ConnectionReset ||
+                   err == SocketError.ConnectionAborted ||
+                   err == SocketError.NetworkReset;
         }
 
         private void OnBridgeMidStreamThrottle(string strategyKey, string dstIpStr, UserspaceDesyncStrategy throttledStrategy, bool isYoutube)
@@ -5199,16 +5239,18 @@ namespace NetPulse.Bypass
             private readonly int _id;
             private readonly TunTcpStream _tunStream;
             private readonly Socket _remoteSock;
-            private readonly string _strategyKey;
+            private string _strategyKey;
             private readonly string _dstIpStr;
             private readonly uint _dstIpHostOrder;
             private readonly ushort _dstPort;
-            private readonly UserspaceDesyncStrategy _strategy;
-            private readonly bool _isTlsBypassed;
+            private UserspaceDesyncStrategy _strategy;
+            private int _isTlsBypassed;
             private readonly bool _isYoutube;
             private readonly bool _isYoutubeOrGgcBridge;
             private readonly bool _isLocalIspGgcBridge;
             private readonly bool _ignoreOwnerRunning;
+            private int _lazyClientHelloPending;
+            private int _lazyHelloAccumLen;
 
             private readonly SocketAsyncEventArgs _r2cSaea;
             private readonly SocketAsyncEventArgs _c2rSaea;
@@ -5274,7 +5316,9 @@ namespace NetPulse.Bypass
                 bool isTlsBypassed,
                 bool isYoutube,
                 long initialRemoteBytes,
-                bool ignoreOwnerRunning = false)
+                bool ignoreOwnerRunning = false,
+                bool lazyClientHelloBypass = false,
+                int initialPostTlsResponses = 0)
             {
                 _owner = owner;
                 _id = id;
@@ -5285,13 +5329,15 @@ namespace NetPulse.Bypass
                 _dstIpHostOrder = dstIpHostOrder;
                 _dstPort = dstPort;
                 _strategy = strategy;
-                _isTlsBypassed = isTlsBypassed;
+                _isTlsBypassed = isTlsBypassed ? 1 : 0;
                 _isYoutube = isYoutube;
                 // Restrict post-TLS stall watchdog STRICTLY to googlevideo.com (NEVER arbitrary Google 74.125/173.194/208.117 API/Docs/Gmail/FCM/SSE!)
                 _isYoutubeOrGgcBridge = isYoutube && IsGoogleVideoHost(strategyKey);
                 _isLocalIspGgcBridge = _isYoutubeOrGgcBridge && IsLocalIspOrNonGoogleGgc(dstIpHostOrder, strategyKey);
                 _ignoreOwnerRunning = ignoreOwnerRunning;
+                _lazyClientHelloPending = (lazyClientHelloBypass && !isTlsBypassed) ? 1 : 0;
                 _remoteBytesForwarded = initialRemoteBytes;
+                _postTlsRemoteResponsesReceived = initialPostTlsResponses > 0 ? initialPostTlsResponses : 0;
                 long startTicks = owner.NowUtcTicks();
                 LastActivityTicks = startTicks;
                 _lastRemoteRecvTicks = startTicks;
@@ -5314,7 +5360,7 @@ namespace NetPulse.Bypass
 
             private void MarkAwaitingGgcRemote(bool awaiting)
             {
-                if (!_isYoutubeOrGgcBridge || !_isTlsBypassed || _dstPort != 443) return;
+                if (!_isYoutubeOrGgcBridge || Volatile.Read(ref _isTlsBypassed) == 0 || _dstPort != 443) return;
                 bool needArm = false;
                 lock (_r2cTimerLock)
                 {
@@ -5351,7 +5397,7 @@ namespace NetPulse.Bypass
 
             public bool CheckAndAbortIfPostTlsStalled(long nowTicks)
             {
-                if (!_isYoutubeOrGgcBridge || !_isTlsBypassed || _dstPort != 443)
+                if (!_isYoutubeOrGgcBridge || Volatile.Read(ref _isTlsBypassed) == 0 || _dstPort != 443)
                     return false;
                 if (Volatile.Read(ref _aborted) != 0 ||
                     Volatile.Read(ref _r2cFinished) != 0 ||
@@ -5367,25 +5413,33 @@ namespace NetPulse.Bypass
                 if (lastSend <= 0 || lastSend < lastRecv)
                     return false;
 
-                // Require minimum real request bytes on BOTH local ISP and global Google GGCs so tiny H2 WINDOW_UPDATE/PING
-                // frames cannot arm a false post-TLS stall abort.
+                // Require minimum real request bytes (>=160B from >=96B writes) on BOTH local ISP and global Google GGCs
+                // so tiny H2 WINDOW_UPDATE (35B), RST_STREAM (35B), and PING (39B) frames can NEVER arm a false stall abort.
                 if (Interlocked.Read(ref _awaitingRequestBytes) < LocalIspGgcMinRequestBytesForStall)
                     return false;
 
                 long thresholdTicks;
                 if (_isLocalIspGgcBridge)
                 {
-                    // Local ISP GGC (e.g. 95.181.16.12): per-request cold-SABR stall killer (NO 128KB or >2 callback cap
-                    // so reused HTTP/1.1 keep-alive sockets still abort promptly instead of hanging 7.4-9.1s!).
-                    // Use 850ms until 2 stalls hit same IP within 2s, then tighten to 450ms for Chrome's retry loop.
-                    thresholdTicks = _owner.HasRecentLocalIspGgcStall(_dstIpHostOrder, nowTicks)
-                        ? LocalIspGgcRetryStallThresholdTicks
-                        : LocalIspGgcPostTlsStallThresholdTicks;
+                    // Local ISP GGC (e.g. 95.181.16.12): protect heavily-reused live video streams (>=256KB & >4 responses)
+                    // up to 3500ms; fresh sockets abort cold-SABR 9s misses at 2200ms (1400ms on retry within 2s).
+                    bool isHeavilyReused = Interlocked.Read(ref _remoteBytesForwarded) >= LocalIspGgcReusedMinRxBytes &&
+                        Volatile.Read(ref _postTlsRemoteResponsesReceived) > LocalIspGgcReusedMinResponses;
+                    if (isHeavilyReused)
+                    {
+                        thresholdTicks = LocalIspGgcReusedPostTlsStallThresholdTicks;
+                    }
+                    else
+                    {
+                        thresholdTicks = _owner.HasRecentLocalIspGgcStall(_dstIpHostOrder, nowTicks)
+                            ? LocalIspGgcRetryStallThresholdTicks
+                            : LocalIspGgcPostTlsStallThresholdTicks;
+                    }
                 }
                 else
                 {
                     // Global Google GGC (74.125.*, 173.194.*, 208.117.224+): byte-gated 16KB TSPU freeze detection
-                    // (<64KB forwarded and <=16 callbacks) at 1800ms (fixes H2 NewSessionTicket+SETTINGS+DATA >2 bug!).
+                    // (<64KB forwarded and <=6 callbacks) at 2600ms so background H2/load jitter never falsely blacklists live IPs.
                     if (Interlocked.Read(ref _remoteBytesForwarded) >= PostTlsStallMaxRxBytes)
                         return false;
                     if (Volatile.Read(ref _postTlsRemoteResponsesReceived) > PostTlsStallMaxGlobalCallbacks)
@@ -5493,7 +5547,7 @@ namespace NetPulse.Bypass
                 if (Interlocked.Exchange(ref _aborted, 1) != 0) return;
                 MarkAwaitingGgcRemote(false);
                 DisarmR2cRetryTimer(false);
-                try { _remoteSock.Close(); } catch { }
+                AbortCloseRaceSocket(_remoteSock);
                 try { _tunStream.Abort(); } catch { }
                 if (Volatile.Read(ref _r2cFinished) == 0)
                 {
@@ -5573,11 +5627,8 @@ namespace NetPulse.Bypass
 
             private void CheckMidStreamThrottleOnRemoteError(SocketError err)
             {
-                if (!_isTlsBypassed || string.IsNullOrEmpty(_strategyKey)) return;
-                if (err != SocketError.ConnectionReset &&
-                    err != SocketError.ConnectionAborted &&
-                    err != SocketError.TimedOut &&
-                    err != SocketError.NetworkReset)
+                if (Volatile.Read(ref _isTlsBypassed) == 0 || string.IsNullOrEmpty(_strategyKey)) return;
+                if (!IsMidStreamThrottleSocketError(err))
                     return;
 
                 long total = Interlocked.Read(ref _remoteBytesForwarded);
@@ -5786,7 +5837,10 @@ namespace NetPulse.Bypass
                         long c2rNowTicks = _owner.NowUtcTicks();
                         Interlocked.Exchange(ref LastActivityTicks, c2rNowTicks);
                         Interlocked.Exchange(ref _lastClientSendTicks, c2rNowTicks);
-                        if (_c2rIoBytes >= LocalIspGgcMinWriteBytesForStall)
+                        if (_isYoutubeOrGgcBridge &&
+                            Volatile.Read(ref _isTlsBypassed) != 0 &&
+                            _dstPort == 443 &&
+                            _c2rIoBytes >= LocalIspGgcMinWriteBytesForStall)
                         {
                             long reqBytes = Interlocked.Add(ref _awaitingRequestBytes, _c2rIoBytes);
                             if (reqBytes >= LocalIspGgcMinRequestBytesForStall &&
@@ -5844,12 +5898,110 @@ namespace NetPulse.Bypass
                         continue;
                     }
 
+                    if (Volatile.Read(ref _lazyClientHelloPending) != 0)
+                    {
+                        bool lazyEof = false, lazyAborted = false;
+                        int availCap = _c2rBuf.Length - _lazyHelloAccumLen;
+                        int lazyRead = availCap > 0
+                            ? _tunStream.TryReadNonBlocking(_c2rBuf, _lazyHelloAccumLen, availCap, _onTunRxReadyDelegate, out lazyEof, out lazyAborted)
+                            : 0;
+                        if (lazyRead > 0)
+                        {
+                            _lazyHelloAccumLen += lazyRead;
+                            Interlocked.Exchange(ref LastActivityTicks, _owner.NowUtcTicks());
+
+                            if (_lazyHelloAccumLen < 11 &&
+                                _c2rBuf[0] == 0x16 &&
+                                (_lazyHelloAccumLen < 2 || _c2rBuf[1] == 0x03) &&
+                                (_lazyHelloAccumLen < 6 || _c2rBuf[5] == 0x01))
+                            {
+                                continue;
+                            }
+
+                            if (_lazyHelloAccumLen >= 11 && TlsDpiSplitter.LooksLikeClientHello(_c2rBuf, _lazyHelloAccumLen))
+                            {
+                                int expectedHelloLen = TlsDpiSplitter.ExpectedClientHelloLength(_c2rBuf, _lazyHelloAccumLen);
+                                if (expectedHelloLen > _lazyHelloAccumLen && expectedHelloLen <= _c2rBuf.Length)
+                                {
+                                    continue;
+                                }
+
+                                Volatile.Write(ref _lazyClientHelloPending, 0);
+                                int totalAccum = _lazyHelloAccumLen;
+                                _lazyHelloAccumLen = 0;
+                                int helloLen = (expectedHelloLen >= 5 && expectedHelloLen <= totalAccum) ? expectedHelloLen : totalAccum;
+                                int trailingLen = totalAccum - helloLen;
+
+                                int lazySendResult = TrySendLazyClientHello(_c2rBuf, helloLen);
+                                if (lazySendResult < 0)
+                                {
+                                    AbortBridge();
+                                    FinishC2R(isError: true);
+                                    return;
+                                }
+                                if (lazySendResult > 0)
+                                {
+                                    Interlocked.Add(ref _clientBytesSent, helloLen);
+                                    long sentNow = _owner.NowUtcTicks();
+                                    Interlocked.Exchange(ref LastActivityTicks, sentNow);
+                                    Interlocked.Exchange(ref _lastClientSendTicks, sentNow);
+                                    if (trailingLen > 0)
+                                    {
+                                        Interlocked.Add(ref _clientBytesSent, trailingLen);
+                                        _c2rPendingOff = helloLen;
+                                        _c2rPendingLen = trailingLen;
+                                    }
+                                    continue;
+                                }
+                                Interlocked.Add(ref _clientBytesSent, totalAccum);
+                                _c2rPendingOff = 0;
+                                _c2rPendingLen = totalAccum;
+                                continue;
+                            }
+
+                            Volatile.Write(ref _lazyClientHelloPending, 0);
+                            int plainLen = _lazyHelloAccumLen;
+                            _lazyHelloAccumLen = 0;
+                            Interlocked.Add(ref _clientBytesSent, plainLen);
+                            _c2rPendingOff = 0;
+                            _c2rPendingLen = plainLen;
+                            continue;
+                        }
+                        if (lazyEof)
+                        {
+                            Volatile.Write(ref _lazyClientHelloPending, 0);
+                            if (_lazyHelloAccumLen > 0)
+                            {
+                                int flushLen = _lazyHelloAccumLen;
+                                _lazyHelloAccumLen = 0;
+                                Interlocked.Add(ref _clientBytesSent, flushLen);
+                                _c2rPendingOff = 0;
+                                _c2rPendingLen = flushLen;
+                                continue;
+                            }
+                            FinishC2R(isError: false);
+                            return;
+                        }
+                        if (lazyAborted)
+                        {
+                            Volatile.Write(ref _lazyClientHelloPending, 0);
+                            _lazyHelloAccumLen = 0;
+                            AbortBridge();
+                            FinishC2R(isError: true);
+                            return;
+                        }
+
+                        if (Interlocked.CompareExchange(ref _c2rPumpState, 0, 1) == 1) return;
+                        Volatile.Write(ref _c2rPumpState, 1);
+                        continue;
+                    }
+
                     bool eof, aborted;
                     int read = _tunStream.TryReadNonBlocking(_c2rBuf, 0, _c2rBuf.Length, _onTunRxReadyDelegate, out eof, out aborted);
                     if (read > 0)
                     {
                         long prevClientSent = Interlocked.Add(ref _clientBytesSent, read) - read;
-                        if (_isTlsBypassed &&
+                        if (Volatile.Read(ref _isTlsBypassed) != 0 &&
                             !_isYoutube &&
                             prevClientSent < 16384 &&
                             !string.IsNullOrEmpty(_strategyKey) &&
@@ -5880,6 +6032,136 @@ namespace NetPulse.Bypass
                     if (Interlocked.CompareExchange(ref _c2rPumpState, 0, 1) == 1) return;
                     Volatile.Write(ref _c2rPumpState, 1);
                 }
+            }
+
+            // Returns: 1 = bypassed & sent synchronously, 0 = send intact via async path, -1 = socket error
+            private int TrySendLazyClientHello(byte[] buf, int len)
+            {
+                bool fullVpn = _owner._vpnPausedRoutes || NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive;
+                if (fullVpn) return 0;
+
+                string sni = TlsDpiSplitter.ExtractSniHostname(buf, len);
+                bool isSharedCdnIp = IspStrategyCore.IsSharedAnycastCdnIpv4(_dstIpHostOrder);
+                if (!string.IsNullOrEmpty(sni) && !isSharedCdnIp)
+                {
+                    _owner.BackfillHostHintByIp(_dstIpHostOrder, sni);
+                }
+                string hostHint = !string.IsNullOrEmpty(sni) ? sni : _strategyKey;
+                string strategyKey = !string.IsNullOrEmpty(hostHint) ? hostHint.ToLowerInvariant() : _dstIpStr;
+                TunTcpHandlingMode mode = ClassifyTunTcpMode(hostHint, false);
+
+                if (mode == TunTcpHandlingMode.DirectPassthrough || mode == TunTcpHandlingMode.RfcSafeAntiCheatSplit)
+                    return 0;
+
+                UserspaceDesyncStrategy chosenStrat;
+                bool usePreOob = false;
+                int attempt = 0;
+                bool useOobHostileSend = false;
+                bool useSingleRecordGameSend = false;
+
+                UserspaceDesyncStrategy cachedStrat;
+                bool cachedPreOob;
+                int ignoredLastMs;
+                bool hasCached = _owner.TryGetCachedTunStrategy(strategyKey, out cachedStrat, out cachedPreOob, out ignoredLastMs);
+                bool isSingleRecordOnly = _owner.IsSingleRecordOnlyHost(strategyKey);
+
+                if (mode == TunTcpHandlingMode.RfcSafeGameSplit)
+                {
+                    if (hasCached && cachedStrat != UserspaceDesyncStrategy.OobSniSplit &&
+                        (!isSingleRecordOnly || !IsMultiRecordDesyncStrategy(cachedStrat)))
+                    {
+                        chosenStrat = cachedStrat;
+                    }
+                    else
+                    {
+                        chosenStrat = UserspaceDesyncStrategy.SldRecord3Tcp1BFlush;
+                    }
+                    useSingleRecordGameSend = (chosenStrat == UserspaceDesyncStrategy.SldRecord3Tcp1BFlush);
+                }
+                else if (!string.IsNullOrEmpty(hostHint) && PacketDesyncCodec.IsOobHostileOrCloudFrontHost(hostHint))
+                {
+                    chosenStrat = (hasCached && cachedStrat != UserspaceDesyncStrategy.OobSniSplit)
+                        ? cachedStrat
+                        : UserspaceDesyncStrategy.Compact4Tcp16;
+                    useOobHostileSend = true;
+                }
+                else if (mode == TunTcpHandlingMode.YoutubeShortsOobSplit ||
+                         IsDiscordTcpRaceHost(hostHint) ||
+                         (string.IsNullOrEmpty(hostHint) && IsKnownGgcSubnetIpv4(_dstIpHostOrder)))
+                {
+                    if (hasCached)
+                    {
+                        chosenStrat = cachedStrat;
+                        usePreOob = (chosenStrat == UserspaceDesyncStrategy.OobSniSplit && cachedPreOob);
+                        attempt = (chosenStrat == UserspaceDesyncStrategy.OobSniSplit && !cachedPreOob) ? 1 : 0;
+                    }
+                    else if (!string.IsNullOrEmpty(strategyKey) &&
+                             strategyKey.EndsWith(".googleapis.com", StringComparison.OrdinalIgnoreCase))
+                    {
+                        chosenStrat = UserspaceDesyncStrategy.Compact4Tcp16;
+                    }
+                    else
+                    {
+                        chosenStrat = UserspaceDesyncStrategy.OobSniSplit;
+                        usePreOob = true;
+                    }
+                }
+                else
+                {
+                    if (hasCached && (!isSingleRecordOnly || !IsMultiRecordDesyncStrategy(cachedStrat)))
+                    {
+                        chosenStrat = cachedStrat;
+                        usePreOob = (chosenStrat == UserspaceDesyncStrategy.OobSniSplit && cachedPreOob);
+                        attempt = (chosenStrat == UserspaceDesyncStrategy.OobSniSplit && !cachedPreOob) ? 1 : 0;
+                        useSingleRecordGameSend = (chosenStrat == UserspaceDesyncStrategy.SldRecord3Tcp1BFlush);
+                    }
+                    else if (isSingleRecordOnly)
+                    {
+                        chosenStrat = UserspaceDesyncStrategy.SldRecord3Tcp1BFlush;
+                        useSingleRecordGameSend = true;
+                    }
+                    else if (!string.IsNullOrEmpty(hostHint) && PacketDesyncCodec.IsStrictTspuTargetHost(hostHint))
+                    {
+                        chosenStrat = ColdStartForeignDefaultStrategy;
+                    }
+                    else
+                    {
+                        // Cold unlisted non-strict preconnect: cert-safe single-record split preserves origin certs AND defeats DPI
+                        chosenStrat = UserspaceDesyncStrategy.SldRecord3Tcp1BFlush;
+                        useSingleRecordGameSend = true;
+                    }
+                }
+
+                try
+                {
+                    try { _remoteSock.SendTimeout = 5000; } catch { }
+                    if (useOobHostileSend)
+                    {
+                        SendOobHostileStrategyPacket(_remoteSock, buf, len, chosenStrat, strategyKey);
+                    }
+                    else if (useSingleRecordGameSend)
+                    {
+                        BypassProxyEngine.SendRfcSafeGameClientHelloSplit(_remoteSock, buf, len, preserveSingleTlsRecord: true);
+                    }
+                    else
+                    {
+                        BypassProxyEngine.SendUserspaceStrategyPacket(_remoteSock, buf, len, chosenStrat, strategyKey, attempt, usePreOob);
+                    }
+                }
+                catch
+                {
+                    return -1;
+                }
+                finally
+                {
+                    try { _remoteSock.SendTimeout = 0; } catch { }
+                }
+
+                _strategyKey = strategyKey;
+                _strategy = chosenStrat;
+                Volatile.Write(ref _isTlsBypassed, 1);
+                Interlocked.Increment(ref _owner._lazyClientHelloBypasses);
+                return 1;
             }
 
             private void FinishR2C(bool isError)
@@ -5940,13 +6222,14 @@ namespace NetPulse.Bypass
                 {
                     Interlocked.Decrement(ref _owner._activeAsyncTcpBridges);
                 }
-                try { _remoteSock.Close(); } catch { }
                 if (Volatile.Read(ref _aborted) != 0)
                 {
+                    AbortCloseRaceSocket(_remoteSock);
                     try { _tunStream.Abort(); } catch { }
                 }
                 else
                 {
+                    try { _remoteSock.Close(); } catch { }
                     try { _tunStream.Dispose(); } catch { }
                 }
             }
@@ -5976,7 +6259,8 @@ namespace NetPulse.Bypass
         }
 
         internal void StartYoutubeGgcAsyncTcpBridgeForTest(
-            TunTcpStream tunStream, Socket remoteSock, uint dstIpHostOrder, string strategyKey, long initialRemoteBytes = 2048)
+            TunTcpStream tunStream, Socket remoteSock, uint dstIpHostOrder, string strategyKey,
+            long initialRemoteBytes = 2048, int initialPostTlsResponses = 0)
         {
             if (tunStream == null || remoteSock == null) return;
             int bridgeId = Interlocked.Increment(ref _nextBridgeId);
@@ -5984,7 +6268,20 @@ namespace NetPulse.Bypass
                 this, bridgeId, tunStream, remoteSock,
                 strategyKey, PacketDesyncCodec.FormatIPv4(dstIpHostOrder), dstIpHostOrder, 443,
                 UserspaceDesyncStrategy.OobSniSplit,
-                true, true, initialRemoteBytes, true);
+                true, true, initialRemoteBytes, true, false, initialPostTlsResponses);
+            bridge.Start();
+        }
+
+        internal void StartLazyPreconnectAsyncTcpBridgeForTest(
+            TunTcpStream tunStream, Socket remoteSock, string hostHint = null, uint dstIpHostOrder = 0u)
+        {
+            if (tunStream == null || remoteSock == null) return;
+            int bridgeId = Interlocked.Increment(ref _nextBridgeId);
+            var bridge = new TunAsyncTcpBridge(
+                this, bridgeId, tunStream, remoteSock,
+                hostHint, dstIpHostOrder != 0u ? PacketDesyncCodec.FormatIPv4(dstIpHostOrder) : "127.0.0.1",
+                dstIpHostOrder, 443, ColdStartForeignDefaultStrategy,
+                false, false, 0, true, true, 0);
             bridge.Start();
         }
 
@@ -6025,9 +6322,16 @@ namespace NetPulse.Bypass
             }
         }
 
+        internal static bool IsMasqueBridgeEvictable(bool isHalfClosed, long lastActivityTicks, long nowTicks)
+        {
+            if (isHalfClosed) return true;
+            return (nowTicks - lastActivityTicks) >= TimeSpan.FromMilliseconds(5000).Ticks;
+        }
+
         private bool TryEvictOldestIdleMasqueBridge()
         {
-            long idleCutoff = NowUtcTicks() - TimeSpan.FromMilliseconds(5000).Ticks;
+            long nowTicks = NowUtcTicks();
+            long idleCutoff = nowTicks - TimeSpan.FromMilliseconds(5000).Ticks;
             for (int attempt = 0; attempt < 4; attempt++)
             {
                 TunMasqueStreamBridge victim = null;
@@ -6038,10 +6342,15 @@ namespace NetPulse.Bypass
                     TunMasqueStreamBridge mb = kv.Value;
                     if (mb == null || mb.IsEvictedOrAborted) continue;
                     long act = Interlocked.Read(ref mb.LastActivityTicks);
+                    bool isHalfClosed = mb.IsHalfClosed;
+                    if (!IsMasqueBridgeEvictable(isHalfClosed, act, nowTicks))
+                        continue; // NEVER evict/RST an actively streaming (<5s) non-half-closed MASQUE Short/tab!
                     bool isIdle = act <= idleCutoff;
-                    bool preferred = mb.IsHalfClosed || mb.IsAutoRescuedDeadGgc;
-                    // Prefer genuinely idle (>=5s) bridges before ever touching an actively streaming auto-rescued Short!
-                    int tier = isIdle ? (preferred ? 3 : 2) : (preferred ? 1 : 0);
+                    int tier;
+                    if (isIdle && isHalfClosed) tier = 3;
+                    else if (isIdle && mb.IsAutoRescuedDeadGgc) tier = 2;
+                    else if (isIdle) tier = 1;
+                    else tier = 0; // half-closed (<5s)
                     if (victim == null ||
                         tier > victimTier ||
                         (tier == victimTier && act < oldestTicks))
@@ -6057,6 +6366,25 @@ namespace NetPulse.Bypass
                     return true;
             }
             return false;
+        }
+
+        internal bool TryEvictOldestIdleMasqueBridgeForTest() => TryEvictOldestIdleMasqueBridge();
+        internal int ActiveMasqueBridgeCountForTest => _activeMasqueBridges.Count;
+        internal int ActiveMasqueBridgeSlotsForTest => Volatile.Read(ref _activeMasqueBridgeSlots);
+
+        internal void RegisterMasqueBridgeForEvictionTest(bool isAutoRescuedDeadGgc, long lastActivityTicks, bool isHalfClosed = false)
+        {
+            int id = Interlocked.Increment(ref _nextBridgeId);
+            var mb = new TunMasqueStreamBridge(this, id, 0u, null, Stream.Null, isAutoRescuedDeadGgc, isHalfClosed);
+            Interlocked.Exchange(ref mb.LastActivityTicks, lastActivityTicks);
+            _activeMasqueBridges[id] = mb;
+            Interlocked.Increment(ref _activeMasqueBridgeSlots);
+        }
+
+        internal void ClearActiveMasqueBridgesForTest()
+        {
+            _activeMasqueBridges.Clear();
+            Interlocked.Exchange(ref _activeMasqueBridgeSlots, 0);
         }
 
         private bool TryAcquireMasqueBridgeSlot()
@@ -6102,7 +6430,7 @@ namespace NetPulse.Bypass
             public bool IsHalfClosed { get { return (Volatile.Read(ref _r2cFinished) ^ Volatile.Read(ref _c2rFinished)) != 0; } }
             public bool IsEvictedOrAborted { get { return Volatile.Read(ref _aborted) != 0 || Volatile.Read(ref _slotReleased) != 0; } }
 
-            public TunMasqueStreamBridge(WintunHybridEngine owner, int id, uint dstIpHostOrder, TunTcpStream tunStream, Stream masqueStream, bool isAutoRescuedDeadGgc = false)
+            public TunMasqueStreamBridge(WintunHybridEngine owner, int id, uint dstIpHostOrder, TunTcpStream tunStream, Stream masqueStream, bool isAutoRescuedDeadGgc = false, bool initialHalfClosedForTest = false)
             {
                 _owner = owner;
                 _id = id;
@@ -6110,6 +6438,7 @@ namespace NetPulse.Bypass
                 _tunStream = tunStream;
                 _masqueStream = masqueStream;
                 IsAutoRescuedDeadGgc = isAutoRescuedDeadGgc;
+                _r2cFinished = initialHalfClosedForTest ? 1 : 0;
                 LastActivityTicks = owner.NowUtcTicks();
             }
 
@@ -6177,8 +6506,8 @@ namespace NetPulse.Bypass
                 {
                     try { abortable.Abort(); } catch { }
                 }
-                try { _masqueStream.Dispose(); } catch { }
-                try { _tunStream.Abort(); } catch { }
+                try { _masqueStream?.Dispose(); } catch { }
+                try { _tunStream?.Abort(); } catch { }
             }
 
             private void PumpR2C(object state)
@@ -6286,23 +6615,46 @@ namespace NetPulse.Bypass
                 {
                     _owner.ReleaseMasqueBridgeSlot();
                 }
-                try { _masqueStream.Dispose(); } catch { }
+                try { _masqueStream?.Dispose(); } catch { }
                 if (Volatile.Read(ref _aborted) != 0)
                 {
-                    try { _tunStream.Abort(); } catch { }
+                    try { _tunStream?.Abort(); } catch { }
                 }
                 else
                 {
-                    try { _tunStream.Dispose(); } catch { }
+                    try { _tunStream?.Dispose(); } catch { }
                 }
             }
         }
 
-        private static int ReadInitialClientHelloFromTun(TunTcpStream tunStream, byte[] firstBuf)
+        private static bool IsReadTimeoutException(Exception ex)
         {
-            try { tunStream.ReadTimeout = 2000; } catch { }
+            for (Exception cur = ex; cur != null; cur = cur.InnerException)
+            {
+                SocketException se = cur as SocketException;
+                if (se != null && se.SocketErrorCode == SocketError.TimedOut)
+                    return true;
+            }
+            return false;
+        }
+
+        internal static int ReadInitialClientHelloFromTun(TunTcpStream tunStream, byte[] firstBuf, int initialTimeoutMs, out bool timedOut)
+        {
+            timedOut = false;
+            try { tunStream.ReadTimeout = initialTimeoutMs > 0 ? initialTimeoutMs : 2000; } catch { }
             int firstLen = 0;
-            try { firstLen = tunStream.Read(firstBuf, 0, firstBuf.Length); } catch { }
+            try
+            {
+                firstLen = tunStream.Read(firstBuf, 0, firstBuf.Length);
+            }
+            catch (Exception ex)
+            {
+                if (IsReadTimeoutException(ex))
+                {
+                    timedOut = true;
+                }
+                firstLen = 0;
+            }
 
             if (firstLen > 0 && firstLen < 5 && firstBuf[0] == 0x16)
             {
@@ -6338,6 +6690,17 @@ namespace NetPulse.Bypass
             }
             try { tunStream.ReadTimeout = Timeout.Infinite; } catch { }
             return firstLen;
+        }
+
+        private static int ReadInitialClientHelloFromTun(TunTcpStream tunStream, byte[] firstBuf, out bool timedOut)
+        {
+            return ReadInitialClientHelloFromTun(tunStream, firstBuf, 2000, out timedOut);
+        }
+
+        private static int ReadInitialClientHelloFromTun(TunTcpStream tunStream, byte[] firstBuf)
+        {
+            bool ignoredTimedOut;
+            return ReadInitialClientHelloFromTun(tunStream, firstBuf, 2000, out ignoredTimedOut);
         }
 
         private bool TryOpenAndBridgeViaSurgicalMasque(
@@ -6440,7 +6803,7 @@ namespace NetPulse.Bypass
 
             if (firstBuf == null || firstLen <= 0 || dstIp == null)
             {
-                if (primarySock != null) { try { primarySock.Close(); } catch { } }
+                if (primarySock != null) AbortCloseRaceSocket(primarySock);
                 return null;
             }
 
@@ -6484,181 +6847,244 @@ namespace NetPulse.Bypass
             int winnerIdx = -1;
             byte[] winnerBuf = null;
             int winnerLen = 0;
-            int remainingLegs = legCount;
-            int eventRefs = legCount + 1;
+            int remainingLegs = 1; // spawn-phase sentinel
+            int eventRefs = 1;     // caller ownership ref
             int budgetMs = Math.Max(600, timeoutMs);
             var raceSw = Stopwatch.StartNew();
             var doneEvent = new ManualResetEventSlim(false);
             long deadlineTicks = DateTime.UtcNow.AddMilliseconds(budgetMs).Ticks;
 
-            for (int i = 0; i < legCount; i++)
+            Action<int, bool> executeGgcLeg = delegate(int legIdx, bool isBackground)
             {
-                int legIdx = i;
-                ThreadPool.QueueUserWorkItem(_ =>
+                if (isBackground) SyncWorkerThreadAntiThrottle();
+                Socket sock = null;
+                byte[] recvBuf = null;
+                bool wonThisLeg = false;
+                try
                 {
-                    SyncWorkerThreadAntiThrottle();
-                    Socket sock = null;
-                    byte[] recvBuf = null;
-                    bool wonThisLeg = false;
-                    try
+                    // Stagger legs 2..4 by 90ms: Leg 0 (primarySock) + Leg 1 cover >95% of healthy GGCs in 1 RTT
+                    // while waking in <1ms if Leg 0/1 already won (cuts ThreadPool & FinWait1 pressure by 60%).
+                    if (isBackground && legIdx >= 2)
                     {
-                        // Stagger legs 2..4 by 90ms: Leg 0 (primarySock) + Leg 1 cover >95% of healthy GGCs in 1 RTT
-                        // while waking in <1ms if Leg 0/1 already won (cuts ThreadPool & FinWait1 pressure by 60%).
-                        if (legIdx >= 2)
-                        {
-                            try { doneEvent.Wait(90); } catch { }
-                            lock (raceLock) { if (raceEnded || !_running) return; }
-                        }
+                        try { doneEvent.Wait(90); } catch { }
+                        lock (raceLock) { if (raceEnded || !_running) return; }
+                    }
 
-                        if (legIdx == 0 && primarySock != null)
-                        {
-                            sock = primarySock;
-                            lock (raceLock)
-                            {
-                                if (raceEnded || !_running)
-                                {
-                                    AbortCloseRaceSocket(sock);
-                                    sock = null;
-                                    return;
-                                }
-                                legSockets[legIdx] = sock;
-                            }
-                        }
-                        else
-                        {
-                            int remConnMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
-                            if (remConnMs > 180 && _running)
-                            {
-                                int ignoredLegRtt;
-                                sock = DialPhysicalOutboundTcp(
-                                    dstIp, dstPort, Math.Min(remConnMs, 1100), out ignoredLegRtt,
-                                    delegate(Socket s)
-                                    {
-                                        bool abortNow = false;
-                                        lock (raceLock)
-                                        {
-                                            if (raceEnded || !_running) abortNow = true;
-                                            else legSockets[legIdx] = s;
-                                        }
-                                        if (abortNow) AbortCloseRaceSocket(s);
-                                    },
-                                    delegate() { lock (raceLock) { return raceEnded || !_running; } });
-                            }
-                        }
-
-                        if (sock == null) return;
-
+                    if (legIdx == 0 && primarySock != null)
+                    {
+                        sock = primarySock;
                         lock (raceLock)
                         {
                             if (raceEnded || !_running)
                             {
-                                if (ReferenceEquals(legSockets[legIdx], sock)) legSockets[legIdx] = null;
                                 AbortCloseRaceSocket(sock);
                                 sock = null;
                                 return;
                             }
                             legSockets[legIdx] = sock;
                         }
-
-                        BypassProxyEngine.SendUserspaceStrategyPacket(
-                            sock, helloCopy, helloCopy.Length, legStrategies[legIdx], strategyKey, legAttempts[legIdx], legForcePreOob[legIdx]);
-
-                        recvBuf = RentHelloBuffer();
-                        int totalRead = 0;
-                        while (totalRead < 5)
-                        {
-                            int remMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
-                            if (remMs <= 25) break;
-                            bool shouldAbort;
-                            lock (raceLock) { shouldAbort = raceEnded || !_running; }
-                            if (shouldAbort) break;
-
-                            sock.ReceiveTimeout = remMs;
-                            int n = sock.Receive(recvBuf, totalRead, recvBuf.Length - totalRead, SocketFlags.None);
-                            if (n <= 0) break;
-                            totalRead += n;
-                        }
-
-                        bool validServerHello = totalRead >= 5 &&
-                            recvBuf[0] == 0x16 && recvBuf[1] == 0x03 &&
-                            !TlsDpiSplitter.LooksLikeFatalTlsAlert(recvBuf, totalRead) &&
-                            !TlsDpiSplitter.LooksLikeIspBlockRedirect(recvBuf, totalRead);
-
-                        if (validServerHello)
-                        {
-                            Socket[] losersToClose = null;
-                            lock (raceLock)
-                            {
-                                if (!raceEnded && winnerIdx < 0)
-                                {
-                                    winnerIdx = legIdx;
-                                    winnerBuf = recvBuf;
-                                    winnerLen = totalRead;
-                                    wonThisLeg = true;
-                                    raceEnded = true;
-                                    losersToClose = new Socket[legCount];
-                                    for (int j = 0; j < legCount; j++)
-                                    {
-                                        if (j != legIdx && legSockets[j] != null)
-                                        {
-                                            losersToClose[j] = legSockets[j];
-                                            legSockets[j] = null;
-                                        }
-                                    }
-                                }
-                            }
-                            if (wonThisLeg)
-                            {
-                                recvBuf = null;
-                                try { doneEvent.Set(); } catch { }
-                                if (losersToClose != null)
-                                {
-                                    for (int j = 0; j < legCount; j++)
-                                    {
-                                        if (losersToClose[j] != null)
-                                        {
-                                            AbortCloseRaceSocket(losersToClose[j]);
-                                        }
-                                    }
-                                }
-                            }
-                        }
                     }
-                    catch { }
-                    finally
+                    else
                     {
-                        if (recvBuf != null)
+                        int remConnMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
+                        if (remConnMs > 180 && _running)
                         {
-                            ReturnHelloBuffer(recvBuf);
-                        }
-                        if (!wonThisLeg)
-                        {
-                            Socket toClose = null;
-                            lock (raceLock)
-                            {
-                                if (winnerIdx != legIdx)
+                            int ignoredLegRtt;
+                            sock = DialPhysicalOutboundTcp(
+                                dstIp, dstPort, Math.Min(remConnMs, 1100), out ignoredLegRtt,
+                                delegate(Socket s)
                                 {
-                                    toClose = legSockets[legIdx] ?? sock;
-                                    legSockets[legIdx] = null;
-                                }
-                            }
-                            if (toClose != null) AbortCloseRaceSocket(toClose);
-                            if (sock != null && !ReferenceEquals(sock, toClose)) AbortCloseRaceSocket(sock);
-                        }
-                        if (Interlocked.Decrement(ref remainingLegs) == 0)
-                        {
-                            try { doneEvent.Set(); } catch { }
-                        }
-                        if (Interlocked.Decrement(ref eventRefs) == 0)
-                        {
-                            try { doneEvent.Dispose(); } catch { }
+                                    bool abortNow = false;
+                                    lock (raceLock)
+                                    {
+                                        if (raceEnded || !_running) abortNow = true;
+                                        else legSockets[legIdx] = s;
+                                    }
+                                    if (abortNow) AbortCloseRaceSocket(s);
+                                },
+                                delegate() { lock (raceLock) { return raceEnded || !_running; } });
                         }
                     }
-                });
+
+                    if (sock == null) return;
+
+                    lock (raceLock)
+                    {
+                        if (raceEnded || !_running)
+                        {
+                            if (ReferenceEquals(legSockets[legIdx], sock)) legSockets[legIdx] = null;
+                            AbortCloseRaceSocket(sock);
+                            sock = null;
+                            return;
+                        }
+                        legSockets[legIdx] = sock;
+                    }
+
+                    BypassProxyEngine.SendUserspaceStrategyPacket(
+                        sock, helloCopy, helloCopy.Length, legStrategies[legIdx], strategyKey, legAttempts[legIdx], legForcePreOob[legIdx]);
+
+                    recvBuf = RentHelloBuffer();
+                    int totalRead = 0;
+                    while (totalRead < 5)
+                    {
+                        int remMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
+                        if (remMs <= 25) break;
+                        bool shouldAbort;
+                        lock (raceLock) { shouldAbort = raceEnded || !_running; }
+                        if (shouldAbort) break;
+
+                        sock.ReceiveTimeout = remMs;
+                        int n = sock.Receive(recvBuf, totalRead, recvBuf.Length - totalRead, SocketFlags.None);
+                        if (n <= 0) break;
+                        totalRead += n;
+                    }
+
+                    bool validServerHello = totalRead >= 5 &&
+                        recvBuf[0] == 0x16 && recvBuf[1] == 0x03 &&
+                        !TlsDpiSplitter.LooksLikeFatalTlsAlert(recvBuf, totalRead) &&
+                        !TlsDpiSplitter.LooksLikeIspBlockRedirect(recvBuf, totalRead);
+
+                    if (validServerHello)
+                    {
+                        Socket[] losersToClose = null;
+                        lock (raceLock)
+                        {
+                            if (!raceEnded && winnerIdx < 0)
+                            {
+                                winnerIdx = legIdx;
+                                winnerBuf = recvBuf;
+                                winnerLen = totalRead;
+                                wonThisLeg = true;
+                                raceEnded = true;
+                                losersToClose = new Socket[legCount];
+                                for (int j = 0; j < legCount; j++)
+                                {
+                                    if (j != legIdx && legSockets[j] != null)
+                                    {
+                                        losersToClose[j] = legSockets[j];
+                                        legSockets[j] = null;
+                                    }
+                                }
+                            }
+                        }
+                        if (wonThisLeg)
+                        {
+                            recvBuf = null;
+                            try { doneEvent.Set(); } catch { }
+                            if (losersToClose != null)
+                            {
+                                for (int j = 0; j < legCount; j++)
+                                {
+                                    if (losersToClose[j] != null)
+                                    {
+                                        AbortCloseRaceSocket(losersToClose[j]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (recvBuf != null)
+                    {
+                        ReturnHelloBuffer(recvBuf);
+                    }
+                    if (!wonThisLeg)
+                    {
+                        Socket toClose = null;
+                        lock (raceLock)
+                        {
+                            if (winnerIdx != legIdx)
+                            {
+                                toClose = legSockets[legIdx] ?? sock;
+                                legSockets[legIdx] = null;
+                            }
+                        }
+                        if (toClose != null) AbortCloseRaceSocket(toClose);
+                        if (sock != null && !ReferenceEquals(sock, toClose)) AbortCloseRaceSocket(sock);
+                    }
+                }
+            };
+
+            bool runLeg0Inline = false;
+            int spawnedLegs = 0;
+            for (int i = 0; i < legCount; i++)
+            {
+                int legIdx = i;
+                if (!TryAcquireTlsRaceLegSlot())
+                {
+                    if (legIdx == 0)
+                    {
+                        runLeg0Inline = true;
+                        break;
+                    }
+                    continue;
+                }
+                Interlocked.Increment(ref remainingLegs);
+                Interlocked.Increment(ref eventRefs);
+                spawnedLegs++;
+                try
+                {
+                    ThreadPool.QueueUserWorkItem(delegate(object state)
+                    {
+                        try
+                        {
+                            executeGgcLeg(legIdx, true);
+                        }
+                        finally
+                        {
+                            ReleaseTlsRaceLegSlot();
+                            if (Interlocked.Decrement(ref remainingLegs) == 0)
+                            {
+                                try { doneEvent.Set(); } catch { }
+                            }
+                            if (Interlocked.Decrement(ref eventRefs) == 0)
+                            {
+                                try { doneEvent.Dispose(); } catch { }
+                            }
+                        }
+                    });
+                }
+                catch
+                {
+                    ReleaseTlsRaceLegSlot();
+                    Interlocked.Decrement(ref remainingLegs);
+                    Interlocked.Decrement(ref eventRefs);
+                    spawnedLegs--;
+                    if (legIdx == 0)
+                    {
+                        runLeg0Inline = true;
+                        break;
+                    }
+                }
             }
 
-            // Pure-native race wait: ZERO warm WARP MASQUE hedges so WARP never steals native wins or evicts strategy cache.
-            try { doneEvent.Wait(budgetMs); } catch { }
+            if (runLeg0Inline)
+            {
+                Interlocked.Increment(ref _tlsRaceInlineFallbacks);
+                executeGgcLeg(0, false);
+                bool tryInlineLeg1 = false;
+                lock (raceLock) { tryInlineLeg1 = !raceEnded && winnerIdx < 0 && _running && legCount > 1; }
+                if (tryInlineLeg1 && ((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond) > 250)
+                {
+                    executeGgcLeg(1, false);
+                }
+                Interlocked.Decrement(ref remainingLegs);
+            }
+            else
+            {
+                if (Interlocked.Decrement(ref remainingLegs) == 0)
+                {
+                    try { doneEvent.Set(); } catch { }
+                }
+                // Pure-native race wait: ZERO warm WARP MASQUE hedges so WARP never steals native wins or evicts strategy cache.
+                if (spawnedLegs > 0)
+                {
+                    try { doneEvent.Wait(budgetMs); } catch { }
+                }
+            }
 
             raceSw.Stop();
             Socket winnerSocket = null;
@@ -6760,7 +7186,7 @@ namespace NetPulse.Bypass
 
             if (firstBuf == null || firstLen <= 0 || dstIp == null)
             {
-                if (primarySock != null) { try { primarySock.Close(); } catch { } }
+                if (primarySock != null) AbortCloseRaceSocket(primarySock);
                 return null;
             }
 
@@ -6783,182 +7209,245 @@ namespace NetPulse.Bypass
             int winnerIdx = -1;
             byte[] winnerBuf = null;
             int winnerLen = 0;
-            int remainingLegs = legCount;
-            int eventRefs = legCount + 1;
+            int remainingLegs = 1; // spawn-phase sentinel
+            int eventRefs = 1;     // caller ownership ref
             int budgetMs = Math.Max(600, timeoutMs);
             var raceSw = Stopwatch.StartNew();
             var doneEvent = new ManualResetEventSlim(false);
             long deadlineTicks = DateTime.UtcNow.AddMilliseconds(budgetMs).Ticks;
 
-            for (int i = 0; i < legCount; i++)
+            Action<int, bool> executeOobHostileLeg = delegate(int legIdx, bool isBackground)
             {
-                int legIdx = i;
-                ThreadPool.QueueUserWorkItem(delegate(object state)
+                if (isBackground) SyncWorkerThreadAntiThrottle();
+                Socket sock = null;
+                byte[] recvBuf = null;
+                bool wonThisLeg = false;
+                try
                 {
-                    SyncWorkerThreadAntiThrottle();
-                    Socket sock = null;
-                    byte[] recvBuf = null;
-                    bool wonThisLeg = false;
-                    try
+                    if (isBackground && legIdx >= 2)
                     {
-                        if (legIdx >= 2)
-                        {
-                            try { doneEvent.Wait(80); } catch { }
-                            lock (raceLock) { if (raceEnded || !_running) return; }
-                        }
+                        try { doneEvent.Wait(80); } catch { }
+                        lock (raceLock) { if (raceEnded || !_running) return; }
+                    }
 
-                        if (legIdx == 0 && primarySock != null)
-                        {
-                            sock = primarySock;
-                            lock (raceLock)
-                            {
-                                if (raceEnded || !_running)
-                                {
-                                    AbortCloseRaceSocket(sock);
-                                    sock = null;
-                                    return;
-                                }
-                                legSockets[legIdx] = sock;
-                            }
-                        }
-                        else
-                        {
-                            int remConnMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
-                            if (remConnMs > 180 && _running)
-                            {
-                                int ignoredLegRtt;
-                                sock = DialPhysicalOutboundTcp(
-                                    dstIp, dstPort, Math.Min(remConnMs, 650), out ignoredLegRtt,
-                                    delegate(Socket s)
-                                    {
-                                        bool abortNow = false;
-                                        lock (raceLock)
-                                        {
-                                            if (raceEnded || !_running) abortNow = true;
-                                            else legSockets[legIdx] = s;
-                                        }
-                                        if (abortNow) AbortCloseRaceSocket(s);
-                                    },
-                                    delegate() { lock (raceLock) { return raceEnded || !_running; } });
-                            }
-                        }
-
-                        if (sock == null) return;
-
+                    if (legIdx == 0 && primarySock != null)
+                    {
+                        sock = primarySock;
                         lock (raceLock)
                         {
                             if (raceEnded || !_running)
                             {
-                                if (ReferenceEquals(legSockets[legIdx], sock)) legSockets[legIdx] = null;
                                 AbortCloseRaceSocket(sock);
                                 sock = null;
                                 return;
                             }
                             legSockets[legIdx] = sock;
                         }
-
-                        if (legIsPlain[legIdx])
-                        {
-                            TlsDpiSplitter.SendAllSocket(sock, helloCopy, 0, helloCopy.Length);
-                        }
-                        else
-                        {
-                            SendOobHostileStrategyPacket(sock, helloCopy, helloCopy.Length, legStrategies[legIdx], strategyKey);
-                        }
-
-                        recvBuf = RentHelloBuffer();
-                        int totalRead = 0;
-                        while (totalRead < 5)
-                        {
-                            int remMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
-                            if (remMs <= 25) break;
-                            bool shouldAbort;
-                            lock (raceLock) { shouldAbort = raceEnded || !_running; }
-                            if (shouldAbort) break;
-
-                            sock.ReceiveTimeout = remMs;
-                            int n = sock.Receive(recvBuf, totalRead, recvBuf.Length - totalRead, SocketFlags.None);
-                            if (n <= 0) break;
-                            totalRead += n;
-                        }
-
-                        bool validServerHello = totalRead >= 5 &&
-                            recvBuf[0] == 0x16 && recvBuf[1] == 0x03 &&
-                            !TlsDpiSplitter.LooksLikeFatalTlsAlert(recvBuf, totalRead) &&
-                            !TlsDpiSplitter.LooksLikeIspBlockRedirect(recvBuf, totalRead);
-
-                        if (validServerHello)
-                        {
-                            Socket[] losersToClose = null;
-                            lock (raceLock)
-                            {
-                                if (!raceEnded && winnerIdx < 0)
-                                {
-                                    winnerIdx = legIdx;
-                                    winnerBuf = recvBuf;
-                                    winnerLen = totalRead;
-                                    wonThisLeg = true;
-                                    raceEnded = true;
-                                    losersToClose = new Socket[legCount];
-                                    for (int j = 0; j < legCount; j++)
-                                    {
-                                        if (j != legIdx && legSockets[j] != null)
-                                        {
-                                            losersToClose[j] = legSockets[j];
-                                            legSockets[j] = null;
-                                        }
-                                    }
-                                }
-                            }
-                            if (wonThisLeg)
-                            {
-                                recvBuf = null;
-                                try { doneEvent.Set(); } catch { }
-                                if (losersToClose != null)
-                                {
-                                    for (int j = 0; j < legCount; j++)
-                                    {
-                                        if (losersToClose[j] != null)
-                                        {
-                                            AbortCloseRaceSocket(losersToClose[j]);
-                                        }
-                                    }
-                                }
-                            }
-                        }
                     }
-                    catch { }
-                    finally
+                    else
                     {
-                        if (recvBuf != null) ReturnHelloBuffer(recvBuf);
-                        if (!wonThisLeg)
+                        int remConnMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
+                        if (remConnMs > 180 && _running)
                         {
-                            Socket toClose = null;
-                            lock (raceLock)
-                            {
-                                if (winnerIdx != legIdx)
+                            int ignoredLegRtt;
+                            sock = DialPhysicalOutboundTcp(
+                                dstIp, dstPort, Math.Min(remConnMs, 650), out ignoredLegRtt,
+                                delegate(Socket s)
                                 {
-                                    toClose = legSockets[legIdx] ?? sock;
-                                    legSockets[legIdx] = null;
-                                }
-                            }
-                            if (toClose != null) AbortCloseRaceSocket(toClose);
-                            if (sock != null && !ReferenceEquals(sock, toClose)) AbortCloseRaceSocket(sock);
-                        }
-                        if (Interlocked.Decrement(ref remainingLegs) == 0)
-                        {
-                            try { doneEvent.Set(); } catch { }
-                        }
-                        if (Interlocked.Decrement(ref eventRefs) == 0)
-                        {
-                            try { doneEvent.Dispose(); } catch { }
+                                    bool abortNow = false;
+                                    lock (raceLock)
+                                    {
+                                        if (raceEnded || !_running) abortNow = true;
+                                        else legSockets[legIdx] = s;
+                                    }
+                                    if (abortNow) AbortCloseRaceSocket(s);
+                                },
+                                delegate() { lock (raceLock) { return raceEnded || !_running; } });
                         }
                     }
-                });
+
+                    if (sock == null) return;
+
+                    lock (raceLock)
+                    {
+                        if (raceEnded || !_running)
+                        {
+                            if (ReferenceEquals(legSockets[legIdx], sock)) legSockets[legIdx] = null;
+                            AbortCloseRaceSocket(sock);
+                            sock = null;
+                            return;
+                        }
+                        legSockets[legIdx] = sock;
+                    }
+
+                    if (legIsPlain[legIdx])
+                    {
+                        TlsDpiSplitter.SendAllSocket(sock, helloCopy, 0, helloCopy.Length);
+                    }
+                    else
+                    {
+                        SendOobHostileStrategyPacket(sock, helloCopy, helloCopy.Length, legStrategies[legIdx], strategyKey);
+                    }
+
+                    recvBuf = RentHelloBuffer();
+                    int totalRead = 0;
+                    while (totalRead < 5)
+                    {
+                        int remMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
+                        if (remMs <= 25) break;
+                        bool shouldAbort;
+                        lock (raceLock) { shouldAbort = raceEnded || !_running; }
+                        if (shouldAbort) break;
+
+                        sock.ReceiveTimeout = remMs;
+                        int n = sock.Receive(recvBuf, totalRead, recvBuf.Length - totalRead, SocketFlags.None);
+                        if (n <= 0) break;
+                        totalRead += n;
+                    }
+
+                    bool validServerHello = totalRead >= 5 &&
+                        recvBuf[0] == 0x16 && recvBuf[1] == 0x03 &&
+                        !TlsDpiSplitter.LooksLikeFatalTlsAlert(recvBuf, totalRead) &&
+                        !TlsDpiSplitter.LooksLikeIspBlockRedirect(recvBuf, totalRead);
+
+                    if (validServerHello)
+                    {
+                        Socket[] losersToClose = null;
+                        lock (raceLock)
+                        {
+                            if (!raceEnded && winnerIdx < 0)
+                            {
+                                winnerIdx = legIdx;
+                                winnerBuf = recvBuf;
+                                winnerLen = totalRead;
+                                wonThisLeg = true;
+                                raceEnded = true;
+                                losersToClose = new Socket[legCount];
+                                for (int j = 0; j < legCount; j++)
+                                {
+                                    if (j != legIdx && legSockets[j] != null)
+                                    {
+                                        losersToClose[j] = legSockets[j];
+                                        legSockets[j] = null;
+                                    }
+                                }
+                            }
+                        }
+                        if (wonThisLeg)
+                        {
+                            recvBuf = null;
+                            try { doneEvent.Set(); } catch { }
+                            if (losersToClose != null)
+                            {
+                                for (int j = 0; j < legCount; j++)
+                                {
+                                    if (losersToClose[j] != null)
+                                    {
+                                        AbortCloseRaceSocket(losersToClose[j]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (recvBuf != null) ReturnHelloBuffer(recvBuf);
+                    if (!wonThisLeg)
+                    {
+                        Socket toClose = null;
+                        lock (raceLock)
+                        {
+                            if (winnerIdx != legIdx)
+                            {
+                                toClose = legSockets[legIdx] ?? sock;
+                                legSockets[legIdx] = null;
+                            }
+                        }
+                        if (toClose != null) AbortCloseRaceSocket(toClose);
+                        if (sock != null && !ReferenceEquals(sock, toClose)) AbortCloseRaceSocket(sock);
+                    }
+                }
+            };
+
+            bool runLeg0Inline = false;
+            int spawnedLegs = 0;
+            for (int i = 0; i < legCount; i++)
+            {
+                int legIdx = i;
+                if (!TryAcquireTlsRaceLegSlot())
+                {
+                    if (legIdx == 0)
+                    {
+                        runLeg0Inline = true;
+                        break;
+                    }
+                    continue;
+                }
+                Interlocked.Increment(ref remainingLegs);
+                Interlocked.Increment(ref eventRefs);
+                spawnedLegs++;
+                try
+                {
+                    ThreadPool.QueueUserWorkItem(delegate(object state)
+                    {
+                        try
+                        {
+                            executeOobHostileLeg(legIdx, true);
+                        }
+                        finally
+                        {
+                            ReleaseTlsRaceLegSlot();
+                            if (Interlocked.Decrement(ref remainingLegs) == 0)
+                            {
+                                try { doneEvent.Set(); } catch { }
+                            }
+                            if (Interlocked.Decrement(ref eventRefs) == 0)
+                            {
+                                try { doneEvent.Dispose(); } catch { }
+                            }
+                        }
+                    });
+                }
+                catch
+                {
+                    ReleaseTlsRaceLegSlot();
+                    Interlocked.Decrement(ref remainingLegs);
+                    Interlocked.Decrement(ref eventRefs);
+                    spawnedLegs--;
+                    if (legIdx == 0)
+                    {
+                        runLeg0Inline = true;
+                        break;
+                    }
+                }
             }
 
-            // Pure-native zero-OOB race wait: ZERO warm WARP MASQUE hedges.
-            try { doneEvent.Wait(budgetMs); } catch { }
+            if (runLeg0Inline)
+            {
+                Interlocked.Increment(ref _tlsRaceInlineFallbacks);
+                executeOobHostileLeg(0, false);
+                bool tryInlineLeg1 = false;
+                lock (raceLock) { tryInlineLeg1 = !raceEnded && winnerIdx < 0 && _running && legCount > 1; }
+                if (tryInlineLeg1 && ((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond) > 250)
+                {
+                    executeOobHostileLeg(1, false);
+                }
+                Interlocked.Decrement(ref remainingLegs);
+            }
+            else
+            {
+                if (Interlocked.Decrement(ref remainingLegs) == 0)
+                {
+                    try { doneEvent.Set(); } catch { }
+                }
+                // Pure-native zero-OOB race wait: ZERO warm WARP MASQUE hedges.
+                if (spawnedLegs > 0)
+                {
+                    try { doneEvent.Wait(budgetMs); } catch { }
+                }
+            }
 
             raceSw.Stop();
             Socket winnerSocket = null;
@@ -7263,8 +7752,8 @@ namespace NetPulse.Bypass
             int pendingWinnerIdx = -1;
             byte[] pendingWinnerBuf = null;
             int pendingWinnerLen = 0;
-            int remainingLegs = legCount;
-            int eventRefs = legCount + 1;
+            int remainingLegs = 1; // spawn-phase sentinel
+            int eventRefs = 1;     // caller ownership ref
             int budgetMs = Math.Max(450, timeoutMs);
             var raceSw = Stopwatch.StartNew();
             var doneEvent = new ManualResetEventSlim(false);
@@ -7273,282 +7762,365 @@ namespace NetPulse.Bypass
             CancellationToken raceCt = raceCancelCts.Token;
             long deadlineTicks = DateTime.UtcNow.AddMilliseconds(budgetMs).Ticks;
 
-            for (int i = 0; i < legCount; i++)
+            Action<int, bool> executeForeignLeg = delegate(int legIdx, bool isBackground)
             {
-                int legIdx = i;
-                int delayMs = (legDelayMs != null && legIdx < legDelayMs.Length) ? legDelayMs[legIdx] : 0;
-                ThreadPool.QueueUserWorkItem(delegate(object state)
+                if (isBackground) SyncWorkerThreadAntiThrottle();
+                int delayMs = (isBackground && legDelayMs != null && legIdx < legDelayMs.Length) ? legDelayMs[legIdx] : 0;
+                Socket sock = null;
+                byte[] recvBuf = null;
+                bool wonOrPendingThisLeg = false;
+                try
                 {
-                    SyncWorkerThreadAntiThrottle();
-                    Socket sock = null;
-                    byte[] recvBuf = null;
-                    bool wonOrPendingThisLeg = false;
-                    try
+                    if (delayMs > 0)
                     {
-                        if (delayMs > 0)
-                        {
-                            try { leg0FailedEvent.Wait(delayMs, raceCt); } catch { }
-                            lock (raceLock) { if (raceEnded || !_running) return; }
-                        }
+                        try { leg0FailedEvent.Wait(delayMs, raceCt); } catch { }
+                        lock (raceLock) { if (raceEnded || !_running) return; }
+                    }
 
-                        if (legIdx == 0 && primarySock != null)
-                        {
-                            sock = primarySock;
-                            lock (raceLock)
-                            {
-                                if (raceEnded || !_running)
-                                {
-                                    AbortCloseRaceSocket(sock);
-                                    sock = null;
-                                    return;
-                                }
-                                legSockets[legIdx] = sock;
-                            }
-                        }
-                        else
-                        {
-                            int remConnMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
-                            if (remConnMs > 150 && _running)
-                            {
-                                int ignoredLegRtt;
-                                sock = DialPhysicalOutboundTcp(
-                                    dstIp, dstPort, Math.Min(remConnMs, 750), out ignoredLegRtt,
-                                    delegate(Socket s)
-                                    {
-                                        bool abortNow = false;
-                                        lock (raceLock)
-                                        {
-                                            if (raceEnded || !_running) abortNow = true;
-                                            else legSockets[legIdx] = s;
-                                        }
-                                        if (abortNow) AbortCloseRaceSocket(s);
-                                    },
-                                    delegate() { lock (raceLock) { return raceEnded || !_running; } });
-                            }
-                        }
-
-                        if (sock == null) return;
-
+                    if (legIdx == 0 && primarySock != null)
+                    {
+                        sock = primarySock;
                         lock (raceLock)
                         {
                             if (raceEnded || !_running)
                             {
-                                if (ReferenceEquals(legSockets[legIdx], sock)) legSockets[legIdx] = null;
                                 AbortCloseRaceSocket(sock);
                                 sock = null;
                                 return;
                             }
                             legSockets[legIdx] = sock;
                         }
-
-                        if (legIsPlain[legIdx])
+                    }
+                    else
+                    {
+                        int remConnMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
+                        if (remConnMs > 150 && _running)
                         {
-                            TlsDpiSplitter.SendAllSocket(sock, helloCopy, 0, helloCopy.Length);
-                        }
-                        else if (legStrategies[legIdx] == UserspaceDesyncStrategy.SldRecord3Tcp1BFlush)
-                        {
-                            BypassProxyEngine.SendRfcSafeGameClientHelloSplit(sock, helloCopy, helloCopy.Length, preserveSingleTlsRecord: true);
-                        }
-                        else
-                        {
-                            BypassProxyEngine.SendUserspaceStrategyPacket(
-                                sock, helloCopy, helloCopy.Length, legStrategies[legIdx], strategyKey, legAttempts[legIdx], legForcePreOob[legIdx]);
-                        }
-
-                        recvBuf = RentHelloBuffer();
-                        int totalRead = 0;
-                        while (totalRead < 5)
-                        {
-                            int remMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
-                            if (remMs <= 25) break;
-                            bool shouldAbort;
-                            lock (raceLock) { shouldAbort = raceEnded || !_running; }
-                            if (shouldAbort) break;
-
-                            sock.ReceiveTimeout = remMs;
-                            int n = sock.Receive(recvBuf, totalRead, recvBuf.Length - totalRead, SocketFlags.None);
-                            if (n <= 0) break;
-                            totalRead += n;
-                        }
-
-                        bool validServerHello = totalRead >= 5 &&
-                            recvBuf[0] == 0x16 && recvBuf[1] == 0x03 &&
-                            !TlsDpiSplitter.LooksLikeFatalTlsAlert(recvBuf, totalRead) &&
-                            !TlsDpiSplitter.LooksLikeIspBlockRedirect(recvBuf, totalRead);
-
-                        if (validServerHello)
-                        {
-                            Socket[] losersToClose = null;
-                            byte[] obsoletePendingBuf = null;
-                            bool crownedNow = false;
-                            lock (raceLock)
-                            {
-                                if (!raceEnded && winnerIdx < 0)
+                            int ignoredLegRtt;
+                            sock = DialPhysicalOutboundTcp(
+                                dstIp, dstPort, Math.Min(remConnMs, 750), out ignoredLegRtt,
+                                delegate(Socket s)
                                 {
-                                    bool isSafeImmediate = legIsPlain[legIdx];
-                                    bool holdForPlain = priorityPlainWindowMs > 0 &&
-                                        plainLegAlive && !isSafeImmediate &&
-                                        raceSw.ElapsedMilliseconds < priorityPlainWindowMs;
-                                    if (holdForPlain)
+                                    bool abortNow = false;
+                                    lock (raceLock)
                                     {
-                                        if (pendingWinnerIdx < 0)
-                                        {
-                                            pendingWinnerIdx = legIdx;
-                                            pendingWinnerBuf = recvBuf;
-                                            pendingWinnerLen = totalRead;
-                                            wonOrPendingThisLeg = true;
-                                            recvBuf = null;
-                                        }
+                                        if (raceEnded || !_running) abortNow = true;
+                                        else legSockets[legIdx] = s;
                                     }
-                                    else
+                                    if (abortNow) AbortCloseRaceSocket(s);
+                                },
+                                delegate() { lock (raceLock) { return raceEnded || !_running; } });
+                        }
+                    }
+
+                    if (sock == null) return;
+
+                    lock (raceLock)
+                    {
+                        if (raceEnded || !_running)
+                        {
+                            if (ReferenceEquals(legSockets[legIdx], sock)) legSockets[legIdx] = null;
+                            AbortCloseRaceSocket(sock);
+                            sock = null;
+                            return;
+                        }
+                        legSockets[legIdx] = sock;
+                    }
+
+                    if (legIsPlain[legIdx])
+                    {
+                        TlsDpiSplitter.SendAllSocket(sock, helloCopy, 0, helloCopy.Length);
+                    }
+                    else if (legStrategies[legIdx] == UserspaceDesyncStrategy.SldRecord3Tcp1BFlush)
+                    {
+                        BypassProxyEngine.SendRfcSafeGameClientHelloSplit(sock, helloCopy, helloCopy.Length, preserveSingleTlsRecord: true);
+                    }
+                    else
+                    {
+                        BypassProxyEngine.SendUserspaceStrategyPacket(
+                            sock, helloCopy, helloCopy.Length, legStrategies[legIdx], strategyKey, legAttempts[legIdx], legForcePreOob[legIdx]);
+                    }
+
+                    recvBuf = RentHelloBuffer();
+                    int totalRead = 0;
+                    while (totalRead < 5)
+                    {
+                        int remMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
+                        if (remMs <= 25) break;
+                        bool shouldAbort;
+                        lock (raceLock) { shouldAbort = raceEnded || !_running; }
+                        if (shouldAbort) break;
+
+                        sock.ReceiveTimeout = remMs;
+                        int n = sock.Receive(recvBuf, totalRead, recvBuf.Length - totalRead, SocketFlags.None);
+                        if (n <= 0) break;
+                        totalRead += n;
+                    }
+
+                    bool validServerHello = totalRead >= 5 &&
+                        recvBuf[0] == 0x16 && recvBuf[1] == 0x03 &&
+                        !TlsDpiSplitter.LooksLikeFatalTlsAlert(recvBuf, totalRead) &&
+                        !TlsDpiSplitter.LooksLikeIspBlockRedirect(recvBuf, totalRead);
+
+                    if (validServerHello)
+                    {
+                        Socket[] losersToClose = null;
+                        byte[] obsoletePendingBuf = null;
+                        bool crownedNow = false;
+                        lock (raceLock)
+                        {
+                            if (!raceEnded && winnerIdx < 0)
+                            {
+                                bool isSafeImmediate = legIsPlain[legIdx];
+                                bool holdForPlain = priorityPlainWindowMs > 0 &&
+                                    plainLegAlive && !isSafeImmediate &&
+                                    raceSw.ElapsedMilliseconds < priorityPlainWindowMs;
+                                if (holdForPlain)
+                                {
+                                    if (pendingWinnerIdx < 0)
                                     {
-                                        winnerIdx = legIdx;
-                                        winnerBuf = recvBuf;
-                                        winnerLen = totalRead;
+                                        pendingWinnerIdx = legIdx;
+                                        pendingWinnerBuf = recvBuf;
+                                        pendingWinnerLen = totalRead;
                                         wonOrPendingThisLeg = true;
-                                        crownedNow = true;
-                                        raceEnded = true;
                                         recvBuf = null;
-                                        if (pendingWinnerBuf != null)
+                                    }
+                                }
+                                else
+                                {
+                                    winnerIdx = legIdx;
+                                    winnerBuf = recvBuf;
+                                    winnerLen = totalRead;
+                                    wonOrPendingThisLeg = true;
+                                    crownedNow = true;
+                                    raceEnded = true;
+                                    recvBuf = null;
+                                    if (pendingWinnerBuf != null)
+                                    {
+                                        obsoletePendingBuf = pendingWinnerBuf;
+                                        pendingWinnerBuf = null;
+                                        pendingWinnerIdx = -1;
+                                        pendingWinnerLen = 0;
+                                    }
+                                    losersToClose = new Socket[legCount];
+                                    for (int j = 0; j < legCount; j++)
+                                    {
+                                        if (j != legIdx && legSockets[j] != null)
                                         {
-                                            obsoletePendingBuf = pendingWinnerBuf;
-                                            pendingWinnerBuf = null;
-                                            pendingWinnerIdx = -1;
-                                            pendingWinnerLen = 0;
-                                        }
-                                        losersToClose = new Socket[legCount];
-                                        for (int j = 0; j < legCount; j++)
-                                        {
-                                            if (j != legIdx && legSockets[j] != null)
-                                            {
-                                                losersToClose[j] = legSockets[j];
-                                                legSockets[j] = null;
-                                            }
+                                            losersToClose[j] = legSockets[j];
+                                            legSockets[j] = null;
                                         }
                                     }
                                 }
                             }
-                            if (obsoletePendingBuf != null) ReturnHelloBuffer(obsoletePendingBuf);
-                            if (crownedNow)
+                        }
+                        if (obsoletePendingBuf != null) ReturnHelloBuffer(obsoletePendingBuf);
+                        if (crownedNow)
+                        {
+                            try { raceCancelCts.Cancel(); } catch { }
+                            try { doneEvent.Set(); } catch { }
+                            if (losersToClose != null)
                             {
-                                try { raceCancelCts.Cancel(); } catch { }
-                                try { doneEvent.Set(); } catch { }
-                                if (losersToClose != null)
+                                for (int j = 0; j < legCount; j++)
                                 {
-                                    for (int j = 0; j < legCount; j++)
-                                    {
-                                        if (losersToClose[j] != null) AbortCloseRaceSocket(losersToClose[j]);
-                                    }
+                                    if (losersToClose[j] != null) AbortCloseRaceSocket(losersToClose[j]);
                                 }
                             }
                         }
                     }
-                    catch { }
-                    finally
+                }
+                catch { }
+                finally
+                {
+                    if (recvBuf != null) ReturnHelloBuffer(recvBuf);
+                    if (!wonOrPendingThisLeg)
                     {
-                        if (recvBuf != null) ReturnHelloBuffer(recvBuf);
-                        if (!wonOrPendingThisLeg)
+                        Socket toClose = null;
+                        Socket[] promotedLosers = null;
+                        bool promotedPending = false;
+                        lock (raceLock)
                         {
-                            Socket toClose = null;
-                            Socket[] promotedLosers = null;
-                            bool promotedPending = false;
-                            lock (raceLock)
+                            if (winnerIdx != legIdx && pendingWinnerIdx != legIdx)
                             {
-                                if (winnerIdx != legIdx && pendingWinnerIdx != legIdx)
-                                {
-                                    toClose = legSockets[legIdx] ?? sock;
-                                    legSockets[legIdx] = null;
-                                }
-                                if (legIdx == 0)
-                                {
-                                    plainLegAlive = false;
-                                    if (!raceEnded && winnerIdx < 0 && pendingWinnerIdx >= 0)
-                                    {
-                                        winnerIdx = pendingWinnerIdx;
-                                        winnerBuf = pendingWinnerBuf;
-                                        winnerLen = pendingWinnerLen;
-                                        pendingWinnerIdx = -1;
-                                        pendingWinnerBuf = null;
-                                        pendingWinnerLen = 0;
-                                        raceEnded = true;
-                                        promotedPending = true;
-                                        promotedLosers = new Socket[legCount];
-                                        for (int j = 0; j < legCount; j++)
-                                        {
-                                            if (j != winnerIdx && legSockets[j] != null)
-                                            {
-                                                promotedLosers[j] = legSockets[j];
-                                                legSockets[j] = null;
-                                            }
-                                        }
-                                    }
-                                }
+                                toClose = legSockets[legIdx] ?? sock;
+                                legSockets[legIdx] = null;
                             }
-                            if (toClose != null) AbortCloseRaceSocket(toClose);
-                            if (sock != null && !ReferenceEquals(sock, toClose)) AbortCloseRaceSocket(sock);
                             if (legIdx == 0)
                             {
-                                try { leg0FailedEvent.Set(); } catch { }
-                            }
-                            if (promotedPending)
-                            {
-                                try { raceCancelCts.Cancel(); } catch { }
-                                try { doneEvent.Set(); } catch { }
-                                if (promotedLosers != null)
+                                plainLegAlive = false;
+                                if (!raceEnded && winnerIdx < 0 && pendingWinnerIdx >= 0)
                                 {
+                                    winnerIdx = pendingWinnerIdx;
+                                    winnerBuf = pendingWinnerBuf;
+                                    winnerLen = pendingWinnerLen;
+                                    pendingWinnerIdx = -1;
+                                    pendingWinnerBuf = null;
+                                    pendingWinnerLen = 0;
+                                    raceEnded = true;
+                                    promotedPending = true;
+                                    promotedLosers = new Socket[legCount];
                                     for (int j = 0; j < legCount; j++)
                                     {
-                                        if (promotedLosers[j] != null) AbortCloseRaceSocket(promotedLosers[j]);
+                                        if (j != winnerIdx && legSockets[j] != null)
+                                        {
+                                            promotedLosers[j] = legSockets[j];
+                                            legSockets[j] = null;
+                                        }
                                     }
                                 }
                             }
                         }
-                        if (Interlocked.Decrement(ref remainingLegs) == 0)
+                        if (toClose != null) AbortCloseRaceSocket(toClose);
+                        if (sock != null && !ReferenceEquals(sock, toClose)) AbortCloseRaceSocket(sock);
+                        if (legIdx == 0)
                         {
-                            try { doneEvent.Set(); } catch { }
+                            try { leg0FailedEvent.Set(); } catch { }
                         }
-                        if (Interlocked.Decrement(ref eventRefs) == 0)
+                        if (promotedPending)
                         {
-                            try { doneEvent.Dispose(); } catch { }
-                            try { leg0FailedEvent.Dispose(); } catch { }
-                            try { raceCancelCts.Dispose(); } catch { }
+                            try { raceCancelCts.Cancel(); } catch { }
+                            try { doneEvent.Set(); } catch { }
+                            if (promotedLosers != null)
+                            {
+                                for (int j = 0; j < legCount; j++)
+                                {
+                                    if (promotedLosers[j] != null) AbortCloseRaceSocket(promotedLosers[j]);
+                                }
+                            }
                         }
                     }
-                });
+                }
+            };
+
+            bool runLeg0Inline = false;
+            int spawnedLegs = 0;
+            for (int i = 0; i < legCount; i++)
+            {
+                int legIdx = i;
+                if (!TryAcquireTlsRaceLegSlot())
+                {
+                    if (legIdx == 0)
+                    {
+                        runLeg0Inline = true;
+                        break;
+                    }
+                    continue;
+                }
+                Interlocked.Increment(ref remainingLegs);
+                Interlocked.Increment(ref eventRefs);
+                spawnedLegs++;
+                try
+                {
+                    ThreadPool.QueueUserWorkItem(delegate(object state)
+                    {
+                        try
+                        {
+                            executeForeignLeg(legIdx, true);
+                        }
+                        finally
+                        {
+                            ReleaseTlsRaceLegSlot();
+                            if (Interlocked.Decrement(ref remainingLegs) == 0)
+                            {
+                                try { doneEvent.Set(); } catch { }
+                            }
+                            if (Interlocked.Decrement(ref eventRefs) == 0)
+                            {
+                                try { doneEvent.Dispose(); } catch { }
+                                try { leg0FailedEvent.Dispose(); } catch { }
+                                try { raceCancelCts.Dispose(); } catch { }
+                            }
+                        }
+                    });
+                }
+                catch
+                {
+                    ReleaseTlsRaceLegSlot();
+                    Interlocked.Decrement(ref remainingLegs);
+                    Interlocked.Decrement(ref eventRefs);
+                    spawnedLegs--;
+                    if (legIdx == 0)
+                    {
+                        runLeg0Inline = true;
+                        break;
+                    }
+                }
             }
 
-            // Pure-native foreign race wait: ZERO warm WARP MASQUE hedges.
-            if (priorityPlainWindowMs > 0 && priorityPlainWindowMs < budgetMs)
+            if (runLeg0Inline)
             {
-                try { doneEvent.Wait(priorityPlainWindowMs); } catch { }
-                bool promotedAfterPriorityWindow = false;
-                lock (raceLock)
+                Interlocked.Increment(ref _tlsRaceInlineFallbacks);
+                executeForeignLeg(0, false);
+                bool tryInlineLeg1 = false;
+                lock (raceLock) { tryInlineLeg1 = !raceEnded && winnerIdx < 0 && pendingWinnerIdx < 0 && _running && legCount > 1; }
+                if (tryInlineLeg1 && ((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond) > 250)
                 {
-                    plainLegAlive = false;
-                    if (!raceEnded && winnerIdx < 0 && pendingWinnerIdx >= 0)
-                    {
-                        winnerIdx = pendingWinnerIdx;
-                        winnerBuf = pendingWinnerBuf;
-                        winnerLen = pendingWinnerLen;
-                        pendingWinnerIdx = -1;
-                        pendingWinnerBuf = null;
-                        pendingWinnerLen = 0;
-                        raceEnded = true;
-                        promotedAfterPriorityWindow = true;
-                    }
+                    executeForeignLeg(1, false);
                 }
-                if (!promotedAfterPriorityWindow)
-                {
-                    int remWait = budgetMs - (int)raceSw.ElapsedMilliseconds;
-                    if (remWait > 0)
-                    {
-                        try { doneEvent.Wait(remWait); } catch { }
-                    }
-                }
+                Interlocked.Decrement(ref remainingLegs);
             }
             else
             {
-                try { doneEvent.Wait(budgetMs); } catch { }
+                if (Interlocked.Decrement(ref remainingLegs) == 0)
+                {
+                    try { doneEvent.Set(); } catch { }
+                }
+
+                // Pure-native foreign race wait: ZERO warm WARP MASQUE hedges.
+                if (spawnedLegs > 0)
+                {
+                    if (priorityPlainWindowMs > 0 && priorityPlainWindowMs < budgetMs)
+                    {
+                        try { doneEvent.Wait(priorityPlainWindowMs); } catch { }
+                        bool promotedAfterPriorityWindow = false;
+                        lock (raceLock)
+                        {
+                            plainLegAlive = false;
+                            if (!raceEnded && winnerIdx < 0 && pendingWinnerIdx >= 0)
+                            {
+                                winnerIdx = pendingWinnerIdx;
+                                winnerBuf = pendingWinnerBuf;
+                                winnerLen = pendingWinnerLen;
+                                pendingWinnerIdx = -1;
+                                pendingWinnerBuf = null;
+                                pendingWinnerLen = 0;
+                                raceEnded = true;
+                                promotedAfterPriorityWindow = true;
+                            }
+                        }
+                        if (!promotedAfterPriorityWindow)
+                        {
+                            int remWait = budgetMs - (int)raceSw.ElapsedMilliseconds;
+                            if (remWait > 0)
+                            {
+                                try { doneEvent.Wait(remWait); } catch { }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        try { doneEvent.Wait(budgetMs); } catch { }
+                    }
+
+                    // If semaphore capped this plain-first race to Leg 0 only and Leg 0 failed fast, try cert-safe Leg 1 inline!
+                    bool needInlineDesyncFallback = false;
+                    if (spawnedLegs == 1 && legCount > 1 && legIsPlain[0] && _running)
+                    {
+                        lock (raceLock)
+                        {
+                            if (!raceEnded && winnerIdx < 0 && pendingWinnerIdx < 0 && Volatile.Read(ref remainingLegs) == 0)
+                            {
+                                needInlineDesyncFallback = true;
+                            }
+                        }
+                    }
+                    if (needInlineDesyncFallback &&
+                        ((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond) > 250)
+                    {
+                        Interlocked.Increment(ref _tlsRaceInlineFallbacks);
+                        executeForeignLeg(1, false);
+                    }
+                }
             }
 
             raceSw.Stop();
@@ -7770,14 +8342,14 @@ namespace NetPulse.Bypass
                 // Skip 2000ms client-first read wait for non-TLS/non-HTTP ports (SSH/SMTP/FTP/custom server-speaks-first game protocols!)
                 bool skipClientFirstRead = origDstPort == 443 && IsServerSpeaksFirstPort443Host(acceptHostHint);
                 int firstLen = 0;
+                bool initialReadTimedOut = false;
                 if (IsInspectableHttpOrTlsPort(origDstPort) && !skipClientFirstRead)
                 {
                     firstBuf = RentHelloBuffer();
-                    firstLen = ReadInitialClientHelloFromTun(tunStream, firstBuf);
-                    if (firstLen <= 0 && origDstPort == 443 && !fullVpnAtAccept && !IsServerSpeaksFirstPort443Host(acceptHostHint))
+                    firstLen = ReadInitialClientHelloFromTun(tunStream, firstBuf, out initialReadTimedOut);
+                    if (firstLen <= 0 && !initialReadTimedOut && origDstPort == 443 && !fullVpnAtAccept && !IsServerSpeaksFirstPort443Host(acceptHostHint))
                     {
-                        // Chrome speculative preconnect idled >2000ms before sending ClientHello (or closed):
-                        // NEVER fall through unbypassed to TunAsyncTcpBridge (later ClientHello would go plain and hit TSPU!).
+                        // Real EOF or client-side reset before sending ClientHello: abort cleanly without lingering.
                         AbortCloseRaceSocket(remoteSock);
                         remoteSock = null;
                         tunStream.Abort();
@@ -7785,7 +8357,8 @@ namespace NetPulse.Bypass
                     }
                 }
 
-                string bridgeStrategyKey = null;
+                bool lazyClientHelloBypass = (firstLen <= 0 && initialReadTimedOut && origDstPort == 443 && !fullVpnAtAccept && !skipClientFirstRead);
+                string bridgeStrategyKey = lazyClientHelloBypass ? acceptHostHint : null;
                 UserspaceDesyncStrategy bridgeStrategy = ColdStartForeignDefaultStrategy;
                 bool bridgeIsTlsBypassed = false;
                 bool bridgeIsYoutube = false;
@@ -8185,7 +8758,7 @@ namespace NetPulse.Bypass
                                         if (!cfHandled)
                                         {
                                             EvictTunStrategyCache(strategyKey);
-                                            try { remoteSock.Close(); } catch { }
+                                            AbortCloseRaceSocket(remoteSock);
                                             remoteSock = null;
                                         }
                                     }
@@ -8485,7 +9058,8 @@ namespace NetPulse.Bypass
                 var bridge = new TunAsyncTcpBridge(
                     this, bridgeId, tunStream, remoteSock,
                     bridgeStrategyKey, dstIpStr, origDstIpHostOrder, origDstPort, bridgeStrategy,
-                    bridgeIsTlsBypassed, bridgeIsYoutube, initialRemoteBytes);
+                    bridgeIsTlsBypassed, bridgeIsYoutube, initialRemoteBytes,
+                    ignoreOwnerRunning: false, lazyClientHelloBypass: lazyClientHelloBypass);
                 handedOffToBridge = true;
                 bridge.Start();
             }
@@ -8504,7 +9078,7 @@ namespace NetPulse.Bypass
                 }
                 if (!handedOffToBridge)
                 {
-                    try { remoteSock?.Close(); } catch { }
+                    if (remoteSock != null) AbortCloseRaceSocket(remoteSock);
                     try { tunStream.Dispose(); } catch { }
                 }
             }
@@ -8544,12 +9118,22 @@ namespace NetPulse.Bypass
             }
         }
 
+        private static void WaitForWintunRingDrain(int retry)
+        {
+            if (retry < 4)
+                Thread.Yield();
+            else if (retry < 8)
+                Thread.Sleep(0);
+            else
+                Thread.Sleep(1);
+        }
+
         private void WritePacketToTun(byte[] pkt, int len)
         {
             if (!_running || _session == IntPtr.Zero || pkt == null || len <= 0) return;
-            // Multi-MB video/download burst: briefly retry if Wintun's 4 MiB send ring is transiently full
-            // while NDIS drains instead of silently dropping TCP segments and freezing playback.
-            for (int retry = 0; retry < 32 && _running; retry++)
+            // Multi-MB video/download burst: yield gently if Wintun's 16 MiB send ring is transiently full
+            // while NDIS drains instead of busy-spinning or silently dropping TCP segments.
+            for (int retry = 0; retry < WintunRingFullMaxRetries && _running; retry++)
             {
                 lock (_tunSendLock)
                 {
@@ -8562,14 +9146,11 @@ namespace NetPulse.Bypass
                         return;
                     }
                 }
-                if (retry < 8)
-                    Thread.SpinWait(64);
-                else if (retry < 16)
-                    Thread.Yield();
-                else if (retry < 24)
-                    TlsDpiSplitter.WaitMicroFlush(250);
-                else
-                    Thread.Sleep(1);
+                WaitForWintunRingDrain(retry);
+            }
+            if (_running)
+            {
+                Interlocked.Increment(ref _tunRingFullDrops);
             }
         }
 
@@ -8609,21 +9190,16 @@ namespace NetPulse.Bypass
                     }
                 }
                 if (!ringFull) continue;
-                if (++stallRetries >= 32)
+                int retryIdx = stallRetries++;
+                if (retryIdx >= WintunRingFullMaxRetries)
                 {
-                    // Skip stalled segment only after bounded retries to avoid infinite spin on torn-down adapter
+                    // Skip stalled segment only after bounded gentle waits (~64-100ms) to avoid infinite wait on torn-down adapter
+                    Interlocked.Increment(ref _tunRingFullDrops);
                     idx++;
                     stallRetries = 0;
                     continue;
                 }
-                if (stallRetries <= 8)
-                    Thread.SpinWait(64);
-                else if (stallRetries <= 16)
-                    Thread.Yield();
-                else if (stallRetries <= 24)
-                    TlsDpiSplitter.WaitMicroFlush(250);
-                else
-                    Thread.Sleep(1);
+                WaitForWintunRingDrain(retryIdx);
             }
         }
 
@@ -8929,6 +9505,37 @@ namespace NetPulse.Bypass
             }
         }
 
+        internal static bool ShouldResetCachesAndCarrierOnRefresh(
+            string prevFp,
+            string curFp,
+            int prevPhysIf,
+            int curPhysIf,
+            bool foundPhys,
+            bool resumingFromVpn,
+            bool preserveActiveUdpSessions)
+        {
+            if (!preserveActiveUdpSessions)
+                return true;
+            if (resumingFromVpn)
+                return true;
+            if (foundPhys && curPhysIf > 0 && prevPhysIf > 0 && curPhysIf != prevPhysIf)
+                return true;
+
+            bool curIsTransientEmpty = string.IsNullOrWhiteSpace(curFp) ||
+                string.Equals(curFp, "unknown", StringComparison.Ordinal) ||
+                string.Equals(curFp, "none", StringComparison.Ordinal);
+            if (curIsTransientEmpty)
+                return false;
+
+            bool prevIsTransientEmpty = string.IsNullOrWhiteSpace(prevFp) ||
+                string.Equals(prevFp, "unknown", StringComparison.Ordinal) ||
+                string.Equals(prevFp, "none", StringComparison.Ordinal);
+            if (prevIsTransientEmpty)
+                return false;
+
+            return !string.Equals(prevFp, curFp, StringComparison.Ordinal);
+        }
+
         public void ForceRefreshNetworkState()
         {
             ForceRefreshNetworkState(true);
@@ -8949,10 +9556,13 @@ namespace NetPulse.Bypass
                     _vpnPausedRoutes = true;
                     _dead443GgcIps.Clear();
                     _ggcRaceFailureStreaks.Clear();
-                    WarpMasqueH2Client pausedMasque = Volatile.Read(ref _masqueClient);
-                    if (pausedMasque != null)
+                    if (!wasPaused)
                     {
-                        try { pausedMasque.ResetCarrier(); } catch { }
+                        WarpMasqueH2Client pausedMasque = Volatile.Read(ref _masqueClient);
+                        if (pausedMasque != null)
+                        {
+                            try { pausedMasque.ResetCarrier(); } catch { }
+                        }
                     }
                     if (_nrptInstalledByUs)
                     {
@@ -8982,13 +9592,15 @@ namespace NetPulse.Bypass
                 _tunMtu = (int)newTunMtu;
 
                 string currentFp = DohResolver.GetActiveNetworkFingerprint();
+                bool curIsTransientEmptyFp = string.IsNullOrWhiteSpace(currentFp) ||
+                    string.Equals(currentFp, "unknown", StringComparison.Ordinal) ||
+                    string.Equals(currentFp, "none", StringComparison.Ordinal);
+                string prevFp;
                 int prevPhysIf;
-                IPAddress prevPhysDns;
                 lock (_networkChangeLock)
                 {
-                    _lastNetworkFingerprint = currentFp;
+                    prevFp = _lastNetworkFingerprint;
                     prevPhysIf = _lastPhysicalIfIndex;
-                    prevPhysDns = _lastPhysicalDnsForChange;
                 }
 
                 int v4, v6;
@@ -8998,36 +9610,58 @@ namespace NetPulse.Bypass
                 {
                     PhysicalInterfaceRouter.SetActivePhysicalInterface(v4, v6, name);
                 }
+
+                bool networkIdentityChanged = ShouldResetCachesAndCarrierOnRefresh(
+                    prevFp, currentFp, prevPhysIf, v4, foundPhys, resumingFromVpn, preserveActiveUdpSessions);
+                bool physOrFpChanged = ShouldResetCachesAndCarrierOnRefresh(
+                    prevFp, currentFp, prevPhysIf, v4, foundPhys, resumingFromVpn: false, preserveActiveUdpSessions: preserveActiveUdpSessions);
+
                 IPAddress prevDns = _cachedPhysicalDnsServer;
-                _cachedPhysicalDnsServer = PhysicalInterfaceRouter.FindPhysicalIpv4DnsServer();
-                bool physChanged = (foundPhys && v4 > 0 && prevPhysIf > 0 && v4 != prevPhysIf) ||
-                                   (prevPhysDns != null && _cachedPhysicalDnsServer != null && !Equals(prevPhysDns, _cachedPhysicalDnsServer));
-                lock (_networkChangeLock)
+                IPAddress foundDns = PhysicalInterfaceRouter.FindPhysicalIpv4DnsServer();
+                if (foundDns != null || networkIdentityChanged)
                 {
-                    if (foundPhys && v4 > 0) _lastPhysicalIfIndex = v4;
-                    _lastPhysicalDnsForChange = _cachedPhysicalDnsServer;
+                    _cachedPhysicalDnsServer = foundDns;
                 }
 
-                _gameUdpFlows.Clear();
-                if (!resumingFromVpn || !preserveActiveUdpSessions || physChanged)
+                lock (_networkChangeLock)
                 {
-                    _wintunStrategyCache.Clear();
-                    _singleRecordOnlyHosts.Clear();
+                    if (!curIsTransientEmptyFp)
+                    {
+                        _lastNetworkFingerprint = currentFp;
+                    }
+                    if (foundPhys && v4 > 0)
+                    {
+                        _lastPhysicalIfIndex = v4;
+                    }
+                    if (_cachedPhysicalDnsServer != null)
+                    {
+                        _lastPhysicalDnsForChange = _cachedPhysicalDnsServer;
+                    }
                 }
-                _dead443GgcIps.Clear();
-                _localIspGgcLastStallTicks.Clear();
-                _dead443ClusterParentKeys.Clear();
-                _ggcRaceFailureStreaks.Clear();
-                _midStreamThrottleStrikes.Clear();
-                if (!string.IsNullOrEmpty(currentFp))
+
+                if (networkIdentityChanged)
                 {
-                    IspStrategyCore.HandleNetworkChanged(currentFp);
-                }
-                LoadPersistedDead443GlobalGgcIps();
-                WarpMasqueH2Client curMasque = Volatile.Read(ref _masqueClient);
-                if (curMasque != null)
-                {
-                    try { curMasque.ResetCarrier(); } catch { }
+                    _gameUdpFlows.Clear();
+                    if (!resumingFromVpn || physOrFpChanged)
+                    {
+                        _wintunStrategyCache.Clear();
+                        _singleRecordOnlyHosts.Clear();
+                    }
+                    _dead443GgcIps.Clear();
+                    _localIspGgcLastStallTicks.Clear();
+                    _dead443ClusterParentKeys.Clear();
+                    _ggcRaceFailureStreaks.Clear();
+                    _midStreamThrottleStrikes.Clear();
+                    if (!curIsTransientEmptyFp)
+                    {
+                        IspStrategyCore.HandleNetworkChanged(currentFp);
+                    }
+                    LoadPersistedDead443GlobalGgcIps();
+                    WarpMasqueH2Client curMasque = Volatile.Read(ref _masqueClient);
+                    if (curMasque != null)
+                    {
+                        try { curMasque.ResetCarrier(); } catch { }
+                    }
                 }
 
                 if (!_nrptInstalledByUs)
@@ -9203,23 +9837,27 @@ namespace NetPulse.Bypass
                 bool foundPhys = PhysicalInterfaceRouter.FindPhysicalInternetInterface(out curV4, out curV6, out curName);
                 IPAddress curDns = PhysicalInterfaceRouter.FindPhysicalIpv4DnsServer();
 
+                bool fpChanged;
+                bool ifChanged;
+                bool dnsChanged;
                 bool shouldRefresh;
                 lock (_networkChangeLock)
                 {
-                    bool fpChanged = BypassProxyEngine.ShouldResetForNetworkFingerprint(ref _lastNetworkFingerprint, currentFp);
-                    bool ifChanged = foundPhys && curV4 > 0 && curV4 != _lastPhysicalIfIndex;
-                    bool dnsChanged = !Equals(curDns, _lastPhysicalDnsForChange);
-                    if (ifChanged) _lastPhysicalIfIndex = curV4;
-                    if (dnsChanged) _lastPhysicalDnsForChange = curDns;
+                    // Peek without overwriting _lastNetworkFingerprint/_lastPhysicalIfIndex so ForceRefreshNetworkState
+                    // accurately detects real gateway/interface/local-IP/VPN changes vs transient DNS/NIC flicker.
+                    string peekFp = _lastNetworkFingerprint;
+                    fpChanged = BypassProxyEngine.ShouldResetForNetworkFingerprint(ref peekFp, currentFp);
+                    ifChanged = foundPhys && curV4 > 0 && _lastPhysicalIfIndex > 0 && curV4 != _lastPhysicalIfIndex;
+                    dnsChanged = curDns != null && !Equals(curDns, _lastPhysicalDnsForChange);
                     shouldRefresh = fpChanged || ifChanged || dnsChanged || vpnStateChanged;
                 }
                 if (!shouldRefresh) return;
 
-                if (!fullVpnNow)
+                if (!fullVpnNow && (fpChanged || ifChanged))
                 {
                     IspStrategyCore.HandleNetworkChanged(currentFp);
                 }
-                ForceRefreshNetworkState();
+                ForceRefreshNetworkState(true);
             }
             catch { }
         }

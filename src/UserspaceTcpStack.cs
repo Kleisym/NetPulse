@@ -177,7 +177,7 @@ namespace NetPulse.Bypass
     /// Compact RFC 793 IPv4 userspace TCP endpoint for Wintun Split-Tunnel:
     /// - Instant TCP RST+ACK for stale pre-launch sockets (srcIp != tunIp)
     /// - Full SYN MSS + Window Scale (WS=8) negotiation, adaptive 64 KB -> 512 KB -> 2 MB Rx ring (auto-shrinks idle back to 64 KB), 2 MB unacked Tx cap, 128 KB burst
-    /// - 3-dup-ACK fast retransmit + single 150ms sweep RTO/FIN/TimeWait/liveness-aware zero-window-probe timer (15 unanswered / 600s cap)
+    /// - 3-dup-ACK fast retransmit + single 150ms sweep RTO/FIN/TimeWait/liveness-aware zero-window-probe timer (1s->30s backoff, 120s unresponsive / 600s cap)
     /// - Injectable packet sink and accept callback for deterministic in-memory self-tests.
     /// </summary>
     public sealed class UserspaceTcpStack : IDisposable
@@ -192,7 +192,9 @@ namespace NetPulse.Bypass
         public const int MaxUnackedBytes = 2097152;                   // 2 MB in-flight per flow (dynamically bounded by ClientWnd)
         public const int MaxTxBurstBytes = 131072;                    // 128 KB per burst for 250+ Mbps high-BDP line-rate
         internal const int TxLockChunkBytes = 32768;                  // Cap per-lock TX slice to 32 KB (wire build + checksums run outside tcb.Lock!)
-        internal const int BaseRtoMs = 100;                           // 100ms base RTO (>40ms Windows Delayed-ACK, 2.5x faster tail-drop recovery)
+        internal const int BaseRtoMs = 200;                           // 200ms base RTO (5x above 40ms Windows Delayed-ACK; prevents DPC/Wintun-jitter bursts)
+        internal const int DataRtoMaxShift = 5;                       // 200ms -> 6.4s cap => ~57.4s total data abort budget across 12 retries
+        internal const int FinRtoMaxShift = 4;                        // 200ms -> 3.2s cap => ~31.8s FIN RTO budget (bounded by 20s HalfClosedFinTimeoutSeconds)
         internal const int SweepDelayedAckIntervalMs = 20;            // 20ms sweep ONLY while any flow has PendingAckSegments > 0
         internal const int SweepFastIntervalMs = 50;                  // 50ms sweep ONLY while any flow has UnackedTx
         internal const int SweepIdleFlowIntervalMs = 150;             // 150ms sweep when flows are open & idle (0 flows stays suspended!)
@@ -203,10 +205,15 @@ namespace NetPulse.Bypass
         private const int HalfClosedFinTimeoutSeconds = 20;
         private const int FinWait2TimeoutSeconds = 60;
         private const int CloseWaitTimeoutSeconds = 120;
+        internal const int CapacityEvictMinIdleSeconds = 60;          // Only evict oldest-idle flows >= 60s when MaxFlows is reached
         internal static int IdleTimeoutMinutesForTest => IdleTimeoutMinutes;
         internal static int FinWait2TimeoutSecondsForTest => FinWait2TimeoutSeconds;
         internal static int CloseWaitTimeoutSecondsForTest => CloseWaitTimeoutSeconds;
-        public const int MaxConsecutiveUnansweredZeroWndProbes = 15;  // Reap dead local peer only after 15 unanswered persist probes
+        public const int MaxConsecutiveUnansweredZeroWndProbes = 15;  // Hard upper bound on unanswered persist probes
+        public const int ZeroWindowProbeInitialIntervalMs = 1000;     // RFC 9293 §3.8.6.1 exponential persist backoff: 1s -> 2s -> 4s -> 8s -> 16s -> 30s
+        public const int ZeroWindowProbeMaxIntervalMs = 30000;        // 30s capped zero-window persist probe interval
+        public const int ZeroWindowUnresponsiveTimeoutSeconds = 120;  // Only abort silent zero-window peer after >= 120s with zero ACK response
+        internal const int MinUnansweredZeroWndProbesForTimeout = 3;  // Require >= 3 unanswered probes before elapsed timeout aborts (sleep/clock-jump safe)
         public const int ZeroWindowZombieCapSeconds = 600;            // 10 min hard cap on continuous Win=0 without ACK advance
         public const int ZeroWindowZombieTimeoutSeconds = ZeroWindowZombieCapSeconds;
         private const int SegmentSlabSize = 1500;
@@ -396,6 +403,7 @@ namespace NetPulse.Bypass
             public long ZeroWndSinceTicks;
             public long ZeroWindowStartTicks;
             public long ZeroWindowLastAckTicks;
+            public long FirstZeroWndProbeSentTicks;
             public int ConsecutiveUnansweredZeroWndProbes;
             public int SynAckRetries;
 
@@ -531,6 +539,7 @@ namespace NetPulse.Bypass
         private readonly Timer _sweepTimer;
         private int _sweepTimerArmed;
         private int _sweepTimerPeriodMs = Timeout.Infinite;
+        private long _sweepArmGen;
         private int _sweepInFlight;
         [ThreadStatic]
         private static byte[][] _tlsBatchBufs;
@@ -547,6 +556,7 @@ namespace NetPulse.Bypass
         private long _adaptiveRxRingUpsizes;
         private long _adaptiveRxRingShrinks;
         private long _batchedTxCalls;
+        private long _capacityEvictedFlows;
         private long _lastPoolTrimSweepUtcTicks;
 
         public long ZeroWindowPersistRetransmits { get { return Interlocked.Read(ref _zeroWindowPersistRetransmits); } }
@@ -556,6 +566,23 @@ namespace NetPulse.Bypass
         public long AdaptiveRxRingUpsizes { get { return Interlocked.Read(ref _adaptiveRxRingUpsizes); } }
         public long AdaptiveRxRingShrinks { get { return Interlocked.Read(ref _adaptiveRxRingShrinks); } }
         public long BatchedTxCalls { get { return Interlocked.Read(ref _batchedTxCalls); } }
+        public long CapacityEvictedFlows { get { return Interlocked.Read(ref _capacityEvictedFlows); } }
+        internal int MaxFlowsOverrideForTest { get; set; }
+        private int EffectiveMaxFlows => (MaxFlowsOverrideForTest > 0 && MaxFlowsOverrideForTest < MaxFlows) ? MaxFlowsOverrideForTest : MaxFlows;
+
+        internal static int ComputeZeroWindowProbeIntervalMs(int consecutiveUnanswered)
+        {
+            int shift = Math.Max(0, Math.Min(5, consecutiveUnanswered));
+            int ms = ZeroWindowProbeInitialIntervalMs << shift; // 1000, 2000, 4000, 8000, 16000, 32000 -> capped at 30000
+            return Math.Min(ZeroWindowProbeMaxIntervalMs, ms);
+        }
+
+        internal static int ComputeRtoMsForTest(int retransmitCount, bool isFin)
+        {
+            int maxShift = isFin ? FinRtoMaxShift : DataRtoMaxShift;
+            int shift = Math.Max(0, Math.Min(retransmitCount, maxShift));
+            return BaseRtoMs * (1 << shift);
+        }
 
         internal int GetFlowRxRingCapacityForTest(ushort clientPort)
         {
@@ -731,8 +758,9 @@ namespace NetPulse.Bypass
 
         private void ReapExpiredAndTimeWaitFlowsForCapacity()
         {
+            int maxFlows = EffectiveMaxFlows;
             SweepFlows();
-            if (_flows.Count < MaxFlows) return;
+            if (_flows.Count < maxFlows) return;
             foreach (var kv in _flows)
             {
                 TcpTcb tcb = kv.Value;
@@ -763,9 +791,105 @@ namespace NetPulse.Bypass
                     if (removed) tcb.ReleaseStackRef();
                 }
             }
+            if (_flows.Count < maxFlows) return;
+
+            // Still at capacity after reaping Closed/TimeWait -> evict the oldest-idle flow (>= 60s idle)
+            // so stale Established/CloseWait flows cannot permanently RST every new SYN.
+            TryEvictOldestIdleFlowForCapacity(NowUtcTicks());
+        }
+
+        private void TryEvictOldestIdleFlowForCapacity(long nowTicks)
+        {
+            long minIdleTicks = TimeSpan.FromSeconds(CapacityEvictMinIdleSeconds).Ticks;
+            TcpFlowKey cleanVictimKey = default(TcpFlowKey);
+            TcpTcb cleanVictimTcb = null;
+            long cleanOldestTicks = long.MaxValue;
+            TcpFlowKey fallbackVictimKey = default(TcpFlowKey);
+            TcpTcb fallbackVictimTcb = null;
+            long fallbackOldestTicks = long.MaxValue;
+
+            foreach (var kv in _flows)
+            {
+                TcpTcb tcb = kv.Value;
+                if (tcb == null) continue;
+                long lastAct;
+                bool isIdleCandidate;
+                bool isCleanIdle;
+                lock (tcb.Lock)
+                {
+                    lastAct = tcb.LastActivityTicks;
+                    isIdleCandidate = !tcb.Aborted &&
+                                      tcb.State != TcpTcbState.Closed &&
+                                      tcb.State != TcpTcbState.SynReceived &&
+                                      (nowTicks - lastAct) >= minIdleTicks;
+                    isCleanIdle = isIdleCandidate && tcb.RxCount == 0 && tcb.UnackedTx.Count == 0;
+                }
+                if (isCleanIdle && lastAct < cleanOldestTicks)
+                {
+                    cleanOldestTicks = lastAct;
+                    cleanVictimKey = kv.Key;
+                    cleanVictimTcb = tcb;
+                }
+                else if (isIdleCandidate && lastAct < fallbackOldestTicks)
+                {
+                    fallbackOldestTicks = lastAct;
+                    fallbackVictimKey = kv.Key;
+                    fallbackVictimTcb = tcb;
+                }
+            }
+
+            TcpFlowKey victimKey = cleanVictimTcb != null ? cleanVictimKey : fallbackVictimKey;
+            TcpTcb victimTcb = cleanVictimTcb ?? fallbackVictimTcb;
+            if (victimTcb == null) return;
+
+            uint seq = 0, unaSeq = 0, ack = 0;
+            bool evicted = false;
+            bool sendDualRst = false;
+            byte[] detachedRing = null;
+            Action rxCb = null;
+            Action txCb = null;
+            long verifyNowTicks = NowUtcTicks();
+            lock (victimTcb.Lock)
+            {
+                if (!victimTcb.Aborted &&
+                    victimTcb.State != TcpTcbState.Closed &&
+                    victimTcb.State != TcpTcbState.SynReceived &&
+                    (verifyNowTicks - victimTcb.LastActivityTicks) >= minIdleTicks)
+                {
+                    victimTcb.Aborted = true;
+                    victimTcb.PendingFin = false;
+                    victimTcb.State = TcpTcbState.Closed;
+                    seq = victimTcb.SndNxt;
+                    unaSeq = victimTcb.SndUna;
+                    ack = victimTcb.RcvNxt;
+                    sendDualRst = (victimTcb.SndUna != victimTcb.SndNxt);
+                    victimTcb.ClearUnackedLocked();
+                    victimTcb.ClearOooLocked();
+                    detachedRing = victimTcb.DetachRxRingLocked();
+                    SignalRxReadyLocked(victimTcb, ref rxCb);
+                    SignalTxReadyLocked(victimTcb, ref txCb);
+                    evicted = true;
+                }
+            }
+            if (!evicted) return;
+
+            bool removed = TryRemoveFlowIfMatch(victimKey, victimTcb);
+            if (detachedRing != null) ReturnRxRing(detachedRing);
+            if (sendDualRst)
+            {
+                SendControlPacket(victimKey.ServerIp, victimKey.ServerPort, victimKey.ClientIp, victimKey.ClientPort,
+                    unaSeq, ack, (byte)(PacketDesyncCodec.TcpFlagRst | PacketDesyncCodec.TcpFlagAck), 0);
+            }
+            SendControlPacket(victimKey.ServerIp, victimKey.ServerPort, victimKey.ClientIp, victimKey.ClientPort,
+                seq, ack, (byte)(PacketDesyncCodec.TcpFlagRst | PacketDesyncCodec.TcpFlagAck), 0);
+            if (rxCb != null) ScheduleCallback(rxCb);
+            if (txCb != null) ScheduleCallback(txCb);
+            if (removed) victimTcb.ReleaseStackRef();
+            Interlocked.Increment(ref _capacityEvictedFlows);
         }
         internal bool IsSweepTimerArmedForTest => Volatile.Read(ref _sweepTimerArmed) != 0;
         internal int SweepTimerPeriodMsForTest => Volatile.Read(ref _sweepTimerPeriodMs);
+        internal long SweepArmGenForTest => Volatile.Read(ref _sweepArmGen);
         internal Func<long> UtcNowTicksOverrideForTest { get; set; }
 
         private long NowUtcTicks()
@@ -807,13 +931,13 @@ namespace NetPulse.Bypass
             int desiredPeriod = delayedAck
                 ? SweepDelayedAckIntervalMs
                 : (fastRto ? SweepFastIntervalMs : SweepIdleFlowIntervalMs);
-            int curPeriod = Volatile.Read(ref _sweepTimerPeriodMs);
-            if (Volatile.Read(ref _sweepTimerArmed) != 0 && curPeriod != Timeout.Infinite && curPeriod <= desiredPeriod)
-                return;
 
+            // Always serialize under _sweepTimerLock and bump _sweepArmGen so SweepFlows can NEVER
+            // race an empty->non-empty insert into Timeout.Infinite or downgrade an active 20ms/50ms arm!
             lock (_sweepTimerLock)
             {
                 if (Volatile.Read(ref _disposed) != 0) return;
+                Interlocked.Increment(ref _sweepArmGen);
                 if (_sweepTimerArmed != 0 && _sweepTimerPeriodMs != Timeout.Infinite && _sweepTimerPeriodMs <= desiredPeriod)
                     return;
                 Timer t = _sweepTimer;
@@ -907,11 +1031,12 @@ namespace NetPulse.Bypass
                     RemoveAndAbortFlow(key, oldTcb, false);
                 }
 
-                if (_flows.Count >= MaxFlows)
+                int maxFlows = EffectiveMaxFlows;
+                if (_flows.Count >= maxFlows)
                 {
                     ReapExpiredAndTimeWaitFlowsForCapacity();
                 }
-                if (_flows.Count >= MaxFlows)
+                if (_flows.Count >= maxFlows)
                 {
                     SendControlPacket(pkt.IPv4DstAddr, pkt.DstPort, pkt.IPv4SrcAddr, pkt.SrcPort,
                         0u, unchecked(pkt.TcpSeq + 1u),
@@ -1002,9 +1127,11 @@ namespace NetPulse.Bypass
                         if (validAck)
                         {
                             existing.ConsecutiveUnansweredZeroWndProbes = 0;
+                            existing.FirstZeroWndProbeSentTicks = 0;
                             if (newClientWnd == 0)
                             {
                                 existing.ZeroWindowLastAckTicks = nowTicks;
+                                existing.ZeroWndSinceTicks = nowTicks;
                             }
                         }
 
@@ -1028,6 +1155,7 @@ namespace NetPulse.Bypass
                             existing.ZeroWndSinceTicks = 0;
                             existing.ZeroWindowStartTicks = 0;
                             existing.ZeroWindowLastAckTicks = 0;
+                            existing.FirstZeroWndProbeSentTicks = 0;
                             existing.ConsecutiveUnansweredZeroWndProbes = 0;
                         }
                         else
@@ -1063,6 +1191,7 @@ namespace NetPulse.Bypass
                             existing.SndUna = pkt.TcpAck;
                             existing.DupAckCount = 0;
                             existing.ConsecutiveUnansweredZeroWndProbes = 0;
+                            existing.FirstZeroWndProbeSentTicks = 0;
                             PruneAckedSegmentsLocked(existing, pkt.TcpAck);
                             existing.ZeroWindowStartTicks = (existing.ClientWnd == 0) ? nowTicks : 0;
                             existing.ZeroWindowLastAckTicks = (existing.ClientWnd == 0) ? nowTicks : 0;
@@ -1548,9 +1677,10 @@ namespace NetPulse.Bypass
         {
             if (tcb.RxRing == null || tcb.RxCapacity <= 0) return false;
             int freeNow = Math.Max(0, tcb.RxCapacity - tcb.RxCount);
-            int effectiveFree = (tcb.OurWsShift == 0) ? Math.Min(65535, freeNow) : freeNow;
+            int effectiveCap = (tcb.OurWsShift == 0) ? Math.Min(65535, tcb.RxCapacity) : tcb.RxCapacity;
+            int effectiveFree = Math.Min(effectiveCap, freeNow);
             int lastAdv = tcb.LastAdvertisedFree;
-            int stepThreshold = Math.Min(65536, Math.Max(16384, tcb.RxCapacity >> 1));
+            int stepThreshold = Math.Min(65536, Math.Max(16384, effectiveCap >> 1));
             return (lastAdv < 16384 && effectiveFree >= 16384) || (effectiveFree - lastAdv >= stepThreshold);
         }
 
@@ -1665,6 +1795,7 @@ namespace NetPulse.Bypass
                         tcb.ZeroWndSinceTicks = 0;
                         tcb.ZeroWindowStartTicks = 0;
                         tcb.ZeroWindowLastAckTicks = 0;
+                        tcb.FirstZeroWndProbeSentTicks = 0;
                         tcb.ConsecutiveUnansweredZeroWndProbes = 0;
                         tcb.OnTxAvailable = null;
                         tcb.PendingAckSegments = 0;
@@ -1768,12 +1899,13 @@ namespace NetPulse.Bypass
                 {
                     SetPshFlagOnLastPacket(packetsToSend[packetsToSend.Count - 1]);
                 }
-                if (burstSegments != null && burstSegments.Count > 0)
+                bool abortedNow = false;
+                long sendNowTicks = NowUtcTicks();
+                lock (tcb.Lock)
                 {
-                    long sendNowTicks = NowUtcTicks();
-                    lock (tcb.Lock)
+                    if (!tcb.Aborted && tcb.State != TcpTcbState.Closed && Volatile.Read(ref _disposed) == 0)
                     {
-                        if (!tcb.Aborted)
+                        if (burstSegments != null)
                         {
                             for (int i = 0; i < burstSegments.Count; i++)
                             {
@@ -1782,6 +1914,16 @@ namespace NetPulse.Bypass
                             }
                         }
                     }
+                    else
+                    {
+                        abortedNow = true;
+                    }
+                }
+                if (abortedNow)
+                {
+                    ReleasePacketBatchOnly(packetsToSend);
+                    closed = true;
+                    return 0;
                 }
                 EnsureSweepTimerArmed(true);
                 SendAndReleasePacketBatch(packetsToSend);
@@ -1818,6 +1960,8 @@ namespace NetPulse.Bypass
                             }
                             if (ShouldSendWindowUpdateLocked(tcb))
                             {
+                                tcb.PendingAckSegments = 0;
+                                tcb.FirstUnackedRxTicks = 0;
                                 sendWindowUpdate = true;
                                 seq = tcb.SndNxt;
                                 ack = tcb.RcvNxt;
@@ -1892,6 +2036,7 @@ namespace NetPulse.Bypass
                 int burstTarget = Math.Min(MaxTxBurstBytes, count - written);
                 int burstDone = 0;
 
+                bool closedDuringBurst = false;
                 while (burstDone < burstTarget)
                 {
                     int chunkStart = written;
@@ -1905,7 +2050,12 @@ namespace NetPulse.Bypass
                     lock (tcb.Lock)
                     {
                         if (tcb.Aborted || tcb.LocalFinSent || tcb.PendingFin || tcb.State == TcpTcbState.Closed || tcb.EventsDisposed || Volatile.Read(ref _disposed) != 0)
-                            throw new IOException("TCP connection closed");
+                        {
+                            if (packetsToSend == null)
+                                throw new IOException("TCP connection closed");
+                            closedDuringBurst = true;
+                            break;
+                        }
 
                         int avail = ComputeTxBudgetLocked(tcb);
                         int sliceBudget = Math.Min(TxLockChunkBytes, Math.Min(burstTarget - burstDone, avail));
@@ -1915,6 +2065,7 @@ namespace NetPulse.Bypass
                             tcb.ZeroWndSinceTicks = 0;
                             tcb.ZeroWindowStartTicks = 0;
                             tcb.ZeroWindowLastAckTicks = 0;
+                            tcb.FirstZeroWndProbeSentTicks = 0;
                             tcb.ConsecutiveUnansweredZeroWndProbes = 0;
                             tcb.PendingAckSegments = 0;
                             tcb.FirstUnackedRxTicks = 0;
@@ -2010,12 +2161,13 @@ namespace NetPulse.Bypass
                     {
                         SetPshFlagOnLastPacket(packetsToSend[packetsToSend.Count - 1]);
                     }
-                    if (burstSegments != null && burstSegments.Count > 0)
+                    bool abortedNow = false;
+                    long sendNowTicks = NowUtcTicks();
+                    lock (tcb.Lock)
                     {
-                        long sendNowTicks = NowUtcTicks();
-                        lock (tcb.Lock)
+                        if (!tcb.Aborted && tcb.State != TcpTcbState.Closed && Volatile.Read(ref _disposed) == 0)
                         {
-                            if (!tcb.Aborted)
+                            if (burstSegments != null)
                             {
                                 for (int i = 0; i < burstSegments.Count; i++)
                                 {
@@ -2024,9 +2176,22 @@ namespace NetPulse.Bypass
                                 }
                             }
                         }
+                        else
+                        {
+                            abortedNow = true;
+                        }
+                    }
+                    if (abortedNow)
+                    {
+                        ReleasePacketBatchOnly(packetsToSend);
+                        throw new IOException("TCP connection closed");
                     }
                     EnsureSweepTimerArmed(true);
                     SendAndReleasePacketBatch(packetsToSend);
+                    if (closedDuringBurst)
+                    {
+                        throw new IOException("TCP connection closed");
+                    }
                     continue;
                 }
 
@@ -2250,13 +2415,16 @@ namespace NetPulse.Bypass
                 NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref localEpoch);
                 _tlsSweepAntiThrottleEpochPlusOne = localEpoch + 1;
 
+                long sweepGen = Volatile.Read(ref _sweepArmGen);
+
                 if (_flows.IsEmpty)
                 {
                     TrimIdleRxRingPool(2);
                     TrimSegmentSlabPool(64);
                     lock (_sweepTimerLock)
                     {
-                        if (Volatile.Read(ref _disposed) == 0 && _flows.IsEmpty && _sweepTimerArmed != 0)
+                        if (Volatile.Read(ref _disposed) == 0 && _flows.IsEmpty && _sweepTimerArmed != 0 &&
+                            Volatile.Read(ref _sweepArmGen) == sweepGen)
                         {
                             try
                             {
@@ -2276,7 +2444,7 @@ namespace NetPulse.Bypass
                 long finWait2Cutoff = TimeSpan.FromSeconds(FinWait2TimeoutSeconds).Ticks;
                 long closeWaitCutoff = TimeSpan.FromSeconds(CloseWaitTimeoutSeconds).Ticks;
                 long idleCutoff = TimeSpan.FromMinutes(IdleTimeoutMinutes).Ticks;
-                long zeroWndCutoff = TimeSpan.FromMilliseconds(500).Ticks;
+                long zeroWndUnresponsiveCutoff = TimeSpan.FromSeconds(ZeroWindowUnresponsiveTimeoutSeconds).Ticks;
                 long zeroWndZombieCutoff = TimeSpan.FromSeconds(ZeroWindowZombieCapSeconds).Ticks;
                 long delayedAckCutoff = TimeSpan.FromMilliseconds(20).Ticks;
                 bool anyBulkRxFlow = false;
@@ -2420,10 +2588,11 @@ namespace NetPulse.Bypass
                             else if (tcb.ClientWnd == 0)
                             {
                                 // RFC 9293 §3.8.6.1 Zero-Window Persist (MUST run BEFORE UnackedTx RTO!):
-                                // Emit a 1-byte probe at SndUna (head.Payload[0]) when unacked data exists so lost-segment +
-                                // win=0 deadlocks recover immediately, plus a SndUna-1 window probe. Never kill a live MSE/video
-                                // flow while Windows TCP is ACKing persist probes: reap ONLY when ConsecutiveUnansweredZeroWndProbes
-                                // reaches MaxConsecutiveUnansweredZeroWndProbes (15) OR continuous Win=0 exceeds 600s!
+                                // Always emit a real 1-byte persist probe (head.Payload[0] at SndUna when unacked data exists,
+                                // or byte 0 at SndNxt-1 when UnackedTx is empty — Windows 11 tcpip.sys silently ignores 0-byte
+                                // SEQ=RCV.NXT-1 ACKs during WND=0!). Back off exponentially (1s -> 2s -> 4s -> 8s -> 16s -> 30s)
+                                // and never kill a live paused flow while ACKs arrive; abort ONLY after >= 120s with zero ACK
+                                // response (>= 3 unanswered probes), 15 unanswered probes, or 600s continuous Win=0 without ACK advance.
                                 if (tcb.ZeroWindowStartTicks == 0)
                                 {
                                     tcb.ZeroWindowStartTicks = nowTicks;
@@ -2436,8 +2605,12 @@ namespace NetPulse.Bypass
                                 {
                                     tcb.ZeroWndSinceTicks = nowTicks;
                                 }
-                                if ((nowTicks - tcb.ZeroWindowStartTicks) >= zeroWndZombieCutoff ||
-                                    tcb.ConsecutiveUnansweredZeroWndProbes >= MaxConsecutiveUnansweredZeroWndProbes)
+                                bool unresponsiveTimedOut =
+                                    tcb.ConsecutiveUnansweredZeroWndProbes >= MaxConsecutiveUnansweredZeroWndProbes ||
+                                    (tcb.ConsecutiveUnansweredZeroWndProbes >= MinUnansweredZeroWndProbesForTimeout &&
+                                     tcb.FirstZeroWndProbeSentTicks != 0 &&
+                                     (nowTicks - tcb.FirstZeroWndProbeSentTicks) >= zeroWndUnresponsiveCutoff);
+                                if ((nowTicks - tcb.ZeroWindowStartTicks) >= zeroWndZombieCutoff || unresponsiveTimedOut)
                                 {
                                     tcb.Aborted = true;
                                     tcb.PendingFin = false;
@@ -2452,56 +2625,69 @@ namespace NetPulse.Bypass
                                     remove = true;
                                     abortWithRst = true;
                                 }
-                                else if ((nowTicks - tcb.ZeroWndSinceTicks) >= zeroWndCutoff)
+                                else
                                 {
-                                    tcb.ZeroWndSinceTicks = nowTicks;
-                                    tcb.ConsecutiveUnansweredZeroWndProbes++;
-                                    if (tcb.ConsecutiveUnansweredZeroWndProbes >= MaxConsecutiveUnansweredZeroWndProbes)
+                                    long zeroWndProbeIntervalTicks = TimeSpan.FromMilliseconds(
+                                        ComputeZeroWindowProbeIntervalMs(tcb.ConsecutiveUnansweredZeroWndProbes)).Ticks;
+                                    if ((nowTicks - tcb.ZeroWndSinceTicks) >= zeroWndProbeIntervalTicks)
                                     {
-                                        tcb.Aborted = true;
-                                        tcb.PendingFin = false;
-                                        tcb.State = TcpTcbState.Closed;
-                                        abortSeq = tcb.SndNxt;
-                                        abortAck = tcb.RcvNxt;
-                                        tcb.ClearUnackedLocked();
-                                        tcb.ClearOooLocked();
-                                        if (shrunkOrDetachedRing == null) shrunkOrDetachedRing = tcb.DetachRxRingLocked();
-                                        SignalRxReadyLocked(tcb, ref rxCb);
-                                        SignalTxReadyLocked(tcb, ref txCb);
-                                        remove = true;
-                                        abortWithRst = true;
-                                    }
-                                    else
-                                    {
-                                        if (tcb.UnackedTx.Count > 0)
+                                        if (tcb.FirstZeroWndProbeSentTicks == 0)
                                         {
-                                            UnackedSegment head = tcb.UnackedTx.First.Value;
-                                            if (!head.IsFin && head.Payload != null && head.PayloadLength > 0)
-                                            {
-                                                zeroWndDataProbe = BuildZeroWindowProbePacket(tcb, head.Seq, head.Payload[head.PayloadOffset]);
-                                                Interlocked.Increment(ref _zeroWindowPersistRetransmits);
-                                            }
-                                            else if (head.IsFin)
-                                            {
-                                                // Re-emit head FIN during win=0 persist so FIN is never stranded indefinitely
-                                                zeroWndDataProbe = BuildDataPacket(tcb, head, false);
-                                            }
-                                            ackSeq = unchecked(tcb.SndUna - 1u);
+                                            tcb.FirstZeroWndProbeSentTicks = nowTicks;
                                         }
-                                        else if (tcb.PendingFin && !tcb.LocalFinSent)
+                                        tcb.ZeroWndSinceTicks = nowTicks;
+                                        tcb.ConsecutiveUnansweredZeroWndProbes++;
+                                        if (tcb.ConsecutiveUnansweredZeroWndProbes >= MaxConsecutiveUnansweredZeroWndProbes ||
+                                            (tcb.ConsecutiveUnansweredZeroWndProbes >= MinUnansweredZeroWndProbesForTimeout &&
+                                             (nowTicks - tcb.FirstZeroWndProbeSentTicks) >= zeroWndUnresponsiveCutoff))
                                         {
-                                            // All data already ACKed while win=0 persisted >=500ms -> emit FIN so peer sees EOF
-                                            deferredFinPkt = FlushDeferredFinLocked(tcb, nowTicks, true);
+                                            tcb.Aborted = true;
+                                            tcb.PendingFin = false;
+                                            tcb.State = TcpTcbState.Closed;
+                                            abortSeq = tcb.SndNxt;
+                                            abortAck = tcb.RcvNxt;
+                                            tcb.ClearUnackedLocked();
+                                            tcb.ClearOooLocked();
+                                            if (shrunkOrDetachedRing == null) shrunkOrDetachedRing = tcb.DetachRxRingLocked();
+                                            SignalRxReadyLocked(tcb, ref rxCb);
+                                            SignalTxReadyLocked(tcb, ref txCb);
+                                            remove = true;
+                                            abortWithRst = true;
                                         }
                                         else
                                         {
-                                            ackSeq = unchecked(tcb.SndNxt - 1u);
-                                        }
-                                        if (deferredFinPkt.Buffer == null)
-                                        {
-                                            sendZeroWndAck = true;
-                                            ackAck = tcb.RcvNxt;
-                                            ackWnd = ComputeAdvertisedWindowLocked(tcb);
+                                            if (tcb.UnackedTx.Count > 0)
+                                            {
+                                                UnackedSegment head = tcb.UnackedTx.First.Value;
+                                                if (!head.IsFin && head.Payload != null && head.PayloadLength > 0)
+                                                {
+                                                    zeroWndDataProbe = BuildZeroWindowProbePacket(tcb, head.Seq, head.Payload[head.PayloadOffset]);
+                                                    Interlocked.Increment(ref _zeroWindowPersistRetransmits);
+                                                }
+                                                else if (head.IsFin)
+                                                {
+                                                    // Re-emit head FIN during win=0 persist so FIN is never stranded indefinitely
+                                                    zeroWndDataProbe = BuildDataPacket(tcb, head, false);
+                                                }
+                                                ackSeq = unchecked(tcb.SndUna - 1u);
+                                                sendZeroWndAck = true;
+                                                ackAck = tcb.RcvNxt;
+                                                ackWnd = ComputeAdvertisedWindowLocked(tcb);
+                                            }
+                                            else if (tcb.PendingFin && !tcb.LocalFinSent)
+                                            {
+                                                // All data already ACKed while win=0 persisted >=1s -> emit FIN so peer sees EOF
+                                                deferredFinPkt = FlushDeferredFinLocked(tcb, nowTicks, true);
+                                            }
+                                            else
+                                            {
+                                                // RFC 9293 §3.8.6.1: Emit a real 1-byte probe at SndNxt-1 (strictly < RCV.NXT so
+                                                // Windows 11 tcpip.sys discards the byte and replies with an ACK carrying RCV.WND).
+                                                tcb.PendingAckSegments = 0;
+                                                tcb.FirstUnackedRxTicks = 0;
+                                                zeroWndDataProbe = BuildZeroWindowProbePacket(tcb, unchecked(tcb.SndNxt - 1u), 0);
+                                                Interlocked.Increment(ref _zeroWindowPersistRetransmits);
+                                            }
                                         }
                                     }
                                 }
@@ -2510,7 +2696,7 @@ namespace NetPulse.Bypass
                             {
                                 anyUnackedTx = true;
                                 UnackedSegment head = tcb.UnackedTx.First.Value;
-                                int maxShift = head.IsFin ? 3 : 4;
+                                int maxShift = head.IsFin ? FinRtoMaxShift : DataRtoMaxShift;
                                 long rtoTicks = TimeSpan.FromMilliseconds(BaseRtoMs * (1 << Math.Min(head.RetransmitCount, maxShift))).Ticks;
                                 if ((nowTicks - head.SentTicks) >= rtoTicks)
                                 {
@@ -2543,7 +2729,11 @@ namespace NetPulse.Bypass
                                             if (maxResend-- <= 0) break;
                                             resendIdx++;
                                             seg.SentTicks = nowTicks;
-                                            seg.RetransmitCount++;
+                                            // Only burn RTO retry budget on head; trailing burst segments keep fresh retry counts!
+                                            if (ReferenceEquals(seg, head))
+                                            {
+                                                seg.RetransmitCount++;
+                                            }
                                             bool setPsh = !seg.IsFin && (resendIdx == totalUnacked || maxResend == 0);
                                             retransmits.Add(BuildDataPacket(tcb, seg, setPsh));
                                         }
@@ -2557,7 +2747,7 @@ namespace NetPulse.Bypass
                                 {
                                     tcb.PendingAckSegments = 0;
                                     tcb.FirstUnackedRxTicks = 0;
-                                    if (!sendZeroWndAck && deferredFinPkt.Buffer == null && retransmits == null)
+                                    if (!sendZeroWndAck && deferredFinPkt.Buffer == null && retransmits == null && zeroWndDataProbe.Buffer == null)
                                     {
                                         sendZeroWndAck = true;
                                         ackSeq = tcb.SndNxt;
@@ -2628,7 +2818,10 @@ namespace NetPulse.Bypass
                     {
                         lock (_sweepTimerLock)
                         {
-                            if (Volatile.Read(ref _disposed) == 0 && !_flows.IsEmpty && _sweepTimerArmed != 0 && _sweepTimerPeriodMs != desiredPeriod)
+                            bool isDowngrade = desiredPeriod > _sweepTimerPeriodMs;
+                            if (Volatile.Read(ref _disposed) == 0 && !_flows.IsEmpty && _sweepTimerArmed != 0 &&
+                                _sweepTimerPeriodMs != desiredPeriod &&
+                                (!isDowngrade || Volatile.Read(ref _sweepArmGen) == sweepGen))
                             {
                                 try
                                 {
@@ -2918,6 +3111,19 @@ namespace NetPulse.Bypass
                 if (pkt.Pooled)
                 {
                     ReturnSegmentSlab(pkt.Buffer);
+                }
+            }
+        }
+
+        private static void ReleasePacketBatchOnly(List<PooledPacket> packets)
+        {
+            if (packets == null) return;
+            for (int i = 0; i < packets.Count; i++)
+            {
+                PooledPacket p = packets[i];
+                if (p.Pooled && p.Buffer != null)
+                {
+                    ReturnSegmentSlab(p.Buffer);
                 }
             }
         }

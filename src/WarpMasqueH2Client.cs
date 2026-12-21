@@ -97,8 +97,8 @@ namespace NetPulse.Bypass
         public const int MaxEnrollmentBackoffMs = 120000;
         private const int CfApiPerDialTimeoutMs = 1800;
         private const int CfApiPerAttemptBudgetMs = 2200;
-        private const int EdgePerAttemptTimeoutMs = 3200;
-        internal const int EdgePerModeAttemptCapMs = 800;
+        internal const int EdgePerAttemptTimeoutMs = 4800;
+        internal const int EdgePerModeAttemptCapMs = 1200;
         private const int EdgeDialTimeoutMs = 1800;
         private const int FailureLogRepeatIntervalMs = 120000;
         private const long LastGoodCfApiTtlMs = 120000L;
@@ -1415,7 +1415,7 @@ namespace NetPulse.Bypass
                     !ct.IsCancellationRequested &&
                     !NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive)
                 {
-                    opened = OpenCarrierForSlot(slotToOpen, startEdgeIndex, Math.Min(openBudgetMs, 6500), ct);
+                    opened = OpenCarrierForSlot(slotToOpen, startEdgeIndex, Math.Min(openBudgetMs, 7500), ct);
                 }
 
                 H2Carrier discard = null;
@@ -1536,7 +1536,7 @@ namespace NetPulse.Bypass
                     return null;
                 }
 
-                // Order candidate MASQUE edges: slot 0 prefers cached healthy edge; slots > 0 stripe across distinct unused edges first (max 3 attempts, <=3.2s each)
+                // Order candidate MASQUE edges: slot 0 prefers cached healthy edge; slots > 0 stripe across distinct unused edges first (max 3 attempts, <=4.8s each)
                 HashSet<string> activeOtherEdges = null;
                 if (slotIndex > 0)
                 {
@@ -3130,7 +3130,7 @@ namespace NetPulse.Bypass
                     int remMs = RemainingMs(edgeDeadlineTicks);
                     if (i > 0 && remMs < 450) break;
                     if (remMs <= 200) break;
-                    // Cap each mode attempt to EdgePerModeAttemptCapMs (800ms) so all 4 fallback modes run inside the 3200ms edge budget!
+                    // Cap each mode attempt to EdgePerModeAttemptCapMs (1200ms) so all 4 fallback modes run inside the 4800ms edge budget!
                     int modeTimeoutMs = Math.Min(remMs, EdgePerModeAttemptCapMs);
                     try
                     {
@@ -3140,8 +3140,9 @@ namespace NetPulse.Bypass
                     {
                         lastErr = ex;
                         string msg = ex.Message ?? "";
-                        // If TCP connect itself failed, or TLS already completed and failed SPKI/ALPN/CONNECT status,
-                        // retrying another ClientHello split mode on the same dead/incompatible edge IP is futile -> fail fast!
+                        // If TCP connect itself failed on this edge IP, or TLS already completed and failed SPKI/ALPN/CONNECT status,
+                        // retrying another ClientHello split mode on the same dead/incompatible edge IP is futile -> fail fast so
+                        // OpenCarrierForSlot immediately advances to the next candidate edge IP!
                         if (msg.IndexOf("TCP connect timeout", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             msg.IndexOf("SPKI", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             msg.IndexOf("ALPN", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -3207,7 +3208,7 @@ namespace NetPulse.Bypass
                     if (sock == null)
                         throw new IOException("TCP connect timeout to " + edgeIp + ":" + port);
 
-                    int remHandshake = Math.Max(250, RemainingMs(attemptDeadlineTicks));
+                    int remHandshake = Math.Max(400, RemainingMs(attemptDeadlineTicks));
                     sock.ReceiveTimeout = remHandshake;
                     sock.SendTimeout = remHandshake;
 
@@ -3218,7 +3219,7 @@ namespace NetPulse.Bypass
                         try { handshakeSock.Close(); } catch { }
                     }))
                     {
-                        handshakeCts.CancelAfter(Math.Max(300, RemainingMs(attemptDeadlineTicks)));
+                        handshakeCts.CancelAfter(Math.Max(450, RemainingMs(attemptDeadlineTicks)));
 
                         byte[] rxBuf = new byte[65536];
                         int rxLen = 0;
@@ -3235,7 +3236,7 @@ namespace NetPulse.Bypass
                         hasCtx = false;
                         sock = null;
 
-                        int remConnectIp = Math.Max(300, RemainingMs(attemptDeadlineTicks));
+                        int remConnectIp = Math.Max(350, RemainingMs(attemptDeadlineTicks));
                         carrier.PerformH2ConnectIp(remConnectIp);
                     }
 

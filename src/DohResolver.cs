@@ -343,6 +343,7 @@ namespace NetPulse.Bypass
         private const int PrunedWireCacheTarget = 1536;
         private const int MaxPooledTlsPerEndpoint = 2;
         public const int DohMaxConnectionsPerEndpoint = 12;
+        internal const int DohKeepAliveDrainMinFreeSlots = 4;
         public const int DohServicePointLeaseTimeoutMs = 90000;
         public const int DohServicePointMaxIdleTimeMs = 120000;
         public const int KeepWarmMaxConcurrency = 2;
@@ -2818,8 +2819,13 @@ namespace NetPulse.Bypass
             if (resolved == null || resolved.Length == 0)
             {
                 int remainingMs = Math.Max(500, timeoutMs - (int)sw.ElapsedMilliseconds);
-                Endpoint[] backupTop = SelectRankedEndpoints(
-                    new Endpoint[] { Endpoints[5], Endpoints[6], Endpoints[7], Endpoints[8] }, 3);
+                Endpoint[] liveFallbackSet = preferEcsHost
+                    ? new Endpoint[] { Endpoints[1], Endpoints[6], Endpoints[4], Endpoints[0], Endpoints[5] }
+                    : new Endpoint[] { Endpoints[0], Endpoints[5], Endpoints[4], Endpoints[1], Endpoints[6] };
+                Endpoint[] backupTop = SelectHealthyBackupEndpoints(
+                    new Endpoint[] { Endpoints[5], Endpoints[6], Endpoints[8], Endpoints[7] },
+                    liveFallbackSet,
+                    3);
                 DohResolveOutcome wave2Outcome = await RaceEncryptedEndpointsAsync(clean,
                     backupTop, remainingMs, CancellationToken.None).ConfigureAwait(false);
                 if (wave2Outcome != null)
@@ -3186,8 +3192,13 @@ namespace NetPulse.Bypass
         internal static Endpoint[] SelectRankedEndpoints(Endpoint[] endpoints, int maxCount)
         {
             if (endpoints == null || endpoints.Length == 0 || maxCount <= 0) return new Endpoint[0];
-            int take = Math.Min(maxCount, endpoints.Length);
-            var list = new List<Endpoint>(endpoints);
+            var list = new List<Endpoint>(endpoints.Length);
+            for (int i = 0; i < endpoints.Length; i++)
+            {
+                if (endpoints[i] != null) list.Add(endpoints[i]);
+            }
+            if (list.Count == 0) return new Endpoint[0];
+            int take = Math.Min(maxCount, list.Count);
             list.Sort((a, b) =>
             {
                 string ka = "ep:" + a.Ip;
@@ -3200,6 +3211,111 @@ namespace NetPulse.Bypass
             var res = new Endpoint[take];
             for (int i = 0; i < take; i++) res[i] = list[i];
             return res;
+        }
+
+        internal static bool HasRecentEndpointFailure(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return false;
+            EndpointHealthState st;
+            if (!EndpointHealth.TryGetValue(key, out st)) return false;
+            if (Volatile.Read(ref st.ConsecutiveFailures) > 0) return true;
+            long until = Interlocked.Read(ref st.CooldownUntilTicks);
+            return until > 0 && DateTime.UtcNow.Ticks < until;
+        }
+
+        internal static bool ShouldDrainDohHttpKeepAlive(int availableGateSlots, bool hasRecentFailure)
+        {
+            return availableGateSlots >= DohKeepAliveDrainMinFreeSlots && !hasRecentFailure;
+        }
+
+        internal static Endpoint[] SelectHealthyBackupEndpoints(
+            Endpoint[] freshBackups,
+            Endpoint[] liveFallbackSet,
+            int maxCount,
+            Endpoint[] wave1Tried = null)
+        {
+            if (maxCount <= 0) return new Endpoint[0];
+
+            // 1. Filter healthy fresh backups first so known-dead/cooled-down endpoints (e.g. 94.140.14.140 / 9.9.9.9) are excluded!
+            var healthyFresh = new List<Endpoint>(freshBackups != null ? freshBackups.Length : 0);
+            if (freshBackups != null)
+            {
+                for (int i = 0; i < freshBackups.Length; i++)
+                {
+                    Endpoint ep = freshBackups[i];
+                    if (ep != null && IsEndpointHealthy("ep:" + ep.Ip))
+                        healthyFresh.Add(ep);
+                }
+            }
+            Endpoint[] rankedFresh = healthyFresh.Count > 0
+                ? SelectRankedEndpoints(healthyFresh.ToArray(), healthyFresh.Count)
+                : new Endpoint[0];
+
+            // 2. Filter healthy live fallback endpoints (preferring untried live waveSet siblings first)
+            var healthyUntriedFallback = new List<Endpoint>(liveFallbackSet != null ? liveFallbackSet.Length : 0);
+            var healthyOtherFallback = new List<Endpoint>(liveFallbackSet != null ? liveFallbackSet.Length : 0);
+            if (liveFallbackSet != null)
+            {
+                for (int i = 0; i < liveFallbackSet.Length; i++)
+                {
+                    Endpoint ep = liveFallbackSet[i];
+                    if (ep == null || !IsEndpointHealthy("ep:" + ep.Ip)) continue;
+                    bool inWave1 = false;
+                    if (wave1Tried != null)
+                    {
+                        for (int j = 0; j < wave1Tried.Length; j++)
+                        {
+                            if (wave1Tried[j] != null && string.Equals(wave1Tried[j].Ip, ep.Ip, StringComparison.Ordinal))
+                            {
+                                inWave1 = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!inWave1) healthyUntriedFallback.Add(ep);
+                    else healthyOtherFallback.Add(ep);
+                }
+            }
+            Endpoint[] rankedUntriedFallback = healthyUntriedFallback.Count > 0
+                ? SelectRankedEndpoints(healthyUntriedFallback.ToArray(), healthyUntriedFallback.Count)
+                : new Endpoint[0];
+            Endpoint[] rankedOtherFallback = healthyOtherFallback.Count > 0
+                ? SelectRankedEndpoints(healthyOtherFallback.ToArray(), healthyOtherFallback.Count)
+                : new Endpoint[0];
+
+            var healthyFallbacks = new List<Endpoint>(rankedUntriedFallback.Length + rankedOtherFallback.Length);
+            for (int i = 0; i < rankedUntriedFallback.Length; i++) healthyFallbacks.Add(rankedUntriedFallback[i]);
+            for (int i = 0; i < rankedOtherFallback.Length; i++) healthyFallbacks.Add(rankedOtherFallback[i]);
+
+            // 3. Reserve at least 1 slot for a proven healthy live fallback endpoint whenever available so failed wave1
+            //    never burns remMs solely on dead/filtered providers (even on cold start before cooldown triggers!).
+            var picked = new List<Endpoint>(maxCount);
+            var seenIps = new HashSet<string>(StringComparer.Ordinal);
+            int freshCap = (healthyFallbacks.Count > 0 && maxCount > 1) ? (maxCount - 1) : maxCount;
+            for (int i = 0; i < rankedFresh.Length && picked.Count < freshCap; i++)
+            {
+                if (seenIps.Add(rankedFresh[i].Ip))
+                    picked.Add(rankedFresh[i]);
+            }
+            for (int i = 0; i < healthyFallbacks.Count && picked.Count < maxCount; i++)
+            {
+                if (seenIps.Add(healthyFallbacks[i].Ip))
+                    picked.Add(healthyFallbacks[i]);
+            }
+            for (int i = 0; i < rankedFresh.Length && picked.Count < maxCount; i++)
+            {
+                if (seenIps.Add(rankedFresh[i].Ip))
+                    picked.Add(rankedFresh[i]);
+            }
+
+            if (picked.Count == 0)
+            {
+                if (liveFallbackSet != null && liveFallbackSet.Length > 0)
+                    return SelectRankedEndpoints(liveFallbackSet, maxCount);
+                if (freshBackups != null && freshBackups.Length > 0)
+                    return SelectRankedEndpoints(freshBackups, maxCount);
+            }
+            return picked.ToArray();
         }
 
         internal static void ResetEndpointHealth()
@@ -5104,6 +5220,7 @@ namespace NetPulse.Bypass
 
             var raceCts = new CancellationTokenSource(raceBudgetMs);
             CancellationToken ct = raceCts.Token;
+            Endpoint[] wave1Tried = null;
             Task<WireQueryResult> poolTask = QueryRawWireDohPoolAsync(normalizedQuery, qname, qtype, preferGoogleEcs, clusterPinnedGgc, raceBudgetMs, ct);
             int rawTlsDelayMs = ComputeRawTlsFallbackDelayMs(ecsSensitive);
             Task<WireQueryResult> wave1Task = Task.Run(async () =>
@@ -5131,6 +5248,7 @@ namespace NetPulse.Bypass
                     ? new Endpoint[] { Endpoints[1], Endpoints[6], Endpoints[4], Endpoints[0], Endpoints[5] }
                     : new Endpoint[] { Endpoints[0], Endpoints[5], Endpoints[4], Endpoints[1], Endpoints[6] };
                 Endpoint[] primaryTop = SelectRankedEndpoints(waveCandidates, 3);
+                Volatile.Write(ref wave1Tried, primaryTop);
                 return await RaceEncryptedWireEndpointsAsync(normalizedQuery, qname, qtype,
                     primaryTop,
                     Math.Max(450, raceBudgetMs - rawTlsDelayMs), ct).ConfigureAwait(false);
@@ -5196,12 +5314,9 @@ namespace NetPulse.Bypass
                 Endpoint[] waveSet = ecsSensitive
                     ? new Endpoint[] { Endpoints[1], Endpoints[6], Endpoints[4], Endpoints[0], Endpoints[5] }
                     : new Endpoint[] { Endpoints[0], Endpoints[5], Endpoints[4], Endpoints[1], Endpoints[6] };
-                var backupCandidates = new List<Endpoint>(6);
-                // Fresh providers NOT in wave1 come first so a failed wave1 immediately reaches Yandex Backup / AdGuard / Quad9!
+                // Filter healthy fresh backups first (excluding cooled-down 94.140.14.140 / 9.9.9.9) and always mix in >=1 healthy live waveSet fallback!
                 Endpoint[] freshBackups = new Endpoint[] { Endpoints[8], Endpoints[2], Endpoints[3], Endpoints[7] };
-                for (int i = 0; i < freshBackups.Length; i++) backupCandidates.Add(freshBackups[i]);
-                Endpoint[] backupTop = SelectRankedEndpoints(backupCandidates.ToArray(), 3);
-                if (backupTop.Length == 0) backupTop = SelectRankedEndpoints(waveSet, 3);
+                Endpoint[] backupTop = SelectHealthyBackupEndpoints(freshBackups, waveSet, 3, Volatile.Read(ref wave1Tried));
                 WireQueryResult backupRes = await RaceEncryptedWireEndpointsAsync(normalizedQuery, qname, qtype,
                     backupTop, remMs, CancellationToken.None).ConfigureAwait(false);
                 rawReply = backupRes.Wire;
@@ -5585,9 +5700,12 @@ namespace NetPulse.Bypass
                 {
                     req.Content = new ByteArrayContent(wireQuery);
                     req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/dns-message");
-                    // Pass CancellationToken.None to SendAsync so losing hedged requests drain cleanly and preserve HTTP/1.1 keep-alive TCP sockets!
-                    // Hard per-request timeout (1150ms) is still enforced by HttpClient.Timeout.
-                    using (HttpResponseMessage resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, CancellationToken.None).ConfigureAwait(false))
+                    // Drain losing hedged requests cleanly (CancellationToken.None) ONLY when endpointGate has >= 4 free slots
+                    // AND the endpoint has no recent failures; otherwise pass waitCt so blackholes cannot pin all 12/12 slots for 1150ms!
+                    CancellationToken sendCt = ShouldDrainDohHttpKeepAlive(endpointGate.CurrentCount, HasRecentEndpointFailure(url))
+                        ? CancellationToken.None
+                        : waitCt;
+                    using (HttpResponseMessage resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, sendCt).ConfigureAwait(false))
                     {
                         if (!resp.IsSuccessStatusCode)
                         {
@@ -5612,8 +5730,9 @@ namespace NetPulse.Bypass
             }
             catch (OperationCanceledException)
             {
-                // Gate wait cancellation has sw == null (never penalize); HttpClient.Timeout (1150ms) has sw >= 900ms!
-                if (sw != null && sw.ElapsedMilliseconds >= 900 && ReferenceEquals(client, _sharedDohHttpClient))
+                // Gate wait cancellation has sw == null (never penalize); penalize HttpClient.Timeout (!waitCt.IsCancellationRequested)
+                // or sustained stalls >= 900ms, never early hedged-loser cancels!
+                if (sw != null && (!waitCt.IsCancellationRequested || sw.ElapsedMilliseconds >= 900) && ReferenceEquals(client, _sharedDohHttpClient))
                 {
                     RecordEndpointFailure(url);
                     RecordHttpPoolFailure(url);
@@ -5730,8 +5849,12 @@ namespace NetPulse.Bypass
                 {
                     req.Content = new ByteArrayContent(wireQuery);
                     req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/dns-message");
-                    // Pass CancellationToken.None to SendAsync so losing hedged requests drain cleanly and preserve HTTP/1.1 keep-alive TCP sockets!
-                    using (HttpResponseMessage resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, CancellationToken.None).ConfigureAwait(false))
+                    // Drain losing hedged requests cleanly (CancellationToken.None) ONLY when endpointGate has >= 4 free slots
+                    // AND the endpoint has no recent failures; otherwise pass waitCt so blackholes cannot pin all 12/12 slots for 1150ms!
+                    CancellationToken sendCt = ShouldDrainDohHttpKeepAlive(endpointGate.CurrentCount, HasRecentEndpointFailure(url))
+                        ? CancellationToken.None
+                        : waitCt;
+                    using (HttpResponseMessage resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, sendCt).ConfigureAwait(false))
                     {
                         if (!resp.IsSuccessStatusCode)
                         {
@@ -5784,8 +5907,9 @@ namespace NetPulse.Bypass
             }
             catch (OperationCanceledException)
             {
-                // Gate wait cancellation has sw == null (never penalize); HttpClient.Timeout (1150ms) has sw >= 900ms!
-                if (sw != null && sw.ElapsedMilliseconds >= 900 && ReferenceEquals(client, _sharedDohHttpClient))
+                // Gate wait cancellation has sw == null (never penalize); penalize HttpClient.Timeout (!waitCt.IsCancellationRequested)
+                // or sustained stalls >= 900ms, never early hedged-loser cancels!
+                if (sw != null && (!waitCt.IsCancellationRequested || sw.ElapsedMilliseconds >= 900) && ReferenceEquals(client, _sharedDohHttpClient))
                 {
                     RecordEndpointFailure(url);
                     RecordHttpPoolFailure(url);

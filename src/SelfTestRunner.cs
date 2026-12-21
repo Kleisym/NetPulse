@@ -24,7 +24,7 @@ namespace NetPulse.Bypass
             {
 
             log.WriteLine("==================================================================");
-            log.WriteLine(" NetPulse 2.2.0 (Windows PC) — Automated Self-Test Suite v2.2.0");
+            log.WriteLine(" NetPulse 2.2.1 (Windows PC) — Automated Self-Test Suite v2.2.1");
             log.WriteLine("==================================================================");
 
             // 1. TLS ClientHello SNI Multi-Splitter Test (Zero-Sleep 2-Record SNI Midpoint Split + 3-Record Aggressive)
@@ -448,7 +448,7 @@ namespace NetPulse.Bypass
                 string expectedRoot = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "NetPulse", "drivers", WinDivertNative.NativeCacheVersion);
-                if (WinDivertNative.NativeCacheVersion != "v2.2.0" ||
+                if (WinDivertNative.NativeCacheVersion != "v2.2.1" ||
                     string.IsNullOrEmpty(activeDir) ||
                     !activeDir.StartsWith(expectedRoot, StringComparison.OrdinalIgnoreCase))
                 {
@@ -1315,6 +1315,18 @@ namespace NetPulse.Bypass
             catch (Exception ex)
             {
                 log.WriteLine("[FAIL] 70. NetPulse V2.2.0 (Compact4Tcp16, Dead-GGC Persist, 20ms Delayed-ACK, DoH TTL, MASQUE 4-Mode & Audit Fixes): " + ex.Message);
+                failed++;
+            }
+
+            // 71. NetPulse V2.2.1 (Zero-Window 1B Probe, Background Tab Stability, Lazy ClientHello, TLS Race Cap, Ring-Full Gentle Backoff & DoH/WARP Hardening)
+            try
+            {
+                RunTest71_NetPulseV221BackgroundStabilityAndZeroWindowFix(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 71. NetPulse V2.2.1 (Zero-Window 1B Probe, Background Tab Stability, Lazy ClientHello, TLS Race Cap, Ring-Full Gentle Backoff & DoH/WARP Hardening): " + ex.Message);
                 failed++;
             }
 
@@ -6087,17 +6099,17 @@ namespace NetPulse.Bypass
             string manualPath = Path.Combine(projRoot, "dist", "HOW_TO_USE_RU.txt");
             if (buildPs1.Contains("Stop-Process"))
                 throw new Exception("build.ps1 still contains unsafe Stop-Process");
-            if (!programCs.Contains("[assembly: AssemblyVersion(\"2.2.0.0\")]") ||
-                (!mainFormCs.Contains("NetPulse 2.2.0") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
+            if (!programCs.Contains("[assembly: AssemblyVersion(\"2.2.1.0\")]") ||
+                (!mainFormCs.Contains("NetPulse 2.2.1") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
                 mainFormCs.Contains("ShowBalloonTip") ||
-                !buildPs1.Contains("NetPulse v2.2.0"))
+                !buildPs1.Contains("NetPulse v2.2.1"))
                 throw new Exception("AssemblyVersion / MainForm title / build.ps1 / zero-ShowBalloonTip check failed");
             bool runningUnderProjectTree = AppDomain.CurrentDomain.BaseDirectory.StartsWith(projRoot, StringComparison.OrdinalIgnoreCase);
             if (runningUnderProjectTree && File.Exists(manualPath))
             {
                 string manualText = File.ReadAllText(manualPath, Encoding.UTF8);
-                if (!manualText.Contains("v2.2.0") && !manualText.Contains("2.2.0"))
-                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v2.2.0 version notes");
+                if (!manualText.Contains("v2.2.1") && !manualText.Contains("2.2.1"))
+                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v2.2.1 version notes");
             }
 
             // 6. v6.4 LAN Router DNS capture + Fake-IP/VPN exclusion in DnsCaptureFilter, CompactFallbackFilter Discord voice,
@@ -6561,7 +6573,7 @@ namespace NetPulse.Bypass
                         int n;
                         while ((n = client.Receive(rx)) > 0) ms.Write(rx, 0, n);
                         string statusResp = Encoding.UTF8.GetString(ms.ToArray());
-                        if (!statusResp.Contains("\"version\":\"2.2.0.0\"") ||
+                        if (!statusResp.Contains("\"version\":\"2.2.1.0\"") ||
                             !statusResp.Contains("\"voiceDecoyTtls\":[") ||
                             !statusResp.Contains("\"strategySummary\":") ||
                             !statusResp.Contains("\"estimatedTspuHop\":"))
@@ -6574,9 +6586,9 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (Program.AppVersionString != "2.2.0.0" ||
+            if (Program.AppVersionString != "2.2.1.0" ||
                 string.IsNullOrEmpty(Program.ShutdownForUpgradeEventName))
-                throw new Exception("Program v2.2.0 upgrade constants missing");
+                throw new Exception("Program v2.2.1 upgrade constants missing");
 
             byte[] stunReq = LiveBenchmarkRunner.BuildStunBindingRequest(new byte[12]);
             if (stunReq.Length != 20 || !PacketDesyncCodec.IsStunPacket(stunReq, 0, stunReq.Length))
@@ -6935,13 +6947,13 @@ namespace NetPulse.Bypass
             }
 
             // 5. Version & Source Integrity Audit (Zero TTL=117, 3-Domain DNS Probe, >=32KB Throttle Probe, Build Manifest)
-            if (Program.AppVersionString != "2.2.0.0" ||
-                IspStrategyCore.CacheVersionString != "2.2.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.2.0" ||
-                WintunNative.NativeCacheVersion != "v2.2.0" ||
-                NetPulseBuild.ShortVersion != "2.2.0" ||
-                NetPulseBuild.Version != "2.2.0.0")
-                throw new Exception("v2.2.0.0 version constant mismatch");
+            if (Program.AppVersionString != "2.2.1.0" ||
+                IspStrategyCore.CacheVersionString != "2.2.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.2.1" ||
+                WintunNative.NativeCacheVersion != "v2.2.1" ||
+                NetPulseBuild.ShortVersion != "2.2.1" ||
+                NetPulseBuild.Version != "2.2.1.0")
+                throw new Exception("v2.2.1.0 version constant mismatch");
 
             string[] srcCandidates = new string[]
             {
@@ -8292,9 +8304,9 @@ namespace NetPulse.Bypass
                 try
                 {
                     EngineHealthSnapshot snap = healthProxy.GetHealthSnapshot();
-                    if (snap == null || snap.Version != "2.2.0.0" || snap.WorkingSetMb <= 0 ||
+                    if (snap == null || snap.Version != "2.2.1.0" || snap.WorkingSetMb <= 0 ||
                         !snap.YoutubeShortsReady || string.IsNullOrEmpty(snap.ActiveStrategySummary) ||
-                        !snap.ActiveStrategySummary.StartsWith("v2.2.0", StringComparison.Ordinal))
+                        !snap.ActiveStrategySummary.StartsWith("v2.2.1", StringComparison.Ordinal))
                         throw new Exception("EngineHealthSnapshot v7.0 invariant failed: ver=" +
                             (snap != null ? snap.Version : "null") + ", sum=" + (snap != null ? snap.ActiveStrategySummary : "null"));
 
@@ -8353,12 +8365,12 @@ namespace NetPulse.Bypass
         private static void RunV64ZeroDegradationAndUnifiedEngineTests(TextWriter log)
         {
             // 1. Version & Driver Cache Constants (v7.0.0)
-            if (NetPulseBuild.ShortVersion != "2.2.0" ||
-                NetPulseBuild.Version != "2.2.0.0" ||
-                NetPulseBuild.SemVer != "2.2.0" ||
-                IspStrategyCore.CacheVersionString != "2.2.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.2.0" ||
-                WintunNative.NativeCacheVersion != "v2.2.0")
+            if (NetPulseBuild.ShortVersion != "2.2.1" ||
+                NetPulseBuild.Version != "2.2.1.0" ||
+                NetPulseBuild.SemVer != "2.2.1" ||
+                IspStrategyCore.CacheVersionString != "2.2.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.2.1" ||
+                WintunNative.NativeCacheVersion != "v2.2.1")
             {
                 throw new Exception("NetPulse v7.0.0 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
                     ", ver=" + NetPulseBuild.Version + ", wd=" + WinDivertNative.NativeCacheVersion + ", wt=" + WintunNative.NativeCacheVersion);
@@ -8764,9 +8776,9 @@ namespace NetPulse.Bypass
 
         private static void RunV65FullParityAcceleratorVpnAndP0FixTests(TextWriter log)
         {
-            // 1. Version & Build Constants (strictly 2.2.0)
+            // 1. Version & Build Constants (strictly 2.2.1)
             string sv = NetPulseBuild.ShortVersion;
-            if (sv != "2.2.0" ||
+            if (sv != "2.2.1" ||
                 NetPulseBuild.SemVer != sv ||
                 NetPulseBuild.Version != sv + ".0" ||
                 IspStrategyCore.CacheVersionString != sv ||
@@ -10229,9 +10241,9 @@ namespace NetPulse.Bypass
 
         private static void RunV67Tls13StackTest(TextWriter log)
         {
-            // Verify build version constants stay pinned to 2.2.0
+            // Verify build version constants stay pinned to 2.2.1
             string svTls = NetPulseBuild.ShortVersion;
-            if (svTls != "2.2.0" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
+            if (svTls != "2.2.1" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
                 throw new Exception("Version drift detected: " + NetPulseBuild.Version);
 
             // Verify TLS 1.3 helper: Win11/Server2022+ enables Tls13 (12288) | Tls12; Win10/Win7 safely falls back to Tls12
@@ -11978,7 +11990,8 @@ namespace NetPulse.Bypass
                                 persistProbes++;
                         }
                     }
-                    if (stack.ActiveFlowCount != 1 || persistProbes < 10)
+                    // RFC 9293 §3.8.6.1 exponential backoff (1s -> 2s -> 4s -> ...): over 7.2s (12 x 600ms) emits 2 persist bursts (4 probe pkts) with 0 RSTs!
+                    if (stack.ActiveFlowCount != 1 || persistProbes < 4 || persistProbes > 8)
                         throw new Exception("Zero-window persist failed (flows=" + stack.ActiveFlowCount + ", probes=" + persistProbes + ")");
 
                     // Reopen window + 3 pure Window-Update ACKs (changing window) MUST emit 0 spurious dup-ACK retransmits!
@@ -12621,12 +12634,12 @@ namespace NetPulse.Bypass
                     if (!saw1ByteProbe || stack.ZeroWindowPersistRetransmits <= persistBefore)
                         throw new Exception("Zero-window 1-byte RFC 9293 persist probe failed (saw=" + saw1ByteProbe + ", count=" + (stack.ZeroWindowPersistRetransmits - persistBefore) + ")");
 
-                    // Dead peer (0 ACKs): emit unanswered persist probes past MaxConsecutiveUnansweredZeroWndProbes (15) -> MUST RST & reap zombie flow!
+                    // Dead peer (0 ACKs): emit unanswered persist probes past 120s unresponsive timeout -> MUST RST & reap zombie flow!
                     bool sawZombieRst = false;
                     int maxDeadSweeps = UserspaceTcpStack.MaxConsecutiveUnansweredZeroWndProbes + 5;
                     for (int ds = 0; ds < maxDeadSweeps && (!sawZombieRst || stack.ActiveFlowCount > 0); ds++)
                     {
-                        fakeNow += TimeSpan.FromSeconds(5).Ticks;
+                        fakeNow += TimeSpan.FromSeconds(10).Ticks;
                         stack.SweepFlowsForTest();
                         while ((pkt = waitPkt(20)) != null)
                         {
@@ -13915,7 +13928,7 @@ namespace NetPulse.Bypass
                     bool sawDeadRst = false;
                     for (int ds = 0; ds < UserspaceTcpStack.MaxConsecutiveUnansweredZeroWndProbes + 5 && (!sawDeadRst || stack61.ActiveFlowCount > 0); ds++)
                     {
-                        fakeNow61 += TimeSpan.FromSeconds(5).Ticks;
+                        fakeNow61 += TimeSpan.FromSeconds(10).Ticks;
                         stack61.SweepFlowsForTest();
                         byte[] p;
                         while ((p = waitPkt61(15)) != null)
@@ -14359,7 +14372,7 @@ namespace NetPulse.Bypass
                     WintunHybridEngine.GlobalGgcWarmMasqueHedgeDelayMs != 180 ||
                     WintunHybridEngine.NonGgcParallelRaceBudgetMs != 1500 ||
                     WintunHybridEngine.NonGgcWarmMasqueHedgeDelayMs != 900 ||
-                    WintunHybridEngine.PostTlsStallThresholdMs != 1800 ||
+                    WintunHybridEngine.PostTlsStallThresholdMs != 2600 ||
                     WintunHybridEngine.PostTlsStallMaxRxBytes != 65536 ||
                     IspStrategyCore.BlackholedTcp443TtlSeconds != 600)
                     throw new Exception("NetPulse 7.0 Turbo Wintun/IspStrategyCore timing constants mismatch!");
@@ -14411,23 +14424,23 @@ namespace NetPulse.Bypass
                         remoteSilent.Connect(IPAddress.Loopback, silentPort);
                         wtStall.StartYoutubeGgcAsyncTcpBridgeForTest(fStall.Item1, remoteSilent, stockholmIpU32, stalledHost, 4096);
 
-                        // Client sends HTTP GET (>= 96B) after TLS -> loopback server receives it and sends 0 bytes!
-                        byte[] httpReq = Encoding.ASCII.GetBytes("GET /videoplayback HTTP/1.1\r\nHost: " + stalledHost + "\r\nConnection: keep-alive\r\nAccept: */*\r\n\r\n");
+                        // Client sends HTTP GET (>= 160B) after TLS -> loopback server receives it and sends 0 bytes!
+                        byte[] httpReq = Encoding.ASCII.GetBytes("GET /videoplayback?expire=1700000000&source=youtube&id=test123 HTTP/1.1\r\nHost: " + stalledHost + "\r\nConnection: keep-alive\r\nUser-Agent: NetPulseTest/2.2.1\r\nAccept: */*\r\n\r\n");
                         sendCliPkt62(stockholmIpBytes62, portStall, fStall.Item2, fStall.Item3, 1024,
                             (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), httpReq);
                         if (!gotClientReqEvt.Wait(1500))
                             throw new Exception("Silent GGC loopback server did not receive client HTTP request!");
                         Thread.Sleep(25); // allow PumpC2RLoop to stamp _lastClientSendTicks
 
-                        // At +1.5s (< 1.8s): MUST NOT trigger premature stall promotion
-                        fakeBridgeNow += TimeSpan.FromMilliseconds(1500).Ticks;
+                        // At +2.2s (< 2.6s): MUST NOT trigger premature stall promotion
+                        fakeBridgeNow += TimeSpan.FromMilliseconds(2200).Ticks;
                         wtStall.SweepActiveBridgesForTest();
                         if (wtStall.PostTlsStallPromotions != 0)
-                            throw new Exception("Post-TLS stall watchdog fired prematurely at 1.5s!");
+                            throw new Exception("Post-TLS stall watchdog fired prematurely at 2.2s!");
 
-                        // At +1.9s (>= 1.8s with 0 upstream bytes & <64KB total RX): MUST RST + evict cache + non-persisted deadGgc (NO blackhole without WARP confirm!)
+                        // At +2.7s (>= 2.6s with 0 upstream bytes & <64KB total RX): MUST RST + evict cache + non-persisted deadGgc (NO blackhole without WARP confirm!)
                         drainTx62();
-                        fakeBridgeNow += TimeSpan.FromMilliseconds(400).Ticks;
+                        fakeBridgeNow += TimeSpan.FromMilliseconds(500).Ticks;
                         wtStall.SweepActiveBridgesForTest();
 
                         bool sawStallRst = false;
@@ -14685,13 +14698,13 @@ namespace NetPulse.Bypass
 
         private static void RunTest64_NetPulseV2WarpSoundCloudAndUiRedesign(TextWriter log)
         {
-            // 1. Version & branding strictly NetPulse V2.2.0 (2.2.0 / 2.2.0.0 / v2.2.0)
-            if (NetPulseBuild.ShortVersion != "2.2.0" ||
-                NetPulseBuild.Version != "2.2.0.0" ||
-                NetPulseBuild.SemVer != "2.2.0" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.2.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.2.0" ||
-                WintunNative.NativeCacheVersion != "v2.2.0")
+            // 1. Version & branding strictly NetPulse V2.2.1 (2.2.1 / 2.2.1.0 / v2.2.1)
+            if (NetPulseBuild.ShortVersion != "2.2.1" ||
+                NetPulseBuild.Version != "2.2.1.0" ||
+                NetPulseBuild.SemVer != "2.2.1" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.2.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.2.1" ||
+                WintunNative.NativeCacheVersion != "v2.2.1")
             {
                 throw new Exception("NetPulse V2 branding/version constants mismatch: " + NetPulseBuild.DisplayName + " / " + NetPulseBuild.Version);
             }
@@ -15858,10 +15871,10 @@ namespace NetPulse.Bypass
         private static void RunTest69_NetPulseV214CertSafeUniversalYoutubeRescueAndZeroLagGames(TextWriter log)
         {
             // 1. Version bump & PlainIntact-first / SingleRecordOnly policy invariants
-            if (NetPulseBuild.ShortVersion != "2.2.0" || NetPulseBuild.Version != "2.2.0.0" ||
-                IspStrategyCore.CacheVersionString != "2.2.0")
+            if (NetPulseBuild.ShortVersion != "2.2.1" || NetPulseBuild.Version != "2.2.1.0" ||
+                IspStrategyCore.CacheVersionString != "2.2.1")
             {
-                throw new Exception("NetPulse V2.2.0 version constants mismatch: " +
+                throw new Exception("NetPulse V2.2.1 version constants mismatch: " +
                     NetPulseBuild.ShortVersion + " / " + NetPulseBuild.Version + " / " + IspStrategyCore.CacheVersionString);
             }
             if (WintunHybridEngine.NonStrictPlainFirstTimeoutMs < 400 || WintunHybridEngine.NonStrictPlainFirstTimeoutMs > 700 ||
@@ -16058,7 +16071,7 @@ namespace NetPulse.Bypass
                         remSock2.Connect(IPAddress.Loopback, alertPort);
                         wt69.StartYoutubeGgcAsyncTcpBridgeForTest(fLocal.Item1, remSock2, localIspGgcU32, localGgcHost, 4096);
 
-                        byte[] sabrReq = Encoding.ASCII.GetBytes("POST /videoplayback HTTP/1.1\r\nHost: " + localGgcHost + "\r\nConnection: keep-alive\r\nAccept: */*\r\n\r\n");
+                        byte[] sabrReq = Encoding.ASCII.GetBytes("POST /videoplayback?expire=1700000000&source=youtube&id=sabrtest HTTP/1.1\r\nHost: " + localGgcHost + "\r\nConnection: keep-alive\r\nUser-Agent: NetPulseTest/2.2.1\r\nAccept: */*\r\n\r\n");
                         byte[] sabrPkt = BuildSyntheticIpv4TcpPacket(tunIpBytes69, localIspGgcBytes69, 56902, 443, fLocal.Item2, fLocal.Item3,
                             (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, sabrReq);
                         PacketDesyncCodec.WriteUInt16Be(sabrPkt, 34, 65535);
@@ -16140,16 +16153,16 @@ namespace NetPulse.Bypass
 
         private static void RunTest70_NetPulseV220AuditFixesAndReleaseVerification(TextWriter log)
         {
-            // 1. Version bump pinned to 2.2.0 / 2.2.0.0 / v2.2.0
-            if (NetPulseBuild.ShortVersion != "2.2.0" ||
-                NetPulseBuild.Version != "2.2.0.0" ||
-                NetPulseBuild.SemVer != "2.2.0" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.2.0" ||
-                IspStrategyCore.CacheVersionString != "2.2.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.2.0" ||
-                WintunNative.NativeCacheVersion != "v2.2.0")
+            // 1. Version bump pinned to 2.2.1 / 2.2.1.0 / v2.2.1
+            if (NetPulseBuild.ShortVersion != "2.2.1" ||
+                NetPulseBuild.Version != "2.2.1.0" ||
+                NetPulseBuild.SemVer != "2.2.1" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.2.1" ||
+                IspStrategyCore.CacheVersionString != "2.2.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.2.1" ||
+                WintunNative.NativeCacheVersion != "v2.2.1")
             {
-                throw new Exception("NetPulse V2.2.0 version constant mismatch");
+                throw new Exception("NetPulse V2.2.1 version constant mismatch");
             }
 
             // 2. TlsDpiSplitter.BuildCompact4Tcp16WireAndPlan: byte-for-byte wire equivalence, PQ ClientHello (~1800B) bulk 256B outside SNI/hdr + 16B fine inside, 0 empty chunks
@@ -16332,12 +16345,12 @@ namespace NetPulse.Bypass
                 if (ggcBudget < 750 || ggcBudget > WintunHybridEngine.GgcParallelRaceBudgetMs)
                     throw new Exception("ComputeGgcRaceBudgetMs out of bounds: " + ggcBudget);
 
-                // Local ISP GGC retry threshold requires 2 stalls inside 2s window before dropping 850ms -> 450ms!
-                if (WintunHybridEngine.LocalIspGgcPostTlsStallThresholdMs != 850 ||
-                    WintunHybridEngine.LocalIspGgcRetryStallThresholdMs != 450 ||
+                // Local ISP GGC retry threshold requires 2 stalls inside 2s window before dropping 2200ms -> 1400ms!
+                if (WintunHybridEngine.LocalIspGgcPostTlsStallThresholdMs != 2200 ||
+                    WintunHybridEngine.LocalIspGgcRetryStallThresholdMs != 1400 ||
                     WintunHybridEngine.LocalIspGgcRetryStallCountThreshold != 2 ||
-                    WintunHybridEngine.LocalIspGgcMinRequestBytesForStall != 96 ||
-                    WintunHybridEngine.LocalIspGgcMinWriteBytesForStall != 32)
+                    WintunHybridEngine.LocalIspGgcMinRequestBytesForStall != 160 ||
+                    WintunHybridEngine.LocalIspGgcMinWriteBytesForStall != 96)
                 {
                     throw new Exception("Local ISP GGC stall constants mismatch!");
                 }
@@ -16399,7 +16412,7 @@ namespace NetPulse.Bypass
                     throw new Exception("IsKnownQuicBlockedTargetForTest failed on global Google GGC!");
 
                 if (WintunHybridEngine.MaxConcurrentMasqueBridges != 32 ||
-                    WintunHybridEngine.AutoRescuedDeadGgcMasqueIdleTimeoutMinutes != 2 ||
+                    WintunHybridEngine.AutoRescuedDeadGgcMasqueIdleTimeoutMinutes != 15 ||
                     WintunHybridEngine.Dead443GgcProbeIntervalSeconds != 600)
                 {
                     throw new Exception("Wintun MASQUE/probe constants mismatch!");
@@ -16459,14 +16472,15 @@ namespace NetPulse.Bypass
                 }
             }
 
-            // 6. WarpMasqueH2Client V2.2 checks (4 modes fit inside 3200ms!)
+            // 6. WarpMasqueH2Client V2.2.1 checks (4 modes fit inside 4800ms!)
             {
-                if (WarpMasqueH2Client.EdgePerModeAttemptCapMs != 800 ||
+                if (WarpMasqueH2Client.EdgePerModeAttemptCapMs != 1200 ||
+                    WarpMasqueH2Client.EdgePerAttemptTimeoutMs != 4800 ||
                     WarpMasqueH2Client.H2WindowReplenishBatch != 65536 ||
                     WarpMasqueH2Client.H2ClientMaxFrameSize != 32768 ||
                     WarpMasqueH2Client.FlowAckEverySegments != 2)
                 {
-                    throw new Exception("WarpMasqueH2Client V2.2 constants mismatch!");
+                    throw new Exception("WarpMasqueH2Client V2.2.1 constants mismatch!");
                 }
                 using (var mc = new WarpMasqueH2Client(null))
                 {
@@ -16475,10 +16489,10 @@ namespace NetPulse.Bypass
                 }
             }
 
-            // 7. UserspaceTcpStack V2.2 checks (20ms delayed-ACK arming, 32KB chunk, 100ms RTO, PSH preservation)
+            // 7. UserspaceTcpStack V2.2.1 checks (20ms delayed-ACK arming, 32KB chunk, 200ms RTO, PSH preservation)
             {
                 if (UserspaceTcpStack.TxLockChunkBytes != 32768 ||
-                    UserspaceTcpStack.BaseRtoMs != 100 ||
+                    UserspaceTcpStack.BaseRtoMs != 200 ||
                     UserspaceTcpStack.SweepDelayedAckIntervalMs != 20 ||
                     UserspaceTcpStack.SweepFastIntervalMs != 50 ||
                     UserspaceTcpStack.SweepIdleFlowIntervalMs != 150)
@@ -16556,6 +16570,709 @@ namespace NetPulse.Bypass
             }
 
             log.WriteLine("[PASS] 70. NetPulse V2.2.0 (Compact4Tcp16, Confirmed Dead-GGC Persist, 20ms Delayed-ACK, DoH ServicePoint TTL, MASQUE 4-Mode & Audit Fixes) verified");
+        }
+
+        private static bool VerifyTcpChecksums(byte[] pkt, int len)
+        {
+            if (pkt == null || len < 40) return false;
+            if (ComputeOnesComplement16(pkt, 0, 20) != 0) return false;
+            int tcpLen = len - 20;
+            byte[] pseudo = new byte[12 + tcpLen];
+            Buffer.BlockCopy(pkt, 12, pseudo, 0, 8);
+            pseudo[8] = 0;
+            pseudo[9] = 6;
+            PacketDesyncCodec.WriteUInt16Be(pseudo, 10, (ushort)tcpLen);
+            Buffer.BlockCopy(pkt, 20, pseudo, 12, tcpLen);
+            return ComputeOnesComplement16(pseudo, 0, pseudo.Length) == 0;
+        }
+
+        private static void RunTest71_NetPulseV221BackgroundStabilityAndZeroWindowFix(TextWriter log)
+        {
+            // 1. Version bump strictly 2.2.1 / 2.2.1.0 / v2.2.1
+            if (NetPulseBuild.ShortVersion != "2.2.1" ||
+                NetPulseBuild.Version != "2.2.1.0" ||
+                NetPulseBuild.SemVer != "2.2.1" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.2.1" ||
+                IspStrategyCore.CacheVersionString != "2.2.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.2.1" ||
+                WintunNative.NativeCacheVersion != "v2.2.1")
+            {
+                throw new Exception("NetPulse V2.2.1 version constant mismatch!");
+            }
+
+            // 2. UserspaceTcpStack: RFC 9293 1-byte zero-window probe (UnackedTx empty), alive ACK(WND=0) >30s/60s survival,
+            //    dead-peer 1s->2s->4s->8s->16s->30s backoff & >=120s abort, RTO budget, OurWsShift==0 window update,
+            //    _sweepArmGen bump, and capacity eviction (evicts >=60s idle, preserves <60s active).
+            {
+                int[] expectedBackoff = { 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000, 30000 };
+                for (int i = 0; i < expectedBackoff.Length; i++)
+                {
+                    int got = UserspaceTcpStack.ComputeZeroWindowProbeIntervalMs(i);
+                    if (got != expectedBackoff[i])
+                        throw new Exception("ComputeZeroWindowProbeIntervalMs(" + i + ") expected " + expectedBackoff[i] + ", got " + got);
+                }
+                if (UserspaceTcpStack.ComputeZeroWindowProbeIntervalMs(int.MaxValue) != 30000 ||
+                    UserspaceTcpStack.ComputeZeroWindowProbeIntervalMs(int.MinValue) != 1000)
+                {
+                    throw new Exception("ComputeZeroWindowProbeIntervalMs overflow clamp failed!");
+                }
+
+                if (UserspaceTcpStack.BaseRtoMs != 200 ||
+                    UserspaceTcpStack.DataRtoMaxShift != 5 ||
+                    UserspaceTcpStack.FinRtoMaxShift != 4 ||
+                    UserspaceTcpStack.ComputeRtoMsForTest(0, false) != 200 ||
+                    UserspaceTcpStack.ComputeRtoMsForTest(5, false) != 6400 ||
+                    UserspaceTcpStack.ComputeRtoMsForTest(10, false) != 6400 ||
+                    UserspaceTcpStack.ComputeRtoMsForTest(4, true) != 3200 ||
+                    UserspaceTcpStack.ComputeRtoMsForTest(10, true) != 3200)
+                {
+                    throw new Exception("UserspaceTcpStack V2.2.1 RTO constants/backoff mismatch!");
+                }
+
+                byte[] tunIp = new byte[] { 10, 254, 254, 2 };
+                byte[] srvIp = new byte[] { 198, 51, 100, 88 };
+                long fakeNow71 = DateTime.UtcNow.Ticks;
+                var txQ = new System.Collections.Concurrent.ConcurrentQueue<byte[]>();
+                var accepted = new System.Collections.Concurrent.ConcurrentQueue<TunTcpStream>();
+
+                UserspaceTcpStack stack71Ref = null;
+                Action<byte[]> sendOut = raw =>
+                {
+                    ParsedPacket p;
+                    if (!ParsedPacket.TryParse(raw, raw.Length, out p))
+                        throw new Exception("Invalid synthetic packet in Test 71");
+                    stack71Ref.ProcessOutboundPacket(raw, raw.Length, p);
+                };
+                Func<byte[]> drainOne = () => { byte[] r; return txQ.TryDequeue(out r) ? r : null; };
+                Action drainAll = () => { byte[] r; while (txQ.TryDequeue(out r)) { } };
+
+                using (var st71 = new UserspaceTcpStack(
+                    WintunHybridEngine.TunnelIpv4HostOrder,
+                    (b, l) => { var cp = new byte[l]; Buffer.BlockCopy(b, 0, cp, 0, l); txQ.Enqueue(cp); },
+                    (s, ip, p) => accepted.Enqueue(s),
+                    null,
+                    1420,
+                    (b, ls, c) => { for (int i = 0; i < c; i++) { var cp = new byte[ls[i]]; Buffer.BlockCopy(b[i], 0, cp, 0, ls[i]); txQ.Enqueue(cp); } }))
+                {
+                    stack71Ref = st71;
+                    st71.UtcNowTicksOverrideForTest = () => fakeNow71;
+
+                    Func<ushort, uint, Tuple<TunTcpStream, uint, uint>> openFlow71 = (port, cIsn) =>
+                    {
+                        drainAll();
+                        long genBefore = st71.SweepArmGenForTest;
+                        byte[] syn = BuildSyntheticIpv4TcpPacket(tunIp, srvIp, port, 443, cIsn, 0u, PacketDesyncCodec.TcpFlagSyn, 64, new byte[0]);
+                        PacketDesyncCodec.WriteUInt16Be(syn, 34, 65535);
+                        PacketDesyncCodec.UpdateChecksums(syn, syn.Length);
+                        sendOut(syn);
+                        if (st71.SweepArmGenForTest <= genBefore)
+                            throw new Exception("EnsureSweepTimerArmed did not increment SweepArmGenForTest!");
+                        byte[] sa = null;
+                        ParsedPacket sap = default(ParsedPacket);
+                        while ((sa = drainOne()) != null)
+                        {
+                            if (ParsedPacket.TryParse(sa, sa.Length, out sap) &&
+                                sap.DstPort == port &&
+                                (sap.TcpFlags & (PacketDesyncCodec.TcpFlagSyn | PacketDesyncCodec.TcpFlagAck)) == (PacketDesyncCodec.TcpFlagSyn | PacketDesyncCodec.TcpFlagAck))
+                            {
+                                break;
+                            }
+                            sa = null;
+                        }
+                        if (sa == null)
+                            throw new Exception("Missing SYN+ACK in Test 71 for port " + port);
+                        uint sIsn = sap.TcpSeq;
+                        byte[] ack = BuildSyntheticIpv4TcpPacket(tunIp, srvIp, port, 443, unchecked(cIsn + 1u), unchecked(sIsn + 1u), PacketDesyncCodec.TcpFlagAck, 64, new byte[0]);
+                        PacketDesyncCodec.WriteUInt16Be(ack, 34, 65535);
+                        PacketDesyncCodec.UpdateChecksums(ack, ack.Length);
+                        sendOut(ack);
+                        TunTcpStream ts = null;
+                        var waitSw = Stopwatch.StartNew();
+                        while (!accepted.TryDequeue(out ts) && waitSw.ElapsedMilliseconds < 1000) Thread.Sleep(5);
+                        if (ts == null) throw new Exception("Accepted TunTcpStream timed out for port " + port);
+                        return Tuple.Create(ts, unchecked(cIsn + 1u), unchecked(sIsn + 1u));
+                    };
+
+                    // 2a. Zero-window 1-byte probe when UnackedTx is EMPTY + alive ACK(WND=0) survival (65s) + silent peer (>=120s)
+                    const ushort zwPort = 57101;
+                    var fZw = openFlow71(zwPort, 0x71100000u);
+                    using (TunTcpStream tsZw = fZw.Item1)
+                    {
+                        uint cSeq = fZw.Item2, sSeq = fZw.Item3;
+                        byte[] initialPayload = new byte[1000];
+                        for (int i = 0; i < initialPayload.Length; i++) initialPayload[i] = (byte)(i & 0xFF);
+                        tsZw.Write(initialPayload, 0, initialPayload.Length);
+                        drainAll();
+
+                        // ACK ALL 1000 bytes (UnackedTx is now EMPTY) with WND = 0!
+                        uint afterDataSeq = unchecked(sSeq + (uint)initialPayload.Length);
+                        byte[] zwAck = BuildSyntheticIpv4TcpPacket(tunIp, srvIp, zwPort, 443, cSeq, afterDataSeq, PacketDesyncCodec.TcpFlagAck, 64, new byte[0]);
+                        PacketDesyncCodec.WriteUInt16Be(zwAck, 34, 0);
+                        PacketDesyncCodec.UpdateChecksums(zwAck, zwAck.Length);
+                        sendOut(zwAck);
+
+                        long persistBefore = st71.ZeroWindowPersistRetransmits;
+                        fakeNow71 += TimeSpan.FromMilliseconds(1050).Ticks;
+                        st71.SweepFlowsForTest();
+
+                        byte[] probePkt = drainOne();
+                        ParsedPacket probeParsed;
+                        if (probePkt == null || probePkt.Length != 41 ||
+                            !VerifyTcpChecksums(probePkt, probePkt.Length) ||
+                            !ParsedPacket.TryParse(probePkt, probePkt.Length, out probeParsed) ||
+                            probeParsed.PayloadLength != 1 ||
+                            probeParsed.TcpSeq != unchecked(afterDataSeq - 1u) ||
+                            probeParsed.TcpAck != cSeq ||
+                            st71.ZeroWindowPersistRetransmits != persistBefore + 1)
+                        {
+                            throw new Exception("Zero-window empty-UnackedTx 1-byte probe failed! len=" + (probePkt != null ? probePkt.Length : -1));
+                        }
+
+                        // Alive peer replies ACK(SndNxt, WND=0) every 1s for 65s -> MUST survive with 0 RSTs!
+                        for (int sec = 0; sec < 65; sec++)
+                        {
+                            sendOut(zwAck);
+                            fakeNow71 += TimeSpan.FromMilliseconds(1050).Ticks;
+                            st71.SweepFlowsForTest();
+                            byte[] p;
+                            while ((p = drainOne()) != null)
+                            {
+                                ParsedPacket pp;
+                                if (ParsedPacket.TryParse(p, p.Length, out pp) && (pp.TcpFlags & PacketDesyncCodec.TcpFlagRst) != 0)
+                                    throw new Exception("Alive peer replying ACK(WND=0) received premature RST at sec=" + sec);
+                            }
+                            if (st71.ActiveFlowCount != 1)
+                                throw new Exception("Alive peer replying ACK(WND=0) was reaped prematurely at sec=" + sec);
+                        }
+
+                        // Now peer goes completely silent: verify exponential backoff survives 91s and aborts only at >=120s!
+                        sendOut(zwAck);
+                        int[] silentStepsMs = { 1050, 2050, 4050, 8050, 16050, 30050, 30050 }; // ~91.35s total
+                        for (int si = 0; si < silentStepsMs.Length; si++)
+                        {
+                            fakeNow71 += TimeSpan.FromMilliseconds(silentStepsMs[si]).Ticks;
+                            st71.SweepFlowsForTest();
+                            byte[] p;
+                            while ((p = drainOne()) != null)
+                            {
+                                ParsedPacket pp;
+                                if (ParsedPacket.TryParse(p, p.Length, out pp) && (pp.TcpFlags & PacketDesyncCodec.TcpFlagRst) != 0)
+                                    throw new Exception("Silent zero-window peer aborted too early at step " + si);
+                            }
+                            if (st71.ActiveFlowCount != 1)
+                                throw new Exception("Silent zero-window flow disappeared too early at step " + si);
+                        }
+                        // Cross 120s unresponsive threshold (+35s => ~126s since first unanswered probe) -> MUST RST & reap!
+                        fakeNow71 += TimeSpan.FromSeconds(35).Ticks;
+                        st71.SweepFlowsForTest();
+                        bool sawSilentRst = false;
+                        byte[] rp;
+                        while ((rp = drainOne()) != null)
+                        {
+                            ParsedPacket pp;
+                            if (ParsedPacket.TryParse(rp, rp.Length, out pp) && (pp.TcpFlags & PacketDesyncCodec.TcpFlagRst) != 0)
+                                sawSilentRst = true;
+                        }
+                        if (!sawSilentRst || st71.ActiveFlowCount != 0)
+                            throw new Exception("Silent zero-window peer failed to abort after >=120s! rst=" + sawSilentRst + ", flows=" + st71.ActiveFlowCount);
+                    }
+
+                    // 2b. Head-only RTO retransmit count (trailing burst segments keep RetransmitCount == 0)
+                    const ushort rtoPort = 57102;
+                    var fRto = openFlow71(rtoPort, 0x71200000u);
+                    using (TunTcpStream tsRto = fRto.Item1)
+                    {
+                        byte[] burst = new byte[4096]; // 3 segments
+                        tsRto.Write(burst, 0, burst.Length);
+                        drainAll();
+                        // Advance through BaseRtoMs=200ms and 400ms retries -> verify flow stays alive (would die much earlier if trailing burned retries)
+                        fakeNow71 += TimeSpan.FromMilliseconds(250).Ticks;
+                        st71.SweepFlowsForTest();
+                        int resentAfterFirst = 0;
+                        byte[] r1;
+                        while ((r1 = drainOne()) != null)
+                        {
+                            ParsedPacket pp;
+                            if (ParsedPacket.TryParse(r1, r1.Length, out pp) && pp.PayloadLength > 0) resentAfterFirst++;
+                        }
+                        if (resentAfterFirst < 2)
+                            throw new Exception("Expected burst RTO resend after 250ms (>200ms BaseRtoMs), got " + resentAfterFirst);
+
+                        // Advance 300ms (<400ms backoff for head RetransmitCount==1) -> MUST NOT fire second RTO yet!
+                        fakeNow71 += TimeSpan.FromMilliseconds(300).Ticks;
+                        st71.SweepFlowsForTest();
+                        int prematureResent = 0;
+                        byte[] r2;
+                        while ((r2 = drainOne()) != null)
+                        {
+                            ParsedPacket pp;
+                            if (ParsedPacket.TryParse(r2, r2.Length, out pp) && pp.PayloadLength > 0) prematureResent++;
+                        }
+                        if (prematureResent != 0)
+                            throw new Exception("RTO fired prematurely at 300ms (<400ms 2nd-retry backoff)!");
+
+                        // Cleanly close
+                        byte[] rst = BuildSyntheticIpv4TcpPacket(tunIp, srvIp, rtoPort, 443, fRto.Item2, fRto.Item3, PacketDesyncCodec.TcpFlagRst, 64, new byte[0]);
+                        sendOut(rst);
+                    }
+
+                    // 2c. ShouldSendWindowUpdateLocked with OurWsShift == 0 on >= 128 KB upsized Rx ring (no 65535 < 65536 stall!)
+                    const ushort ws0Port = 57103;
+                    var fWs0 = openFlow71(ws0Port, 0x71300000u);
+                    using (TunTcpStream tsWs0 = fWs0.Item1)
+                    {
+                        uint cSeq = fWs0.Item2, sSeq = fWs0.Item3;
+                        int ringFill = 0;
+                        byte[] chunk = new byte[1400];
+                        // Fill upsized ring completely (follows 64 KB -> 512 KB -> 2 MB upsize!) so freeNow == 0, lastAdv == 0
+                        int ringCap = st71.GetFlowRxRingCapacityForTest(ws0Port);
+                        while (ringFill < ringCap)
+                        {
+                            int n = Math.Min(chunk.Length, ringCap - ringFill);
+                            byte[] seg = (n == chunk.Length) ? chunk : new byte[n];
+                            byte[] dp = BuildSyntheticIpv4TcpPacket(tunIp, srvIp, ws0Port, 443, cSeq, sSeq, PacketDesyncCodec.TcpFlagAck, 64, seg);
+                            sendOut(dp);
+                            cSeq = unchecked(cSeq + (uint)n);
+                            ringFill += n;
+                            ringCap = st71.GetFlowRxRingCapacityForTest(ws0Port);
+                        }
+                        if (ringCap < 131072)
+                            throw new Exception("Expected upsized Rx ring >= 128 KB for WS=0 test, got " + ringCap);
+                        drainAll();
+
+                        // Read 16384B -> triggers lastAdv < 16384 update (adv = 16384)
+                        byte[] rd = new byte[32767];
+                        int rGot = tsWs0.Read(rd, 0, 16384);
+                        if (rGot != 16384) throw new Exception("WS=0 first read got " + rGot);
+                        drainAll();
+
+                        // Read 32767B more -> freeNow=49151, diff=32767 == stepThreshold(32767) -> MUST emit Window Update ACK!
+                        int rGot2 = tsWs0.Read(rd, 0, 32767);
+                        if (rGot2 != 32767) throw new Exception("WS=0 second read got " + rGot2);
+                        bool sawWndUpdate = false;
+                        byte[] wp;
+                        while ((wp = drainOne()) != null)
+                        {
+                            ParsedPacket pp;
+                            if (ParsedPacket.TryParse(wp, wp.Length, out pp) && (pp.TcpFlags & PacketDesyncCodec.TcpFlagAck) != 0)
+                            {
+                                ushort wnd = ParsedPacket.ReadUInt16Be(wp, pp.L4Offset + 14);
+                                if (wnd >= 49151) sawWndUpdate = true;
+                            }
+                        }
+                        if (!sawWndUpdate)
+                            throw new Exception("WS=0 upsized ring failed to emit Window Update ACK (65535 < 65536 stall bug)!");
+
+                        byte[] rst = BuildSyntheticIpv4TcpPacket(tunIp, srvIp, ws0Port, 443, cSeq, sSeq, PacketDesyncCodec.TcpFlagRst, 64, new byte[0]);
+                        sendOut(rst);
+                    }
+
+                    // 2d. Capacity eviction: never evicts active <60s flows, evicts oldest idle >=60s flow!
+                    st71.MaxFlowsOverrideForTest = 2;
+                    var fCap1 = openFlow71(57104, 0x71400000u);
+                    fakeNow71 += TimeSpan.FromSeconds(10).Ticks;
+                    var fCap2 = openFlow71(57105, 0x71500000u);
+                    // Only 10s elapsed (<60s) -> 3rd SYN MUST be RSTed, NOT evict active flows!
+                    long evictBefore = st71.CapacityEvictedFlows;
+                    drainAll();
+                    byte[] synBlocked = BuildSyntheticIpv4TcpPacket(tunIp, srvIp, 57106, 443, 0x71600000u, 0u, PacketDesyncCodec.TcpFlagSyn, 64, new byte[0]);
+                    sendOut(synBlocked);
+                    byte[] capReply = drainOne();
+                    ParsedPacket capParsed;
+                    if (capReply == null || !ParsedPacket.TryParse(capReply, capReply.Length, out capParsed) ||
+                        (capParsed.TcpFlags & PacketDesyncCodec.TcpFlagRst) == 0 ||
+                        st71.CapacityEvictedFlows != evictBefore)
+                    {
+                        throw new Exception("Capacity eviction wrongly evicted active (<60s) flow!");
+                    }
+                    // Advance >=60s (65s) -> fCap1 is oldest idle >=60s -> MUST evict fCap1 and accept port 57107!
+                    fakeNow71 += TimeSpan.FromSeconds(65).Ticks;
+                    var fCap3 = openFlow71(57107, 0x71700000u);
+                    if (st71.CapacityEvictedFlows != evictBefore + 1)
+                        throw new Exception("Capacity eviction failed to evict oldest idle (>=60s) flow!");
+                    fCap1.Item1.Dispose();
+                    fCap2.Item1.Dispose();
+                    fCap3.Item1.Dispose();
+                    st71.MaxFlowsOverrideForTest = 0;
+
+                    // 2e. ReadInitialClientHelloFromTun distinguishes timeout (true) vs EOF (false) (needs real clock for ReadTimeout!)
+                    st71.UtcNowTicksOverrideForTest = null;
+                    var fTo = openFlow71(57108, 0x71800000u);
+                    using (TunTcpStream tsTo = fTo.Item1)
+                    {
+                        bool timedOut;
+                        int nTo = WintunHybridEngine.ReadInitialClientHelloFromTun(tsTo, new byte[2048], 80, out timedOut);
+                        if (nTo != 0 || !timedOut)
+                            throw new Exception("ReadInitialClientHelloFromTun expected timedOut=true on silent idle, got n=" + nTo + ", timedOut=" + timedOut);
+                        byte[] fin = BuildSyntheticIpv4TcpPacket(tunIp, srvIp, 57108, 443, fTo.Item2, fTo.Item3, (byte)(PacketDesyncCodec.TcpFlagFin | PacketDesyncCodec.TcpFlagAck), 64, new byte[0]);
+                        sendOut(fin);
+                        bool eofTimedOut;
+                        int nEof = WintunHybridEngine.ReadInitialClientHelloFromTun(tsTo, new byte[2048], 200, out eofTimedOut);
+                        if (nEof != 0 || eofTimedOut)
+                            throw new Exception("ReadInitialClientHelloFromTun expected timedOut=false on FIN EOF, got n=" + nEof + ", timedOut=" + eofTimedOut);
+                    }
+
+                    // 3. WintunHybridEngine: Local ISP GGC <96B control-frame immunity + 2200/1400/3500 thresholds,
+                    //    IsMidStreamThrottleSocketError(TimedOut)==false, Lazy ClientHello (fragmented 7B header regression!),
+                    //    24-leg cap, MASQUE eviction, and ShouldResetCachesAndCarrierOnRefresh.
+                    if (WintunHybridEngine.IsMidStreamThrottleSocketError(SocketError.TimedOut) ||
+                        !WintunHybridEngine.IsMidStreamThrottleSocketError(SocketError.ConnectionReset))
+                    {
+                        throw new Exception("IsMidStreamThrottleSocketError(TimedOut) must return false!");
+                    }
+                    if (WintunHybridEngine.AutoRescuedDeadGgcMasqueIdleTimeoutMinutes != 15 ||
+                        WintunHybridEngine.MaxConcurrentTlsRaceLegs != 24 ||
+                        WintunHybridEngine.LocalIspGgcReusedPostTlsStallThresholdMs != 3500 ||
+                        WintunHybridEngine.LocalIspGgcReusedMinRxBytes != 262144 ||
+                        WintunHybridEngine.LocalIspGgcReusedMinResponses != 4)
+                    {
+                        throw new Exception("WintunHybridEngine V2.2.1 constants mismatch!");
+                    }
+
+                    long tRef = DateTime.UtcNow.Ticks;
+                    if (WintunHybridEngine.IsMasqueBridgeEvictable(false, tRef - TimeSpan.FromSeconds(2).Ticks, tRef) ||
+                        !WintunHybridEngine.IsMasqueBridgeEvictable(false, tRef - TimeSpan.FromSeconds(6).Ticks, tRef) ||
+                        !WintunHybridEngine.IsMasqueBridgeEvictable(true, tRef - TimeSpan.FromMilliseconds(500).Ticks, tRef))
+                    {
+                        throw new Exception("IsMasqueBridgeEvictable active-bridge protection failed!");
+                    }
+                    if (WintunHybridEngine.ShouldResetCachesAndCarrierOnRefresh("fpA", "fpA", 7, 7, true, false, true) ||
+                        WintunHybridEngine.ShouldResetCachesAndCarrierOnRefresh("fpA", "", 7, 7, true, false, true) ||
+                        WintunHybridEngine.ShouldResetCachesAndCarrierOnRefresh("fpA", "unknown", 7, 0, false, false, true) ||
+                        !WintunHybridEngine.ShouldResetCachesAndCarrierOnRefresh("fpA", "fpB", 7, 7, true, false, true) ||
+                        !WintunHybridEngine.ShouldResetCachesAndCarrierOnRefresh("fpA", "fpA", 7, 9, true, false, true) ||
+                        !WintunHybridEngine.ShouldResetCachesAndCarrierOnRefresh("fpA", "fpA", 7, 7, true, true, true))
+                    {
+                        throw new Exception("ShouldResetCachesAndCarrierOnRefresh transient-flicker / real-change guard failed!");
+                    }
+
+                    // 24-leg SemaphoreSlim cap + clean release back to 0
+                    int acquiredLegs = 0;
+                    try
+                    {
+                        for (int i = 0; i < 30; i++)
+                        {
+                            if (WintunHybridEngine.TryAcquireTlsRaceLegSlot()) acquiredLegs++;
+                            else break;
+                        }
+                        if (acquiredLegs != WintunHybridEngine.MaxConcurrentTlsRaceLegs ||
+                            WintunHybridEngine.ActiveTlsRaceLegsForTest != WintunHybridEngine.MaxConcurrentTlsRaceLegs ||
+                            WintunHybridEngine.TryAcquireTlsRaceLegSlot())
+                        {
+                            throw new Exception("MaxConcurrentTlsRaceLegs cap enforcement failed! acquired=" + acquiredLegs);
+                        }
+                    }
+                    finally
+                    {
+                        while (acquiredLegs-- > 0) WintunHybridEngine.ReleaseTlsRaceLegSlot();
+                    }
+                    if (WintunHybridEngine.ActiveTlsRaceLegsForTest != 0)
+                        throw new Exception("ActiveTlsRaceLegsForTest leaked after release: " + WintunHybridEngine.ActiveTlsRaceLegsForTest);
+
+                    // MASQUE eviction refuses active <5s bridges, evicts idle >=5s bridge
+                    using (var wtEv = new WintunHybridEngine())
+                    {
+                        wtEv.UtcNowTicksOverrideForTest = () => tRef;
+                        wtEv.RegisterMasqueBridgeForEvictionTest(true, tRef - TimeSpan.FromSeconds(1).Ticks, false);
+                        if (wtEv.TryEvictOldestIdleMasqueBridgeForTest() || wtEv.ActiveMasqueBridgeCountForTest != 1)
+                            throw new Exception("TryEvictOldestIdleMasqueBridge evicted an active (<5s) bridge!");
+                        wtEv.RegisterMasqueBridgeForEvictionTest(true, tRef - TimeSpan.FromSeconds(10).Ticks, false);
+                        if (!wtEv.TryEvictOldestIdleMasqueBridgeForTest() || wtEv.ActiveMasqueBridgeSlotsForTest != 1 || wtEv.TryEvictOldestIdleMasqueBridgeForTest())
+                            throw new Exception("TryEvictOldestIdleMasqueBridge failed to evict idle (>=5s) bridge while preserving active (<5s) bridge!");
+                        wtEv.ClearActiveMasqueBridgesForTest();
+                    }
+
+                    // Live loopback tests: Local ISP GGC control-frame immunity + 2200/1400/3500 + Lazy fragmented ClientHello
+                    var srv71 = new TcpListener(IPAddress.Loopback, 0);
+                    srv71.Start(8);
+                    var release71 = new ManualResetEventSlim(false);
+                    try
+                    {
+                        int srvPort71 = ((IPEndPoint)srv71.LocalEndpoint).Port;
+                        uint localGgc1 = (95u << 24) | (181u << 16) | (16u << 8) | 12u;
+                        uint localGgc2 = (95u << 24) | (181u << 16) | (16u << 8) | 13u;
+                        const string lgHost = "rr1---sn-xapbiu-ov1e.googlevideo.com";
+
+                        using (var wt71 = new WintunHybridEngine())
+                        {
+                            long wtNow = DateTime.UtcNow.Ticks;
+                            wt71.UtcNowTicksOverrideForTest = () => wtNow;
+
+                            // Bridge A: 4x 39B control frames MUST NOT stall past 2500ms; real >=160B survives 1800ms, aborts past 2200ms
+                            var gotCtrl = new CountdownEvent(1);
+                            int ctrlRx = 0;
+                            var gotRealReq = new ManualResetEventSlim(false);
+                            Task tA = Task.Run(() =>
+                            {
+                                try
+                                {
+                                    using (Socket acc = srv71.AcceptSocket())
+                                    {
+                                        byte[] rb = new byte[2048];
+                                        while (ctrlRx < 156)
+                                        {
+                                            int n = acc.Receive(rb);
+                                            if (n <= 0) break;
+                                            ctrlRx += n;
+                                        }
+                                        if (ctrlRx >= 156) gotCtrl.Signal();
+                                        int n2 = acc.Receive(rb);
+                                        if (n2 > 0) gotRealReq.Set();
+                                        release71.Wait(4000);
+                                    }
+                                }
+                                catch { }
+                            });
+                            var fA = openFlow71(57120, 0x71A00000u);
+                            var remA = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                            remA.Connect(IPAddress.Loopback, srvPort71);
+                            wt71.StartYoutubeGgcAsyncTcpBridgeForTest(fA.Item1, remA, localGgc1, lgHost, 4096, 0);
+
+                            uint cA = fA.Item2;
+                            byte[] ctrl39 = new byte[39];
+                            for (int i = 0; i < 4; i++)
+                            {
+                                byte[] cp = BuildSyntheticIpv4TcpPacket(tunIp, srvIp, 57120, 443, cA, fA.Item3,
+                                    (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, ctrl39);
+                                sendOut(cp);
+                                cA = unchecked(cA + 39u);
+                            }
+                            if (!gotCtrl.Wait(1500)) throw new Exception("Loopback A did not receive 4x39B control frames!");
+                            Thread.Sleep(25);
+                            wtNow += TimeSpan.FromMilliseconds(2500).Ticks;
+                            wt71.SweepActiveBridgesForTest();
+                            if (wt71.PostTlsStallPromotions != 0)
+                                throw new Exception("4x39B H2 control frames falsely triggered Local ISP GGC stall abort!");
+
+                            byte[] realReq = Encoding.ASCII.GetBytes("GET /videoplayback?expire=1700000000&source=youtube&id=test71local HTTP/1.1\r\nHost: " + lgHost + "\r\nConnection: keep-alive\r\nUser-Agent: NetPulseTest/2.2.1\r\nAccept: */*\r\n\r\n");
+                            byte[] rpA = BuildSyntheticIpv4TcpPacket(tunIp, srvIp, 57120, 443, cA, fA.Item3,
+                                (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, realReq);
+                            sendOut(rpA);
+                            if (!gotRealReq.Wait(1500)) throw new Exception("Loopback A did not receive real >=160B request!");
+                            Thread.Sleep(25);
+                            wtNow += TimeSpan.FromMilliseconds(1800).Ticks;
+                            wt71.SweepActiveBridgesForTest();
+                            if (wt71.PostTlsStallPromotions != 0)
+                                throw new Exception("Local ISP GGC prematurely aborted at 1800ms (<2200ms)!");
+                            wtNow += TimeSpan.FromMilliseconds(500).Ticks; // total 2300ms > 2200ms
+                            wt71.SweepActiveBridgesForTest();
+                            if (wt71.PostTlsStallPromotions != 1)
+                                throw new Exception("Local ISP GGC failed to abort past 2200ms! promos=" + wt71.PostTlsStallPromotions);
+
+                            // Bridge B: Retry threshold (1400ms) after 2 stalls within 2s on localGgc1
+                            wt71.RecordLocalIspGgcStallTimestamp(localGgc1, wtNow);
+                            wt71.RecordLocalIspGgcStallTimestamp(localGgc1, wtNow + TimeSpan.FromMilliseconds(200).Ticks);
+                            var gotReqB = new ManualResetEventSlim(false);
+                            Task tB = Task.Run(() =>
+                            {
+                                try
+                                {
+                                    using (Socket acc = srv71.AcceptSocket())
+                                    {
+                                        byte[] rb = new byte[1024];
+                                        if (acc.Receive(rb) > 0) gotReqB.Set();
+                                        release71.Wait(4000);
+                                    }
+                                }
+                                catch { }
+                            });
+                            var fB = openFlow71(57121, 0x71B00000u);
+                            var remB = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                            remB.Connect(IPAddress.Loopback, srvPort71);
+                            wt71.StartYoutubeGgcAsyncTcpBridgeForTest(fB.Item1, remB, localGgc1, lgHost, 4096, 0);
+                            byte[] rpB = BuildSyntheticIpv4TcpPacket(tunIp, srvIp, 57121, 443, fB.Item2, fB.Item3,
+                                (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, realReq);
+                            sendOut(rpB);
+                            if (!gotReqB.Wait(1500)) throw new Exception("Loopback B did not receive request!");
+                            Thread.Sleep(25);
+                            wtNow += TimeSpan.FromMilliseconds(1200).Ticks;
+                            wt71.SweepActiveBridgesForTest();
+                            if (wt71.PostTlsStallPromotions != 1)
+                                throw new Exception("Local ISP GGC retry prematurely aborted at 1200ms (<1400ms)!");
+                            wtNow += TimeSpan.FromMilliseconds(300).Ticks; // total 1500ms > 1400ms
+                            wt71.SweepActiveBridgesForTest();
+                            if (wt71.PostTlsStallPromotions != 2)
+                                throw new Exception("Local ISP GGC retry failed to abort past 1400ms!");
+
+                            // Bridge C: Heavily-reused stream (>=262144B && >4 responses) survives 2800ms, aborts past 3500ms!
+                            var gotReqC = new ManualResetEventSlim(false);
+                            Task tC = Task.Run(() =>
+                            {
+                                try
+                                {
+                                    using (Socket acc = srv71.AcceptSocket())
+                                    {
+                                        byte[] rb = new byte[1024];
+                                        if (acc.Receive(rb) > 0) gotReqC.Set();
+                                        release71.Wait(4000);
+                                    }
+                                }
+                                catch { }
+                            });
+                            var fC = openFlow71(57122, 0x71C00000u);
+                            var remC = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                            remC.Connect(IPAddress.Loopback, srvPort71);
+                            wt71.StartYoutubeGgcAsyncTcpBridgeForTest(fC.Item1, remC, localGgc2, lgHost, 262144, 5);
+                            byte[] rpC = BuildSyntheticIpv4TcpPacket(tunIp, srvIp, 57122, 443, fC.Item2, fC.Item3,
+                                (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, realReq);
+                            sendOut(rpC);
+                            if (!gotReqC.Wait(1500)) throw new Exception("Loopback C did not receive request!");
+                            Thread.Sleep(25);
+                            wtNow += TimeSpan.FromMilliseconds(2800).Ticks;
+                            wt71.SweepActiveBridgesForTest();
+                            if (wt71.PostTlsStallPromotions != 2)
+                                throw new Exception("Heavily-reused Local ISP GGC prematurely aborted at 2800ms (<3500ms)!");
+                            wtNow += TimeSpan.FromMilliseconds(800).Ticks; // total 3600ms > 3500ms
+                            wt71.SweepActiveBridgesForTest();
+                            if (wt71.PostTlsStallPromotions != 3)
+                                throw new Exception("Heavily-reused Local ISP GGC failed to abort past 3500ms!");
+
+                            // Bridge D: Lazy preconnect survives >2s idle and bypasses fragmented ClientHello (7-byte header split regression!)
+                            byte[] hello = BuildSampleTlsClientHello("lazy-v221.example.com");
+                            int lazyRxTotal = 0;
+                            var gotFullHello = new ManualResetEventSlim(false);
+                            Task tD = Task.Run(() =>
+                            {
+                                try
+                                {
+                                    using (Socket acc = srv71.AcceptSocket())
+                                    {
+                                        acc.ReceiveTimeout = 5000;
+                                        byte[] rb = new byte[4096];
+                                        while (lazyRxTotal < hello.Length)
+                                        {
+                                            int n = acc.Receive(rb, lazyRxTotal, rb.Length - lazyRxTotal, SocketFlags.None);
+                                            if (n <= 0) break;
+                                            lazyRxTotal += n;
+                                        }
+                                        if (lazyRxTotal >= hello.Length) gotFullHello.Set();
+                                        release71.Wait(4000);
+                                    }
+                                }
+                                catch { }
+                            });
+                            var fD = openFlow71(57123, 0x71D00000u);
+                            var remD = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                            remD.Connect(IPAddress.Loopback, srvPort71);
+                            wt71.StartLazyPreconnectAsyncTcpBridgeForTest(fD.Item1, remD, "lazy-v221.example.com", (198u << 24) | (51u << 16) | (100u << 8) | 88u);
+                            Thread.Sleep(2100); // > 2s idle survival!
+                            byte[] hPart1 = new byte[7];
+                            byte[] hPart2 = new byte[hello.Length - 7];
+                            Buffer.BlockCopy(hello, 0, hPart1, 0, 7);
+                            Buffer.BlockCopy(hello, 7, hPart2, 0, hPart2.Length);
+                            sendOut(BuildSyntheticIpv4TcpPacket(tunIp, srvIp, 57123, 443, fD.Item2, fD.Item3,
+                                (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, hPart1));
+                            Thread.Sleep(25);
+                            sendOut(BuildSyntheticIpv4TcpPacket(tunIp, srvIp, 57123, 443, unchecked(fD.Item2 + 7u), fD.Item3,
+                                (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, hPart2));
+                            if (!gotFullHello.Wait(2000) || wt71.LazyClientHelloBypassesForTest != 1)
+                            {
+                                throw new Exception("Lazy preconnect fragmented ClientHello bypass failed! rx=" + lazyRxTotal + "/" + hello.Length +
+                                    ", bypasses=" + wt71.LazyClientHelloBypassesForTest);
+                            }
+
+                            release71.Set();
+                            tA.Wait(1000); tB.Wait(1000); tC.Wait(1000); tD.Wait(1000);
+                        }
+                    }
+                    finally
+                    {
+                        release71.Set();
+                        try { srv71.Stop(); } catch { }
+                    }
+                }
+            }
+
+            // 4. DohResolver V2.2.1: keep-alive drain guard + SelectHealthyBackupEndpoints (excludes dead, preserves >=1 healthy live, null-safe!)
+            {
+                if (DohResolver.ShouldDrainDohHttpKeepAlive(3, false) ||
+                    DohResolver.ShouldDrainDohHttpKeepAlive(4, true) ||
+                    !DohResolver.ShouldDrainDohHttpKeepAlive(4, false))
+                {
+                    throw new Exception("DohResolver.ShouldDrainDohHttpKeepAlive contract mismatch!");
+                }
+                try
+                {
+                    DohResolver.ResetEndpointHealth();
+                    for (int i = 0; i < 3; i++)
+                    {
+                        DohResolver.RecordEndpointFailure("ep:" + DohResolver.Endpoints[2].Ip); // 94.140.14.140
+                        DohResolver.RecordEndpointFailure("ep:" + DohResolver.Endpoints[3].Ip); // 9.9.9.9
+                    }
+                    DohResolver.Endpoint[] picked = DohResolver.SelectHealthyBackupEndpoints(
+                        new DohResolver.Endpoint[] { DohResolver.Endpoints[2], DohResolver.Endpoints[3], null, DohResolver.Endpoints[7] },
+                        new DohResolver.Endpoint[] { DohResolver.Endpoints[0], DohResolver.Endpoints[1], DohResolver.Endpoints[5] },
+                        3,
+                        new DohResolver.Endpoint[] { DohResolver.Endpoints[0] });
+                    if (picked == null || picked.Length == 0)
+                        throw new Exception("SelectHealthyBackupEndpoints returned empty array!");
+                    bool sawLiveFallback = false;
+                    for (int i = 0; i < picked.Length; i++)
+                    {
+                        if (picked[i] == null) throw new Exception("SelectHealthyBackupEndpoints returned null element!");
+                        if (picked[i].Ip == DohResolver.Endpoints[2].Ip || picked[i].Ip == DohResolver.Endpoints[3].Ip)
+                            throw new Exception("SelectHealthyBackupEndpoints included dead cooled-down endpoint: " + picked[i].Ip);
+                        if (picked[i].Ip == DohResolver.Endpoints[0].Ip || picked[i].Ip == DohResolver.Endpoints[1].Ip || picked[i].Ip == DohResolver.Endpoints[5].Ip)
+                            sawLiveFallback = true;
+                    }
+                    if (!sawLiveFallback)
+                        throw new Exception("SelectHealthyBackupEndpoints did not preserve >=1 healthy live fallback endpoint!");
+
+                    // All-dead fallback with null entry must not throw
+                    DohResolver.Endpoint[] allDead = DohResolver.SelectHealthyBackupEndpoints(
+                        new DohResolver.Endpoint[] { DohResolver.Endpoints[2], null },
+                        new DohResolver.Endpoint[] { null, DohResolver.Endpoints[3] },
+                        2);
+                    if (allDead == null || allDead.Length == 0)
+                        throw new Exception("SelectHealthyBackupEndpoints all-dead null-safe fallback failed!");
+                }
+                finally
+                {
+                    DohResolver.ResetEndpointHealth();
+                }
+            }
+
+            // 5. WarpMasqueH2Client V2.2.1: 4 x 1200ms == 4800ms
+            {
+                if (WarpMasqueH2Client.EdgePerAttemptTimeoutMs != 4800 ||
+                    WarpMasqueH2Client.EdgePerModeAttemptCapMs != 1200 ||
+                    (4 * WarpMasqueH2Client.EdgePerModeAttemptCapMs) != WarpMasqueH2Client.EdgePerAttemptTimeoutMs)
+                {
+                    throw new Exception("WarpMasqueH2Client V2.2.1 edge timeout math mismatch!");
+                }
+            }
+
+            // 6. Source audit: zero WaitMicroFlush/SpinWait inside WritePacketToTun/WritePacketsBatchToTun, zero Stop-Process in build.ps1
+            {
+                string srcDir71 = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"..\src"));
+                if (!Directory.Exists(srcDir71))
+                    srcDir71 = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"..\..\src"));
+                string projRoot71 = Path.GetDirectoryName(srcDir71);
+                string wtPath71 = Path.Combine(srcDir71, "WintunHybridEngine.cs");
+                if (File.Exists(wtPath71))
+                {
+                    string wtSrc = File.ReadAllText(wtPath71, Encoding.UTF8);
+                    int idxStart = wtSrc.IndexOf("private void WritePacketToTun(", StringComparison.Ordinal);
+                    if (idxStart >= 0)
+                    {
+                        int sliceEnd = wtSrc.IndexOf("internal static bool ShouldResetCachesAndCarrierOnRefresh", idxStart, StringComparison.Ordinal);
+                        if (sliceEnd < 0) sliceEnd = Math.Min(wtSrc.Length, idxStart + 4500);
+                        int batchEnd = wtSrc.IndexOf("private void WritePacketsBatchToTun(", idxStart + 10, StringComparison.Ordinal);
+                        int end2 = batchEnd > 0 ? wtSrc.IndexOf("private void ", batchEnd + 20, StringComparison.Ordinal) : sliceEnd;
+                        int auditEnd = Math.Min(sliceEnd, end2 > idxStart ? end2 : sliceEnd);
+                        string writeMethods = wtSrc.Substring(idxStart, auditEnd - idxStart);
+                        if (writeMethods.Contains("WaitMicroFlush") || writeMethods.Contains("SpinWait"))
+                            throw new Exception("WritePacketToTun / WritePacketsBatchToTun still contains WaitMicroFlush/SpinWait busy-spin!");
+                    }
+                    if (!wtSrc.Contains("Interlocked.Increment(ref _tunRingFullDrops)"))
+                        throw new Exception("_tunRingFullDrops counter missing in WintunHybridEngine.cs!");
+                }
+                string buildPath71 = Path.Combine(projRoot71, "build.ps1");
+                if (File.Exists(buildPath71) && File.ReadAllText(buildPath71, Encoding.UTF8).Contains("Stop-Process"))
+                    throw new Exception("build.ps1 contains unsafe Stop-Process!");
+            }
+
+            log.WriteLine("[PASS] 71. NetPulse V2.2.1 (Zero-Window 1B Probe, Background Tab Stability, Lazy ClientHello, TLS Race Cap, Ring-Full Gentle Backoff & DoH/WARP Hardening) verified");
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)
