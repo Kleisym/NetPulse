@@ -119,18 +119,18 @@ namespace NetPulse.Bypass
         // RFC 9000 Section 16 max 62-bit varint
         private const ulong QuicVarIntMax = 4611686018427387903UL; // (1UL << 62) - 1
 
-        // Striped multi-carrier pool & LOH ring pool parameters (non-stampeding scale-up, low kernel RAM)
+        // Striped multi-carrier pool & LOH ring pool parameters (v2.2.2: responsive 4-carrier striping + 4 MB EU BDP buffers, drained to 0 when idle)
         public const int MaxParallelCarriers = 4;
-        internal const int CarrierScaleFlowThreshold = 16;
-        private const int CarrierScaleHighLoadMinFlows = 4;
-        private const int CarrierScaleTxQueueBytesThreshold = 262144; // 256 KB TX queue backlog before scaling
-        private const long CarrierScaleRxRateBytesThreshold = 6291456L; // 6 MB/s (~48 Mbps) before scaling
-        private const int MaxPooledRxRings = 4;            // Bounded 4 MB active cap; drained to 0 whenever WARP is idle!
+        internal const int CarrierScaleFlowThreshold = 2;
+        internal const int CarrierScaleHighLoadMinFlows = 1;
+        internal const int CarrierScaleTxQueueBytesThreshold = 32768; // 32 KB TX queue backlog before scaling
+        internal const long CarrierScaleRxRateBytesThreshold = 524288L; // 512 KB/s (~4 Mbps) before scaling
+        internal const int MaxPooledRxRings = 16;          // Up to 16 MB active ring pool; drained to 0 whenever WARP is idle!
         private const int FlowIdleTimeoutMs = 600000;      // 10 min idle flow reaper (preserves quiet DC1/3/5 MTProto/WS/SSE)
         private const int FlowHalfClosedTimeoutMs = 20000; // 20s half-closed flow reaper
         private const int CarrierWriteStallTimeoutMs = 8000; // 8s TX write-stall watchdog
 
-        // Flow / carrier tuning for 30-100+ Mbps single-flow & multi-carrier fallback with low kernel buffer RAM
+        // Flow / carrier tuning for 150-250+ Mbps striped multi-carrier throughput
         private const int FlowRxRingCapacity = 1048576; // 1 MB circular RX ring (pooled)
         private const int FlowWindowScaleShift = 7;     // 128x -> advertises up to 1 MB window
         private const int FlowAdvertiseMss = 1240;      // Exact WARP 1280B IPv4 MTU: 1280 - 40B IP/TCP = 1240 (1228 w/ TS)
@@ -146,7 +146,7 @@ namespace NetPulse.Bypass
         private const int CarrierFailCooldownMs = 6000;
         private const int MaintenanceActiveIntervalMs = 100;
         private const int MaintenanceIdleCarrierIntervalMs = 2000;
-        internal const int KernelSocketBufSize = 524288;    // 512 KB kernel send/recv buffer (1 MB/carrier vs 8 MB/carrier)
+        internal const int KernelSocketBufSize = 4194304;    // 4 MB kernel send/recv buffer on active carriers for full EU BDP
 
         private static readonly long ProcessOriginTicks = Stopwatch.GetTimestamp();
 
@@ -1231,6 +1231,80 @@ namespace NetPulse.Bypass
             return best;
         }
 
+        internal static bool ShouldScaleCarrierOnLoad(int flowCount, int txQueuedBytes, long rxWindowBytes, long lastCompletedRxBps)
+        {
+            if (flowCount < CarrierScaleHighLoadMinFlows) return false;
+            if (txQueuedBytes >= CarrierScaleTxQueueBytesThreshold) return true;
+            return rxWindowBytes >= CarrierScaleRxRateBytesThreshold ||
+                   lastCompletedRxBps >= CarrierScaleRxRateBytesThreshold;
+        }
+
+        private static bool IsBetterOverallCarrier(
+            bool candHighLoad, int candLoad, int candTxQ,
+            bool bestHighLoad, int bestLoad, int bestTxQ)
+        {
+            if (!candHighLoad && bestHighLoad) return true;
+            if (candHighLoad && !bestHighLoad) return false;
+            return candLoad < bestLoad || (candLoad == bestLoad && candTxQ < bestTxQ);
+        }
+
+        internal static int SelectCarrierSlotForTest(
+            int[] flowCounts, bool[] highLoads, int[] txQueuedBytes, out bool shouldScaleNewCarrier)
+        {
+            shouldScaleNewCarrier = false;
+            if (flowCounts == null || flowCounts.Length == 0)
+            {
+                shouldScaleNewCarrier = true;
+                return -1;
+            }
+            int count = Math.Min(flowCounts.Length, MaxParallelCarriers);
+            int bestIdx = -1;
+            bool bestHighLoad = true;
+            int bestLoad = int.MaxValue;
+            int bestTxQ = int.MaxValue;
+            int bestUnloadedIdx = -1;
+            int bestUnloadedLoad = int.MaxValue;
+            int bestUnloadedTxQ = int.MaxValue;
+            int openCount = 0;
+
+            for (int i = 0; i < count; i++)
+            {
+                int load = flowCounts[i];
+                if (load < 0) continue; // slot closed
+                openCount++;
+                bool highLoad = highLoads != null && i < highLoads.Length && highLoads[i];
+                int txQ = (txQueuedBytes != null && i < txQueuedBytes.Length) ? txQueuedBytes[i] : 0;
+
+                if (load < CarrierScaleFlowThreshold && !highLoad)
+                {
+                    if (bestUnloadedIdx < 0 || load < bestUnloadedLoad || (load == bestUnloadedLoad && txQ < bestUnloadedTxQ))
+                    {
+                        bestUnloadedIdx = i;
+                        bestUnloadedLoad = load;
+                        bestUnloadedTxQ = txQ;
+                    }
+                }
+                if (bestIdx < 0 || IsBetterOverallCarrier(highLoad, load, txQ, bestHighLoad, bestLoad, bestTxQ))
+                {
+                    bestIdx = i;
+                    bestHighLoad = highLoad;
+                    bestLoad = load;
+                    bestTxQ = txQ;
+                }
+            }
+
+            if (bestUnloadedIdx >= 0)
+            {
+                return bestUnloadedIdx;
+            }
+            if (openCount < MaxParallelCarriers)
+            {
+                shouldScaleNewCarrier = true;
+                return -1;
+            }
+            return bestIdx;
+        }
+
         private H2Carrier AcquireCarrierForFlow(int timeoutMs, CancellationToken ct)
         {
             long deadlineTicks = Stopwatch.GetTimestamp() + (long)((Math.Max(500, timeoutMs) / 1000.0) * Stopwatch.Frequency);
@@ -1266,7 +1340,9 @@ namespace NetPulse.Bypass
                         int prevSlot = reservedPendingSlot;
                         _slotPendingFlows[prevSlot] = Math.Max(0, _slotPendingFlows[prevSlot] - 1);
                         reservedPendingSlot = -1;
-                        if (waited != null && waited.IsOpen && waited.FlowCount < CarrierScaleFlowThreshold)
+                        if (waited != null && waited.IsOpen &&
+                            waited.FlowCount < CarrierScaleFlowThreshold &&
+                            !waited.IsHighLoadForScaleUp(nowMs))
                         {
                             waited.IncrementFlowCount(nowMs);
                             return waited;
@@ -1274,14 +1350,17 @@ namespace NetPulse.Bypass
                     }
 
                     H2Carrier best = null;
+                    bool bestHighLoad = true;
                     int bestLoad = int.MaxValue;
                     int bestTxQ = int.MaxValue;
+                    H2Carrier bestUnloaded = null;
+                    int bestUnloadedLoad = int.MaxValue;
+                    int bestUnloadedTxQ = int.MaxValue;
                     int openCount = 0;
                     int openingCount = 0;
                     int freeSlot = -1;
                     int joinableOpeningSlot = -1;
                     int joinableOpeningLoad = int.MaxValue;
-                    bool anyUnloadedOpen = false;
 
                     for (int i = 0; i < MaxParallelCarriers; i++)
                     {
@@ -1300,11 +1379,17 @@ namespace NetPulse.Bypass
                             bool highLoad = c.IsHighLoadForScaleUp(nowMs);
                             if (load < CarrierScaleFlowThreshold && !highLoad)
                             {
-                                anyUnloadedOpen = true;
+                                if (bestUnloaded == null || load < bestUnloadedLoad || (load == bestUnloadedLoad && txQ < bestUnloadedTxQ))
+                                {
+                                    bestUnloaded = c;
+                                    bestUnloadedLoad = load;
+                                    bestUnloadedTxQ = txQ;
+                                }
                             }
-                            if (load < bestLoad || (load == bestLoad && txQ < bestTxQ))
+                            if (best == null || IsBetterOverallCarrier(highLoad, load, txQ, bestHighLoad, bestLoad, bestTxQ))
                             {
                                 best = c;
+                                bestHighLoad = highLoad;
                                 bestLoad = load;
                                 bestTxQ = txQ;
                             }
@@ -1326,10 +1411,10 @@ namespace NetPulse.Bypass
                     }
 
                     // 1. Existing open carrier has spare headroom (< CarrierScaleFlowThreshold flows and not saturated)
-                    if (best != null && anyUnloadedOpen)
+                    if (bestUnloaded != null)
                     {
-                        best.IncrementFlowCount(nowMs);
-                        return best;
+                        bestUnloaded.IncrementFlowCount(nowMs);
+                        return bestUnloaded;
                     }
 
                     // 2. All MaxParallelCarriers slots open -> pin flow to least-loaded carrier
@@ -3029,19 +3114,17 @@ namespace NetPulse.Bypass
 
             internal bool IsHighLoadForScaleUp(long nowMs)
             {
-                if (FlowCount < CarrierScaleHighLoadMinFlows) return false;
-                if (Volatile.Read(ref _txQueuedBytes) >= CarrierScaleTxQueueBytesThreshold)
-                    return true;
+                int flows = FlowCount;
+                int txQ = Volatile.Read(ref _txQueuedBytes);
                 long winStart = Interlocked.Read(ref _rxRateWindowStartMs);
+                long rxWin = 0L;
+                long rxPrev = 0L;
                 if (winStart > 0L && (nowMs - winStart) < 3000L)
                 {
-                    if (Interlocked.Read(ref _rxRateWindowBytes) >= CarrierScaleRxRateBytesThreshold ||
-                        Interlocked.Read(ref _lastCompletedRxBytesPerSec) >= CarrierScaleRxRateBytesThreshold)
-                    {
-                        return true;
-                    }
+                    rxWin = Interlocked.Read(ref _rxRateWindowBytes);
+                    rxPrev = Interlocked.Read(ref _lastCompletedRxBytesPerSec);
                 }
-                return false;
+                return ShouldScaleCarrierOnLoad(flows, txQ, rxWin, rxPrev);
             }
 
             internal bool IsWriteStalled(long nowMs)

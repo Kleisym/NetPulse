@@ -820,6 +820,7 @@ namespace NetPulse.Bypass
         }
 
         internal const int FastDohHedgeDelayMs = 30;
+        internal const int YoutubeGgcDohHedgeMaxMs = 65;
         internal static HttpClient SharedDohHttpClientForTest => _sharedDohHttpClient;
         internal static bool HasAnyHealthyDohUrlForTest() => HasAnyHealthyDohUrl();
         internal static int ComputeDohHedgeDelayMs() => !HasAnyHealthyDohUrl() ? 0 : FastDohHedgeDelayMs;
@@ -837,12 +838,25 @@ namespace NetPulse.Bypass
             return best < int.MaxValue ? best : defaultMs;
         }
 
-        internal static int ComputeAdaptiveDohHedgeDelayMs(string primaryUrl = null)
+        internal static int ComputeAdaptiveDohHedgeDelayMs(string primaryUrl = null, string hostHint = null)
         {
             if (!HasAnyHealthyDohUrl()) return 0;
             int ema = !string.IsNullOrEmpty(primaryUrl)
                 ? GetEndpointEmaRttMs(primaryUrl, 65)
                 : GetBestHealthyDohEmaRttMs(65);
+            if (!string.IsNullOrEmpty(hostHint))
+            {
+                if (IsClusterPinnedGgcHost(hostHint))
+                {
+                    // Snappy uncached rr*---sn-* GGC lookups during Shorts swipes: fixed FastDohHedgeDelayMs (30ms)
+                    return FastDohHedgeDelayMs;
+                }
+                if (IsGoogleOrYouTubeDomain(hostHint))
+                {
+                    // Tight hedge <= 65ms for YouTube/googlevideo.com lookups (never 180ms cold-DNS stall!)
+                    return Math.Max(FastDohHedgeDelayMs, Math.Min(YoutubeGgcDohHedgeMaxMs, ema + 15));
+                }
+            }
             return Math.Max(FastDohHedgeDelayMs, Math.Min(180, ema + 25));
         }
 
@@ -2954,9 +2968,11 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// True strictly for ECS-divergent GeoDNS steering hosts (YouTube GGC manifest/redirector,
-        /// Discord voice/gateway, game matchmaking). Regular YouTube/ytimg/cluster-pinned rr*---sn-*
-        /// hosts return the identical IP pool on 1.1.1.1 (~63ms) and should NEVER stall on ecsGrace!
+        /// True for ECS-divergent GeoDNS steering hosts: all Google/YouTube frontends &amp; APIs
+        /// (www.youtube.com, m.youtube.com, youtubei.googleapis.com, i.ytimg.com, ggpht.com, youtu.be,
+        /// manifest/redirector.googlevideo.com) so Google DNS (8.8.8.8/8.8.4.4 with ECS) steers player/SABR
+        /// URLs to healthy nearby GGCs instead of remote EU nodes, plus Discord voice/gateway, Twitch &amp; games.
+        /// Cluster-pinned rr*---sn-* GGCs stay excluded (zero ECS grace; resolve identically on any fast resolver).
         /// </summary>
         internal static bool IsTrueEcsDivergentHost(string host)
         {
@@ -2967,8 +2983,7 @@ namespace NetPulse.Bypass
                 return false;
 
             string h = FastNormalizeHost(host);
-            if (h == "manifest.googlevideo.com" || h.EndsWith(".manifest.googlevideo.com", StringComparison.Ordinal) ||
-                h == "redirector.googlevideo.com" || h.EndsWith(".redirector.googlevideo.com", StringComparison.Ordinal))
+            if (IsGoogleOrYouTubeDomain(h))
                 return true;
 
             if (IsDiscordVoiceOrGatewayDomain(h) ||
@@ -4484,7 +4499,7 @@ namespace NetPulse.Bypass
                     allSpawned.Add(g1);
 
                     bool hedgeLaunched = (hedgedGoogle == null && fallbackUrl == null);
-                    int hedgeMs = ComputeAdaptiveDohHedgeDelayMs(primaryGoogle);
+                    int hedgeMs = ComputeAdaptiveDohHedgeDelayMs(primaryGoogle, domain);
                     Task hedgeDeadline = !hedgeLaunched ? Task.Delay(hedgeMs, timerCts.Token) : null;
                     DohResolveOutcome fallbackWinner = null;
                     Task graceDeadline = null;
@@ -4595,7 +4610,7 @@ namespace NetPulse.Bypass
                 allSpawned.Add(firstTask);
                 int nextIdx = 1;
                 Task backupHedge = nextIdx < ranked.Length
-                    ? Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryInFlightUrl), timerCts.Token)
+                    ? Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryInFlightUrl, domain), timerCts.Token)
                     : null;
 
                 while (active.Count > 0)
@@ -4621,7 +4636,7 @@ namespace NetPulse.Bypass
                             allSpawned.Add(ht);
                             if (nextIdx < ranked.Length)
                             {
-                                backupHedge = Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryInFlightUrl), timerCts.Token);
+                                backupHedge = Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryInFlightUrl, domain), timerCts.Token);
                             }
                         }
                         continue;
@@ -4648,7 +4663,7 @@ namespace NetPulse.Bypass
                         allSpawned.Add(nt);
                         if (nextIdx < ranked.Length)
                         {
-                            backupHedge = Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryInFlightUrl), timerCts.Token);
+                            backupHedge = Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryInFlightUrl, domain), timerCts.Token);
                         }
                     }
                 }
@@ -5467,7 +5482,7 @@ namespace NetPulse.Bypass
 
                         bool hedgeLaunched = (hedgedGoogle == null && fallbackUrl == null);
                         Task hedgeDeadline = !hedgeLaunched
-                            ? Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryGoogle), timerCts.Token)
+                            ? Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryGoogle, qname), timerCts.Token)
                             : null;
                         WireQueryResult fallbackReply = default(WireQueryResult);
                         WireQueryResult deferredNx = default(WireQueryResult);
@@ -5585,7 +5600,7 @@ namespace NetPulse.Bypass
                     urlByTask[t0] = ranked[0];
                     int nextIdx = 1;
                     Task backupHedge = nextIdx < ranked.Length
-                        ? Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryInFlightUrl), timerCts.Token)
+                        ? Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryInFlightUrl, qname), timerCts.Token)
                         : null;
                     WireQueryResult deferredPoolNx = default(WireQueryResult);
 
@@ -5612,7 +5627,7 @@ namespace NetPulse.Bypass
                                 urlByTask[th] = hedgeUrl;
                                 if (nextIdx < ranked.Length)
                                 {
-                                    backupHedge = Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryInFlightUrl), timerCts.Token);
+                                    backupHedge = Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryInFlightUrl, qname), timerCts.Token);
                                 }
                             }
                             continue;
@@ -5648,7 +5663,7 @@ namespace NetPulse.Bypass
                             urlByTask[tn] = nextUrl;
                             if (nextIdx < ranked.Length)
                             {
-                                backupHedge = Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryInFlightUrl), timerCts.Token);
+                                backupHedge = Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryInFlightUrl, qname), timerCts.Token);
                             }
                         }
                     }

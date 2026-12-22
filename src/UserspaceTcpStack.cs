@@ -176,25 +176,25 @@ namespace NetPulse.Bypass
     /// <summary>
     /// Compact RFC 793 IPv4 userspace TCP endpoint for Wintun Split-Tunnel:
     /// - Instant TCP RST+ACK for stale pre-launch sockets (srcIp != tunIp)
-    /// - Full SYN MSS + Window Scale (WS=8) negotiation, adaptive 64 KB -> 512 KB -> 2 MB Rx ring (auto-shrinks idle back to 64 KB), 2 MB unacked Tx cap, 128 KB burst
+    /// - Full SYN MSS + Window Scale (WS=8) negotiation, adaptive 256 KB -> 512 KB -> 2 MB Rx ring (auto-shrinks idle after 120s back to 256 KB floor), 2 MB unacked Tx cap, 128 KB burst
     /// - 3-dup-ACK fast retransmit + single 150ms sweep RTO/FIN/TimeWait/liveness-aware zero-window-probe timer (1s->30s backoff, 120s unresponsive / 600s cap)
     /// - Injectable packet sink and accept callback for deterministic in-memory self-tests.
     /// </summary>
     public sealed class UserspaceTcpStack : IDisposable
     {
         private const int MaxFlows = 1024;
-        public const int InitialRxRingCapacity = 65536;               // 64 KB initial per flow (below 85 KB LOH threshold -> tiny RAM & zero LOH fragmentation)
+        public const int InitialRxRingCapacity = 262144;              // 256 KB initial per flow (avoids slow-start clamp & shrink thrash on big uploads/POSTs)
         public const int MediumRxRingCapacity = 524288;               // 512 KB intermediate bulk tier
         public const int MaxRxRingCapacity = 2097152;                 // 2 MB upsized per active bulk flow
-        private const int RxRingMediumUpsizeThresholdBytes = 49152;   // Upsize 64 KB -> 512 KB at >= 48 KB received or > 50% fill
+        private const int RxRingMediumUpsizeThresholdBytes = 131072;  // Upsize 256 KB -> 512 KB at >= 128 KB received or > 50% fill
         private const int RxRingUpsizeThresholdBytes = 262144;        // Upsize 512 KB -> 2 MB at >= 256 KB received or > 50% fill
-        private const int RxRingIdleShrinkSeconds = 30;               // Shrink idle upsized rings back to 64 KB after 30s with 0 RX
+        internal const int RxRingIdleShrinkSeconds = 120;             // Shrink idle upsized rings back to 256 KB floor after 120s with 0 RX (no 30s active-stream thrash!)
         public const int MaxUnackedBytes = 2097152;                   // 2 MB in-flight per flow (dynamically bounded by ClientWnd)
         public const int MaxTxBurstBytes = 131072;                    // 128 KB per burst for 250+ Mbps high-BDP line-rate
         internal const int TxLockChunkBytes = 32768;                  // Cap per-lock TX slice to 32 KB (wire build + checksums run outside tcb.Lock!)
-        internal const int BaseRtoMs = 200;                           // 200ms base RTO (5x above 40ms Windows Delayed-ACK; prevents DPC/Wintun-jitter bursts)
-        internal const int DataRtoMaxShift = 5;                       // 200ms -> 6.4s cap => ~57.4s total data abort budget across 12 retries
-        internal const int FinRtoMaxShift = 4;                        // 200ms -> 3.2s cap => ~31.8s FIN RTO budget (bounded by 20s HalfClosedFinTimeoutSeconds)
+        internal const int BaseRtoMs = 120;                           // 120ms base RTO (3x above 40ms Windows Delayed-ACK; snappier Wintun tail-loss recovery)
+        internal const int DataRtoMaxShift = 6;                       // 120ms -> 7.68s cap => ~61.32s total data abort budget across 12 retries (>= 45s!)
+        internal const int FinRtoMaxShift = 4;                        // 120ms -> 1.92s cap => ~19.08s FIN RTO budget (aligned with 20s HalfClosedFinTimeoutSeconds)
         internal const int SweepDelayedAckIntervalMs = 20;            // 20ms sweep ONLY while any flow has PendingAckSegments > 0
         internal const int SweepFastIntervalMs = 50;                  // 50ms sweep ONLY while any flow has UnackedTx
         internal const int SweepIdleFlowIntervalMs = 150;             // 150ms sweep when flows are open & idle (0 flows stays suspended!)
@@ -246,7 +246,7 @@ namespace NetPulse.Bypass
             public bool Pooled;
         }
 
-        private const int MaxPooledRxRings = 12;          // Max 12 * 64 KB = 768 KB SOH (zero LOH)
+        internal const int MaxPooledRxRings = 16;         // Max 16 * 256 KB = 4 MB active burst pool (trimmed down to 4 = 1 MB after 30s idle)
         private const int MaxPooledMediumRxRings = 2;     // Max 2 * 512 KB = 1 MB while bulk active (trimmed to 0 on idle)
         private const int MaxPooledLargeRxRings = 1;      // Max 1 * 2 MB while bulk active (trimmed to 0 after 10s idle)
         private static readonly ConcurrentStack<byte[]> _rxRingPool = new ConcurrentStack<byte[]>();
@@ -1434,7 +1434,7 @@ namespace NetPulse.Bypass
             int targetCap = 0;
             if (oldCap < MediumRxRingCapacity)
             {
-                // Stage 1: 64 KB -> 512 KB (or direct -> 2 MB on massive burst)
+                // Stage 1: 256 KB -> 512 KB (or direct -> 2 MB on massive burst)
                 if (tcb.RxBytesSinceShrink >= RxRingUpsizeThresholdBytes ||
                     (tcb.RxCount + incomingBytes) > (MediumRxRingCapacity >> 1))
                 {
@@ -2571,7 +2571,7 @@ namespace NetPulse.Bypass
                         }
                         else
                         {
-                            // Shrink idle upsized 512 KB / 2 MB RX rings back to 64 KB so long-lived sockets never pin LOH RAM
+                            // Shrink idle upsized 512 KB / 2 MB RX rings back to 256 KB floor after 120s idle so long-lived sockets never pin 2 MB RAM
                             if (tcb.RxCapacity > InitialRxRingCapacity)
                             {
                                 shrunkOrDetachedRing = TryShrinkIdleRxRingLocked(tcb, nowTicks);
