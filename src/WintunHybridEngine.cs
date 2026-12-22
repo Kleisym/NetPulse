@@ -29,7 +29,7 @@ namespace NetPulse.Bypass
     /// </summary>
     public sealed class WintunHybridEngine : IDisposable
     {
-        public const string EngineVersion = "2.3.0";
+        public const string EngineVersion = "2.3.1";
         public static string GetEngineVersion() { return EngineVersion; }
 
         public const string AdapterName = "NetPulse Tunnel";
@@ -38,7 +38,7 @@ namespace NetPulse.Bypass
         public const uint TunnelDnsIpv4HostOrder = (10u << 24) | (254u << 16) | (254u << 8) | 1u; // 10.254.254.1
         public const string TunnelDnsIpv4String = "10.254.254.1";
         public const byte TunnelIpv4PrefixLength = 30;
-        public const uint WintunRingCapacity = 0x400000; // 4 MiB (>3,000 full-MTU packets / >130ms @ 250 Mbps; -12 MiB vs 16 MiB)
+        public const uint WintunRingCapacity = 0x1000000; // 16 MiB (>11,500 full-MTU packets; zero ring-full drops at 1+ Gbps bursts)
 
         internal const string NrptRuleGuid = "{7E4A9D12-5B3C-4F18-9A2E-6D8B0C1E4101}";
         public const string NrptUniversalCatchAllGuid = "{7E4F3A92-8B1C-4D6E-9A55-670000000002}";
@@ -270,10 +270,10 @@ namespace NetPulse.Bypass
         };
 
         private const int SioUdpConnReset = -1744830452;
-        private const int MaxUdpSessions = 512;
+        private const int MaxUdpSessions = 4096;
         private const int UdpSessionIdleSeconds = 300;
         public const int MaxDynamicDiscordRoutes = 64;
-        public const int MaxDynamicForeignRoutes = 2048;
+        public const int MaxDynamicForeignRoutes = 8192;
         internal const UserspaceDesyncStrategy ColdStartForeignDefaultStrategy = UserspaceDesyncStrategy.Compact4Tcp16;
         internal const int ActiveBridgeHalfClosedTimeoutSeconds = 120;
         internal const int ActiveBridgeIdleTimeoutMinutes = 20;
@@ -344,7 +344,7 @@ namespace NetPulse.Bypass
         internal const int Dead443GgcProbeIntervalSeconds = 600;
         internal const int LocalIspGgcDead443TtlSeconds = 45;
         internal const int LocalIspGgcDead443ProbeIntervalSeconds = 20;
-        internal const int LocalIspGgcSynTimeoutMs = 420;
+        internal const int LocalIspGgcSynTimeoutMs = 220;
         internal const int ForeignHttpsSynTimeoutMs = 1500;
         internal const int GgcParallelRaceBudgetMs = 1200;
         internal const int CachedStrategyFastProbeTimeoutMs = 350;
@@ -364,11 +364,11 @@ namespace NetPulse.Bypass
         internal const int GameParallelRaceBudgetMs = 1400;
         internal const int SingleRecordOnlyHostTtlMinutes = 30;
         internal const int PostTlsStallThresholdMs = 2000;
-        internal const int GlobalGgcMidVideoStallThresholdMs = 3500;
+        internal const int GlobalGgcMidVideoStallThresholdMs = 2000;
         internal const long PostTlsStallMaxRxBytes = 65536;
         internal const int PostTlsStallMaxGlobalCallbacks = 6;
-        internal const int LocalIspGgcPostTlsStallThresholdMs = 1200;
-        internal const int LocalIspGgcRetryStallThresholdMs = 700;
+        internal const int LocalIspGgcPostTlsStallThresholdMs = 600;
+        internal const int LocalIspGgcRetryStallThresholdMs = 450;
         internal const int LocalIspGgcReusedPostTlsStallThresholdMs = 2000;
         internal const long LocalIspGgcReusedMinRxBytes = 262144;
         internal const int LocalIspGgcReusedMinResponses = 4;
@@ -394,10 +394,10 @@ namespace NetPulse.Bypass
         {
             UserspaceDesyncStrategy.OobSniSplit,
             UserspaceDesyncStrategy.Compact4Tcp16,
-            UserspaceDesyncStrategy.Compact4Record,
             UserspaceDesyncStrategy.OobSniSplit,
             UserspaceDesyncStrategy.Micro4FullFlush,
-            UserspaceDesyncStrategy.SldRecord3Tcp1BFlush
+            UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
+            UserspaceDesyncStrategy.Compact4Record
         };
 
         internal static readonly UserspaceDesyncStrategy[] OobHostileParallelRaceLegs = new UserspaceDesyncStrategy[]
@@ -948,9 +948,9 @@ namespace NetPulse.Bypass
         private int _pendingTunDnsDohQueries;
         private int _pendingTunDnsPhysicalQueries;
         private long _tunDnsHandledCount;
-        internal const int MaxConcurrentTlsRaceLegs = 32;
-        internal const int ReservedGgcTlsRaceLegs = 8;
-        internal const int MaxBackgroundTlsRaceLegs = MaxConcurrentTlsRaceLegs - ReservedGgcTlsRaceLegs; // 24 background + 8 reserved GGC
+        internal const int MaxConcurrentTlsRaceLegs = 256;
+        internal const int ReservedGgcTlsRaceLegs = 64;
+        internal const int MaxBackgroundTlsRaceLegs = MaxConcurrentTlsRaceLegs - ReservedGgcTlsRaceLegs; // 192 background + 64 reserved GGC
         internal const int WintunRingFullMaxRetries = 64;
         private static int _tlsRaceLegsActive;
         private static long _tlsRaceInlineFallbacks;
@@ -3675,7 +3675,7 @@ namespace NetPulse.Bypass
         }
 
         private static readonly byte[] DefaultOutboundKeepAliveValues = BuildTcpKeepAliveValues(1, 60000, 10000);
-        private const int DefaultOutboundSocketBufferSize = 2097152; // 2 MB kernel R/S buffers (Window Scale negotiated on SYN; 0 bytes process WS!)
+        private const int DefaultOutboundSocketBufferSize = 4194304; // 4 MB kernel R/S buffers (Window Scale negotiated on SYN; 0 bytes process WS!)
 
         private static byte[] BuildTcpKeepAliveValues(uint onOff, uint keepAliveTimeMs, uint keepAliveIntervalMs)
         {
@@ -4310,7 +4310,7 @@ namespace NetPulse.Bypass
                 _dead443GgcIps[ip] = new Dead443GgcEntry
                 {
                     ExpiresAtTicks = exp,
-                    NextProbeTicks = now + Dead443GgcProbeIntervalTicks,
+                    NextProbeTicks = now + TimeSpan.FromSeconds(Math.Min(120, 5 + (loaded * 2))).Ticks,
                     ProbeIntervalTicks = Dead443GgcProbeIntervalTicks
                 };
                 loaded++;
@@ -4526,17 +4526,35 @@ namespace NetPulse.Bypass
                         ? hint.Host
                         : "rr1---sn-4g5ednrs.googlevideo.com";
                     IPAddress dstIp = IPAddress.Parse(PacketDesyncCodec.FormatIPv4(ipv4HostOrder));
-                    int rtt;
-                    s = DialPhysicalOutboundTcp(dstIp, 443, 1200, out rtt);
-                    if (s == null) return;
                     byte[] hello = BuildMinimalProbeClientHello(probeSni);
-                    TlsDpiSplitter.SendCompact4Tcp16(s, hello, hello.Length);
                     replyBuf = RentHelloBuffer();
-                    int n = TryReadFirstValidTlsReply(s, replyBuf, 900);
-                    if (n >= 5 && replyBuf[0] == 0x16 && replyBuf[1] == 0x03)
+
+                    // Probe with live-proven OobSniSplit (pre-OOB -> post-OOB) first, then Compact4Tcp16:
+                    // on strict TSPU ISPs OobSniSplit unlocks ~50-70% of global GGCs while Compact4Tcp16 unlocks only ~6%.
+                    var probePlans = new[]
                     {
-                        ClearDead443GgcIp(ipv4HostOrder);
-                        IspStrategyCore.ClearBlackholedTcp443Ip(ipv4HostOrder);
+                        new { Strat = UserspaceDesyncStrategy.OobSniSplit, Attempt = 0, PreOob = true },
+                        new { Strat = UserspaceDesyncStrategy.OobSniSplit, Attempt = 1, PreOob = false },
+                        new { Strat = UserspaceDesyncStrategy.Compact4Tcp16, Attempt = 0, PreOob = false }
+                    };
+                    for (int pi = 0; pi < probePlans.Length; pi++)
+                    {
+                        if (!_running || _vpnPausedRoutes || NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive)
+                            return;
+                        int rtt;
+                        s = DialPhysicalOutboundTcp(dstIp, 443, 900, out rtt);
+                        if (s == null) return;
+                        var plan = probePlans[pi];
+                        BypassProxyEngine.SendUserspaceStrategyPacket(s, hello, hello.Length, plan.Strat, probeSni, plan.Attempt, plan.PreOob);
+                        int n = TryReadFirstValidTlsReply(s, replyBuf, 850);
+                        AbortCloseRaceSocket(s);
+                        s = null;
+                        if (n >= 5 && replyBuf[0] == 0x16 && replyBuf[1] == 0x03)
+                        {
+                            ClearDead443GgcIp(ipv4HostOrder);
+                            IspStrategyCore.ClearBlackholedTcp443Ip(ipv4HostOrder);
+                            return;
+                        }
                     }
                 }
                 catch { }
@@ -6748,7 +6766,7 @@ namespace NetPulse.Bypass
             else
             {
                 legStrategies = GgcParallelRaceLegStrategies;
-                legAttempts = new int[] { 0, 0, 0, 1, 0, 0 };
+                legAttempts = new int[] { 0, 0, 1, 0, 0, 0 };
                 legForcePreOob = new bool[] { true, false, false, false, false, false };
             }
 

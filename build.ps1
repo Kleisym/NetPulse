@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $OutExe = Join-Path $DistDir "NetPulse.exe"
-$OutZip = Join-Path $DistDir "NetPulse-v2.3.0-Portable.zip"
+$OutZip = Join-Path $DistDir "NetPulse-v2.3.1-Portable.zip"
 $GuideTxt = Join-Path $DistDir "HOW_TO_USE_RU.txt"
 $Manifest = Join-Path $SrcDir "app.manifest"
 $AppIcon = Join-Path $SrcDir "netpulse.ico"
@@ -54,7 +54,7 @@ if (Test-Path $LegacyLockedDir) {
     }
 }
 
-foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip", "NetPulse-v6.6.0-Portable.zip", "NetPulse-v6.7.0-Portable.zip", "NetPulse-v7.0.0-Portable.zip", "NetPulse-v2.0.0-Portable.zip", "NetPulse-v2.1.0-Portable.zip", "NetPulse-v2.1.1-Portable.zip", "NetPulse-v2.1.2-Portable.zip", "NetPulse-v2.1.3-Portable.zip", "NetPulse-v2.2.1-Portable.zip", "NetPulse-v2.2.2-Portable.zip")) {
+foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip", "NetPulse-v6.6.0-Portable.zip", "NetPulse-v6.7.0-Portable.zip", "NetPulse-v7.0.0-Portable.zip", "NetPulse-v2.0.0-Portable.zip", "NetPulse-v2.1.0-Portable.zip", "NetPulse-v2.1.1-Portable.zip", "NetPulse-v2.1.2-Portable.zip", "NetPulse-v2.1.3-Portable.zip", "NetPulse-v2.2.1-Portable.zip", "NetPulse-v2.2.2-Portable.zip", "NetPulse-v2.3.0-Portable.zip")) {
     $p = Join-Path $DistDir $oldArtifact
     if (Test-Path $p) {
         try {
@@ -203,7 +203,7 @@ function Invoke-NetPulseCompile {
 $StageExe = Join-Path $DistDir "NetPulse.stage.exe"
 if (Test-Path $StageExe) { Remove-Item -Force $StageExe -ErrorAction SilentlyContinue }
 
-Write-Host "Compiling clean standalone single-file NetPulse.exe v2.3.0.0 (requireAdministrator, zero UPX/obfuscation)..."
+Write-Host "Compiling clean standalone single-file NetPulse.exe v2.3.1.0 (requireAdministrator, zero UPX/obfuscation)..."
 Invoke-NetPulseCompile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe" -Files $SrcFiles
 
 if (Test-Path $OutExe) {
@@ -237,19 +237,19 @@ $FileInfo = Get-Item $OutExe
 $Sha256 = Get-Sha256Hex $OutExe
 Write-Host "Successfully built: $($FileInfo.FullName) ($($FileInfo.Length) bytes, SHA256=$Sha256)"
 
-# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v2.3.0
+# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v2.3.1
 $GuideLines = @(
     "======================================================================",
-    "  NetPulse v2.3.0 — Нативный обход без задержек, YouTube и Игры",
+    "  NetPulse v2.3.1 — Нативный обход без задержек, YouTube и Игры",
     "  (1 файл .exe · <=50 МБ RAM · YouTube · Shorts · SoundCloud · Discord · TG · Игры)",
     "======================================================================",
     "",
-    "NetPulse 2.3.0 (NetPulse.exe) — ультралёгкая утилита в одном файле для",
+    "NetPulse 2.3.1 (NetPulse.exe) — ультралёгкая утилита в одном файле для",
     "Windows с интерактивным вращающимся 3D-кубом, 100% нативным cert-safe",
     "обходом зарубежных сайтов, мгновенным YouTube и Shorts, SoundCloud,",
     "голосом Discord, Telegram, GearUp-ускорением игр и VPN-симбиозом.",
     "",
-    "Главное в NetPulse 2.3.0:",
+    "Главное в NetPulse 2.3.1:",
     "  • 100% нативный обход без туннелей и без ошибок SSL:",
     "    - Прямой нативный конвейер с параллельной гонкой стратегий, нулевым",
     "      оверхедом и полным сохранением подлинных сертификатов сайтов;",
@@ -292,7 +292,7 @@ $GuideLines = @(
 [System.IO.File]::WriteAllText($GuideTxt, ($GuideLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Successfully generated guide: $GuideTxt"
 
-# Package NetPulse-v2.3.0-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
+# Package NetPulse-v2.3.1-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
 if (Test-Path $OutZip) {
     Remove-Item -Force $OutZip
 }

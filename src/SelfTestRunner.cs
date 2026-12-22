@@ -24,7 +24,7 @@ namespace NetPulse.Bypass
             {
 
             log.WriteLine("==================================================================");
-            log.WriteLine(" NetPulse 2.3.0 (Windows PC) — Automated Self-Test Suite v2.3.0");
+            log.WriteLine(" NetPulse 2.3.1 (Windows PC) — Automated Self-Test Suite v2.3.1");
             log.WriteLine("==================================================================");
 
             // 1. TLS ClientHello SNI Multi-Splitter Test (Zero-Sleep 2-Record SNI Midpoint Split + 3-Record Aggressive)
@@ -448,7 +448,7 @@ namespace NetPulse.Bypass
                 string expectedRoot = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "NetPulse", "drivers", WinDivertNative.NativeCacheVersion);
-                if (WinDivertNative.NativeCacheVersion != "v2.3.0" ||
+                if (WinDivertNative.NativeCacheVersion != "v2.3.1" ||
                     string.IsNullOrEmpty(activeDir) ||
                     !activeDir.StartsWith(expectedRoot, StringComparison.OrdinalIgnoreCase))
                 {
@@ -6113,17 +6113,17 @@ namespace NetPulse.Bypass
             string manualPath = Path.Combine(projRoot, "dist", "HOW_TO_USE_RU.txt");
             if (buildPs1.Contains("Stop-Process"))
                 throw new Exception("build.ps1 still contains unsafe Stop-Process");
-            if (!programCs.Contains("[assembly: AssemblyVersion(\"2.3.0.0\")]") ||
+            if (!programCs.Contains("[assembly: AssemblyVersion(\"2.3.1.0\")]") ||
                 (!mainFormCs.Contains("NetPulse 2.3.0") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
                 mainFormCs.Contains("ShowBalloonTip") ||
-                !buildPs1.Contains("NetPulse v2.3.0"))
+                !buildPs1.Contains("NetPulse v2.3.1"))
                 throw new Exception("AssemblyVersion / MainForm title / build.ps1 / zero-ShowBalloonTip check failed");
             bool runningUnderProjectTree = AppDomain.CurrentDomain.BaseDirectory.StartsWith(projRoot, StringComparison.OrdinalIgnoreCase);
             if (runningUnderProjectTree && File.Exists(manualPath))
             {
                 string manualText = File.ReadAllText(manualPath, Encoding.UTF8);
-                if (!manualText.Contains("v2.3.0") && !manualText.Contains("2.3.0"))
-                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v2.3.0 version notes");
+                if (!manualText.Contains("v2.3.1") && !manualText.Contains("2.3.1"))
+                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v2.3.1 version notes");
             }
 
             // 6. v6.4 LAN Router DNS capture + Fake-IP/VPN exclusion in DnsCaptureFilter, CompactFallbackFilter Discord voice,
@@ -6587,7 +6587,7 @@ namespace NetPulse.Bypass
                         int n;
                         while ((n = client.Receive(rx)) > 0) ms.Write(rx, 0, n);
                         string statusResp = Encoding.UTF8.GetString(ms.ToArray());
-                        if (!statusResp.Contains("\"version\":\"2.3.0.0\"") ||
+                        if (!statusResp.Contains("\"version\":\"2.3.1.0\"") ||
                             !statusResp.Contains("\"voiceDecoyTtls\":[") ||
                             !statusResp.Contains("\"strategySummary\":") ||
                             !statusResp.Contains("\"estimatedTspuHop\":"))
@@ -6600,7 +6600,7 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (Program.AppVersionString != "2.3.0.0" ||
+            if (Program.AppVersionString != "2.3.1.0" ||
                 string.IsNullOrEmpty(Program.ShutdownForUpgradeEventName))
                 throw new Exception("Program v2.3.0 upgrade constants missing");
 
@@ -6962,12 +6962,12 @@ namespace NetPulse.Bypass
             }
 
             // 5. Version & Source Integrity Audit (Zero TTL=117, 3-Domain DNS Probe, >=32KB Throttle Probe, Build Manifest)
-            if (Program.AppVersionString != "2.3.0.0" ||
-                IspStrategyCore.CacheVersionString != "2.3.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.3.0" ||
-                WintunNative.NativeCacheVersion != "v2.3.0" ||
-                NetPulseBuild.ShortVersion != "2.3.0" ||
-                NetPulseBuild.Version != "2.3.0.0")
+            if (Program.AppVersionString != "2.3.1.0" ||
+                IspStrategyCore.CacheVersionString != "2.3.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.3.1" ||
+                WintunNative.NativeCacheVersion != "v2.3.1" ||
+                NetPulseBuild.ShortVersion != "2.3.1" ||
+                NetPulseBuild.Version != "2.3.1.0")
                 throw new Exception("v2.3.0.0 version constant mismatch");
 
             string[] srcCandidates = new string[]
@@ -7099,7 +7099,7 @@ namespace NetPulse.Bypass
                 int voiceEvictMin = voiceEvictField != null ? Convert.ToInt32(voiceEvictField.GetValue(null)) : -1;
                 if (WinDivertEngine.KernelQueueTimeMs != 250 ||
                     WinDivertEngine.KernelQueueLength < 8192 ||
-                    WinDivertEngine.KernelQueueSizeBytes != 8388608 ||
+                    WinDivertEngine.KernelQueueSizeBytes != 33554432 ||
                     voiceEvictMin != 30 ||
                     !WinDivertEngine.DnsCaptureFilter.Contains("198.18.0.0") ||
                     !WinDivertEngine.DnsCaptureFilter.Contains("198.19.255.255") ||
@@ -8323,9 +8323,9 @@ namespace NetPulse.Bypass
                 try
                 {
                     EngineHealthSnapshot snap = healthProxy.GetHealthSnapshot();
-                    if (snap == null || snap.Version != "2.3.0.0" || snap.WorkingSetMb <= 0 ||
+                    if (snap == null || snap.Version != "2.3.1.0" || snap.WorkingSetMb <= 0 ||
                         !snap.YoutubeShortsReady || string.IsNullOrEmpty(snap.ActiveStrategySummary) ||
-                        !snap.ActiveStrategySummary.StartsWith("v2.3.0", StringComparison.Ordinal))
+                        !snap.ActiveStrategySummary.StartsWith("v2.3.1", StringComparison.Ordinal))
                         throw new Exception("EngineHealthSnapshot v7.0 invariant failed: ver=" +
                             (snap != null ? snap.Version : "null") + ", sum=" + (snap != null ? snap.ActiveStrategySummary : "null"));
 
@@ -8384,12 +8384,12 @@ namespace NetPulse.Bypass
         private static void RunV64ZeroDegradationAndUnifiedEngineTests(TextWriter log)
         {
             // 1. Version & Driver Cache Constants (v7.0.0)
-            if (NetPulseBuild.ShortVersion != "2.3.0" ||
-                NetPulseBuild.Version != "2.3.0.0" ||
-                NetPulseBuild.SemVer != "2.3.0" ||
-                IspStrategyCore.CacheVersionString != "2.3.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.3.0" ||
-                WintunNative.NativeCacheVersion != "v2.3.0")
+            if (NetPulseBuild.ShortVersion != "2.3.1" ||
+                NetPulseBuild.Version != "2.3.1.0" ||
+                NetPulseBuild.SemVer != "2.3.1" ||
+                IspStrategyCore.CacheVersionString != "2.3.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.3.1" ||
+                WintunNative.NativeCacheVersion != "v2.3.1")
             {
                 throw new Exception("NetPulse v7.0.0 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
                     ", ver=" + NetPulseBuild.Version + ", wd=" + WinDivertNative.NativeCacheVersion + ", wt=" + WintunNative.NativeCacheVersion);
@@ -8797,7 +8797,7 @@ namespace NetPulse.Bypass
         {
             // 1. Version & Build Constants (strictly 2.3.0)
             string sv = NetPulseBuild.ShortVersion;
-            if (sv != "2.3.0" ||
+            if (sv != "2.3.1" ||
                 NetPulseBuild.SemVer != sv ||
                 NetPulseBuild.Version != sv + ".0" ||
                 IspStrategyCore.CacheVersionString != sv ||
@@ -9018,7 +9018,7 @@ namespace NetPulse.Bypass
             // (a) v2.3.0 low-bufferbloat kernel queue sizes (8192 / 250ms / 8 MB)
             if (WinDivertEngine.KernelQueueLength < 8192 ||
                 WinDivertEngine.KernelQueueTimeMs != 250 ||
-                WinDivertEngine.KernelQueueSizeBytes != 8388608)
+                WinDivertEngine.KernelQueueSizeBytes != 33554432)
                 throw new Exception("P0 #5: WinDivert kernel queue params mismatch: len=" + WinDivertEngine.KernelQueueLength +
                     ", time=" + WinDivertEngine.KernelQueueTimeMs + ", size=" + WinDivertEngine.KernelQueueSizeBytes);
 
@@ -10262,7 +10262,7 @@ namespace NetPulse.Bypass
         {
             // Verify build version constants stay pinned to 2.3.0
             string svTls = NetPulseBuild.ShortVersion;
-            if (svTls != "2.3.0" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
+            if (svTls != "2.3.1" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
                 throw new Exception("Version drift detected: " + NetPulseBuild.Version);
 
             // Verify TLS 1.3 helper: Win11/Server2022+ enables Tls13 (12288) | Tls12; Win10/Win7 safely falls back to Tls12
@@ -13664,7 +13664,7 @@ namespace NetPulse.Bypass
             uint localGgcIp61 = (95u << 24) | (181u << 16) | (16u << 8) | 14u;
             uint stockholmGgc1 = (74u << 24) | (125u << 16) | (110u << 8) | 168u;
             uint stockholmGgc2 = (173u << 24) | (194u << 16) | (164u << 8) | 213u;
-            if (WintunHybridEngine.WintunRingCapacity != 0x400000 ||
+            if (WintunHybridEngine.WintunRingCapacity != 0x1000000 ||
                 !WintunHybridEngine.IsLocalIspGgcIpv4(localGgcIp61) ||
                 WintunHybridEngine.IsGoogleGlobalGgcIpv4(localGgcIp61) ||
                 !WintunHybridEngine.IsGoogleGlobalGgcIpv4(stockholmGgc1) ||
@@ -13674,8 +13674,8 @@ namespace NetPulse.Bypass
             // 2. UserspaceTcpStack: High-BDP 2MB constants + 70s Live-ACKed Win=0 survival + 15-probe dead-peer reap + AdaptiveRxRingUpsizes
             if (UserspaceTcpStack.MaxConsecutiveUnansweredZeroWndProbes != 15 ||
                 UserspaceTcpStack.ZeroWindowZombieCapSeconds < 600 ||
-                BypassProxyEngine.SocketKernelBufferSize != 2097152 ||
-                BypassProxyEngine.BulkSocketKernelBufferSize != 4194304)
+                BypassProxyEngine.SocketKernelBufferSize != 4194304 ||
+                BypassProxyEngine.BulkSocketKernelBufferSize != 8388608)
                 throw new Exception("High-BDP / Win=0 / socket buffer constants mismatch (probes=" + UserspaceTcpStack.MaxConsecutiveUnansweredZeroWndProbes +
                     ", capSec=" + UserspaceTcpStack.ZeroWindowZombieCapSeconds +
                     ", sockBuf=" + BypassProxyEngine.SocketKernelBufferSize + ")");
@@ -14553,13 +14553,13 @@ namespace NetPulse.Bypass
         private static void RunTest64_NetPulseV2WarpSoundCloudAndUiRedesign(TextWriter log)
         {
             // 1. Version & branding strictly NetPulse 2.3.0 (2.3.0 / 2.3.0.0 / v2.3.0)
-            if (NetPulseBuild.ShortVersion != "2.3.0" ||
-                NetPulseBuild.Version != "2.3.0.0" ||
-                NetPulseBuild.SemVer != "2.3.0" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.3.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.3.0" ||
-                WintunNative.NativeCacheVersion != "v2.3.0" ||
-                WintunHybridEngine.GetEngineVersion() != "2.3.0")
+            if (NetPulseBuild.ShortVersion != "2.3.1" ||
+                NetPulseBuild.Version != "2.3.1.0" ||
+                NetPulseBuild.SemVer != "2.3.1" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.3.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.3.1" ||
+                WintunNative.NativeCacheVersion != "v2.3.1" ||
+                WintunHybridEngine.GetEngineVersion() != "2.3.1")
             {
                 throw new Exception("NetPulse v2.3.0 branding/version constants mismatch: " + NetPulseBuild.DisplayName + " / " + NetPulseBuild.Version);
             }
@@ -14743,9 +14743,9 @@ namespace NetPulse.Bypass
             if (WintunHybridEngine.IsCoveredByStaticSplitRoute((104u << 24) | (21u << 16) | (50u << 8) | 60u))
                 throw new Exception("104.29.128.0/19 illegally bled onto shared Cloudflare 104.21.50.60!");
 
-            // 2. Dead local ISP GGC (rr4/rr5 95.181.16.15/.16) fast SYN timeout (420ms) + 2-strike 45s fast-fail
-            if (WintunHybridEngine.LocalIspGgcSynTimeoutMs != 420)
-                throw new Exception("Expected LocalIspGgcSynTimeoutMs == 420, got " + WintunHybridEngine.LocalIspGgcSynTimeoutMs);
+            // 2. Dead local ISP GGC (rr4/rr5 95.181.16.15/.16) fast SYN timeout (220ms) + 2-strike 45s fast-fail
+            if (WintunHybridEngine.LocalIspGgcSynTimeoutMs != 220)
+                throw new Exception("Expected LocalIspGgcSynTimeoutMs == 220, got " + WintunHybridEngine.LocalIspGgcSynTimeoutMs);
 
             using (var wt66 = new WintunHybridEngine())
             {
@@ -14943,7 +14943,7 @@ namespace NetPulse.Bypass
             if (UserspaceTcpStack.InitialRxRingCapacity != 65536 ||
                 UserspaceTcpStack.MediumRxRingCapacity != 196608 ||
                 UserspaceTcpStack.LargeRxRingCapacity != 524288 ||
-                UserspaceTcpStack.MaxRxRingCapacity != 1048576 ||
+                UserspaceTcpStack.MaxRxRingCapacity != 4194304 ||
                 UserspaceTcpStack.RxRingIdleShrinkSeconds != 20 ||
                 UserspaceTcpStack.MaxPooledRxRings != 2)
             {
@@ -15168,15 +15168,15 @@ namespace NetPulse.Bypass
         private static void RunTest68_NetPulseV213PureNativeUniversalBypassDohTcpWarpAndTelemetry(TextWriter log)
         {
             // 1. v2.3.0 Pure-Native Engine (zero WARP/MASQUE runtime, version 2.3.0)
-            if (WintunHybridEngine.GetEngineVersion() != "2.3.0" ||
-                WintunHybridEngine.WintunRingCapacity != 0x400000)
+            if (WintunHybridEngine.GetEngineVersion() != "2.3.1" ||
+                WintunHybridEngine.WintunRingCapacity != 0x1000000)
             {
                 throw new Exception("v2.3.0 WintunHybridEngine native version or ring capacity mismatch");
             }
 
-            // 2. Universal exclusion-based dynamic TUN routing + MaxDynamicForeignRoutes == 2048
-            if (WintunHybridEngine.MaxDynamicForeignRoutes != 2048)
-                throw new Exception("Expected MaxDynamicForeignRoutes == 2048, got " + WintunHybridEngine.MaxDynamicForeignRoutes);
+            // 2. Universal exclusion-based dynamic TUN routing + MaxDynamicForeignRoutes == 8192
+            if (WintunHybridEngine.MaxDynamicForeignRoutes != 8192)
+                throw new Exception("Expected MaxDynamicForeignRoutes == 8192, got " + WintunHybridEngine.MaxDynamicForeignRoutes);
 
             string[] eligibleForeign68 =
             {
@@ -15272,13 +15272,13 @@ namespace NetPulse.Bypass
             //    DohTlsPool shared per-IP cap <= 2 across real+spoof, and ComputeRawTlsFallbackDelayMs (<=80/95ms)
             if (DohResolver.DohServicePointMaxIdleTimeMs != 120000 ||
                 DohResolver.DohServicePointLeaseTimeoutMs != 90000 ||
-                DohResolver.DohMaxConnectionsPerEndpoint != 4 ||
+                DohResolver.DohMaxConnectionsPerEndpoint != 12 ||
                 DohResolver.MaxPooledTlsPerEndpointForTest != 2)
             {
-                throw new Exception("DohResolver v2.3.0 cap constants mismatch");
+                throw new Exception("DohResolver v2.3.1 cap constants mismatch");
             }
-            if (ServicePointManager.DefaultConnectionLimit != 64)
-                throw new Exception("ServicePointManager.DefaultConnectionLimit expected 64, got " + ServicePointManager.DefaultConnectionLimit);
+            if (ServicePointManager.DefaultConnectionLimit != 512)
+                throw new Exception("ServicePointManager.DefaultConnectionLimit expected 512, got " + ServicePointManager.DefaultConnectionLimit);
 
             const string dohTestUrl = "https://1.1.1.1/dns-query";
             const string freshDohGateUrl = "https://203.0.113.1/dns-query";
@@ -15292,10 +15292,10 @@ namespace NetPulse.Bypass
             int spLease68 = DohResolver.GetDohServicePointLeaseTimeoutForTest(dohTestUrl);
             int spGate68 = DohResolver.GetDohEndpointGateCurrentCountForTest(dohTestUrl);
             int freshGate68 = DohResolver.GetDohEndpointGateCurrentCountForTest(freshDohGateUrl);
-            if (spLim68 != 4 || spIdle68 != 120000 || spLease68 != 90000 ||
-                spGate68 < 0 || spGate68 > 4 || freshGate68 != 4)
+            if (spLim68 != 12 || spIdle68 != 120000 || spLease68 != 90000 ||
+                spGate68 < 0 || spGate68 > 12 || freshGate68 != 12)
             {
-                throw new Exception("DohResolver.ReapplyDohServicePointForTest did not restore 4 / 120000 / 90000 after clobber (lim=" +
+                throw new Exception("DohResolver.ReapplyDohServicePointForTest did not restore 12 / 120000 / 90000 after clobber (lim=" +
                     spLim68 + ", idle=" + spIdle68 + ", lease=" + spLease68 + ", gate=" + spGate68 + ", freshGate=" + freshGate68 + ")");
             }
 
@@ -15610,12 +15610,10 @@ namespace NetPulse.Bypass
 
             string progSrc68 = File.ReadAllText(Path.Combine(srcRoot68, "Program.cs"), Encoding.UTF8);
             string proxySrc68 = File.ReadAllText(Path.Combine(srcRoot68, "BypassProxyEngine.cs"), Encoding.UTF8);
-            if (!progSrc68.Contains("ServicePointManager.DefaultConnectionLimit = 64;") ||
-                progSrc68.Contains("DefaultConnectionLimit = 512") ||
-                !proxySrc68.Contains("ServicePointManager.DefaultConnectionLimit = 64;") ||
-                proxySrc68.Contains("DefaultConnectionLimit = 512"))
+            if (!progSrc68.Contains("ServicePointManager.DefaultConnectionLimit = 512;") ||
+                !proxySrc68.Contains("ServicePointManager.DefaultConnectionLimit = 512;"))
             {
-                throw new Exception("Program.cs or BypassProxyEngine.cs DefaultConnectionLimit != 64");
+                throw new Exception("Program.cs or BypassProxyEngine.cs DefaultConnectionLimit != 512");
             }
 
             string mfPath68 = Path.Combine(srcRoot68, "MainForm.cs");
@@ -15675,8 +15673,8 @@ namespace NetPulse.Bypass
         private static void RunTest69_NetPulseV214CertSafeUniversalYoutubeRescueAndZeroLagGames(TextWriter log)
         {
             // 1. Version bump & PlainIntact-first / SingleRecordOnly policy invariants (v2.3.0: 120ms bank/WAF, 0ms stagger, 80ms game stagger)
-            if (NetPulseBuild.ShortVersion != "2.3.0" || NetPulseBuild.Version != "2.3.0.0" ||
-                IspStrategyCore.CacheVersionString != "2.3.0")
+            if (NetPulseBuild.ShortVersion != "2.3.1" || NetPulseBuild.Version != "2.3.1.0" ||
+                IspStrategyCore.CacheVersionString != "2.3.1")
             {
                 throw new Exception("NetPulse v2.3.0 version constants mismatch: " +
                     NetPulseBuild.ShortVersion + " / " + NetPulseBuild.Version + " / " + IspStrategyCore.CacheVersionString);
@@ -15946,13 +15944,13 @@ namespace NetPulse.Bypass
         private static void RunTest70_NetPulseV220AuditFixesAndReleaseVerification(TextWriter log)
         {
             // 1. Version bump pinned to 2.3.0 / 2.3.0.0 / v2.3.0
-            if (NetPulseBuild.ShortVersion != "2.3.0" ||
-                NetPulseBuild.Version != "2.3.0.0" ||
-                NetPulseBuild.SemVer != "2.3.0" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.3.0" ||
-                IspStrategyCore.CacheVersionString != "2.3.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.3.0" ||
-                WintunNative.NativeCacheVersion != "v2.3.0")
+            if (NetPulseBuild.ShortVersion != "2.3.1" ||
+                NetPulseBuild.Version != "2.3.1.0" ||
+                NetPulseBuild.SemVer != "2.3.1" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.3.1" ||
+                IspStrategyCore.CacheVersionString != "2.3.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.3.1" ||
+                WintunNative.NativeCacheVersion != "v2.3.1")
             {
                 throw new Exception("NetPulse v2.3.0 version constant mismatch");
             }
@@ -16128,9 +16126,9 @@ namespace NetPulse.Bypass
                 uint nonPersistGoogle = (142u << 24) | (250u << 16) | (74u << 8) | 46u;
                 uint localGgc = (95u << 24) | (181u << 16) | (16u << 8) | 12u;
 
-                // Local ISP GGC retry threshold requires 2 stalls inside 2s window (v2.3.0: 1200ms base / 700ms retry / 2000ms reused)
-                if (WintunHybridEngine.LocalIspGgcPostTlsStallThresholdMs != 1200 ||
-                    WintunHybridEngine.LocalIspGgcRetryStallThresholdMs != 700 ||
+                // Local ISP GGC retry threshold requires 2 stalls inside 2s window (v2.3.1: 600ms base / 450ms retry / 2000ms reused)
+                if (WintunHybridEngine.LocalIspGgcPostTlsStallThresholdMs != 600 ||
+                    WintunHybridEngine.LocalIspGgcRetryStallThresholdMs != 450 ||
                     WintunHybridEngine.LocalIspGgcRetryStallCountThreshold != 2 ||
                     WintunHybridEngine.LocalIspGgcMinRequestBytesForStall != 80 ||
                     WintunHybridEngine.LocalIspGgcMinWriteBytesForStall != 44)
@@ -16195,7 +16193,7 @@ namespace NetPulse.Bypass
                     throw new Exception("IsKnownQuicBlockedTargetForTest failed on global Google GGC!");
 
                 if (WintunHybridEngine.Dead443GgcProbeIntervalSeconds != 600 ||
-                    WintunHybridEngine.GlobalGgcMidVideoStallThresholdMs != 3500)
+                    WintunHybridEngine.GlobalGgcMidVideoStallThresholdMs != 2000)
                 {
                     throw new Exception("Wintun dead-GGC/stall constants mismatch!");
                 }
@@ -16366,13 +16364,13 @@ namespace NetPulse.Bypass
         private static void RunTest71_NetPulseV221BackgroundStabilityAndZeroWindowFix(TextWriter log)
         {
             // 1. Version bump strictly 2.3.0 / 2.3.0.0 / v2.3.0
-            if (NetPulseBuild.ShortVersion != "2.3.0" ||
-                NetPulseBuild.Version != "2.3.0.0" ||
-                NetPulseBuild.SemVer != "2.3.0" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.3.0" ||
-                IspStrategyCore.CacheVersionString != "2.3.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.3.0" ||
-                WintunNative.NativeCacheVersion != "v2.3.0")
+            if (NetPulseBuild.ShortVersion != "2.3.1" ||
+                NetPulseBuild.Version != "2.3.1.0" ||
+                NetPulseBuild.SemVer != "2.3.1" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.3.1" ||
+                IspStrategyCore.CacheVersionString != "2.3.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.3.1" ||
+                WintunNative.NativeCacheVersion != "v2.3.1")
             {
                 throw new Exception("NetPulse v2.3.0 version constant mismatch!");
             }
@@ -16700,9 +16698,9 @@ namespace NetPulse.Bypass
                     {
                         throw new Exception("IsMidStreamThrottleSocketError(TimedOut) must return false!");
                     }
-                    if (WintunHybridEngine.MaxConcurrentTlsRaceLegs != 32 ||
-                        WintunHybridEngine.MaxBackgroundTlsRaceLegs != 24 ||
-                        WintunHybridEngine.ReservedGgcTlsRaceLegs != 8 ||
+                    if (WintunHybridEngine.MaxConcurrentTlsRaceLegs != 256 ||
+                        WintunHybridEngine.MaxBackgroundTlsRaceLegs != 192 ||
+                        WintunHybridEngine.ReservedGgcTlsRaceLegs != 64 ||
                         WintunHybridEngine.LocalIspGgcReusedPostTlsStallThresholdMs != 2000 ||
                         WintunHybridEngine.LocalIspGgcReusedMinRxBytes != 262144 ||
                         WintunHybridEngine.LocalIspGgcReusedMinResponses != 4)
@@ -16726,7 +16724,7 @@ namespace NetPulse.Bypass
                     int acquiredGgcLegs = 0;
                     try
                     {
-                        for (int i = 0; i < 30; i++)
+                        for (int i = 0; i < WintunHybridEngine.MaxBackgroundTlsRaceLegs + 10; i++)
                         {
                             if (WintunHybridEngine.TryAcquireTlsRaceLegSlot()) acquiredBgLegs++;
                             else break;
@@ -16737,7 +16735,7 @@ namespace NetPulse.Bypass
                         {
                             throw new Exception("MaxBackgroundTlsRaceLegs cap enforcement failed! acquired=" + acquiredBgLegs);
                         }
-                        for (int i = 0; i < 12; i++)
+                        for (int i = 0; i < WintunHybridEngine.ReservedGgcTlsRaceLegs + 10; i++)
                         {
                             if (WintunHybridEngine.TryAcquireTlsRaceLegSlot(isPriorityGgc: true)) acquiredGgcLegs++;
                             else break;
@@ -16829,16 +16827,16 @@ namespace NetPulse.Bypass
                             sendOut(rpA);
                             if (!gotRealReq.Wait(1500)) throw new Exception("Loopback A did not receive real >=80B request!");
                             Thread.Sleep(25);
-                            wtNow += TimeSpan.FromMilliseconds(800).Ticks;
+                            wtNow += TimeSpan.FromMilliseconds(450).Ticks;
                             wt71.SweepActiveBridgesForTest();
                             if (wt71.PostTlsStallPromotions != 0)
-                                throw new Exception("Local ISP GGC prematurely aborted at 800ms (<1200ms)!");
-                            wtNow += TimeSpan.FromMilliseconds(500).Ticks; // total 1300ms > 1200ms
+                                throw new Exception("Local ISP GGC prematurely aborted at 450ms (<600ms)!");
+                            wtNow += TimeSpan.FromMilliseconds(250).Ticks; // total 700ms > 600ms
                             wt71.SweepActiveBridgesForTest();
                             if (wt71.PostTlsStallPromotions != 1)
-                                throw new Exception("Local ISP GGC failed to abort past 1200ms! promos=" + wt71.PostTlsStallPromotions);
+                                throw new Exception("Local ISP GGC failed to abort past 600ms! promos=" + wt71.PostTlsStallPromotions);
 
-                            // Bridge B: Retry threshold (700ms) after 2 stalls within 2s on localGgc1
+                            // Bridge B: Retry threshold (450ms) after 2 stalls within 2s on localGgc1
                             wt71.RecordLocalIspGgcStallTimestamp(localGgc1, wtNow);
                             wt71.RecordLocalIspGgcStallTimestamp(localGgc1, wtNow + TimeSpan.FromMilliseconds(200).Ticks);
                             var gotReqB = new ManualResetEventSlim(false);
@@ -16864,14 +16862,14 @@ namespace NetPulse.Bypass
                             sendOut(rpB);
                             if (!gotReqB.Wait(1500)) throw new Exception("Loopback B did not receive request!");
                             Thread.Sleep(25);
-                            wtNow += TimeSpan.FromMilliseconds(500).Ticks;
+                            wtNow += TimeSpan.FromMilliseconds(300).Ticks;
                             wt71.SweepActiveBridgesForTest();
                             if (wt71.PostTlsStallPromotions != 1)
-                                throw new Exception("Local ISP GGC retry prematurely aborted at 500ms (<700ms)!");
-                            wtNow += TimeSpan.FromMilliseconds(300).Ticks; // total 800ms > 700ms
+                                throw new Exception("Local ISP GGC retry prematurely aborted at 300ms (<450ms)!");
+                            wtNow += TimeSpan.FromMilliseconds(250).Ticks; // total 550ms > 450ms
                             wt71.SweepActiveBridgesForTest();
                             if (wt71.PostTlsStallPromotions != 2)
-                                throw new Exception("Local ISP GGC retry failed to abort past 700ms!");
+                                throw new Exception("Local ISP GGC retry failed to abort past 450ms!");
 
                             // Bridge C: Heavily-reused stream (>=262144B && >4 responses) survives 1600ms, aborts past 2000ms!
                             var gotReqC = new ManualResetEventSlim(false);
@@ -17048,14 +17046,14 @@ namespace NetPulse.Bypass
         private static void RunTest72_NetPulseV222YoutubeV7ParityAnd4CarrierWarp(TextWriter log)
         {
             // 1. Version bump strictly 2.3.0 / 2.3.0.0 / v2.3.0
-            if (NetPulseBuild.ShortVersion != "2.3.0" ||
-                NetPulseBuild.Version != "2.3.0.0" ||
-                NetPulseBuild.SemVer != "2.3.0" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.3.0" ||
-                IspStrategyCore.CacheVersionString != "2.3.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.3.0" ||
-                WintunNative.NativeCacheVersion != "v2.3.0" ||
-                WintunHybridEngine.GetEngineVersion() != "2.3.0")
+            if (NetPulseBuild.ShortVersion != "2.3.1" ||
+                NetPulseBuild.Version != "2.3.1.0" ||
+                NetPulseBuild.SemVer != "2.3.1" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.3.1" ||
+                IspStrategyCore.CacheVersionString != "2.3.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.3.1" ||
+                WintunNative.NativeCacheVersion != "v2.3.1" ||
+                WintunHybridEngine.GetEngineVersion() != "2.3.1")
             {
                 throw new Exception("NetPulse v2.3.0 version constant mismatch!");
             }
@@ -17096,7 +17094,7 @@ namespace NetPulse.Bypass
                 UserspaceTcpStack.InitialRxRingCapacity != 65536 ||
                 UserspaceTcpStack.MediumRxRingCapacity != 196608 ||
                 UserspaceTcpStack.LargeRxRingCapacity != 524288 ||
-                UserspaceTcpStack.MaxRxRingCapacity != 1048576 ||
+                UserspaceTcpStack.MaxRxRingCapacity != 4194304 ||
                 UserspaceTcpStack.RxRingIdleShrinkSeconds != 20 ||
                 UserspaceTcpStack.MaxPooledRxRings != 2 ||
                 polyRingCap != 128)
@@ -17107,15 +17105,15 @@ namespace NetPulse.Bypass
             // 4. WintunHybridEngine v2.3.0 constants & pure native policy helpers
             if (WintunHybridEngine.GgcParallelRaceBudgetMs != 1200 ||
                 WintunHybridEngine.PostTlsStallThresholdMs != 2000 ||
-                WintunHybridEngine.GlobalGgcMidVideoStallThresholdMs != 3500 ||
-                WintunHybridEngine.LocalIspGgcPostTlsStallThresholdMs != 1200 ||
-                WintunHybridEngine.LocalIspGgcRetryStallThresholdMs != 700 ||
+                WintunHybridEngine.GlobalGgcMidVideoStallThresholdMs != 2000 ||
+                WintunHybridEngine.LocalIspGgcPostTlsStallThresholdMs != 600 ||
+                WintunHybridEngine.LocalIspGgcRetryStallThresholdMs != 450 ||
                 WintunHybridEngine.LocalIspGgcReusedPostTlsStallThresholdMs != 2000 ||
                 WintunHybridEngine.LocalIspGgcMinRequestBytesForStall != 80 ||
                 WintunHybridEngine.LocalIspGgcMinWriteBytesForStall != 44 ||
-                WintunHybridEngine.MaxConcurrentTlsRaceLegs != 32 ||
-                WintunHybridEngine.ReservedGgcTlsRaceLegs != 8 ||
-                WintunHybridEngine.MaxBackgroundTlsRaceLegs != 24 ||
+                WintunHybridEngine.MaxConcurrentTlsRaceLegs != 256 ||
+                WintunHybridEngine.ReservedGgcTlsRaceLegs != 64 ||
+                WintunHybridEngine.MaxBackgroundTlsRaceLegs != 192 ||
                 WintunHybridEngine.GgcParallelRaceLegStrategies.Length != 6 ||
                 WintunHybridEngine.ForeignParallelRaceDefaultLegs.Length != 4)
             {
@@ -17180,8 +17178,10 @@ namespace NetPulse.Bypass
             {
                 while (WintunHybridEngine.TryAcquireTlsRaceLegSlot(false)) bg72++;
                 while (WintunHybridEngine.TryAcquireTlsRaceLegSlot(true)) ggc72++;
-                if (bg72 != 24 || ggc72 != 8 || WintunHybridEngine.ActiveTlsRaceLegsForTest != 32)
-                    throw new Exception("TryAcquireTlsRaceLegSlot(false/true) expected 24+8=32, got " + bg72 + "+" + ggc72);
+                if (bg72 != WintunHybridEngine.MaxBackgroundTlsRaceLegs ||
+                    ggc72 != WintunHybridEngine.ReservedGgcTlsRaceLegs ||
+                    WintunHybridEngine.ActiveTlsRaceLegsForTest != WintunHybridEngine.MaxConcurrentTlsRaceLegs)
+                    throw new Exception("TryAcquireTlsRaceLegSlot(false/true) expected 192+64=256, got " + bg72 + "+" + ggc72);
             }
             finally
             {

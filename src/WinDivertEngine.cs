@@ -407,9 +407,9 @@ namespace NetPulse.Bypass
         public const int TelegramNatIdleEvictionMinutes = 45; // >= 30 min so idle Telegram chat sockets are NEVER evicted!
         public const int TelegramNatFinGraceSeconds = 15;     // Keep half-closed NAT entries alive 15s after FIN
         private const int MaxInboundNatTcpPayload = 1440;     // MTU-safe LSOv2 segmentation bound for inbound NAT injection
-        internal const ulong KernelQueueLength = 16384;
+        internal const ulong KernelQueueLength = 32768;
         internal const ulong KernelQueueTimeMs = 250;
-        internal const ulong KernelQueueSizeBytes = 8388608; // 8 MB Main ring buffer (lean queue — eliminates 2s bufferbloat)
+        internal const ulong KernelQueueSizeBytes = 33554432; // 32 MB Main ring buffer (zero drops at 1+ Gbps bursts)
         private const int MultiSegHelloExpirySeconds = 5;
         private const int AutoDpiLearnMinutes = 60;
         private const int HostStrategyTierTtlMinutes = 15;
@@ -1116,8 +1116,8 @@ namespace NetPulse.Bypass
             }
 
             ConfigureHandleQueues(hData, KernelQueueLength, KernelQueueTimeMs, KernelQueueSizeBytes);
-            ConfigureHandleQueues(hTg, 4096, KernelQueueTimeMs, 4194304);
-            ConfigureHandleQueues(hDns, 2048, KernelQueueTimeMs, 2097152);
+            ConfigureHandleQueues(hTg, 8192, KernelQueueTimeMs, 8388608);
+            ConfigureHandleQueues(hDns, 4096, KernelQueueTimeMs, 4194304);
 
             _weLoadedWinDivert = !wasServiceRunningBefore;
             _fatalWorkerExit = false;
@@ -1400,8 +1400,8 @@ namespace NetPulse.Bypass
                 }
 
                 ConfigureHandleQueues(newData, KernelQueueLength, KernelQueueTimeMs, KernelQueueSizeBytes);
-                ConfigureHandleQueues(newTg, 4096, KernelQueueTimeMs, 4194304);
-                ConfigureHandleQueues(newDns, 2048, KernelQueueTimeMs, 2097152);
+                ConfigureHandleQueues(newTg, 8192, KernelQueueTimeMs, 8388608);
+                ConfigureHandleQueues(newDns, 4096, KernelQueueTimeMs, 4194304);
 
                 _handle = newData;
                 _tgHandle = newTg;

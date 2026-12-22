@@ -59,8 +59,8 @@ namespace NetPulse.Bypass
     {
         public const int DefaultSocksPort = 10808;
         public const int DefaultHttpPort = 10809;
-        public const int SocketKernelBufferSize = 2097152;    // 2 MB kernel R/S buffers (Window Scale negotiated on SYN; 0 bytes process WS!)
-        public const int BulkSocketKernelBufferSize = 4194304; // 4 MB bulk kernel recv/send buffers
+        public const int SocketKernelBufferSize = 4194304;    // 4 MB kernel R/S buffers (Window Scale negotiated on SYN; 0 bytes process WS!)
+        public const int BulkSocketKernelBufferSize = 8388608; // 8 MB bulk kernel recv/send buffers
         public const int PumpBufferSize = 81920;           // 80 KB zero-LOH buffer (< 85 KB LOH threshold)
         private const int SaeaPumpBufferSize = 65536;      // 64 KB zero-LOH pooled IOCP transfer buffer
 
@@ -101,9 +101,9 @@ namespace NetPulse.Bypass
         // Bounded zero-LOH buffer pool (80 KB) and bounded pre-pinned SocketAsyncEventArgs pool (64 KB) for IOCP pumping
         private const int MaxPooledBuffers = 32;
         private const int MaxPooledSaea = 16;
-        private const int MaxHostStrategyEntries = 2048;
-        private const int MaxOriginPoolPerHost = 4;
-        private const int MaxOriginPoolTotal = 32;
+        private const int MaxHostStrategyEntries = 8192;
+        private const int MaxOriginPoolPerHost = 16;
+        private const int MaxOriginPoolTotal = 256;
         private static readonly ConcurrentStack<byte[]> PumpBufferPool = new ConcurrentStack<byte[]>();
         private static readonly ConcurrentStack<SocketAsyncEventArgs> SaeaPool = new ConcurrentStack<SocketAsyncEventArgs>();
         private static readonly ConcurrentStack<SocketAsyncEventArgs> SendSaeaPool = new ConcurrentStack<SocketAsyncEventArgs>();
@@ -284,7 +284,7 @@ namespace NetPulse.Bypass
             catch { }
             try
             {
-                ServicePointManager.DefaultConnectionLimit = 64;
+                ServicePointManager.DefaultConnectionLimit = 512;
                 ServicePointManager.Expect100Continue = false;
                 ServicePointManager.UseNagleAlgorithm = false;
             }

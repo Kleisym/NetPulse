@@ -342,7 +342,7 @@ namespace NetPulse.Bypass
         private const int MaxWireCacheEntries = 1024;
         private const int PrunedWireCacheTarget = 768;
         private const int MaxPooledTlsPerEndpoint = 2;
-        public const int DohMaxConnectionsPerEndpoint = 4;
+        public const int DohMaxConnectionsPerEndpoint = 12;
         internal const int DohKeepAliveDrainMinFreeSlots = 2;
         public const int DohServicePointLeaseTimeoutMs = 90000;
         public const int DohServicePointMaxIdleTimeMs = 120000;
@@ -802,7 +802,7 @@ namespace NetPulse.Bypass
             ConfiguredServicePointUtcTicks.Clear();
             try
             {
-                ServicePointManager.DefaultConnectionLimit = 64;
+                ServicePointManager.DefaultConnectionLimit = 512;
                 ServicePointManager.Expect100Continue = false;
                 ServicePointManager.UseNagleAlgorithm = false;
                 for (int i = 0; i < KnownDohUrls.Length; i++)

@@ -182,18 +182,18 @@ namespace NetPulse.Bypass
     /// </summary>
     public sealed class UserspaceTcpStack : IDisposable
     {
-        private const int MaxFlows = 1024;
+        private const int MaxFlows = 8192;
         public const int InitialRxRingCapacity = 65536;               // 64 KB initial per flow (strictly < 85 KB LOH threshold!)
         public const int MediumRxRingCapacity = 196608;               // 192 KB intermediate bulk tier
         internal const int LargeRxRingCapacity = 524288;              // 512 KB sustained bulk tier
-        public const int MaxRxRingCapacity = 1048576;                 // 1 MB upsized cap for sustained high-BDP bulk flows
+        public const int MaxRxRingCapacity = 4194304;                 // 4 MB upsized cap for uncapped high-BDP bulk flows (idle shrinks to 64 KB)
         private const int RxRingMediumUpsizeThresholdBytes = 131072;  // Upsize 64 KB -> 192 KB after >= 128 KB sustained bulk (or > 75% fill)
         private const int RxRingLargeUpsizeThresholdBytes = 524288;   // Upsize 192 KB -> 512 KB after >= 512 KB sustained bulk (or > 75% fill)
         private const int RxRingMaxUpsizeThresholdBytes = 1048576;    // Upsize 512 KB -> 1 MB after >= 1 MB sustained bulk (or > 75% fill)
         private const long RxRingSustainedBulkBytesPerSec = 524288L;  // >= 512 KB/s sustained rate required to leave 64 KB without backpressure
         internal const int RxRingIdleShrinkSeconds = 20;              // Shrink idle upsized rings back to 64 KB floor after 20s with 0 RX
-        public const int MaxUnackedBytes = 2097152;                   // 2 MB in-flight per flow (dynamically bounded by ClientWnd)
-        public const int MaxTxBurstBytes = 131072;                    // 128 KB per burst for 250+ Mbps high-BDP line-rate
+        public const int MaxUnackedBytes = 8388608;                   // 8 MB in-flight per flow (dynamically bounded by ClientWnd)
+        public const int MaxTxBurstBytes = 131072;                    // 128 KB per batch (<1ms TTFB flush, while MaxUnackedBytes=8 MB keeps pipe full!)
         internal const int TxLockChunkBytes = 32768;                  // Cap per-lock TX slice to 32 KB (wire build + checksums run outside tcb.Lock!)
         internal const int BaseRtoMs = 100;                           // 100ms RFC 6298 RTO floor (avoids spurious retx on 40ms Windows Delayed-ACK)
         internal const int InitialRtoMs = 120;                        // Conservative initial RTO until first Karn-safe RTT sample arrives
