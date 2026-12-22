@@ -70,6 +70,8 @@ namespace NetPulse.Bypass
             _tcb.AcquireStreamRef();
         }
 
+        internal bool IsClosedOrAborted => Volatile.Read(ref _closed) != 0 || _tcb.Aborted || _tcb.State == TcpTcbState.Closed;
+
         public override bool CanRead => true;
         public override bool CanSeek => false;
         public override bool CanWrite => true;
