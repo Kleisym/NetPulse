@@ -298,6 +298,7 @@ namespace NetPulse.Bypass
         }
 
         public const string NativeCacheVersion = "v" + NetPulseBuild.ShortVersion;
+        public const string DriverBinaryCacheDirName = "windivert-2.2.2";
 
         public static string ActiveNativeDir
         {
@@ -311,8 +312,8 @@ namespace NetPulse.Bypass
             string commonAppData = "";
             try { commonAppData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData); } catch { }
             return !string.IsNullOrWhiteSpace(commonAppData)
-                ? Path.Combine(commonAppData, "NetPulse", "drivers", NativeCacheVersion)
-                : Path.Combine(AppDomain.CurrentDomain.BaseDirectory ?? ".", "drivers", NativeCacheVersion);
+                ? Path.Combine(commonAppData, "NetPulse", "drivers", DriverBinaryCacheDirName)
+                : Path.Combine(AppDomain.CurrentDomain.BaseDirectory ?? ".", "drivers", DriverBinaryCacheDirName);
         }
 
         public static string[] BuildOrderedNativeCacheDirs(
@@ -324,13 +325,13 @@ namespace NetPulse.Bypass
             var list = new System.Collections.Generic.List<string>(2);
             string localDir = !string.IsNullOrWhiteSpace(localAppData)
                 ? (sameArch
-                    ? Path.Combine(localAppData, "NetPulse", "drivers", NativeCacheVersion)
-                    : Path.Combine(localAppData, "NetPulse", "drivers", NativeCacheVersion, archSub))
+                    ? Path.Combine(localAppData, "NetPulse", "drivers", DriverBinaryCacheDirName)
+                    : Path.Combine(localAppData, "NetPulse", "drivers", DriverBinaryCacheDirName, archSub))
                 : null;
             string commonDir = !string.IsNullOrWhiteSpace(commonAppData)
                 ? (sameArch
-                    ? Path.Combine(commonAppData, "NetPulse", "drivers", NativeCacheVersion)
-                    : Path.Combine(commonAppData, "NetPulse", "drivers", NativeCacheVersion, archSub))
+                    ? Path.Combine(commonAppData, "NetPulse", "drivers", DriverBinaryCacheDirName)
+                    : Path.Combine(commonAppData, "NetPulse", "drivers", DriverBinaryCacheDirName, archSub))
                 : null;
 
             // On PCs with Cyrillic/Unicode usernames (e.g. C:\Users\Максим\AppData\Local), Windows SCM / SYSTEM
@@ -363,8 +364,8 @@ namespace NetPulse.Bypass
 
         /// <summary>
         /// Silently extracts embedded signed WinDivert 2.2.2 native binaries (WinDivert.dll, WinDivert64.sys,
-        /// WinDivert32.sys) into %LOCALAPPDATA%\NetPulse\drivers\v{NetPulseBuild.ShortVersion}\ (or pure-ASCII %ProgramData% on
-        /// Cyrillic/Unicode user profiles so SYSTEM/SCM can always load the kernel driver), verifies SHA-256 +
+        /// WinDivert32.sys) into version-stable %LOCALAPPDATA%\NetPulse\drivers\windivert-2.2.2\ (or pure-ASCII %ProgramData% on
+        /// Cyrillic/Unicode user profiles so SYSTEM/SCM can always load the kernel driver without err=1072 churn), verifies SHA-256 +
         /// file size before reusing existing files, and loads WinDivert.dll by full path via SetDllDirectoryW + LoadLibraryW.
         /// </summary>
         public static bool EnsureNativeLoaded(out string activeDir, out string error)

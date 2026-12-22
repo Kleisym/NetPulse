@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "2.3.5";
-        public const string Version = "2.3.5.0";
-        public const string SemVer = "2.3.5";
+        public const string ShortVersion = "2.4.0";
+        public const string Version = "2.4.0.0";
+        public const string SemVer = "2.4.0";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -52,6 +52,7 @@ namespace NetPulse.Bypass
         public bool Has16KbThrottle { get; set; }
         public bool HasDnsPoisoning { get; set; }
         public bool IsCleanIsp { get; set; }
+        public int PreferredIspStrategy { get; set; }
         public long UpdatedAtUtcTicks { get; set; }
 
         public IspTopologyProfile()
@@ -59,6 +60,7 @@ namespace NetPulse.Bypass
             NetworkFingerprint = "default";
             ActiveMtu = 1500;
             DirectQuicBlocked = true;
+            PreferredIspStrategy = -1;
         }
 
         public IspTopologyProfile Clone()
@@ -73,6 +75,7 @@ namespace NetPulse.Bypass
                 Has16KbThrottle = this.Has16KbThrottle,
                 HasDnsPoisoning = this.HasDnsPoisoning,
                 IsCleanIsp = this.IsCleanIsp,
+                PreferredIspStrategy = this.PreferredIspStrategy,
                 UpdatedAtUtcTicks = this.UpdatedAtUtcTicks
             };
         }
@@ -83,7 +86,7 @@ namespace NetPulse.Bypass
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "2.3.5";
+        public const string CacheVersionString = "2.4.0";
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
 
@@ -103,8 +106,11 @@ namespace NetPulse.Bypass
         private static readonly long BlackholedTcp443TtlTicks = TimeSpan.FromSeconds(BlackholedTcp443TtlSeconds).Ticks;
         private static readonly long BlackholedTcp443StrikeWindowTicks = TimeSpan.FromSeconds(BlackholedTcp443StrikeWindowSeconds).Ticks;
         private static readonly long BlackholedTcp443RecoveryProbeIntervalTicks = TimeSpan.FromSeconds(BlackholedTcp443RecoveryProbeIntervalSeconds).Ticks;
+        public const int LockedEntryUnlockStrikeThreshold = 2;
+        public const int LockedEntryUnlockStrikeWindowSeconds = 15;
         private static readonly long ThrottledMaskTtlTicks = TimeSpan.FromMinutes(15).Ticks;
-        private static readonly long LockedEntryTtlTicks = TimeSpan.FromMinutes(45).Ticks;
+        private static readonly long LockedEntryTtlTicks = TimeSpan.FromHours(6).Ticks;
+        private static readonly long LockedEntryUnlockStrikeWindowTicks = TimeSpan.FromSeconds(LockedEntryUnlockStrikeWindowSeconds).Ticks;
         private static readonly long StallWindowTicks = TimeSpan.FromSeconds(30).Ticks;
         private static readonly long FailureRotateReuseWindowTicks = TimeSpan.FromSeconds(20).Ticks;
 
@@ -131,6 +137,8 @@ namespace NetPulse.Bypass
             public long ThrottledUntilUtcTicks;
             public int PendingStallMask;
             public long StallWindowStartUtcTicks;
+            public int PendingUnlockStrikes;
+            public long UnlockStrikeWindowStartUtcTicks;
             public long LastUsedTicks;
             public string OwnerSld;
         }
@@ -359,6 +367,7 @@ namespace NetPulse.Bypass
                 Has16KbThrottle = false,
                 HasDnsPoisoning = false,
                 IsCleanIsp = false,
+                PreferredIspStrategy = -1,
                 UpdatedAtUtcTicks = 0
             };
         }
@@ -388,6 +397,9 @@ namespace NetPulse.Bypass
             }
 
             int mtu = (src != null && src.ActiveMtu >= 576) ? Math.Min(src.ActiveMtu, 1500) : 1500;
+            int prefStrategy = (src != null && src.PreferredIspStrategy >= 0 && src.PreferredIspStrategy < StrategyCount)
+                ? src.PreferredIspStrategy
+                : -1;
             long ticks = (src != null && src.UpdatedAtUtcTicks > 0) ? src.UpdatedAtUtcTicks : DateTime.UtcNow.Ticks;
 
             return new IspTopologyProfile
@@ -400,6 +412,7 @@ namespace NetPulse.Bypass
                 Has16KbThrottle = src != null && src.Has16KbThrottle,
                 HasDnsPoisoning = src != null && src.HasDnsPoisoning,
                 IsCleanIsp = src != null && src.IsCleanIsp,
+                PreferredIspStrategy = prefStrategy,
                 UpdatedAtUtcTicks = ticks
             };
         }
@@ -1057,6 +1070,9 @@ namespace NetPulse.Bypass
                     return (KernelTlsStrategy)bestIdx;
             }
 
+            if (prof != null && prof.PreferredIspStrategy > 0 && prof.PreferredIspStrategy < StrategyCount)
+                return (KernelTlsStrategy)prof.PreferredIspStrategy;
+
             if (isStrictTarget || isAggressiveMode)
                 return KernelTlsStrategy.ExactSeqBadAckSplit;
 
@@ -1165,7 +1181,12 @@ namespace NetPulse.Bypass
                 existing.Strategy = strategy;
                 existing.Locked = locked;
                 existing.LockedUntilUtcTicks = locked ? (now + LockedEntryTtlTicks) : 0L;
-                if (incrementSuccess) existing.SuccessCount++;
+                if (incrementSuccess)
+                {
+                    existing.SuccessCount++;
+                    existing.PendingUnlockStrikes = 0;
+                    existing.UnlockStrikeWindowStartUtcTicks = 0;
+                }
                 if (incrementProvisional) existing.ProvisionalWins++;
                 if (incrementRotation) existing.RotationCount++;
                 if (clearThrottleBit >= 0 && clearThrottleBit < StrategyCount)
@@ -1238,7 +1259,7 @@ namespace NetPulse.Bypass
 
         private static void EvictBatchTargetsLocked(long now)
         {
-            // First demote any expired 45-min locks so stale entries become eligible for fast FIFO/LRU eviction
+            // First demote any expired 6-hour locks so stale entries become eligible for fast FIFO/LRU eviction
             var items = new List<KeyValuePair<string, TargetStrategyEntry>>(_targets.Count);
             foreach (var kv in _targets)
             {
@@ -1522,6 +1543,94 @@ namespace NetPulse.Bypass
             }
         }
 
+        private static bool ShouldKeepLockedOnSingleStrikeLocked(TargetStrategyEntry entry, long now)
+        {
+            if (entry == null || !entry.Locked || entry.SuccessCount < 3)
+                return false;
+            if (entry.LockedUntilUtcTicks > 0 && now >= entry.LockedUntilUtcTicks)
+                return false;
+
+            if (entry.UnlockStrikeWindowStartUtcTicks <= 0 ||
+                (now - entry.UnlockStrikeWindowStartUtcTicks) > LockedEntryUnlockStrikeWindowTicks)
+            {
+                entry.UnlockStrikeWindowStartUtcTicks = now;
+                entry.PendingUnlockStrikes = 1;
+                return true;
+            }
+
+            entry.PendingUnlockStrikes++;
+            if (entry.PendingUnlockStrikes < LockedEntryUnlockStrikeThreshold)
+            {
+                return true;
+            }
+
+            entry.PendingUnlockStrikes = 0;
+            entry.UnlockStrikeWindowStartUtcTicks = 0;
+            return false;
+        }
+
+        private static void RecordPendingStallBitOnlyLocked(TargetStrategyEntry entry, int addThrottleBit, long now)
+        {
+            if (entry == null || addThrottleBit < 0 || addThrottleBit >= StrategyCount) return;
+            int bit = 1 << addThrottleBit;
+            if (entry.StallWindowStartUtcTicks <= 0 || (now - entry.StallWindowStartUtcTicks) > StallWindowTicks)
+            {
+                entry.StallWindowStartUtcTicks = now;
+                entry.PendingStallMask = bit;
+            }
+            else if ((entry.PendingStallMask & bit) == 0)
+            {
+                entry.PendingStallMask |= bit;
+            }
+            else
+            {
+                entry.ThrottledMask |= bit;
+                entry.ThrottledUntilUtcTicks = now + ThrottledMaskTtlTicks;
+                entry.PendingStallMask &= ~bit;
+                if ((entry.ThrottledMask & AllStrategiesMask) == AllStrategiesMask)
+                {
+                    entry.ThrottledMask = 0;
+                    entry.ThrottledUntilUtcTicks = 0;
+                }
+            }
+        }
+
+        private static int ComputeDominantWinningStrategyLocked(long now)
+        {
+            int[] lockCounts = new int[StrategyCount];
+            int[] winSums = new int[StrategyCount];
+            foreach (var kv in _targets)
+            {
+                if (kv.Key == null || kv.Key.StartsWith("i:", StringComparison.Ordinal)) continue;
+                TargetStrategyEntry e = kv.Value;
+                if (e == null || !e.Locked) continue;
+                if (e.LockedUntilUtcTicks > 0 && now >= e.LockedUntilUtcTicks) continue;
+                int idx = (int)e.Strategy;
+                if (idx <= 0 || idx >= StrategyCount) continue;
+                lockCounts[idx]++;
+                winSums[idx] += Math.Max(1, e.SuccessCount);
+            }
+
+            int[] order = new int[] { 1, 2, 4, 3, 6, 5 };
+            int bestIdx = -1;
+            int bestLocks = 0;
+            int bestWins = 0;
+            for (int i = 0; i < order.Length; i++)
+            {
+                int s = order[i];
+                if (lockCounts[s] >= 2 || winSums[s] >= 3)
+                {
+                    if (bestIdx < 0 || lockCounts[s] > bestLocks || (lockCounts[s] == bestLocks && winSums[s] > bestWins))
+                    {
+                        bestIdx = s;
+                        bestLocks = lockCounts[s];
+                        bestWins = winSums[s];
+                    }
+                }
+            }
+            return bestIdx;
+        }
+
         private static KernelTlsStrategy PickNextUntriedStrategy(int curIdx, int combinedThrottledMask)
         {
             for (int step = 1; step < StrategyCount; step++)
@@ -1570,32 +1679,103 @@ namespace NetPulse.Bypass
 
                 KernelTlsStrategy next = PickNextUntriedStrategy(curIdx, combinedMask);
                 bool confirmedThrottle = false;
+                bool rotatedAny = false;
 
                 if (!string.IsNullOrEmpty(normHost))
                 {
-                    var he = UpsertTargetLocked("h:" + normHost, next, false, false, true, now, -1, curIdx);
-                    if (he != null)
+                    string hKey = "h:" + normHost;
+                    TargetStrategyEntry hCur;
+                    if (_targets.TryGetValue(hKey, out hCur) && ShouldKeepLockedOnSingleStrikeLocked(hCur, now))
                     {
-                        he.ProvisionalWins = 0;
-                        if ((he.ThrottledMask & curBit) != 0) confirmedThrottle = true;
+                        RefreshThrottleEntryLocked(hCur, now);
+                        RecordPendingStallBitOnlyLocked(hCur, curIdx, now);
+                        if ((hCur.ThrottledMask & curBit) != 0) confirmedThrottle = true;
+
+                        // Strike #1 on a proven locked host: also keep parent SLD and IP unlocked/unrotated!
+                        if (!string.IsNullOrEmpty(parentSld))
+                        {
+                            TargetStrategyEntry dCurStrike1;
+                            if (_targets.TryGetValue("d:" + parentSld, out dCurStrike1) && dCurStrike1 != null)
+                            {
+                                RefreshThrottleEntryLocked(dCurStrike1, now);
+                                RecordPendingStallBitOnlyLocked(dCurStrike1, curIdx, now);
+                                if ((dCurStrike1.ThrottledMask & curBit) != 0) confirmedThrottle = true;
+                            }
+                        }
+                        if (!string.IsNullOrEmpty(normIp) && ShouldPropagateIpCache(normHost))
+                        {
+                            TargetStrategyEntry iCurStrike1;
+                            if (_targets.TryGetValue("i:" + normIp, out iCurStrike1) && iCurStrike1 != null)
+                            {
+                                RefreshThrottleEntryLocked(iCurStrike1, now);
+                                RecordPendingStallBitOnlyLocked(iCurStrike1, curIdx, now);
+                                if ((iCurStrike1.ThrottledMask & curBit) != 0) confirmedThrottle = true;
+                            }
+                        }
+                        if (confirmedThrottle)
+                        {
+                            IspTopologyProfile profStrike1 = _activeProfile;
+                            if (profStrike1 != null && !profStrike1.Has16KbThrottle)
+                            {
+                                IspTopologyProfile cloneStrike1 = profStrike1.Clone();
+                                cloneStrike1.Has16KbThrottle = true;
+                                cloneStrike1.UpdatedAtUtcTicks = now;
+                                _activeProfile = cloneStrike1;
+                            }
+                        }
+                        return next;
+                    }
+                    else
+                    {
+                        var he = UpsertTargetLocked(hKey, next, false, false, true, now, -1, curIdx);
+                        if (he != null)
+                        {
+                            he.ProvisionalWins = 0;
+                            if ((he.ThrottledMask & curBit) != 0) confirmedThrottle = true;
+                        }
+                        rotatedAny = true;
                     }
                 }
                 if (!string.IsNullOrEmpty(parentSld))
                 {
-                    var de = UpsertTargetLocked("d:" + parentSld, next, false, false, true, now, -1, curIdx);
-                    if (de != null)
+                    string dKey = "d:" + parentSld;
+                    TargetStrategyEntry dCur;
+                    if (_targets.TryGetValue(dKey, out dCur) && ShouldKeepLockedOnSingleStrikeLocked(dCur, now))
                     {
-                        de.ProvisionalWins = 0;
-                        if ((de.ThrottledMask & curBit) != 0) confirmedThrottle = true;
+                        RefreshThrottleEntryLocked(dCur, now);
+                        RecordPendingStallBitOnlyLocked(dCur, curIdx, now);
+                        if ((dCur.ThrottledMask & curBit) != 0) confirmedThrottle = true;
+                    }
+                    else
+                    {
+                        var de = UpsertTargetLocked(dKey, next, false, false, true, now, -1, curIdx);
+                        if (de != null)
+                        {
+                            de.ProvisionalWins = 0;
+                            if ((de.ThrottledMask & curBit) != 0) confirmedThrottle = true;
+                        }
+                        rotatedAny = true;
                     }
                 }
                 if (!string.IsNullOrEmpty(normIp) && (string.IsNullOrEmpty(normHost) || ShouldPropagateIpCache(normHost)))
                 {
-                    var ie = UpsertTargetLocked("i:" + normIp, next, false, false, true, now, -1, curIdx);
-                    if (ie != null)
+                    string iKey = "i:" + normIp;
+                    TargetStrategyEntry iCur;
+                    if (_targets.TryGetValue(iKey, out iCur) && ShouldKeepLockedOnSingleStrikeLocked(iCur, now))
                     {
-                        ie.ProvisionalWins = 0;
-                        if ((ie.ThrottledMask & curBit) != 0) confirmedThrottle = true;
+                        RefreshThrottleEntryLocked(iCur, now);
+                        RecordPendingStallBitOnlyLocked(iCur, curIdx, now);
+                        if ((iCur.ThrottledMask & curBit) != 0) confirmedThrottle = true;
+                    }
+                    else
+                    {
+                        var ie = UpsertTargetLocked(iKey, next, false, false, true, now, -1, curIdx);
+                        if (ie != null)
+                        {
+                            ie.ProvisionalWins = 0;
+                            if ((ie.ThrottledMask & curBit) != 0) confirmedThrottle = true;
+                        }
+                        rotatedAny = true;
                     }
                 }
 
@@ -1612,7 +1792,7 @@ namespace NetPulse.Bypass
                     }
                 }
 
-                _totalRotations++;
+                if (rotatedAny) _totalRotations++;
                 return next;
             }
         }
@@ -1675,7 +1855,15 @@ namespace NetPulse.Bypass
                 {
                     string hKey = "h:" + normHost;
                     TargetStrategyEntry existing;
-                    if (_targets.TryGetValue(hKey, out existing) &&
+                    bool hasHostEntry = _targets.TryGetValue(hKey, out existing);
+                    if (hasHostEntry && ShouldKeepLockedOnSingleStrikeLocked(existing, now))
+                    {
+                        // Strike #1 on a proven locked host (SuccessCount >= 3): keep locked entry, parent SLD, and IP intact!
+                        // Caller still receives `next` for ephemeral per-flow retry on this 4-tuple.
+                        return next;
+                    }
+
+                    if (hasHostEntry &&
                         !existing.Locked &&
                         existing.RotationCount > 0 &&
                         existing.LastUsedTicks > 0 &&
@@ -1706,17 +1894,16 @@ namespace NetPulse.Bypass
 
                     if (!string.IsNullOrEmpty(parentSld))
                     {
-                        // v6.7 YouTube/Shorts GGC isolation: a single TSPU port-443 blackholed cluster-pinned GGC node
-                        // (e.g. rr3---sn-5go7yner.googlevideo.com / rr4---sn-5go7yner.c.youtube.com) MUST NOT unlock or
-                        // clobber a proven locked d:googlevideo.com / d:youtube.com strategy used by healthy local/EU GGC clusters!
-                        bool isolateClusterGgc = DohResolver.IsClusterPinnedGgcHost(normHost);
+                        // v2.4.0 Anti-Flap Invariant #1: preserve ALL proven locked d:<parentSld> entries (SuccessCount >= 3)
+                        // against single transient strikes, while allowing Strike #2 within 15s to break through real TSPU changes.
                         TargetStrategyEntry parentEntry;
-                        bool preserveProvenParent = isolateClusterGgc &&
+                        bool preserveProvenParent =
                             _targets.TryGetValue("d:" + parentSld, out parentEntry) &&
                             parentEntry != null &&
                             parentEntry.Locked &&
                             parentEntry.SuccessCount >= 3 &&
-                            (parentEntry.LockedUntilUtcTicks <= 0 || now < parentEntry.LockedUntilUtcTicks);
+                            (parentEntry.LockedUntilUtcTicks <= 0 || now < parentEntry.LockedUntilUtcTicks) &&
+                            ShouldKeepLockedOnSingleStrikeLocked(parentEntry, now);
                         if (!preserveProvenParent)
                         {
                             var de = UpsertTargetLocked("d:" + parentSld, next, false, false, true, now);
@@ -1730,7 +1917,8 @@ namespace NetPulse.Bypass
                         _targets.TryGetValue("i:" + normIp, out iEntry) &&
                         iEntry.Strategy == (KernelTlsStrategy)curIdx &&
                         (string.IsNullOrEmpty(iEntry.OwnerSld) || string.IsNullOrEmpty(parentSld) ||
-                         string.Equals(iEntry.OwnerSld, parentSld, StringComparison.Ordinal)))
+                         string.Equals(iEntry.OwnerSld, parentSld, StringComparison.Ordinal)) &&
+                        !ShouldKeepLockedOnSingleStrikeLocked(iEntry, now))
                     {
                         iEntry.Locked = false;
                         iEntry.LockedUntilUtcTicks = 0;
@@ -1744,7 +1932,12 @@ namespace NetPulse.Bypass
                 {
                     string iKey = "i:" + normIp;
                     TargetStrategyEntry existingIp;
-                    if (_targets.TryGetValue(iKey, out existingIp) &&
+                    bool hasIpEntry = _targets.TryGetValue(iKey, out existingIp);
+                    if (hasIpEntry && ShouldKeepLockedOnSingleStrikeLocked(existingIp, now))
+                    {
+                        return next;
+                    }
+                    if (hasIpEntry &&
                         !existingIp.Locked &&
                         existingIp.RotationCount > 0 &&
                         existingIp.LastUsedTicks > 0 &&
@@ -1959,6 +2152,13 @@ namespace NetPulse.Bypass
                     var deadGgcCandidates = new List<KeyValuePair<uint, long>>();
                     lock (SyncLock)
                     {
+                        int dominantStrat = ComputeDominantWinningStrategyLocked(saveNow);
+                        if (dominantStrat > 0 && _activeProfile != null && _activeProfile.PreferredIspStrategy != dominantStrat)
+                        {
+                            IspTopologyProfile updatedProf = _activeProfile.Clone();
+                            updatedProf.PreferredIspStrategy = dominantStrat;
+                            _activeProfile = updatedProf;
+                        }
                         snapProfile = _activeProfile.Clone();
                         fp = string.IsNullOrWhiteSpace(snapProfile.NetworkFingerprint) ? "default" : snapProfile.NetworkFingerprint;
                         snapProfile.NetworkFingerprint = fp;
@@ -2181,6 +2381,7 @@ namespace NetPulse.Bypass
                 sb.Append(", \"has16KbThrottle\": ").Append(p.Has16KbThrottle ? "true" : "false");
                 sb.Append(", \"hasDnsPoisoning\": ").Append(p.HasDnsPoisoning ? "true" : "false");
                 sb.Append(", \"isCleanIsp\": ").Append(p.IsCleanIsp ? "true" : "false");
+                sb.Append(", \"preferredIspStrategy\": ").Append(p.PreferredIspStrategy.ToString(CultureInfo.InvariantCulture));
                 sb.Append(", \"updatedAtUtcTicks\": ").Append(p.UpdatedAtUtcTicks.ToString(CultureInfo.InvariantCulture));
                 sb.Append("},\n      \"targets\": [");
 
@@ -2287,6 +2488,8 @@ namespace NetPulse.Bypass
                     p.Has16KbThrottle = GetJsonBool(pDict, "has16KbThrottle", false);
                     p.HasDnsPoisoning = GetJsonBool(pDict, "hasDnsPoisoning", false);
                     p.IsCleanIsp = GetJsonBool(pDict, "isCleanIsp", false);
+                    int loadedPref = (int)GetJsonLong(pDict, "preferredIspStrategy", -1);
+                    p.PreferredIspStrategy = (loadedPref >= 0 && loadedPref < StrategyCount) ? loadedPref : -1;
                     p.UpdatedAtUtcTicks = GetJsonLong(pDict, "updatedAtUtcTicks", 0);
                 }
 

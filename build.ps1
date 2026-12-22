@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $OutExe = Join-Path $DistDir "NetPulse.exe"
-$OutZip = Join-Path $DistDir "NetPulse-v2.3.5-Portable.zip"
+$OutZip = Join-Path $DistDir "NetPulse-v2.4.0-Portable.zip"
 $GuideTxt = Join-Path $DistDir "HOW_TO_USE_RU.txt"
 $Manifest = Join-Path $SrcDir "app.manifest"
 $AppIcon = Join-Path $SrcDir "netpulse.ico"
@@ -54,7 +54,7 @@ if (Test-Path $LegacyLockedDir) {
     }
 }
 
-foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip", "NetPulse-v6.6.0-Portable.zip", "NetPulse-v6.7.0-Portable.zip", "NetPulse-v7.0.0-Portable.zip", "NetPulse-v2.0.0-Portable.zip", "NetPulse-v2.1.0-Portable.zip", "NetPulse-v2.1.1-Portable.zip", "NetPulse-v2.1.2-Portable.zip", "NetPulse-v2.1.3-Portable.zip", "NetPulse-v2.2.1-Portable.zip", "NetPulse-v2.2.2-Portable.zip", "NetPulse-v2.3.0-Portable.zip", "NetPulse-v2.3.1-Portable.zip", "NetPulse-v2.3.2-Portable.zip", "NetPulse-v2.3.3-Portable.zip", "NetPulse-v2.3.4-Portable.zip")) {
+foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip", "NetPulse-v6.6.0-Portable.zip", "NetPulse-v6.7.0-Portable.zip", "NetPulse-v7.0.0-Portable.zip", "NetPulse-v2.0.0-Portable.zip", "NetPulse-v2.1.0-Portable.zip", "NetPulse-v2.1.1-Portable.zip", "NetPulse-v2.1.2-Portable.zip", "NetPulse-v2.1.3-Portable.zip", "NetPulse-v2.2.1-Portable.zip", "NetPulse-v2.2.2-Portable.zip", "NetPulse-v2.3.0-Portable.zip", "NetPulse-v2.3.1-Portable.zip", "NetPulse-v2.3.2-Portable.zip", "NetPulse-v2.3.3-Portable.zip", "NetPulse-v2.3.4-Portable.zip", "NetPulse-v2.3.5-Portable.zip")) {
     $p = Join-Path $DistDir $oldArtifact
     if (Test-Path $p) {
         try {
@@ -203,7 +203,7 @@ function Invoke-NetPulseCompile {
 $StageExe = Join-Path $DistDir "NetPulse.stage.exe"
 if (Test-Path $StageExe) { Remove-Item -Force $StageExe -ErrorAction SilentlyContinue }
 
-Write-Host "Compiling clean standalone single-file NetPulse.exe v2.3.5.0 (requireAdministrator, zero UPX/obfuscation)..."
+Write-Host "Compiling clean standalone single-file NetPulse.exe v2.4.0.0 (requireAdministrator, zero UPX/obfuscation)..."
 Invoke-NetPulseCompile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe" -Files $SrcFiles
 
 if (Test-Path $OutExe) {
@@ -237,39 +237,43 @@ $FileInfo = Get-Item $OutExe
 $Sha256 = Get-Sha256Hex $OutExe
 Write-Host "Successfully built: $($FileInfo.FullName) ($($FileInfo.Length) bytes, SHA256=$Sha256)"
 
-# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v2.3.5
+# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v2.4.0
 $GuideLines = @(
     "======================================================================",
-    "  NetPulse v2.3.5 — Нативный обход без задержек, YouTube и Игры",
+    "  NetPulse v2.4.0 — Kernel-First WinDivert, авто-Wintun AC и Игры",
     "  (1 файл .exe · YouTube · Shorts · SoundCloud · Discord · TG · Игры)",
     "======================================================================",
     "",
-    "NetPulse 2.3.5 (NetPulse.exe) — ультралёгкая утилита в одном файле для",
-    "Windows с интерактивным вращающимся 3D-кубом, 100% нативным cert-safe",
-    "обходом зарубежных сайтов, мгновенным YouTube и Shorts, SoundCloud,",
-    "голосом Discord, Telegram, GearUp-ускорением игр и VPN-симбиозом.",
+    "NetPulse 2.4.0 (NetPulse.exe) — ультралёгкая утилита в одном файле для",
+    "Windows с интерактивным вращающимся 3D-кубом, архитектурой Kernel-First",
+    "WinDivert (0 мс оверхеда для игр и установленных соединений),",
+    "автоматическим переключением на Wintun при запуске античитов,",
+    "мгновенным YouTube и Shorts, SoundCloud, Discord, Telegram и VPN-симбиозом.",
     "",
-    "Главное в NetPulse 2.3.5:",
-    "  • 100% нативный обход без туннелей и без ошибок SSL:",
-    "    - Прямой нативный конвейер с параллельной гонкой стратегий, нулевым",
-    "      оверхедом и полным сохранением подлинных сертификатов сайтов;",
-    "    - При отклонении сертификата браузером (TLS alert 0x2a/0x2e/0x30) узел",
-    "      автоматически переводится в однокадровый режим на 30 минут.",
+    "Главное в NetPulse 2.4.0:",
+    "  • Архитектура Kernel-First WinDivert + автоматический Wintun для AC:",
+    "    - В обычном режиме трафик идёт через нативный стек Windows (tcpip.sys)",
+    "      с перехватом только пакетов рукопожатия — 0 мс задержки в играх и",
+    "      плоский стабильный поток без джиттера и двойного копирования;",
+    "    - При запуске античитов (EAC, BattlEye, Vanguard, EA AntiCheat) обход",
+    "      автоматически переключается на облегчённый Wintun-фоллбэк с мягким",
+    "      возвратом после завершения игры (cooldown 30с).",
     "  • Мгновенные YouTube-видео, Shorts, SoundCloud, Discord и Telegram:",
-    "    - Быстрый нативный обход локальных и глобальных GGC без задержек,",
-    "      быстрое восстановление при паузах SABR и стабильный голос Discord;",
-    "    - Уменьшенные очереди ядра WinDivert (250мс / 8 МБ) и приоритет",
-    "      потоков без bufferbloat и подвисаний.",
+    "    - Быстрая асинхронная проверка живых узлов GGC (rr1..rr8) и подмена",
+    "      недоступных шардов на уровне DNS без таймаутов и подвисаний;",
+    "    - Прогрев DoH-кэша каждые 60с, кэширование NODATA/NXDOMAIN только от",
+    "      проверенного DoH, мгновенный старт IPv6-детекции (<2мс);",
+    "    - Анти-флап стратегий (2 удара за 15с, TTL блокировки 6 часов) и",
+    "      сохранение лучшей стратегии провайдера для победы с 1-го пакета.",
     "  • Сверхнизкое потребление памяти (<=50 МБ RAM) в режиме 24/7:",
-    "    - Оптимизированный пул потоков (16–24) и компактный релизный бинарник",
-    "      (тестовый модуль вынесен из release NetPulse.exe);",
-    "    - Безопасная фоновая очистка памяти Gen2+LOH в простое без фризов.",
+    "    - Компактный релизный бинарник и безопасная фоновая очистка памяти",
+    "      в простое без фризов во время игр.",
     "  • Ускорение игр в стиле GearUp и защита античитов:",
     "    - Поддержка CS2, Valorant, Dead by Daylight, Fortnite, Roblox, Dota 2,",
     "      Apex Legends, PUBG, Escape from Tarkov, Rust, Overwatch, Warframe,",
     "      Genshin Impact, Minecraft, League of Legends;",
-    "    - Обратимая оптимизация физического сетевого адаптера (EEE, Interrupt",
-    "      Moderation, RSS=1) и MMCSS/AFD/NoDelay с полным восстановлением;",
+    "    - Обратимая оптимизация физического сетевого адаптера (EEE, ULPMode,",
+    "      Interrupt Moderation, Flow Control, RSS=1) и MMCSS/AFD/NoDelay;",
     "    - Античиты (EAC, BattlEye, Vanguard) и игровой UDP не модифицируются.",
     "  • Универсальная маршрутизация, надёжный DoH и симбиоз с VPN:",
     "    - Домены .ru, vk.com, LAN, NCSI, античиты и DoH-серверы идут напрямую;",
@@ -292,7 +296,7 @@ $GuideLines = @(
 [System.IO.File]::WriteAllText($GuideTxt, ($GuideLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Successfully generated guide: $GuideTxt"
 
-# Package NetPulse-v2.3.5-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
+# Package NetPulse-v2.4.0-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
 if (Test-Path $OutZip) {
     Remove-Item -Force $OutZip
 }

@@ -109,13 +109,14 @@ namespace NetPulse.Bypass
         public static void WaitMicroFlush(int microseconds)
         {
             if (microseconds <= 0) return;
-            int clampedUs = microseconds > 2000 ? 2000 : microseconds;
+            // v2.4.0: Cap micro-flush spin tightly at 250us so parallel TLS handshakes never burn milliseconds of CPU spinning.
+            int clampedUs = microseconds > 250 ? 250 : microseconds;
             long waitTicks = (StopwatchTicksPerSecond * clampedUs) / 1000000L;
             if (waitTicks <= 0) waitTicks = 1;
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
             while ((System.Diagnostics.Stopwatch.GetTimestamp() - start) < waitTicks)
             {
-                Thread.SpinWait(16);
+                Thread.SpinWait(32);
             }
         }
 

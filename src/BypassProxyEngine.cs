@@ -4336,26 +4336,26 @@ namespace NetPulse.Bypass
                 //    NEVER emit a second OOB byte on the same ClientHello (a second URG overwrites Linux tp->urg_seq!).
                 byte preOobByte = PolymorphicStealthCodec.NextNonZeroOobByte();
                 socket.Send(new byte[] { preOobByte }, 0, 1, SocketFlags.OutOfBand);
-                TlsDpiSplitter.WaitMicroFlush(250);
+                TlsDpiSplitter.WaitMicroFlush(120);
 
                 // 2. Live-proven 4-record cut [5..7, 7..cut1, cut1..sldMid, sldMid..recEnd] (rec4_pre_oob: wins 95.181.16.12/.13/.14!)
-                //    Chunked <=512B per record for PQ ClientHello MSS safety with micro-flushes so tcpip.sys emits distinct TCP segments.
+                //    Chunked <=512B per record for PQ ClientHello MSS safety with minimal micro-flushes so tcpip.sys emits distinct TCP segments.
                 const int hdrCut = 7;
                 if (cut1 > hdrCut)
                 {
                     EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, 5, hdrCut, splitFirstHeader2B: false, trailingLen: 0, trailingOff: 0);
-                    TlsDpiSplitter.WaitMicroFlush(150);
+                    TlsDpiSplitter.WaitMicroFlush(80);
                     EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, hdrCut, cut1, splitFirstHeader2B: false, trailingLen: 0, trailingOff: 0);
                 }
                 else
                 {
                     EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, 5, cut1, splitFirstHeader2B: false, trailingLen: 0, trailingOff: 0);
                 }
-                TlsDpiSplitter.WaitMicroFlush(150);
+                TlsDpiSplitter.WaitMicroFlush(80);
                 if (sldMid > cut1 + 1 && sldMid < recEnd - 1)
                 {
                     EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, cut1, sldMid, splitFirstHeader2B: false, trailingLen: 0, trailingOff: 0);
-                    TlsDpiSplitter.WaitMicroFlush(150);
+                    TlsDpiSplitter.WaitMicroFlush(80);
                     EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, sldMid, recEnd, splitFirstHeader2B: false, trailingLen: trailingLen, trailingOff: recEnd);
                 }
                 else
@@ -4371,13 +4371,13 @@ namespace NetPulse.Bypass
             // 2. Inject polymorphic non-zero TCP OutOfBand (URG) byte at cut1 (desyncs TSPU before subdomain OR SLD completes)
             byte oobByte = PolymorphicStealthCodec.NextNonZeroOobByte();
             socket.Send(new byte[] { oobByte }, 0, 1, SocketFlags.OutOfBand);
-            TlsDpiSplitter.WaitMicroFlush(120);
+            TlsDpiSplitter.WaitMicroFlush(80);
 
             // 3. Emit post-cut1 payload, also splitting at SLD midpoint when distinct from cut1
             if (sldMid > cut1 + 1 && sldMid < recEnd - 1)
             {
                 EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, cut1, sldMid, splitFirstHeader2B: false, trailingLen: 0, trailingOff: 0);
-                TlsDpiSplitter.WaitMicroFlush(120);
+                TlsDpiSplitter.WaitMicroFlush(80);
                 EmitChunkedTlsRecords(socket, buf, recType, verMaj, verMin, sldMid, recEnd, splitFirstHeader2B: false, trailingLen: trailingLen, trailingOff: recEnd);
             }
             else

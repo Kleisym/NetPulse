@@ -241,6 +241,8 @@ namespace NetPulse.Bypass
             public bool IsFin;
             public bool WasRetransmitted;
             public bool Sacked;
+            public bool NeedsFastResend;
+            public int RingDropRetries;
             public long SentTicks;
             public int RetransmitCount;
         }
@@ -472,6 +474,7 @@ namespace NetPulse.Bypass
             public readonly List<OutOfOrderSegment> OooList = new List<OutOfOrderSegment>(8);
             public readonly LinkedList<UnackedSegment> UnackedTx = new LinkedList<UnackedSegment>();
             public int UnackedBytes;
+            public bool HasRingDropFastResend;
 
             public long CreatedTicks;
             public long LastActivityTicks;
@@ -628,6 +631,7 @@ namespace NetPulse.Bypass
         private int _disposed;
         private long _zeroWindowPersistRetransmits;
         private long _fastRetransmits;
+        private long _ringDropFastRetransmits;
         private long _halfClosedReapedCount;
         private long _deferredFinFlushes;
         private long _adaptiveRxRingUpsizes;
@@ -638,6 +642,7 @@ namespace NetPulse.Bypass
 
         public long ZeroWindowPersistRetransmits { get { return Interlocked.Read(ref _zeroWindowPersistRetransmits); } }
         public long FastRetransmits { get { return Interlocked.Read(ref _fastRetransmits); } }
+        public long RingDropFastRetransmits { get { return Interlocked.Read(ref _ringDropFastRetransmits); } }
         public long HalfClosedReapedCount { get { return Interlocked.Read(ref _halfClosedReapedCount); } }
         public long DeferredFinFlushes { get { return Interlocked.Read(ref _deferredFinFlushes); } }
         public long AdaptiveRxRingUpsizes { get { return Interlocked.Read(ref _adaptiveRxRingUpsizes); } }
@@ -1382,15 +1387,20 @@ namespace NetPulse.Bypass
                                     removeFlowNow = true;
                                 }
                             }
-                            else if (pkt.TcpAck == existing.SndUna && pkt.PayloadLength == 0 && !isFin && existing.UnackedTx.Count > 0)
+                            else if (pkt.TcpAck == existing.SndUna && !isFin && existing.UnackedTx.Count > 0)
                             {
                                 uint maxSackRight = 0;
+                                bool addedNewSack = false;
                                 bool hasSacked = existing.SackPermitted && pkt.L4HeaderLength > 20 &&
-                                    ParseAndApplySackBlocksLocked(existing, buf, pkt.L4Offset, pkt.L4HeaderLength, out maxSackRight);
+                                    ParseAndApplySackBlocksLocked(existing, buf, pkt.L4Offset, pkt.L4HeaderLength, out maxSackRight, out addedNewSack);
 
                                 // RFC 5681 §2: Pure Window-Update ACKs (newClientWnd != prevClientWnd) and Zero-Window persist ACKs
-                                // (newClientWnd == 0) are NEVER duplicate ACKs that trigger full-MSS FastRetransmit!
-                                if (newClientWnd == prevClientWnd && newClientWnd > 0)
+                                // (newClientWnd == 0) are NEVER duplicate ACKs that trigger full-MSS FastRetransmit.
+                                // RFC 6675: Piggybacked ACKs (PayloadLength > 0) carrying NEW SACK blocks during active H2 uploads
+                                // DO count as duplicate ACKs and drive Fast Recovery / SACK hole retransmission.
+                                bool isPureDupAck = pkt.PayloadLength == 0 && newClientWnd == prevClientWnd && newClientWnd > 0;
+                                bool isPiggybackedSackDupAck = pkt.PayloadLength > 0 && addedNewSack && newClientWnd > 0;
+                                if (isPureDupAck || isPiggybackedSackDupAck)
                                 {
                                     existing.DupAckCount++;
                                     if (existing.DupAckCount >= 3 && (existing.DupAckCount % 3 == 0))
@@ -1418,7 +1428,7 @@ namespace NetPulse.Bypass
                                         }
                                     }
                                 }
-                                else
+                                else if (pkt.PayloadLength == 0)
                                 {
                                     existing.DupAckCount = 0;
                                 }
@@ -3104,13 +3114,52 @@ namespace NetPulse.Bypass
                             else if (tcb.UnackedTx.Count > 0)
                             {
                                 anyUnackedTx = true;
+                                if (tcb.HasRingDropFastResend)
+                                {
+                                    tcb.HasRingDropFastResend = false;
+                                    int estDropResend = Math.Min(8, tcb.UnackedTx.Count);
+                                    int maxDropResend = 8;
+                                    bool lastDropWasData = false;
+                                    for (var node = tcb.UnackedTx.First; node != null && maxDropResend > 0; node = node.Next)
+                                    {
+                                        UnackedSegment seg = node.Value;
+                                        if (!seg.NeedsFastResend) continue;
+                                        seg.NeedsFastResend = false;
+                                        if (seg.Sacked || seg.RingDropRetries >= 16) continue;
+                                        seg.RingDropRetries++;
+                                        seg.SentTicks = nowTicks;
+                                        seg.WasRetransmitted = true;
+                                        if (retransmits == null)
+                                        {
+                                            retransmits = new List<PooledPacket>(estDropResend);
+                                            resentSegments = new List<UnackedSegment>(estDropResend);
+                                            rtoStampTicks = nowTicks;
+                                        }
+                                        maxDropResend--;
+                                        resentSegments.Add(seg);
+                                        bool setPsh = !seg.IsFin && (node.Next == null || maxDropResend == 0);
+                                        retransmits.Add(BuildDataPacket(tcb, seg, setPsh));
+                                        lastDropWasData = !seg.IsFin;
+                                    }
+                                    if (maxDropResend == 0)
+                                    {
+                                        foreach (var remSeg in tcb.UnackedTx)
+                                        {
+                                            if (remSeg.NeedsFastResend) { tcb.HasRingDropFastResend = true; break; }
+                                        }
+                                    }
+                                    if (lastDropWasData && retransmits != null && retransmits.Count > 0)
+                                    {
+                                        SetPshFlagOnLastPacket(retransmits[retransmits.Count - 1]);
+                                    }
+                                }
                                 UnackedSegment head = tcb.UnackedTx.First.Value;
                                 int maxShift = head.IsFin ? FinRtoMaxShift : DataRtoMaxShift;
                                 int maxRtoMs = head.IsFin ? MaxFinRtoMs : MaxDataRtoMs;
                                 int baseRtoMs = Math.Max(BaseRtoMs, Math.Min(maxRtoMs, tcb.RtoMs));
                                 long rtoMs = Math.Min((long)maxRtoMs, (long)baseRtoMs << Math.Min(head.RetransmitCount, maxShift));
                                 long rtoTicks = rtoMs * TimeSpan.TicksPerMillisecond;
-                                if (head.SentTicks > 0 && (nowTicks - head.SentTicks) >= rtoTicks)
+                                if (retransmits == null && head.SentTicks > 0 && (nowTicks - head.SentTicks) >= rtoTicks)
                                 {
                                     if (head.RetransmitCount >= 12)
                                     {
@@ -3322,7 +3371,14 @@ namespace NetPulse.Bypass
 
         private static bool ParseAndApplySackBlocksLocked(TcpTcb tcb, byte[] buf, int tcpOff, int tcpHdrLen, out uint maxSackRight)
         {
+            bool ignoredNew;
+            return ParseAndApplySackBlocksLocked(tcb, buf, tcpOff, tcpHdrLen, out maxSackRight, out ignoredNew);
+        }
+
+        private static bool ParseAndApplySackBlocksLocked(TcpTcb tcb, byte[] buf, int tcpOff, int tcpHdrLen, out uint maxSackRight, out bool addedNewSack)
+        {
             maxSackRight = tcb.SndUna;
+            addedNewSack = false;
             int optEnd = tcpOff + tcpHdrLen;
             int pos = tcpOff + 20;
             if (optEnd > buf.Length) optEnd = buf.Length;
@@ -3391,6 +3447,7 @@ namespace NetPulse.Bypass
                         if (SeqLessOrEqual(blocks[i].Left, seg.Seq) && SeqLessOrEqual(segEnd, blocks[i].Right))
                         {
                             seg.Sacked = true;
+                            addedNewSack = true;
                             break;
                         }
                     }
@@ -3938,6 +3995,56 @@ namespace NetPulse.Bypass
                         ReturnSegmentSlab(p.Buffer);
                     }
                 }
+            }
+        }
+
+        /// <summary>
+        /// Surfaces Wintun ring-full drop feedback from WritePacketsBatchToTun / WritePacketToTun so the affected flow
+        /// immediately schedules a fast retransmit on the next 20ms sweep instead of stalling on 62.7s exponential RTO.
+        /// Must be called while pkt is still valid (before buffer recycle) and without holding _tunBulkLock/_tunSendLock.
+        /// </summary>
+        internal void NotifyTunPacketDropped(byte[] pkt, int len)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || pkt == null || len < 40) return;
+            if ((pkt[0] >> 4) != 4 || pkt[9] != 6) return;
+            int ihl = (pkt[0] & 0x0F) * 4;
+            if (ihl < 20 || len < ihl + 20) return;
+
+            // Inbound packets emitted by UserspaceTcpStack have Server as IP/Port source and Client (TUN) as destination.
+            uint serverIp = ParsedPacket.ReadUInt32Be(pkt, 12);
+            uint clientIp = ParsedPacket.ReadUInt32Be(pkt, 16);
+            ushort serverPort = (ushort)((pkt[ihl] << 8) | pkt[ihl + 1]);
+            ushort clientPort = (ushort)((pkt[ihl + 2] << 8) | pkt[ihl + 3]);
+            uint seq = ParsedPacket.ReadUInt32Be(pkt, ihl + 4);
+
+            TcpFlowKey key = new TcpFlowKey(clientIp, clientPort, serverIp, serverPort);
+            TcpTcb tcb;
+            if (!_flows.TryGetValue(key, out tcb) || tcb == null) return;
+
+            bool marked = false;
+            lock (tcb.Lock)
+            {
+                if (tcb.Aborted || tcb.State == TcpTcbState.Closed || tcb.UnackedTx.Count == 0)
+                    return;
+                for (var node = tcb.UnackedTx.First; node != null; node = node.Next)
+                {
+                    UnackedSegment seg = node.Value;
+                    if (seg.Seq == seq)
+                    {
+                        if (seg.RingDropRetries < 16)
+                        {
+                            seg.NeedsFastResend = true;
+                            tcb.HasRingDropFastResend = true;
+                            marked = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (marked)
+            {
+                Interlocked.Increment(ref _ringDropFastRetransmits);
+                EnsureSweepTimerArmed(fastRto: true);
             }
         }
 
