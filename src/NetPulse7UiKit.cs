@@ -1100,7 +1100,7 @@ namespace NetPulse.Bypass
 
             // Brand wordmark + crisp monospace version tag
             string title = string.IsNullOrEmpty(productName) ? "NetPulse" : productName;
-            string rawVer = string.IsNullOrEmpty(shortVersion) ? "2.2.2" : shortVersion;
+            string rawVer = string.IsNullOrEmpty(shortVersion) ? "2.3.0" : shortVersion;
             string ver = rawVer.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? rawVer : ("v" + rawVer);
 
             int textX = logoRect.Right + res.S(9);
@@ -1578,7 +1578,7 @@ namespace NetPulse.Bypass
             if (g == null || res == null || !res.IsReady || stripBounds.Width <= 10) return 0;
             int padL = res.S(12);
             int padR = res.S(14);
-            string effectiveBadge = badgeText ?? "0 мс";
+            string effectiveBadge = badgeText ?? "—";
             SizeF badgeSz = g.MeasureString(effectiveBadge, res.HeroPillFont);
             int badgeW = Math.Min(stripBounds.Width / 2 + res.S(20), (int)Math.Ceiling(badgeSz.Width) + res.S(16));
             int badgeLeft = stripBounds.Right - padR - badgeW;
@@ -2022,7 +2022,7 @@ namespace NetPulse.Bypass
     }
 
     // =========================================================================
-    // NetPulse V2.1 Interactive 3D Rotating "DPI Block" Cube Control (Pure GDI+)
+    // NetPulse v2.3.0 Interactive 3D Rotating "DPI Block" Cube Control (Pure GDI+)
     // =========================================================================
 
     public enum NetPulseCubeFace
@@ -2030,7 +2030,7 @@ namespace NetPulse.Bypass
         Shield = 0,
         Services = 1,
         Games = 2,
-        WarpNet = 3,
+        SystemNet = 3,
         Settings = 4,
         Logs = 5
     }
@@ -2108,19 +2108,19 @@ namespace NetPulse.Bypass
                 Normal = new Vec3(0f, 0f, -1f),
                 AxisU = new Vec3(-1f, 0f, 0f),
                 AxisV = new Vec3(0f, 1f, 0f),
-                Title = "ИГРЫ 0мс",
+                Title = "ИГРЫ",
                 ShortTitle = "ИГРЫ",
                 RestYaw = (float)Math.PI - 0.56f,
                 RestPitch = 0.42f
             },
             new FaceSpec
             {
-                Face = NetPulseCubeFace.WarpNet,
+                Face = NetPulseCubeFace.SystemNet,
                 Normal = new Vec3(-1f, 0f, 0f),
                 AxisU = new Vec3(0f, 0f, 1f),
                 AxisV = new Vec3(0f, 1f, 0f),
-                Title = "WARP",
-                ShortTitle = "WARP",
+                Title = "СЕТЬ",
+                ShortTitle = "СЕТЬ",
                 RestYaw = (float)(Math.PI * 0.5) - 0.56f,
                 RestPitch = 0.42f
             },
@@ -2164,7 +2164,7 @@ namespace NetPulse.Bypass
 
         private static readonly Vec3 KeyLight = NormalizeVec(new Vec3(-0.36f, 0.58f, 0.73f));
 
-        private readonly string[] _faceMetrics = new string[] { "ВЫКЛ", "Ожид.", "0 мс", "Выкл", "Авто", "0" };
+        private readonly string[] _faceMetrics = new string[] { "ВЫКЛ", "Ожид.", "—", "—", "Авто", "0" };
         private readonly int[] _sortOrder = new int[6];
         private readonly float[] _faceDepths = new float[6];
         private readonly PointF[][] _outerQuads = new PointF[6][];
@@ -2553,14 +2553,135 @@ namespace NetPulse.Bypass
             return Faces[bestIdx].Face;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        private const int DWMWA_CLOAKED = 14;
+        private const uint GW_HWNDPREV = 3;
+        private const int GWL_EXSTYLE = -20;
+        private const long WS_EX_TOOLWINDOW = 0x00000080L;
+        private const long WS_EX_TRANSPARENT = 0x00000020L;
+        private const long WS_EX_LAYERED = 0x00080000L;
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out NativeRect lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr")]
+        private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLong")]
+        private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hWnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        private static long GetWindowExStyleSafe(IntPtr hWnd)
+        {
+            try
+            {
+                return IntPtr.Size == 8 ? GetWindowLongPtr64(hWnd, GWL_EXSTYLE).ToInt64() : (long)GetWindowLong32(hWnd, GWL_EXSTYLE);
+            }
+            catch
+            {
+                return 0L;
+            }
+        }
+
+        private static bool IsWindowCloakedSafe(IntPtr hWnd)
+        {
+            try
+            {
+                int cloaked;
+                return DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private bool IsOccludedByTopLevelWindow(IntPtr formHwnd)
+        {
+            if (formHwnd == IntPtr.Zero || !IsHandleCreated) return false;
+            try
+            {
+                NativeRect cubeRect;
+                if (!GetWindowRect(Handle, out cubeRect)) return false;
+                if (cubeRect.Right <= cubeRect.Left || cubeRect.Bottom <= cubeRect.Top) return true;
+
+                IntPtr cur = GetWindow(formHwnd, GW_HWNDPREV);
+                int steps = 0;
+                while (cur != IntPtr.Zero && steps < 64)
+                {
+                    steps++;
+                    if (IsWindowVisible(cur) && !IsIconic(cur))
+                    {
+                        long exStyle = GetWindowExStyleSafe(cur);
+                        if ((exStyle & (WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW)) == 0 &&
+                            !IsWindowCloakedSafe(cur))
+                        {
+                            NativeRect occluder;
+                            if (GetWindowRect(cur, out occluder) &&
+                                occluder.Left <= cubeRect.Left &&
+                                occluder.Top <= cubeRect.Top &&
+                                occluder.Right >= cubeRect.Right &&
+                                occluder.Bottom >= cubeRect.Bottom)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    cur = GetWindow(cur, GW_HWNDPREV);
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        internal bool IsParentOrWindowHiddenOrOccluded()
+        {
+            return IsParentHiddenOrMinimized();
+        }
+
         private bool IsParentHiddenOrMinimized()
         {
             try
             {
                 Form f = FindForm();
-                if (f != null && (!f.Visible || f.WindowState == FormWindowState.Minimized))
+                if (f != null)
                 {
-                    return true;
+                    if (!f.Visible || f.WindowState == FormWindowState.Minimized ||
+                        f.ClientSize.Width <= 1 || f.ClientSize.Height <= 1)
+                    {
+                        return true;
+                    }
+                    if (f.IsHandleCreated)
+                    {
+                        IntPtr fh = f.Handle;
+                        if (!IsWindowVisible(fh) || IsIconic(fh) || IsWindowCloakedSafe(fh))
+                        {
+                            return true;
+                        }
+                        if (IsOccludedByTopLevelWindow(fh))
+                        {
+                            return true;
+                        }
+                    }
                 }
             }
             catch { }
@@ -2698,6 +2819,21 @@ namespace NetPulse.Bypass
             {
                 PauseAnimations();
             }
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            PauseAnimations();
+            base.OnHandleDestroyed(e);
+        }
+
+        protected override void OnParentChanged(EventArgs e)
+        {
+            if (Parent == null)
+            {
+                PauseAnimations();
+            }
+            base.OnParentChanged(e);
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -3299,7 +3435,7 @@ namespace NetPulse.Bypass
                 g.DrawLine(pen, cx, cy - r - 2.2f * s, cx, cy - 2.4f * s);
                 g.DrawLine(pen, cx, cy + 2.4f * s, cx, cy + r + 2.2f * s);
             }
-            else if (face == NetPulseCubeFace.WarpNet)
+            else if (face == NetPulseCubeFace.SystemNet)
             {
                 // Minimalist relay globe
                 float r = 6.5f * s;

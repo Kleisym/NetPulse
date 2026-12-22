@@ -59,9 +59,10 @@ namespace NetPulse.Bypass
     {
         public const int DefaultSocksPort = 10808;
         public const int DefaultHttpPort = 10809;
-        public const int SocketKernelBufferSize = 4194304; // 4 MB kernel recv/send buffers for 250+ Mbps high-BDP burst stability
+        public const int SocketKernelBufferSize = 2097152;    // 2 MB kernel R/S buffers (Window Scale negotiated on SYN; 0 bytes process WS!)
+        public const int BulkSocketKernelBufferSize = 4194304; // 4 MB bulk kernel recv/send buffers
         public const int PumpBufferSize = 81920;           // 80 KB zero-LOH buffer (< 85 KB LOH threshold)
-        private const int SaeaPumpBufferSize = 262144;     // 256 KB pooled IOCP transfer buffer
+        private const int SaeaPumpBufferSize = 65536;      // 64 KB zero-LOH pooled IOCP transfer buffer
 
         private TcpListener _socksListener;
         private TcpListener _httpListener;
@@ -97,9 +98,9 @@ namespace NetPulse.Bypass
 
         private readonly ConcurrentQueue<string> _recentEvents = new ConcurrentQueue<string>();
 
-        // Bounded zero-LOH buffer pool (80 KB) and bounded pre-pinned SocketAsyncEventArgs pool (256 KB) for IOCP pumping
-        private const int MaxPooledBuffers = 64;
-        private const int MaxPooledSaea = 32;
+        // Bounded zero-LOH buffer pool (80 KB) and bounded pre-pinned SocketAsyncEventArgs pool (64 KB) for IOCP pumping
+        private const int MaxPooledBuffers = 32;
+        private const int MaxPooledSaea = 16;
         private const int MaxHostStrategyEntries = 2048;
         private const int MaxOriginPoolPerHost = 4;
         private const int MaxOriginPoolTotal = 32;
@@ -141,9 +142,10 @@ namespace NetPulse.Bypass
 
         private static readonly UserspaceDesyncStrategy[] UserspaceStrategyRotation = new UserspaceDesyncStrategy[]
         {
+            UserspaceDesyncStrategy.Compact4Tcp16,
+            UserspaceDesyncStrategy.OobSniSplit,
             UserspaceDesyncStrategy.Compact4Record,
             UserspaceDesyncStrategy.Hdr2Sni2Bulk,
-            UserspaceDesyncStrategy.OobSniSplit,
             UserspaceDesyncStrategy.Micro4FullFlush,
             UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
             UserspaceDesyncStrategy.Micro6SldFlush
@@ -274,8 +276,10 @@ namespace NetPulse.Bypass
             DohResolver.ConfigureSafeGlobalTls();
             try
             {
-                int minWorkers = UserspaceTcpStack.TargetMinThreads;
-                ThreadPool.SetMinThreads(minWorkers, minWorkers);
+                int curW, curIo;
+                ThreadPool.GetMinThreads(out curW, out curIo);
+                int minWorkers = Math.Max(64, UserspaceTcpStack.TargetMinThreads);
+                ThreadPool.SetMinThreads(Math.Max(curW, minWorkers), Math.Max(curIo, minWorkers));
             }
             catch { }
             try
@@ -286,8 +290,9 @@ namespace NetPulse.Bypass
             }
             catch { }
 
-            // Pre-warm DNS cache, 256 KB SAEA IOCP buffers, and Telegram Zero-RTT WSS pool
-            PrewarmSaeaPool(16);
+            // Pre-warm DNS cache, 64 KB zero-LOH SAEA IOCP buffers, polymorphic rings, and Telegram Zero-RTT WSS pool
+            PrewarmSaeaPool(2);
+            PolymorphicStealthCodec.WarmPrebuiltRingsAsync();
             TelegramWssFront.PrewarmedWsPool.AcquireOwner();
             bool listenersBound = false;
             try
@@ -509,7 +514,7 @@ namespace NetPulse.Bypass
                 if (_keepAliveOriginPool.IsEmpty && _activePipes.IsEmpty &&
                     _hostStrategyCache.Count <= 256 && _hostUserspaceStrategyCache.Count <= 256)
                 {
-                    TrimIdlePools(16, 8);
+                    TrimIdlePools(4, 2);
                     if (IdlePipeTimeoutMsForTest <= 0 && Interlocked.CompareExchange(ref _reaperTimerArmed, 0, 1) == 1)
                     {
                         try { _originReaperTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
@@ -525,7 +530,7 @@ namespace NetPulse.Bypass
                 if (_hostStrategyCache.Count > 256) PruneHostStrategyCache();
                 if (_hostUserspaceStrategyCache.Count > 256) PruneUserspaceStrategyCache();
                 if (!_activePipes.IsEmpty) SweepIdlePipes(false);
-                if (_activePipes.IsEmpty) TrimIdlePools(16, 8);
+                if (_activePipes.IsEmpty) TrimIdlePools(4, 2);
             }
             catch { }
             finally
@@ -740,7 +745,7 @@ namespace NetPulse.Bypass
                 case KernelTlsStrategy.SeqOverlapAndMultiFooling: return UserspaceDesyncStrategy.Micro6SldFlush;
                 case KernelTlsStrategy.FakeLessCompactDisorder:
                 default:
-                    return UserspaceDesyncStrategy.Compact4Record;
+                    return UserspaceDesyncStrategy.Compact4Tcp16;
             }
         }
 
@@ -757,7 +762,7 @@ namespace NetPulse.Bypass
                 KernelTlsStrategy globalKernel = IspStrategyCore.GetGlobalPreferredInitialStrategy(false, false);
                 return MapKernelToUserspaceStrategy(globalKernel);
             }
-            return UserspaceDesyncStrategy.Compact4Record;
+            return UserspaceDesyncStrategy.Compact4Tcp16;
         }
 
         public void RecordUserspaceStrategySuccess(string host, UserspaceDesyncStrategy strategy)
@@ -1301,6 +1306,13 @@ namespace NetPulse.Bypass
             try { socket.SendBufferSize = SocketKernelBufferSize; } catch { }
             try { socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
             try { socket.IOControl(IOControlCode.KeepAliveValues, TcpKeepAliveValues, null); } catch { }
+        }
+
+        internal static void UpsizeSocketBuffersForBulk(Socket sock)
+        {
+            if (sock == null) return;
+            try { sock.ReceiveBufferSize = BulkSocketKernelBufferSize; } catch { }
+            try { sock.SendBufferSize = BulkSocketKernelBufferSize; } catch { }
         }
 
         private static readonly string[] DirectGameAndPrivateDomains = new string[]
@@ -5027,7 +5039,7 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// Zero-thread IOCP SocketAsyncEventArgs bidirectional socket pump with pooled 256 KB
+        /// Zero-thread IOCP SocketAsyncEventArgs bidirectional socket pump with pooled 64 KB zero-LOH
         /// buffers, Adaptive Host Strategy tracking + 1-shot transparent DPI failover, and iterative
         /// synchronous fast-path completion (>500 MB/s loopback line-rate, zero ThreadPool threads pinned).
         /// </summary>
@@ -5061,6 +5073,8 @@ namespace NetPulse.Bypass
                 private int _ioInFlight;
                 private int _finished;
                 private int _saeasReturned;
+                private int _dirBytesForwarded;
+                private int _bulkUpsized;
 
                 public DirectionState(BidirectionalSaeaPipe pipe, Socket src, Socket dst, bool isRemoteToClient)
                 {
@@ -5150,6 +5164,13 @@ namespace NetPulse.Bypass
                             }
 
                             int n = Saea.BytesTransferred;
+                            _dirBytesForwarded += n;
+                            if (_bulkUpsized == 0 && _dirBytesForwarded >= 262144)
+                            {
+                                _bulkUpsized = 1;
+                                UpsizeSocketBuffersForBulk(Src);
+                                UpsizeSocketBuffersForBulk(Dst);
+                            }
                             if (IsRemoteToClient)
                             {
                                 if (!Pipe.ValidateFirstRemoteReply(buf, n))
@@ -5546,9 +5567,10 @@ namespace NetPulse.Bypass
                 }
                 UserspaceDesyncStrategy[] safeLadder = new UserspaceDesyncStrategy[]
                 {
+                    UserspaceDesyncStrategy.Compact4Tcp16,
+                    UserspaceDesyncStrategy.OobSniSplit,
                     UserspaceDesyncStrategy.Compact4Record,
                     UserspaceDesyncStrategy.Hdr2Sni2Bulk,
-                    UserspaceDesyncStrategy.OobSniSplit,
                     UserspaceDesyncStrategy.Micro4FullFlush,
                     UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
                     UserspaceDesyncStrategy.Micro6SldFlush

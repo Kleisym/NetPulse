@@ -50,7 +50,16 @@ namespace NetPulse.Bypass
         private static extern bool SendNotifyMessageW(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam);
 
         private static readonly object SyncLock = new object();
+        private static readonly int CurrentPid = ReadCurrentPid();
         private static bool _isEnabledByUs;
+
+        private static int ReadCurrentPid()
+        {
+            using (Process cur = Process.GetCurrentProcess())
+            {
+                return cur.Id;
+            }
+        }
 
         private static bool IsProcessAlive(int pid)
         {
@@ -106,8 +115,7 @@ namespace NetPulse.Bypass
                     }
 
                     // Never wipe system proxy if a live NetPulse owner process holds it
-                    int currentPid = Process.GetCurrentProcess().Id;
-                    if (wasManaged && ownerPid > 0 && ownerPid != currentPid && IsProcessAlive(ownerPid))
+                    if (wasManaged && ownerPid > 0 && ownerPid != CurrentPid && IsProcessAlive(ownerPid))
                     {
                         return false;
                     }
@@ -223,7 +231,7 @@ namespace NetPulse.Bypass
                                                   isStaleTestSentinel;
                                     guardKey.SetValue("ManagedActive", 1, RegistryValueKind.DWord);
                                     guardKey.SetValue("ManagedHttpPort", httpPort, RegistryValueKind.DWord);
-                                    guardKey.SetValue("ManagedOwnerPid", Process.GetCurrentProcess().Id, RegistryValueKind.DWord);
+                                    guardKey.SetValue("ManagedOwnerPid", CurrentPid, RegistryValueKind.DWord);
                                     guardKey.SetValue("PrevProxyEnable", isOurs ? 0 : prevEnable, RegistryValueKind.DWord);
                                     guardKey.SetValue("PrevProxyServer", isOurs ? "" : prevServer, RegistryValueKind.String);
                                     guardKey.SetValue("PrevProxyOverride", (isOurs || prevOverrideWasOurs) ? "" : prevOverride, RegistryValueKind.String);
@@ -232,7 +240,7 @@ namespace NetPulse.Bypass
                                 else
                                 {
                                     guardKey.SetValue("ManagedHttpPort", httpPort, RegistryValueKind.DWord);
-                                    guardKey.SetValue("ManagedOwnerPid", Process.GetCurrentProcess().Id, RegistryValueKind.DWord);
+                                    guardKey.SetValue("ManagedOwnerPid", CurrentPid, RegistryValueKind.DWord);
                                 }
                             }
                         }
@@ -285,8 +293,7 @@ namespace NetPulse.Bypass
                                 int active = Convert.ToInt32(guardKey.GetValue("ManagedActive", 0));
                                 int ownerPid = 0;
                                 try { ownerPid = Convert.ToInt32(guardKey.GetValue("ManagedOwnerPid", 0)); } catch { ownerPid = 0; }
-                                int currentPid = Process.GetCurrentProcess().Id;
-                                if (active == 1 && ownerPid > 0 && ownerPid != currentPid && IsProcessAlive(ownerPid))
+                                if (active == 1 && ownerPid > 0 && ownerPid != CurrentPid && IsProcessAlive(ownerPid))
                                 {
                                     // Another live NetPulse instance owns the active system proxy — do not wipe it
                                     return true;

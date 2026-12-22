@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $OutExe = Join-Path $DistDir "NetPulse.exe"
-$OutZip = Join-Path $DistDir "NetPulse-v2.2.2-Portable.zip"
+$OutZip = Join-Path $DistDir "NetPulse-v2.3.0-Portable.zip"
 $GuideTxt = Join-Path $DistDir "HOW_TO_USE_RU.txt"
 $Manifest = Join-Path $SrcDir "app.manifest"
 $AppIcon = Join-Path $SrcDir "netpulse.ico"
@@ -54,7 +54,7 @@ if (Test-Path $LegacyLockedDir) {
     }
 }
 
-foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip", "NetPulse-v6.6.0-Portable.zip", "NetPulse-v6.7.0-Portable.zip", "NetPulse-v7.0.0-Portable.zip", "NetPulse-v2.0.0-Portable.zip", "NetPulse-v2.1.0-Portable.zip", "NetPulse-v2.1.1-Portable.zip", "NetPulse-v2.1.2-Portable.zip", "NetPulse-v2.1.3-Portable.zip", "NetPulse-v2.2.1-Portable.zip")) {
+foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip", "NetPulse-v6.6.0-Portable.zip", "NetPulse-v6.7.0-Portable.zip", "NetPulse-v7.0.0-Portable.zip", "NetPulse-v2.0.0-Portable.zip", "NetPulse-v2.1.0-Portable.zip", "NetPulse-v2.1.1-Portable.zip", "NetPulse-v2.1.2-Portable.zip", "NetPulse-v2.1.3-Portable.zip", "NetPulse-v2.2.1-Portable.zip", "NetPulse-v2.2.2-Portable.zip")) {
     $p = Join-Path $DistDir $oldArtifact
     if (Test-Path $p) {
         try {
@@ -107,22 +107,33 @@ $SrcFiles = @(
     (Join-Path $SrcDir "NetworkAccelerator.cs"),
     (Join-Path $SrcDir "UserspaceTcpStack.cs"),
     (Join-Path $SrcDir "WinDivertEngine.cs"),
-    (Join-Path $SrcDir "WarpMasqueH2Client.cs"),
     (Join-Path $SrcDir "WintunHybridEngine.cs"),
     (Join-Path $SrcDir "SystemProxyManager.cs"),
     (Join-Path $SrcDir "LiveBenchmarkRunner.cs"),
-    (Join-Path $SrcDir "SelfTestRunner.cs"),
     (Join-Path $SrcDir "NetPulse7UiKit.cs"),
     (Join-Path $SrcDir "MainForm.cs"),
     (Join-Path $SrcDir "Program.cs")
+)
+
+$SelfTestSrcFiles = $SrcFiles + @(
+    (Join-Path $SrcDir "SelfTestRunner.cs")
 )
 
 function Invoke-NetPulseCompile {
     param(
         [string]$OutputPath,
         [string]$ManifestPath,
-        [string]$TargetKind = "winexe"
+        [string]$TargetKind = "winexe",
+        [string[]]$Files = $SrcFiles,
+        [string]$ExtraDefines = ""
     )
+
+    $defineArgsRoslyn = @()
+    $defineArgsFw = @()
+    if (-not [string]::IsNullOrWhiteSpace($ExtraDefines)) {
+        $defineArgsRoslyn = @("-define:$ExtraDefines")
+        $defineArgsFw = @("/define:$ExtraDefines")
+    }
 
     if ($RoslynCsc) {
         & dotnet $RoslynCsc `
@@ -135,6 +146,7 @@ function Invoke-NetPulseCompile {
             -platform:anycpu `
             -langversion:latest `
             -nostdlib `
+            @defineArgsRoslyn `
             "-win32manifest:$ManifestPath" `
             "-win32icon:$AppIcon" `
             "-resource:$AppIcon,NetPulse.App.ico" `
@@ -153,7 +165,7 @@ function Invoke-NetPulseCompile {
             "-r:$FwDir\System.Security.dll" `
             "-r:$FwDir\System.Net.Http.dll" `
             "-out:$OutputPath" `
-            @SrcFiles
+            @Files
     } else {
         & "$FwDir\csc.exe" `
             /nologo `
@@ -162,6 +174,7 @@ function Invoke-NetPulseCompile {
             /optimize+ `
             /debug- `
             /platform:anycpu `
+            @defineArgsFw `
             "/win32manifest:$ManifestPath" `
             "/win32icon:$AppIcon" `
             "/resource:$AppIcon,NetPulse.App.ico" `
@@ -179,7 +192,7 @@ function Invoke-NetPulseCompile {
             "/r:$FwDir\System.Security.dll" `
             "/r:$FwDir\System.Net.Http.dll" `
             "/out:$OutputPath" `
-            @SrcFiles
+            @Files
     }
 
     if ($LASTEXITCODE -ne 0) {
@@ -190,8 +203,8 @@ function Invoke-NetPulseCompile {
 $StageExe = Join-Path $DistDir "NetPulse.stage.exe"
 if (Test-Path $StageExe) { Remove-Item -Force $StageExe -ErrorAction SilentlyContinue }
 
-Write-Host "Compiling clean standalone single-file NetPulse.exe v2.2.2.0 (requireAdministrator, zero UPX/obfuscation)..."
-Invoke-NetPulseCompile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe"
+Write-Host "Compiling clean standalone single-file NetPulse.exe v2.3.0.0 (requireAdministrator, zero UPX/obfuscation)..."
+Invoke-NetPulseCompile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe" -Files $SrcFiles
 
 if (Test-Path $OutExe) {
     try {
@@ -224,38 +237,43 @@ $FileInfo = Get-Item $OutExe
 $Sha256 = Get-Sha256Hex $OutExe
 Write-Host "Successfully built: $($FileInfo.FullName) ($($FileInfo.Length) bytes, SHA256=$Sha256)"
 
-# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v2.2.2
+# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v2.3.0
 $GuideLines = @(
     "======================================================================",
-    "  NetPulse v2.2.2 — Универсальный обход без ошибок SSL, YouTube и Игры",
-    "  (1 файл .exe · YouTube · Shorts · SoundCloud · Discord · Telegram · Игры)",
+    "  NetPulse v2.3.0 — Нативный обход без задержек, YouTube и Игры",
+    "  (1 файл .exe · <=50 МБ RAM · YouTube · Shorts · SoundCloud · Discord · TG · Игры)",
     "======================================================================",
     "",
-    "NetPulse 2.2.2 (NetPulse.exe) — строгая лёгкая утилита в одном файле для",
-    "Windows с интерактивным вращающимся 3D-кубом, безопасным для сертификатов",
-    "универсальным обходом зарубежных сайтов, мгновенным YouTube и Shorts,",
-    "SoundCloud, голосом Discord, Telegram, играми без задержек и VPN-симбиозом.",
+    "NetPulse 2.3.0 (NetPulse.exe) — ультралёгкая утилита в одном файле для",
+    "Windows с интерактивным вращающимся 3D-кубом, 100% нативным cert-safe",
+    "обходом зарубежных сайтов, мгновенным YouTube и Shorts, SoundCloud,",
+    "голосом Discord, Telegram, GearUp-ускорением игр и VPN-симбиозом.",
     "",
-    "Главное в NetPulse 2.2.2:",
-    "  • Безопасность SSL-сертификатов на любых сайтах (DDoS-Guard/WAF/банки):",
-    "    - Незаблокированные сайты сначала проходят напрямую 1 целым TLS-кадром",
-    "      (PlainIntact 520мс) — 0 подменных сертификатов и без лишних задержек;",
+    "Главное в NetPulse 2.3.0:",
+    "  • 100% нативный обход без туннелей и без ошибок SSL:",
+    "    - Прямой нативный конвейер с параллельной гонкой стратегий, нулевым",
+    "      оверхедом и полным сохранением подлинных сертификатов сайтов;",
     "    - При отклонении сертификата браузером (TLS alert 0x2a/0x2e/0x30) узел",
     "      автоматически переводится в однокадровый режим на 30 минут.",
-    "  • Мгновенные YouTube-видео и Shorts (включая холодные ролики):",
-    "    - Локальные ISP GGC (95.181.16.x, 79.133.*, 85.249.*, 188.234.*) больше",
-    "      не блокируются при холодном SABR-промахе и держат 150+ Мбит/с;",
-    "    - Точечное авто-спасение через WARP MASQUE H2 срабатывает строго на",
-    "      заблокированных по TCP:443 глобальных GGC (74.125.*/173.194.*) после",
-    "      исчерпания всех 5 нативных стратегий; все остальные сайты и игры —",
-    "      строго нативно без WARP.",
-    "  • Полный обход игр без лишней задержки (DBD, Epic, Roblox, Steam, Riot):",
-    "    - Игровая авторизация/API/лобби использует однокадровый RFC-split с",
-    "      параллельной 0-OOB/0-fake эскалацией вместо долгой цепочки;",
-    "    - Античиты (EAC, BattlEye, Vanguard) и игровой UDP идут без модификаций.",
-    "  • Универсальная маршрутизация (до 2048 маршрутов), надёжный DoH и VPN:",
+    "  • Мгновенные YouTube-видео, Shorts, SoundCloud, Discord и Telegram:",
+    "    - Быстрый нативный обход локальных и глобальных GGC без задержек,",
+    "      быстрое восстановление при паузах SABR и стабильный голос Discord;",
+    "    - Уменьшенные очереди ядра WinDivert (250мс / 8 МБ) и приоритет",
+    "      потоков без bufferbloat и подвисаний.",
+    "  • Сверхнизкое потребление памяти (<=50 МБ RAM) в режиме 24/7:",
+    "    - Оптимизированный пул потоков (16–24) и компактный релизный бинарник",
+    "      (тестовый модуль вынесен из release NetPulse.exe);",
+    "    - Безопасная фоновая очистка памяти Gen2+LOH в простое без фризов.",
+    "  • Ускорение игр в стиле GearUp и защита античитов:",
+    "    - Поддержка CS2, Valorant, Dead by Daylight, Fortnite, Roblox, Dota 2,",
+    "      Apex Legends, PUBG, Escape from Tarkov, Rust, Overwatch, Warframe,",
+    "      Genshin Impact, Minecraft, League of Legends;",
+    "    - Обратимая оптимизация физического сетевого адаптера (EEE, Interrupt",
+    "      Moderation, RSS=1) и MMCSS/AFD/NoDelay с полным восстановлением;",
+    "    - Античиты (EAC, BattlEye, Vanguard) и игровой UDP не модифицируются.",
+    "  • Универсальная маршрутизация, надёжный DoH и симбиоз с VPN:",
     "    - Домены .ru, vk.com, LAN, NCSI, античиты и DoH-серверы идут напрямую;",
-    "    - При включении любого стороннего VPN обход ставится на паузу.",
+    "    - При включении любого стороннего VPN обход автоматически ставится на паузу.",
     "",
     "----------------------------------------------------------------------",
     "БЫСТРЫЙ СТАРТ (3 ШАГА)",
@@ -267,14 +285,14 @@ $GuideLines = @(
     "   - Правый клик — тёмное меню управления (вкл/выкл, проверка связи,",
     "     обновление сети, Telegram, автозапуск и безопасный выход).",
     "",
-    "При выходе из программы все сетевые настройки Windows полностью",
-    "возвращаются в исходное состояние.",
+    "При выходе из программы все сетевые настройки Windows и адаптера",
+    "полностью возвращаются в исходное состояние.",
     "======================================================================"
 )
 [System.IO.File]::WriteAllText($GuideTxt, ($GuideLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Successfully generated guide: $GuideTxt"
 
-# Package NetPulse-v2.2.2-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
+# Package NetPulse-v2.3.0-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
 if (Test-Path $OutZip) {
     Remove-Item -Force $OutZip
 }
@@ -323,7 +341,7 @@ if ($RunSelfTest) {
     [System.IO.File]::WriteAllText($SelfTestManifest, $asInvokerManifest, (New-Object System.Text.UTF8Encoding($false)))
 
     Write-Host "Compiling temporary asInvoker test runner in obj\ for --selftest..."
-    Invoke-NetPulseCompile -OutputPath $SelfTestExe -ManifestPath $SelfTestManifest -TargetKind "exe"
+    Invoke-NetPulseCompile -OutputPath $SelfTestExe -ManifestPath $SelfTestManifest -TargetKind "exe" -Files $SelfTestSrcFiles -ExtraDefines "NETPULSE_SELFTEST"
 
     Write-Host "Running NetPulse.SelfTest.exe --selftest..."
     & $SelfTestExe --selftest

@@ -274,7 +274,7 @@ namespace NetPulse.Bypass
             return sb.ToString();
         }
 
-        private const int PrebuiltRingCapacity = 256;
+        private const int PrebuiltRingCapacity = 128;
         private const int PrebuiltRingLowWatermark = 64;
         private static readonly byte[][] _tlsPrebuiltRing = new byte[PrebuiltRingCapacity][];
         private static readonly byte[][] _quicPrebuiltRing = new byte[PrebuiltRingCapacity][];
@@ -427,7 +427,7 @@ namespace NetPulse.Bypass
             if (string.IsNullOrEmpty(sni))
             {
                 int start = Interlocked.Increment(ref _tlsRingCursor);
-                for (int k = 0; k < 16; k++)
+                for (int k = 0; k < PrebuiltRingCapacity; k++)
                 {
                     int idx = (start + k) & (PrebuiltRingCapacity - 1);
                     byte[] prebuilt = Interlocked.Exchange(ref _tlsPrebuiltRing[idx], null);
@@ -872,7 +872,7 @@ namespace NetPulse.Bypass
             if (string.IsNullOrEmpty(sni))
             {
                 int start = Interlocked.Increment(ref _quicRingCursor);
-                for (int k = 0; k < 16; k++)
+                for (int k = 0; k < PrebuiltRingCapacity; k++)
                 {
                     int idx = (start + k) & (PrebuiltRingCapacity - 1);
                     byte[] prebuilt = Interlocked.Exchange(ref _quicPrebuiltRing[idx], null);

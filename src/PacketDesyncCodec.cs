@@ -394,16 +394,27 @@ namespace NetPulse.Bypass
 
         /// <summary>
         /// Major online game gameplay UDP port blocks (0ms passthrough, never receive voice decoys):
-        /// Xbox/CoD (3074), Riot/LoL (5000-5500), Valorant+DBD/Unreal (7000-8500), Fortnite/Epic (9000-9100),
-        /// Steam SDR/CS2/Dota2 (27000-27200), Apex/EA (37000-40000).
+        /// Valheim (2456-2458), Xbox/CoD (3074, 4380), STUN/games (3478-3479), EA/BF (3659),
+        /// Riot/LoL (5000-5500), GTA (6672), Valorant+DBD/Unreal (7000-8500), Fortnite/Epic (9000-9100),
+        /// Minecraft Bedrock/Java (19132-19133, 25565), Steam SDR/CS2/Dota2 (27000-27200),
+        /// Rust (28015-28016), Palworld/EFT (30000-30009), Apex/EA (37000-40000).
         /// </summary>
         public static bool IsKnownGameUdpPort(ushort port)
         {
-            return port == 3074 ||
+            return (port >= 2456 && port <= 2458) ||
+                   port == 3074 ||
+                   (port >= 3478 && port <= 3479) ||
+                   port == 3659 ||
+                   port == 4380 ||
                    (port >= 5000 && port <= 5500) ||
+                   port == 6672 ||
                    (port >= 7000 && port <= 8500) ||
                    (port >= 9000 && port <= 9100) ||
+                   (port >= 19132 && port <= 19133) ||
+                   port == 25565 ||
                    (port >= 27000 && port <= 27200) ||
+                   (port >= 28015 && port <= 28016) ||
+                   (port >= 30000 && port <= 30009) ||
                    (port >= 37000 && port <= 40000);
         }
 

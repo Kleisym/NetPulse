@@ -6,6 +6,9 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using System.Threading;
@@ -14,10 +17,10 @@ using System.Windows.Forms;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// NetPulse V2.1 — Matte Architectural 3D Block/DPI Cube Desktop UI for Unified Wintun Bypass &amp; Zero-Delay Game Routing.
+    /// NetPulse v2.3.0 — Matte Architectural 3D Block/DPI Cube Desktop UI for Unified Wintun Bypass &amp; Zero-Delay Game Routing.
     /// Interactive pure GDI+ 3D matte carbon cube representing the DPI block (sealed when OFF; outer plates open outward
     /// revealing the bypassed wireframe core when ON), 6-pill face selector rail, tactile 2D Face Dock (Shield, Services,
-    /// Games 0ms, WARP/Network, Settings, Logs), collapsible full Diagnostics Drawer, matte dark tray menu, live VPN symbiosis,
+    /// Games live ping/jitter/loss, Network, Settings, Logs), collapsible full Diagnostics Drawer, matte dark tray menu, live VPN symbiosis,
     /// and strict 0.0% idle UI CPU.
     /// </summary>
     public sealed class MainForm : Form
@@ -56,7 +59,7 @@ namespace NetPulse.Bypass
         private bool _suppressToggleEvents;
         private string _lastTelemetryTip = "";
         private string _lastStatusTooltipShown = "";
-        private string _statusMessage = "Готов к запуску · " + NetPulseBuild.DisplayName + " · Wintun · 0 мс в играх";
+        private string _statusMessage = "Готов к запуску · " + NetPulseBuild.DisplayName + " · Wintun · прямой UDP";
         private Color _statusColor = NetPulse7Theme.TextSecondary;
         private Color _lastDwmBorderAccent = Color.Empty;
 
@@ -80,16 +83,46 @@ namespace NetPulse.Bypass
         private NetPulseCubeFace _activeFace = NetPulseCubeFace.Shield;
         private static readonly string[] FaceRailLabels = new string[]
         {
-            "Защита", "Сервисы", "Игры", "WARP", "Настр", "Лог"
+            "Защита", "Сервисы", "Игры", "Сеть", "Настр", "Лог"
         };
         private readonly Rectangle[] _faceRailRects = new Rectangle[6];
         private int _hoverFaceRailIndex = -1;
 
         // Cached runtime telemetry snapshot (updated every 2000ms ONLY while visible & active)
         private long _cachedWorkingSetMb;
+        private long _lastWorkingSetReadTicks;
         private long _cachedUptimeSeconds;
         private string _cachedDohProvider = "Авто";
-        private WarpHealthSnapshot _cachedWarpSnap;
+        private int _cachedStrategyWins;
+        private long _cachedSelfHealCount;
+        private int _cachedRouteCount;
+        private int _cachedTcpFlows;
+        private int _cachedUdpSessions;
+
+        // Lightweight real game ping/jitter/loss telemetry (every 5s ONLY when visible & not minimized)
+        private System.Windows.Forms.Timer _gamePingTimer;
+        private int _gamePingInFlight;
+        private volatile bool _uiVisibleForGameProbe;
+        private volatile bool _hasGameProbeResult;
+        private volatile int _lastGamePingRttMs;
+        private volatile int _lastGameJitterMs;
+        private volatile int _lastGameLossPct;
+        private volatile string _lastGameProbeTarget = "";
+        private volatile string _lastGameProbeMethod = "";
+        private volatile string _activeGameProcessName = "";
+        private readonly object _gamePingLock = new object();
+        private readonly int[] _gamePingSamples = new int[10];
+        private readonly bool[] _gamePingOkSamples = new bool[10];
+        private int _gamePingSampleIdx;
+        private int _gamePingSampleCount;
+        private string _stickyGameGatewayIp;
+        private bool _stickyGameGatewayIsTcp;
+        private long _stickyGameGatewayTcpSinceTicks;
+        private int _stickyGameGatewayFails;
+        private long _lastGamePingAttemptTicks;
+        private static readonly byte[] GameIcmpPayload = new byte[32];
+        private static readonly string[] GameProbeGateways = new string[] { "185.25.183.1", "162.254.197.40" };
+        private const string GameProbeFallbackIp = "1.1.1.1";
 
         // Bounded recent logs ring for Logs dock face (thread-safe lock, zero GC churn when idle)
         private readonly object _recentLogsLock = new object();
@@ -125,7 +158,7 @@ namespace NetPulse.Bypass
         private Rectangle _powerBounds;
         private Rectangle _shieldEngineChipBounds;
         private Rectangle _shieldServicesChipBounds;
-        private Rectangle _shieldWarpChipBounds;
+        private Rectangle _shieldNetChipBounds;
         private Rectangle _telegramBtnBounds;
         private Rectangle _probeBtnBounds;
 
@@ -134,9 +167,8 @@ namespace NetPulse.Bypass
 
         private Rectangle _gamesAccelToggleBounds;
 
-        private Rectangle _warpReserveToggleBounds;
-        private Rectangle _warpRefreshBtnBounds;
-        private Rectangle _warpProbeBtnBounds;
+        private Rectangle _netRefreshBtnBounds;
+        private Rectangle _netProbeBtnBounds;
 
         private Rectangle _settingsAutostartBounds;
         private Rectangle _settingsTrayBounds;
@@ -149,9 +181,9 @@ namespace NetPulse.Bypass
 
         // Hover targets:
         // 0=none, 1=power, 2=servicesRow, 3=drawer, 4=elevate, 5=telegram, 6=probeBtn, 7=headerRefresh,
-        // 8=faceRail, 9=shieldServicesChip, 10=shieldWarpChip, 11=servicesHeaderProbe,
-        // 12=gamesAccelToggle, 13=warpRefresh, 14=warpProbe, 15=settingsAutostart,
-        // 16=settingsTray, 17=settingsCopyDiag, 18=settingsOpenDrawer, 19=logsCopy, 20=logsExpand, 21=warpReserveToggle
+        // 8=faceRail, 9=shieldServicesChip, 10=shieldNetChip, 11=servicesHeaderProbe,
+        // 12=gamesAccelToggle, 13=netRefresh, 14=netProbe, 15=settingsAutostart,
+        // 16=settingsTray, 17=settingsCopyDiag, 18=settingsOpenDrawer, 19=logsCopy, 20=logsExpand
         private int _hoverTarget;
         private int _hoverTableRow = -1;
         private bool _powerPressed;
@@ -252,6 +284,10 @@ namespace NetPulse.Bypass
             _pulseTimer = new System.Windows.Forms.Timer { Interval = 260 };
             _pulseTimer.Tick += OnPulseAnimationTick;
 
+            // Lightweight EU game ping/jitter/loss probe timer (ONLY runs when visible & not minimized)
+            _gamePingTimer = new System.Windows.Forms.Timer { Interval = 5000 };
+            _gamePingTimer.Tick += OnGamePingTimerTick;
+
             _wintunWatchdogTimer = new System.Threading.Timer(OnWintunWatchdogTick, null, 15000, 15000);
 
             _engine.OnLogEvent += OnEngineLog;
@@ -259,9 +295,9 @@ namespace NetPulse.Bypass
             WinDivertEngine.OnIspGameThrottlingDetected += OnIspGameThrottlingDetectedHandler;
             NetworkAccelerator.OnVpnSymbiosisChanged += OnVpnSymbiosisChangedHandler;
 
+            RefreshWorkingSetCache(force: true);
             SyncVpnSnapshotLockFree();
             SyncGamesTelemetryTile();
-            SyncWarpSnapshotLockFree();
             SyncCubeVisualState(instant: true);
 
             Shown += OnFormShown;
@@ -310,7 +346,7 @@ namespace NetPulse.Bypass
             _activeFace = face;
             _hoverTableRow = -1;
             _powerPressed = false;
-            if (face == NetPulseCubeFace.WarpNet || face == NetPulseCubeFace.Settings)
+            if (face == NetPulseCubeFace.SystemNet || face == NetPulseCubeFace.Settings)
             {
                 RefreshRuntimeSnapshotsLight();
             }
@@ -335,7 +371,7 @@ namespace NetPulse.Bypass
             {
                 _cubeControl.SnapToFace(face, instant);
             }
-            if (face == NetPulseCubeFace.WarpNet || face == NetPulseCubeFace.Settings)
+            if (face == NetPulseCubeFace.SystemNet || face == NetPulseCubeFace.Settings)
             {
                 RefreshRuntimeSnapshotsLight();
             }
@@ -359,24 +395,21 @@ namespace NetPulse.Bypass
             }
         }
 
-        private void SyncWarpSnapshotLockFree()
+        private void RefreshWorkingSetCache(bool force)
         {
+            long now = Stopwatch.GetTimestamp();
+            long prev = Interlocked.Read(ref _lastWorkingSetReadTicks);
+            if (!force && prev != 0 && (now - prev) < Stopwatch.Frequency * 2L)
+            {
+                return;
+            }
+            Interlocked.Exchange(ref _lastWorkingSetReadTicks, now);
             try
             {
-                if (_wintun != null)
+                using (Process proc = Process.GetCurrentProcess())
                 {
-                    _cachedWarpSnap = _wintun.GetWarpHealthSnapshot();
-                }
-                else
-                {
-                    _cachedWarpSnap = new WarpHealthSnapshot
-                    {
-                        StatusSummary = !WintunHybridEngine.EnableWarpReserveFallback
-                            ? WintunHybridEngine.WarpReserveDisabledStatusSummary
-                            : (_bypassActive ? "Готов (резерв)" : "Отключён"),
-                        ActiveEdgeIp = "",
-                        LastFailureReason = ""
-                    };
+                    long mb = proc.WorkingSet64 / (1024L * 1024L);
+                    _cachedWorkingSetMb = Math.Max(1, mb);
                 }
             }
             catch { }
@@ -384,21 +417,40 @@ namespace NetPulse.Bypass
 
         private void RefreshRuntimeSnapshotsLight()
         {
-            SyncWarpSnapshotLockFree();
+            RefreshWorkingSetCache(force: false);
             try
             {
                 EngineHealthSnapshot snap = _engine != null ? _engine.GetHealthSnapshot() : null;
                 if (snap != null)
                 {
-                    _cachedWorkingSetMb = snap.WorkingSetMb;
+                    if (snap.WorkingSetMb > 0) _cachedWorkingSetMb = snap.WorkingSetMb;
                     _cachedUptimeSeconds = snap.UptimeSeconds;
                     _cachedDohProvider = !string.IsNullOrEmpty(snap.DohProvider)
                         ? snap.DohProvider
                         : (DohResolver.LastActiveProvider ?? "Авто");
+                    _cachedStrategyWins = snap.HostStrategyCacheCount + snap.UserspaceStrategyCacheCount;
+                    _cachedSelfHealCount = snap.SelfHealCount;
+                    _cachedTcpFlows = snap.ActivePipes;
                 }
                 else
                 {
                     _cachedDohProvider = DohResolver.LastActiveProvider ?? "Авто";
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (_wintun != null && _wintun.IsRunning)
+                {
+                    _cachedRouteCount = _wintun.DynamicForeignRouteCount;
+                    _cachedTcpFlows = _wintun.ActiveTcpFlows;
+                    _cachedUdpSessions = _wintun.ActiveUdpSessions;
+                }
+                else
+                {
+                    _cachedRouteCount = 0;
+                    _cachedUdpSessions = 0;
                 }
             }
             catch { }
@@ -464,21 +516,15 @@ namespace NetPulse.Bypass
                 srvMetric = okCnt + "/5 OK";
             _cubeControl.SetFaceMetricText(NetPulseCubeFace.Services, srvMetric);
 
-            // Face 2: Games
-            string gamesMetric = string.IsNullOrEmpty(_tileGames.StatusText) ? "0 мс" : _tileGames.StatusText;
+            // Face 2: Games (real ping/jitter + active game process boost label)
+            string gamesMetric = string.IsNullOrEmpty(_tileGames.StatusText) ? "—" : _tileGames.StatusText;
             _cubeControl.SetFaceMetricText(NetPulseCubeFace.Games, gamesMetric);
 
-            // Face 3: WARP
-            bool warpOptIn = WintunHybridEngine.EnableWarpReserveFallback;
-            string warpMetric;
-            if (!active || !warpOptIn) warpMetric = "ВЫКЛ";
-            else if (_cachedWarpSnap.IsConnected || _cachedWarpSnap.ActiveCarrierCount > 0)
-                warpMetric = "АКТИВ " + Math.Max(1, _cachedWarpSnap.ActiveCarrierCount);
-            else if (_cachedWarpSnap.IsLastInitFailed && _cachedWarpSnap.LastFailCooldownRemainingMs > 0)
-                warpMetric = "ПАУЗА";
-            else
-                warpMetric = "ГОТОВ";
-            _cubeControl.SetFaceMetricText(NetPulseCubeFace.WarpNet, warpMetric);
+            // Face 3: SystemNet (live RAM MB or DoH OK)
+            string netMetric = _cachedWorkingSetMb > 0
+                ? (_cachedWorkingSetMb + " МБ")
+                : (_bypassActive ? "DoH OK" : "—");
+            _cubeControl.SetFaceMetricText(NetPulseCubeFace.SystemNet, netMetric);
 
             // Face 4: Settings
             bool autoOn = _autostartToggle != null && !_autostartToggle.IsDisposed && _autostartToggle.Checked;
@@ -597,7 +643,7 @@ namespace NetPulse.Bypass
             int chipW = (innerW - chipGap * 2) / 3;
             _shieldEngineChipBounds = new Rectangle(innerX, chipY, chipW, chipH);
             _shieldServicesChipBounds = new Rectangle(innerX + chipW + chipGap, chipY, chipW, chipH);
-            _shieldWarpChipBounds = new Rectangle(innerX + (chipW + chipGap) * 2, chipY, innerW - (chipW + chipGap) * 2, chipH);
+            _shieldNetChipBounds = new Rectangle(innerX + (chipW + chipGap) * 2, chipY, innerW - (chipW + chipGap) * 2, chipH);
 
             int actY = d.Y + S(140);
             int actH = S(38);
@@ -617,13 +663,12 @@ namespace NetPulse.Bypass
             // --- Face 2: Games ---
             _gamesAccelToggleBounds = new Rectangle(innerX - S(2), d.Y + S(104), innerW + S(4), S(38));
 
-            // --- Face 3: WarpNet ---
-            _warpReserveToggleBounds = new Rectangle(innerX - S(2), d.Y + S(6), innerW + S(4), S(36));
-            int warpBtnY = d.Y + S(148);
-            int warpBtnH = S(34);
+            // --- Face 3: SystemNet ---
+            int netBtnY = d.Y + S(148);
+            int netBtnH = S(34);
             int halfW = (innerW - actGap) / 2;
-            _warpRefreshBtnBounds = new Rectangle(innerX, warpBtnY, halfW, warpBtnH);
-            _warpProbeBtnBounds = new Rectangle(innerX + halfW + actGap, warpBtnY, innerW - halfW - actGap, warpBtnH);
+            _netRefreshBtnBounds = new Rectangle(innerX, netBtnY, halfW, netBtnH);
+            _netProbeBtnBounds = new Rectangle(innerX + halfW + actGap, netBtnY, innerW - halfW - actGap, netBtnH);
 
             // --- Face 4: Settings ---
             _settingsAutostartBounds = new Rectangle(innerX - S(2), d.Y + S(8), innerW + S(4), S(36));
@@ -722,7 +767,7 @@ namespace NetPulse.Bypass
 
             _acceleratorToggle = new NetPulseToggleSwitch
             {
-                Text = "Ускоритель игр (0 мс)",
+                Text = "Ускоритель игр (прямой UDP)",
                 Subtitle = "Снижение сетевой задержки и приоритет трафика",
                 DpiScale = _dpiScale,
                 Checked = true
@@ -994,36 +1039,99 @@ namespace NetPulse.Bypass
             catch { }
         }
 
+        private static string ShortenGameLabel(string game)
+        {
+            if (string.IsNullOrEmpty(game)) return "";
+            return game.Length > 10 ? (game.Substring(0, 9) + "…") : game;
+        }
+
+        private string FormatGamePingCompact()
+        {
+            string game = ShortenGameLabel(_activeGameProcessName);
+            bool hasGame = !string.IsNullOrEmpty(game);
+            if (!_hasGameProbeResult)
+            {
+                return hasGame ? game : "—";
+            }
+            int rtt = _lastGamePingRttMs;
+            int jitter = _lastGameJitterMs;
+            if (rtt <= 0)
+            {
+                return hasGame ? (game + " · нет отв.") : "Таймаут";
+            }
+            if (hasGame)
+            {
+                return game + " · " + rtt + " мс";
+            }
+            return jitter >= 1 ? (rtt + " мс ±" + jitter) : (rtt + " мс");
+        }
+
+        private string BuildGamePingDetailSubtitle()
+        {
+            string game = _activeGameProcessName;
+            bool hasGame = !string.IsNullOrEmpty(game);
+            if (!_hasGameProbeResult)
+            {
+                return hasGame ? (game + " (активен) · " + NetPulse7Theme.GamesStripSubtitle) : NetPulse7Theme.GamesStripSubtitle;
+            }
+            string target = string.IsNullOrEmpty(_lastGameProbeTarget) ? "EU" : _lastGameProbeTarget;
+            int rtt = _lastGamePingRttMs;
+            int jitter = _lastGameJitterMs;
+            int loss = _lastGameLossPct;
+            string prefix = hasGame ? (game + " · ") : "";
+            if (rtt <= 0)
+            {
+                return prefix + target + " · таймаут" + (loss > 0 ? (" · потери " + loss + "%") : "");
+            }
+            string method = string.IsNullOrEmpty(_lastGameProbeMethod) ? "ICMP" : _lastGameProbeMethod;
+            string s = prefix + target + " (" + method + ") · " + rtt + " мс ±" + jitter;
+            if (loss > 0) s += " · потери " + loss + "%";
+            return s;
+        }
+
         private void SyncGamesTelemetryTile()
         {
+            string compact = FormatGamePingCompact();
+            int rtt = _lastGamePingRttMs;
+            int loss = _lastGameLossPct;
+            bool hasProbe = _hasGameProbeResult;
+            bool healthyPing = !hasProbe || (rtt > 0 && rtt < 120 && loss == 0);
+
             if (!_bypassActive)
             {
-                _tileGames.Reset("0 мс", NetPulse7Theme.GamesStripSubtitle);
+                _tileGames.Reset(hasProbe ? compact : "—", BuildGamePingDetailSubtitle());
+                if (hasProbe && rtt > 0)
+                {
+                    _tileGames.LatencyMs = rtt;
+                    _tileGames.Health = healthyPing ? TelemetryTileHealth.Healthy : TelemetryTileHealth.Degraded;
+                }
                 return;
             }
             if (_vpnSyncActive)
             {
                 _tileGames.Health = TelemetryTileHealth.Healthy;
-                _tileGames.LatencyMs = 0;
+                _tileGames.LatencyMs = Math.Max(0, rtt);
                 _tileGames.IsAntiCheatWintun = false;
-                _tileGames.StatusText = "VPN";
-                _tileGames.SubText = GetVpnSyncDisplayText();
+                _tileGames.StatusText = rtt > 0 ? ("VPN · " + rtt + " мс") : "VPN";
+                _tileGames.SubText = hasProbe
+                    ? (GetVpnSyncDisplayText() + " · " + BuildGamePingDetailSubtitle())
+                    : GetVpnSyncDisplayText();
                 return;
             }
             if (IsWintunRunning())
             {
-                _tileGames.Health = TelemetryTileHealth.Healthy;
-                _tileGames.LatencyMs = 0;
+                _tileGames.Health = healthyPing ? TelemetryTileHealth.Healthy : TelemetryTileHealth.Degraded;
+                _tileGames.LatencyMs = Math.Max(0, rtt);
                 _tileGames.IsAntiCheatWintun = true;
-                _tileGames.StatusText = "0 мс";
-                _tileGames.SubText = NetPulse7Theme.GamesStripSubtitle;
+                _tileGames.StatusText = compact;
+                _tileGames.SubText = BuildGamePingDetailSubtitle();
                 return;
             }
 
             _tileGames.Health = TelemetryTileHealth.Degraded;
-            _tileGames.LatencyMs = 0;
+            _tileGames.LatencyMs = Math.Max(0, rtt);
             _tileGames.IsAntiCheatWintun = false;
-            _tileGames.StatusText = "Прокси";
+            _tileGames.StatusText = rtt > 0 ? ("Прокси · " + rtt + " мс") : "Прокси";
             _tileGames.SubText = WinDivertNative.IsAdministrator()
                 ? "Wintun не запущен — нажмите «Обновить сеть»"
                 : "Нужны права администратора для Wintun";
@@ -1037,13 +1145,16 @@ namespace NetPulse.Bypass
             }
             if (IsWintunRunning())
             {
+                string pingTail = (_hasGameProbeResult && _lastGamePingRttMs > 0)
+                    ? (" · " + FormatGamePingCompact())
+                    : " · прямой UDP";
                 if (WinDivertNative.IsWindowsArm64())
                 {
-                    return "Wintun ARM64 активен · игры напрямую (0 мс)";
+                    return "Wintun ARM64 активен" + pingTail;
                 }
                 return _acceleratorEnabled
-                    ? "Wintun и ускоритель сети активны · игры 0 мс"
-                    : "Wintun активен · игры напрямую (0 мс)";
+                    ? ("Wintun и ускоритель сети активны" + pingTail)
+                    : ("Wintun активен" + pingTail);
             }
             return WinDivertNative.IsAdministrator()
                 ? "Резервный прокси активен (обновите сеть для Wintun)"
@@ -1158,7 +1269,7 @@ namespace NetPulse.Bypass
 
             model.EnginePillText = "ВЫКЛ";
             model.MainTitle = "Защита выключена";
-            model.SubLine = UnifiedEngineTag + " · игры 0 мс · DoH";
+            model.SubLine = UnifiedEngineTag + " · прямой UDP · DoH";
             model.PowerButtonText = "Включить";
             return model;
         }
@@ -1223,7 +1334,6 @@ namespace NetPulse.Bypass
                     SetTrayText(BuildActiveTrayTooltip());
                 }
                 SyncGamesTelemetryTile();
-                SyncWarpSnapshotLockFree();
                 SyncCubeVisualState(instant: false);
                 UpdateDwmBorderAccentSafe();
                 UpdateTrayVisuals();
@@ -1248,14 +1358,8 @@ namespace NetPulse.Bypass
 
             if (wsMb <= 0)
             {
-                try
-                {
-                    using (Process proc = Process.GetCurrentProcess())
-                    {
-                        wsMb = Math.Max(1, proc.WorkingSet64 / (1024L * 1024L));
-                    }
-                }
-                catch { }
+                RefreshWorkingSetCache(force: false);
+                wsMb = _cachedWorkingSetMb;
             }
 
             if (_trayHeaderItem != null)
@@ -1415,6 +1519,10 @@ namespace NetPulse.Bypass
             ComputeLayoutRectangles();
             BeginInitialStartupOnce();
             UpdateUiRefreshTimerState();
+            if (!IsUiPaused && !_hasGameProbeResult)
+            {
+                ProbeGameTelemetryAsync(force: false);
+            }
         }
 
         private void SafeBeginInvoke(Action action)
@@ -1444,6 +1552,7 @@ namespace NetPulse.Bypass
         {
             bool paused = IsUiPaused;
             bool busy = Volatile.Read(ref _transitionInFlight) != 0 || Volatile.Read(ref _refreshInFlight) != 0;
+            _uiVisibleForGameProbe = !paused;
 
             if (paused && _cubeControl != null && !_cubeControl.IsDisposed)
             {
@@ -1463,6 +1572,20 @@ namespace NetPulse.Bypass
                 }
             }
 
+            // Lightweight 5s game ping/jitter/loss probe ONLY when window is visible & not minimized
+            if (_gamePingTimer != null)
+            {
+                bool shouldRunGamePing = !paused;
+                if (shouldRunGamePing && !_gamePingTimer.Enabled)
+                {
+                    _gamePingTimer.Start();
+                }
+                else if (!shouldRunGamePing && _gamePingTimer.Enabled)
+                {
+                    _gamePingTimer.Stop();
+                }
+            }
+
             // Strictly animate ONLY while a start/stop/refresh transition is active on the Shield dock -> 0.0% idle CPU!
             if (_pulseTimer != null)
             {
@@ -1474,6 +1597,281 @@ namespace NetPulse.Bypass
                 else if (!shouldPulse && _pulseTimer.Enabled)
                 {
                     _pulseTimer.Stop();
+                }
+            }
+        }
+
+        private void OnGamePingTimerTick(object sender, EventArgs e)
+        {
+            if (IsUiPaused)
+            {
+                UpdateUiRefreshTimerState();
+                return;
+            }
+            if (_cubeControl != null && !_cubeControl.IsDisposed && _cubeControl.IsParentOrWindowHiddenOrOccluded())
+            {
+                return;
+            }
+            ProbeGameTelemetryAsync(force: false);
+        }
+
+        private void ProbeGameTelemetryAsync(bool force)
+        {
+            if (_exitingCleanly || IsDisposed || !_uiVisibleForGameProbe) return;
+            long nowTs = Stopwatch.GetTimestamp();
+            long lastTs = Interlocked.Read(ref _lastGamePingAttemptTicks);
+            if (!force && lastTs != 0 && (nowTs - lastTs) < Stopwatch.Frequency * 2L)
+            {
+                return;
+            }
+            if (Interlocked.CompareExchange(ref _gamePingInFlight, 1, 0) != 0)
+            {
+                return;
+            }
+            Interlocked.Exchange(ref _lastGamePingAttemptTicks, nowTs);
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    if (_exitingCleanly || IsDisposed || !_uiVisibleForGameProbe) return;
+
+                    string detectedGame = null;
+                    try { detectedGame = NetworkAccelerator.DetectRunningGameProcess(); } catch { }
+                    if (detectedGame != null) detectedGame = detectedGame.Trim();
+
+                    string chosenTarget = null;
+                    string probeMethod = "ICMP";
+                    int measuredRtt = -1;
+
+                    // Sticky gateway keeps network footprint to 1 tiny ICMP/TCP probe per 5s while visible
+                    string stickyIp = _stickyGameGatewayIp;
+                    bool stickyTcp = _stickyGameGatewayIsTcp;
+                    if (!string.IsNullOrEmpty(stickyIp) &&
+                        (!stickyTcp || ((Stopwatch.GetTimestamp() - Interlocked.Read(ref _stickyGameGatewayTcpSinceTicks)) < (60L * Stopwatch.Frequency))))
+                    {
+                        if (stickyTcp)
+                        {
+                            probeMethod = "TCP";
+                            measuredRtt = TryTcpConnectRttMs(stickyIp, 443, 900);
+                        }
+                        else
+                        {
+                            measuredRtt = TryIcmpPingRttMs(stickyIp, 900);
+                        }
+                        if (measuredRtt > 0)
+                        {
+                            chosenTarget = stickyIp;
+                            _stickyGameGatewayFails = 0;
+                        }
+                        else
+                        {
+                            _stickyGameGatewayFails++;
+                            if (_stickyGameGatewayFails >= 2)
+                            {
+                                _stickyGameGatewayIp = null;
+                                _stickyGameGatewayIsTcp = false;
+                                _stickyGameGatewayFails = 0;
+                            }
+                        }
+                    }
+                    else if (stickyTcp)
+                    {
+                        // Periodically re-probe ICMP gateways after 60s on sticky TCP fallback
+                        _stickyGameGatewayIp = null;
+                        _stickyGameGatewayIsTcp = false;
+                        _stickyGameGatewayFails = 0;
+                    }
+
+                    if (measuredRtt <= 0 && string.IsNullOrEmpty(_stickyGameGatewayIp))
+                    {
+                        int bestRtt = int.MaxValue;
+                        string bestIp = null;
+                        for (int i = 0; i < GameProbeGateways.Length; i++)
+                        {
+                            if (_exitingCleanly || !_uiVisibleForGameProbe) return;
+                            int r = TryIcmpPingRttMs(GameProbeGateways[i], 900);
+                            if (r > 0 && r < bestRtt)
+                            {
+                                bestRtt = r;
+                                bestIp = GameProbeGateways[i];
+                            }
+                        }
+                        if (bestIp != null)
+                        {
+                            measuredRtt = bestRtt;
+                            chosenTarget = bestIp;
+                            _stickyGameGatewayIp = bestIp;
+                            _stickyGameGatewayIsTcp = false;
+                            _stickyGameGatewayFails = 0;
+                        }
+                        else
+                        {
+                            // Fallback gateway: 1.1.1.1 ICMP, then non-blocking TCP 443 connect if ICMP blocked
+                            int cfIcmp = TryIcmpPingRttMs(GameProbeFallbackIp, 900);
+                            if (cfIcmp > 0)
+                            {
+                                measuredRtt = cfIcmp;
+                                chosenTarget = GameProbeFallbackIp;
+                                _stickyGameGatewayIp = GameProbeFallbackIp;
+                                _stickyGameGatewayIsTcp = false;
+                                _stickyGameGatewayFails = 0;
+                            }
+                            else
+                            {
+                                int tcpRtt = TryTcpConnectRttMs(GameProbeFallbackIp, 443, 900);
+                                if (tcpRtt > 0)
+                                {
+                                    measuredRtt = tcpRtt;
+                                    chosenTarget = GameProbeFallbackIp;
+                                    probeMethod = "TCP";
+                                    _stickyGameGatewayIp = GameProbeFallbackIp;
+                                    _stickyGameGatewayIsTcp = true;
+                                    Interlocked.Exchange(ref _stickyGameGatewayTcpSinceTicks, Stopwatch.GetTimestamp());
+                                    _stickyGameGatewayFails = 0;
+                                }
+                                else
+                                {
+                                    chosenTarget = GameProbeGateways[0];
+                                    probeMethod = "ICMP";
+                                }
+                            }
+                        }
+                    }
+
+                    bool ok = measuredRtt > 0;
+                    int avgRtt = 0;
+                    int jitterMs = 0;
+                    int lossPct = 0;
+                    lock (_gamePingLock)
+                    {
+                        _gamePingSamples[_gamePingSampleIdx] = ok ? measuredRtt : 0;
+                        _gamePingOkSamples[_gamePingSampleIdx] = ok;
+                        _gamePingSampleIdx = (_gamePingSampleIdx + 1) % _gamePingSamples.Length;
+                        if (_gamePingSampleCount < _gamePingSamples.Length) _gamePingSampleCount++;
+
+                        int okCount = 0;
+                        int failCount = 0;
+                        int prevOkRtt = -1;
+                        int jitterSum = 0;
+                        int jitterPairs = 0;
+                        int oldestIdx = (_gamePingSampleCount < _gamePingSamples.Length)
+                            ? 0
+                            : _gamePingSampleIdx;
+                        for (int i = 0; i < _gamePingSampleCount; i++)
+                        {
+                            int idx = (oldestIdx + i) % _gamePingSamples.Length;
+                            if (_gamePingOkSamples[idx])
+                            {
+                                int sample = _gamePingSamples[idx];
+                                okCount++;
+                                if (prevOkRtt > 0)
+                                {
+                                    jitterSum += Math.Abs(sample - prevOkRtt);
+                                    jitterPairs++;
+                                }
+                                prevOkRtt = sample;
+                            }
+                            else
+                            {
+                                failCount++;
+                            }
+                        }
+
+                        avgRtt = ok ? measuredRtt : 0;
+                        jitterMs = jitterPairs > 0 ? (int)Math.Round((double)jitterSum / jitterPairs) : 0;
+                        lossPct = _gamePingSampleCount > 0 ? ((failCount * 100) / _gamePingSampleCount) : 0;
+                    }
+
+                    string targetLabel = string.Equals(chosenTarget, GameProbeFallbackIp, StringComparison.Ordinal)
+                        ? GameProbeFallbackIp
+                        : "Valve EU";
+
+                    _activeGameProcessName = detectedGame ?? "";
+                    _lastGameProbeTarget = targetLabel;
+                    _lastGameProbeMethod = probeMethod;
+                    _lastGamePingRttMs = avgRtt;
+                    _lastGameJitterMs = jitterMs;
+                    _lastGameLossPct = lossPct;
+                    _hasGameProbeResult = true;
+
+                    SafeBeginInvoke(() =>
+                    {
+                        if (_exitingCleanly || IsDisposed) return;
+                        SyncGamesTelemetryTile();
+                        SyncCubeVisualState(instant: false);
+                        if (!IsUiPaused && (_activeFace == NetPulseCubeFace.Games || _activeFace == NetPulseCubeFace.Shield))
+                        {
+                            SafeInvalidate(_healthCardBounds);
+                        }
+                    });
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _gamePingInFlight, 0);
+                }
+            });
+        }
+
+        private static int TryIcmpPingRttMs(string hostIp, int timeoutMs)
+        {
+            try
+            {
+                using (Ping ping = new Ping())
+                {
+                    PingReply reply = ping.Send(hostIp, timeoutMs, GameIcmpPayload);
+                    if (reply != null && reply.Status == IPStatus.Success)
+                    {
+                        return Math.Max(1, (int)reply.RoundtripTime);
+                    }
+                }
+            }
+            catch { }
+            return -1;
+        }
+
+        private static int TryTcpConnectRttMs(string hostIp, int port, int timeoutMs)
+        {
+            Socket sock = null;
+            try
+            {
+                IPAddress ip;
+                if (!IPAddress.TryParse(hostIp, out ip)) return -1;
+                sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                sock.Blocking = false;
+                long startTs = Stopwatch.GetTimestamp();
+                try
+                {
+                    sock.Connect(new IPEndPoint(ip, port));
+                }
+                catch (SocketException se)
+                {
+                    if (se.SocketErrorCode != SocketError.WouldBlock &&
+                        se.SocketErrorCode != SocketError.InProgress &&
+                        se.SocketErrorCode != SocketError.AlreadyInProgress)
+                    {
+                        return -1;
+                    }
+                }
+
+                // Zero kernel WaitHandle allocation via Socket.Poll
+                bool writable = sock.Poll(timeoutMs * 1000, SelectMode.SelectWrite);
+                if (!writable) return -1;
+                int err = (int)sock.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error);
+                if (err != 0) return -1;
+                double ms = (Stopwatch.GetTimestamp() - startTs) * 1000.0 / Stopwatch.Frequency;
+                return Math.Max(1, (int)Math.Round(ms));
+            }
+            catch
+            {
+                return -1;
+            }
+            finally
+            {
+                if (sock != null)
+                {
+                    try { sock.Close(); } catch { }
                 }
             }
         }
@@ -1593,23 +1991,42 @@ namespace NetPulse.Bypass
 
             SyncVpnSnapshotLockFree();
             SyncGamesTelemetryTile();
-            SyncWarpSnapshotLockFree();
+            RefreshWorkingSetCache(force: false);
 
             EngineHealthSnapshot snap = null;
             try { snap = _engine.GetHealthSnapshot(); } catch { }
 
             if (snap != null)
             {
-                _cachedWorkingSetMb = snap.WorkingSetMb;
+                if (snap.WorkingSetMb > 0) _cachedWorkingSetMb = snap.WorkingSetMb;
                 _cachedUptimeSeconds = snap.UptimeSeconds;
                 _cachedDohProvider = !string.IsNullOrEmpty(snap.DohProvider)
                     ? snap.DohProvider
                     : (DohResolver.LastActiveProvider ?? "Авто");
+                _cachedStrategyWins = snap.HostStrategyCacheCount + snap.UserspaceStrategyCacheCount;
+                _cachedSelfHealCount = snap.SelfHealCount;
+                _cachedTcpFlows = snap.ActivePipes;
             }
             else
             {
                 _cachedDohProvider = DohResolver.LastActiveProvider ?? "Авто";
             }
+
+            try
+            {
+                if (_wintun != null && _wintun.IsRunning)
+                {
+                    _cachedRouteCount = _wintun.DynamicForeignRouteCount;
+                    _cachedTcpFlows = _wintun.ActiveTcpFlows;
+                    _cachedUdpSessions = _wintun.ActiveUdpSessions;
+                }
+                else
+                {
+                    _cachedRouteCount = 0;
+                    _cachedUdpSessions = 0;
+                }
+            }
+            catch { }
 
             if (_bypassActive && snap != null)
             {
@@ -1649,13 +2066,12 @@ namespace NetPulse.Bypass
 
                 if (_toolTip != null)
                 {
-                    string warpSummary = _cachedWarpSnap.StatusSummary ?? "";
                     string tip = (snap != null && !string.IsNullOrEmpty(snap.ActiveStrategySummary)
                         ? snap.ActiveStrategySummary
                         : NetPulseBuild.DisplayName);
-                    if (!string.IsNullOrEmpty(warpSummary))
+                    if (_hasGameProbeResult && _lastGamePingRttMs > 0)
                     {
-                        tip += "\r\nWARP Резерв: " + warpSummary;
+                        tip += "\r\nИгровой пинг: " + BuildGamePingDetailSubtitle();
                     }
                     if (!string.Equals(_lastTelemetryTip, tip, StringComparison.Ordinal))
                     {
@@ -1680,24 +2096,18 @@ namespace NetPulse.Bypass
             {
                 return "S|" + _cachedWorkingSetMb + "|" + FormatUptimeShort(_cachedUptimeSeconds) + "|" + (_cachedDohProvider ?? "");
             }
-            if (_activeFace == NetPulseCubeFace.WarpNet)
+            if (_activeFace == NetPulseCubeFace.SystemNet)
             {
-                long cdSec = _cachedWarpSnap.LastFailCooldownRemainingMs > 0
-                    ? ((_cachedWarpSnap.LastFailCooldownRemainingMs + 999) / 1000)
-                    : 0;
-                return "W|" + (_bypassActive ? 1 : 0) + "|" + (WintunHybridEngine.EnableWarpReserveFallback ? 1 : 0) + "|" +
-                    (_cachedWarpSnap.IsConnected ? 1 : 0) + "|" +
-                    _cachedWarpSnap.ActiveCarrierCount + "|" + _cachedWarpSnap.ActiveFlows + "|" +
-                    _cachedWarpSnap.ConsecutiveFailures + "|" + cdSec + "|" +
-                    (_cachedWarpSnap.StatusSummary ?? "") + "|" + (_cachedWarpSnap.ActiveEdgeIp ?? "") + "|" +
-                    (_cachedDohProvider ?? "");
+                return "N|" + (_bypassActive ? 1 : 0) + "|" + (IsWintunRunning() ? 1 : 0) + "|" +
+                    _cachedWorkingSetMb + "|" + FormatUptimeShort(_cachedUptimeSeconds) + "|" +
+                    (_cachedDohProvider ?? "") + "|" + _cachedStrategyWins + "|" + _cachedSelfHealCount + "|" +
+                    _cachedRouteCount + "|" + _cachedTcpFlows + "|" + _cachedUdpSessions;
             }
             if (_activeFace == NetPulseCubeFace.Shield)
             {
                 return "H|" + (_bypassActive ? 1 : 0) + "|" + (_vpnSyncActive ? 1 : 0) + "|" +
-                    (IsWintunRunning() ? 1 : 0) + "|" + (WintunHybridEngine.EnableWarpReserveFallback ? 1 : 0) + "|" +
+                    (IsWintunRunning() ? 1 : 0) + "|" + _cachedWorkingSetMb + "|" +
                     (_cachedDohProvider ?? "") + "|" +
-                    (_cachedWarpSnap.StatusSummary ?? "") + "|" +
                     _tileYouTube.Health + "|" + _tileShorts.Health + "|" + _tileSoundCloud.Health + "|" +
                     _tileDiscord.Health + "|" + _tileTelegram.Health + "|" + _tileYouTube.LatencyMs;
             }
@@ -1709,7 +2119,9 @@ namespace NetPulse.Bypass
             if (_activeFace == NetPulseCubeFace.Games)
             {
                 return "G|" + (_bypassActive ? 1 : 0) + "|" + (_vpnSyncActive ? 1 : 0) + "|" +
-                    (IsWintunRunning() ? 1 : 0) + "|" + (_acceleratorEnabled ? 1 : 0) + "|" + (_tileGames.StatusText ?? "");
+                    (IsWintunRunning() ? 1 : 0) + "|" + (_acceleratorEnabled ? 1 : 0) + "|" +
+                    (_hasGameProbeResult ? 1 : 0) + "|" + _lastGamePingRttMs + "|" + _lastGameJitterMs + "|" +
+                    _lastGameLossPct + "|" + (_activeGameProcessName ?? "") + "|" + (_tileGames.StatusText ?? "");
             }
             return "L|" + Volatile.Read(ref _totalLogEventsCount);
         }
@@ -1861,17 +2273,17 @@ namespace NetPulse.Bypass
                                     Interlocked.Exchange(ref _nextWintunRecoveryTicks, 0);
                                     if (WinDivertNative.IsWindowsArm64())
                                     {
-                                        statusText = "Wintun ARM64 активен · игры напрямую (0 мс)";
+                                        statusText = "Wintun ARM64 активен · прямой UDP";
                                     }
                                     else
                                     {
                                         statusText = accelEnabled
-                                            ? "Wintun и ускоритель сети активны · игры 0 мс"
-                                            : "Wintun активен · игры напрямую (0 мс)";
+                                            ? "Wintun и ускоритель сети активны · прямой UDP"
+                                            : "Wintun активен · прямой UDP";
                                     }
                                     statusClr = NetPulse7Theme.Emerald;
                                     trayText = NetPulseBuild.DisplayName + " — Wintun";
-                                    OnEngineLog(UnifiedEngineTag + " поднят (0 мс в играх · античиты совместимы).");
+                                    OnEngineLog(UnifiedEngineTag + " поднят (прямой UDP · античиты совместимы).");
                                 }
                                 else if (TryStartSystemPacProxy(out pacErr))
                                 {
@@ -1994,7 +2406,6 @@ namespace NetPulse.Bypass
                     }
 
                     SyncGamesTelemetryTile();
-                    SyncWarpSnapshotLockFree();
                     SyncCubeVisualState(instant: false);
 
                     UpdateDwmBorderAccentSafe();
@@ -2018,6 +2429,7 @@ namespace NetPulse.Bypass
                     if (_bypassActive && !_vpnSyncActive)
                     {
                         ProbeServicesAsync(silent: true, initialDelayMs: 600);
+                        ProbeGameTelemetryAsync(force: false);
                     }
                 });
             });
@@ -2064,7 +2476,6 @@ namespace NetPulse.Bypass
                     _statusColor = NetPulse7Theme.TextSecondary;
                     ResetHealthTiles();
                     SyncGamesTelemetryTile();
-                    SyncWarpSnapshotLockFree();
                     SyncCubeVisualState(instant: false);
                     UpdateDwmBorderAccentSafe();
                     UpdateTrayVisuals();
@@ -2163,7 +2574,6 @@ namespace NetPulse.Bypass
                     }
 
                     SyncGamesTelemetryTile();
-                    SyncWarpSnapshotLockFree();
                     SyncCubeVisualState(instant: false);
                     UpdateDwmBorderAccentSafe();
                     UpdateTrayVisuals();
@@ -2626,30 +3036,6 @@ namespace NetPulse.Bypass
             SetAutostartAsync(_autostartToggle != null && _autostartToggle.Checked);
         }
 
-        private void SetWarpReserveFallbackUi(bool enabled)
-        {
-            if (_wintun != null)
-            {
-                _wintun.SetWarpReserveFallbackEnabled(enabled);
-            }
-            else
-            {
-                WintunHybridEngine.EnableWarpReserveFallback = enabled;
-            }
-
-            SyncWarpSnapshotLockFree();
-            SyncCubeVisualState(instant: false);
-            _lastDockStateKey = "";
-            _statusMessage = enabled
-                ? "WARP Резерв включён (опциональный резерв при сбое обхода)"
-                : ("WARP Резерв: " + WintunHybridEngine.WarpReserveDisabledStatusSummary);
-            _statusColor = enabled ? NetPulse7Theme.Cyan : NetPulse7Theme.TextSecondary;
-            OnEngineLog(enabled
-                ? "WARP Резерв включён пользователем (резервный канал MASQUE)."
-                : "WARP Резерв отключён (чистый нативный обход, 0 WARP-каналов).");
-            SafeInvalidate();
-        }
-
         private void OnMinimizeToTrayToggled(object sender, EventArgs e)
         {
             if (_suppressToggleEvents) return;
@@ -2757,16 +3143,16 @@ namespace NetPulse.Bypass
                 }
                 if (_wintun != null)
                 {
-                    WarpHealthSnapshot warpSnap = _wintun.GetWarpHealthSnapshot();
-                    string warpDiagSummary = !string.IsNullOrEmpty(warpSnap.StatusSummary)
-                        ? warpSnap.StatusSummary
-                        : (WintunHybridEngine.EnableWarpReserveFallback ? "Ожидание" : WintunHybridEngine.WarpReserveDisabledStatusSummary);
-                    sb.AppendLine("WARP Reserve: " + warpDiagSummary +
-                        " | OptIn=" + WintunHybridEngine.EnableWarpReserveFallback +
-                        " | Carriers=" + warpSnap.ActiveCarrierCount +
-                        " | Flows=" + warpSnap.ActiveFlows +
-                        " | Failures=" + warpSnap.ConsecutiveFailures +
-                        " | CooldownMs=" + warpSnap.LastFailCooldownRemainingMs);
+                    sb.AppendLine("Network: Mode=Native | Routes=" + _wintun.DynamicForeignRouteCount +
+                        " | TcpFlows=" + _wintun.ActiveTcpFlows +
+                        " | UdpSessions=" + _wintun.ActiveUdpSessions +
+                        " | StrategyWins=" + _cachedStrategyWins +
+                        " | Heals=" + _cachedSelfHealCount);
+                }
+                if (_hasGameProbeResult)
+                {
+                    sb.AppendLine("GamePing: " + BuildGamePingDetailSubtitle() +
+                        " | ActiveGame=" + (string.IsNullOrEmpty(_activeGameProcessName) ? "none" : _activeGameProcessName));
                 }
                 if (_logListBox != null && !_logListBox.IsDisposed && _logListBox.Items.Count > 0)
                 {
@@ -3042,7 +3428,7 @@ namespace NetPulse.Bypass
             {
                 if (_powerBounds.Contains(pt)) return 1;
                 if (_shieldServicesChipBounds.Contains(pt)) return 9;
-                if (_shieldWarpChipBounds.Contains(pt)) return 10;
+                if (_shieldNetChipBounds.Contains(pt)) return 10;
                 if (_telegramBtnBounds.Contains(pt)) return 5;
                 if (_probeBtnBounds.Contains(pt)) return 6;
             }
@@ -3055,11 +3441,10 @@ namespace NetPulse.Bypass
             {
                 if (_gamesAccelToggleBounds.Contains(pt)) return 12;
             }
-            else if (_activeFace == NetPulseCubeFace.WarpNet)
+            else if (_activeFace == NetPulseCubeFace.SystemNet)
             {
-                if (_warpReserveToggleBounds.Contains(pt)) return 21;
-                if (_warpRefreshBtnBounds.Contains(pt)) return 13;
-                if (_warpProbeBtnBounds.Contains(pt)) return 14;
+                if (_netRefreshBtnBounds.Contains(pt)) return 13;
+                if (_netProbeBtnBounds.Contains(pt)) return 14;
             }
             else if (_activeFace == NetPulseCubeFace.Settings)
             {
@@ -3206,7 +3591,7 @@ namespace NetPulse.Bypass
             }
             else if (hit == 10)
             {
-                SelectCubeFace(NetPulseCubeFace.WarpNet, false);
+                SelectCubeFace(NetPulseCubeFace.SystemNet, false);
             }
             else if (hit == 12)
             {
@@ -3232,10 +3617,6 @@ namespace NetPulse.Bypass
             else if (hit == 17 || hit == 19)
             {
                 OnCopyDiagnosticsClicked(this, EventArgs.Empty);
-            }
-            else if (hit == 21)
-            {
-                SetWarpReserveFallbackUi(!WintunHybridEngine.EnableWarpReserveFallback);
             }
         }
 
@@ -3323,6 +3704,7 @@ namespace NetPulse.Bypass
                 UpdateDwmBorderAccentSafe();
                 if (_advancedExpanded || _activeFace == NetPulseCubeFace.Logs) FlushUiLogBatch();
                 RefreshTelemetrySummary();
+                if (!_hasGameProbeResult) ProbeGameTelemetryAsync(force: false);
                 SafeInvalidate();
             }
         }
@@ -3417,9 +3799,9 @@ namespace NetPulse.Bypass
             {
                 DrawGamesDock(g, d, heroModel.State);
             }
-            else if (_activeFace == NetPulseCubeFace.WarpNet)
+            else if (_activeFace == NetPulseCubeFace.SystemNet)
             {
-                DrawWarpNetDock(g, d);
+                DrawNetworkDock(g, d);
             }
             else if (_activeFace == NetPulseCubeFace.Settings)
             {
@@ -3522,7 +3904,7 @@ namespace NetPulse.Bypass
             // Middle 3-chip live summary row
             string engineVal = !_bypassActive
                 ? "Выключен"
-                : (_vpnSyncActive ? "VPN Sync" : (IsWintunRunning() ? "Wintun · 0 мс" : "Прокси"));
+                : (_vpnSyncActive ? "VPN Sync" : (IsWintunRunning() ? "Wintun · прямой" : "Прокси"));
             Color engineClr = !_bypassActive
                 ? NetPulse7Theme.TextMuted
                 : (_vpnSyncActive ? NetPulse7Theme.Cyan : (IsWintunRunning() ? NetPulse7Theme.Emerald : NetPulse7Theme.Amber));
@@ -3545,18 +3927,12 @@ namespace NetPulse.Bypass
                 : (okCount >= 4 ? NetPulse7Theme.Emerald : NetPulse7Theme.Amber);
             DrawSummaryChip(g, _shieldServicesChipBounds, "СЕРВИСЫ", srvVal, srvClr, _hoverTarget == 9);
 
-            bool warpOptInShield = WintunHybridEngine.EnableWarpReserveFallback;
-            string warpVal = !warpOptInShield
-                ? WintunHybridEngine.WarpReserveDisabledStatusSummary
-                : (string.IsNullOrEmpty(_cachedWarpSnap.StatusSummary)
-                    ? (_bypassActive ? "Готов (резерв)" : "Отключён")
-                    : _cachedWarpSnap.StatusSummary);
-            Color warpClr = !_bypassActive
+            long netRamMb = _cachedWorkingSetMb;
+            string netVal = netRamMb > 0 ? (netRamMb + " МБ") : (_bypassActive ? "DoH OK" : "—");
+            Color netClr = !_bypassActive
                 ? NetPulse7Theme.TextMuted
-                : (!warpOptInShield
-                    ? NetPulse7Theme.TextSecondary
-                    : (_cachedWarpSnap.IsConnected ? NetPulse7Theme.Emerald : (_cachedWarpSnap.IsLastInitFailed ? NetPulse7Theme.Amber : NetPulse7Theme.TextSecondary)));
-            DrawSummaryChip(g, _shieldWarpChipBounds, "WARP РЕЗЕРВ", warpVal, warpClr, _hoverTarget == 10);
+                : ((netRamMb > 0 && netRamMb <= 50) ? NetPulse7Theme.Emerald : ((netRamMb > 0 && netRamMb <= 85) ? NetPulse7Theme.Cyan : NetPulse7Theme.Amber));
+            DrawSummaryChip(g, _shieldNetChipBounds, "СЕТЬ", netVal, netClr, _hoverTarget == 10);
 
             // Bottom 2-button bar: 1-click Telegram + Probe
             NetPulse7Renderer.DrawTelegramCtaButton(g, _telegramBtnBounds, _hoverTarget == 5, "SOCKS5", _uiRes);
@@ -3625,10 +4001,35 @@ namespace NetPulse.Bypass
                 : (_vpnSyncActive ? NetPulse7Theme.Cyan : (IsWintunRunning() ? NetPulse7Theme.Emerald : NetPulse7Theme.Amber));
             NetPulse7Icons.DrawServiceGlyph(g, TelemetryTileKind.GamesAntiCheat, glyphRect, badgeColor, _uiRes.Scale);
 
-            string pillText = !_bypassActive
-                ? "ВЫКЛ"
-                : (_vpnSyncActive ? "VPN SYNC" : (IsWintunRunning() ? "0 МС · WINTUN" : "ПРОКСИ"));
-            int pillW = S(96);
+            int gRtt = _lastGamePingRttMs;
+            int gJit = _lastGameJitterMs;
+            int gLoss = _lastGameLossPct;
+            string gGame = _activeGameProcessName;
+            string pillText;
+            if (!_bypassActive)
+            {
+                pillText = gRtt > 0 ? (gRtt + " МС") : "ВЫКЛ";
+            }
+            else if (_vpnSyncActive)
+            {
+                pillText = gRtt > 0 ? ("VPN · " + gRtt + " МС") : "VPN SYNC";
+            }
+            else if (IsWintunRunning())
+            {
+                if (!string.IsNullOrEmpty(gGame) && gRtt > 0)
+                    pillText = ShortenGameLabel(gGame).ToUpperInvariant() + " · " + gRtt + " МС";
+                else if (gRtt > 0)
+                    pillText = gRtt + " МС · WINTUN";
+                else if (_hasGameProbeResult)
+                    pillText = "ТАЙМАУТ";
+                else
+                    pillText = "WINTUN · —";
+            }
+            else
+            {
+                pillText = "ПРОКСИ";
+            }
+            int pillW = S(112);
             int pillH = S(22);
             Rectangle pillRect = new Rectangle(d.Right - pad - pillW, d.Y + S(11), pillW, pillH);
             Color pillFill = !_bypassActive
@@ -3681,100 +4082,95 @@ namespace NetPulse.Bypass
             g.DrawString(UnifiedEngineTag, _uiRes.MonoSmallFont, _uiRes.TextSecondaryBrush, leftBox, _uiRes.CenterFormat);
 
             NetPulse7Renderer.FillRoundedSolid(g, rightBox, S(5), NetPulse7Theme.BgTop, NetPulse7Theme.CardBorder, _uiRes.SF(1.0f));
-            string udpText = "UDP: " + (_bypassActive ? "0 мс · прямой" : "штатный");
-            g.DrawString(udpText, _uiRes.MonoSmallFont, _bypassActive ? _uiRes.EmeraldBrush : _uiRes.TextMutedBrush, rightBox, _uiRes.CenterFormat);
+            string udpText;
+            if (gRtt > 0)
+            {
+                udpText = "UDP: " + gRtt + " мс ±" + gJit + (gLoss > 0 ? (" · -" + gLoss + "%") : "");
+            }
+            else if (_hasGameProbeResult)
+            {
+                udpText = "UDP: таймаут";
+            }
+            else
+            {
+                udpText = "UDP: " + (_bypassActive ? "прямой" : "штатный");
+            }
+            Brush udpBr = (gRtt > 0 && gLoss == 0 && gRtt < 120)
+                ? _uiRes.EmeraldBrush
+                : ((gRtt > 0 || _bypassActive) ? _uiRes.AmberBrush : _uiRes.TextMutedBrush);
+            g.DrawString(udpText, _uiRes.MonoSmallFont, udpBr, rightBox, _uiRes.CenterFormat);
         }
 
-        private void DrawWarpNetDock(Graphics g, Rectangle d)
+        private void DrawNetworkDock(Graphics g, Rectangle d)
         {
             int pad = S(12);
             int innerW = Math.Max(S(160), d.Width - pad * 2);
-            WarpHealthSnapshot ws = _cachedWarpSnap;
-            bool warpOptIn = WintunHybridEngine.EnableWarpReserveFallback;
+            bool wintunUp = IsWintunRunning();
 
-            // Opt-in WARP Reserve toggle row (default OFF: pure native bypass with 0 WARP dials/RAM)
-            bool warpActive = _bypassActive && warpOptIn && (ws.IsConnected || ws.ActiveCarrierCount > 0);
-            bool warpFail = _bypassActive && warpOptIn && ws.IsLastInitFailed && ws.LastFailCooldownRemainingMs > 0;
-            Color badgeClr = (!_bypassActive || !warpOptIn)
+            // Header strip: pure native network status
+            g.DrawString("СЕТЬ · НАТИВНЫЙ ОБХОД", _uiRes.TableHeaderFont, _uiRes.TextMutedBrush,
+                new RectangleF(d.X + pad, d.Y + S(6), Math.Max(S(100), innerW - S(94)), S(22)), _uiRes.LeftMidTrimFormat);
+
+            string pillText = !_bypassActive
+                ? "ВЫКЛ"
+                : (_vpnSyncActive ? "VPN SYNC" : (wintunUp ? "WINTUN" : "ПРОКСИ"));
+            Color pillClr = !_bypassActive
                 ? NetPulse7Theme.TextMuted
-                : (warpActive ? NetPulse7Theme.Emerald : (warpFail ? NetPulse7Theme.Amber : NetPulse7Theme.Cyan));
+                : (_vpnSyncActive ? NetPulse7Theme.Cyan : (wintunUp ? NetPulse7Theme.Emerald : NetPulse7Theme.Amber));
+            Color pillFill = !_bypassActive
+                ? NetPulse7Theme.BgTop
+                : (_vpnSyncActive ? NetPulse7Theme.CyanDeep : (wintunUp ? NetPulse7Theme.EmeraldDeep : NetPulse7Theme.AmberDeep));
+            Color pillBorder = !_bypassActive
+                ? NetPulse7Theme.CardBorder
+                : (_vpnSyncActive ? NetPulse7Theme.CyanBorder : (wintunUp ? NetPulse7Theme.EmeraldBorder : NetPulse7Theme.AmberBorder));
+            Rectangle pillRect = new Rectangle(d.Right - pad - S(84), d.Y + S(7), S(84), S(20));
+            NetPulse7Renderer.FillRoundedSolid(g, pillRect, S(4), pillFill, pillBorder, _uiRes.SF(1.0f));
+            g.DrawString(pillText, _uiRes.MonoBadgeFont, _uiRes.ResolveBrushForColor(pillClr), pillRect, _uiRes.CenterFormat);
 
-            NetPulse7Renderer.DrawDockToggleRow(
-                g,
-                _warpReserveToggleBounds,
-                warpOptIn ? "WARP Резерв (включён)" : "WARP Резерв · Отключён (чистый обход)",
-                warpOptIn ? "Опциональный резервный туннель при сбое обхода" : "100% нативный обход NetPulse · 0 WARP-каналов и 0 МБ ОЗУ",
-                warpOptIn,
-                true,
-                _hoverTarget == 21,
-                _uiRes);
+            g.DrawLine(_uiRes.DividerPen, d.X + pad, d.Y + S(32), d.Right - pad, d.Y + S(32));
 
-            g.DrawLine(_uiRes.DividerPen, d.X + pad, d.Y + S(44), d.Right - pad, d.Y + S(44));
-
-            // 2x2 architectural metrics grid
+            // 2x2 architectural native telemetry cards
             int cellGap = S(6);
             int cellW = (innerW - cellGap) / 2;
-            int cellH = S(42);
-            int row1Y = d.Y + S(50);
-            int row2Y = row1Y + cellH + S(6);
+            int cellH = S(46);
+            int row1Y = d.Y + S(40);
+            int row2Y = row1Y + cellH + S(8);
 
-            string statusVal = !warpOptIn
-                ? WintunHybridEngine.WarpReserveDisabledStatusSummary
-                : (string.IsNullOrEmpty(ws.StatusSummary)
-                    ? (_bypassActive ? "Готов (резерв)" : "Отключён")
-                    : ws.StatusSummary);
-            DrawSummaryChip(g, new Rectangle(d.X + pad, row1Y, cellW, cellH), "WARP РЕЗЕРВ", statusVal,
-                !warpOptIn ? NetPulse7Theme.TextSecondary : badgeClr, false);
-
-            string edgeVal;
-            if (!warpOptIn)
-            {
-                edgeVal = "0c/0f · чистый обход";
-            }
-            else
-            {
-                string edgeIp = string.IsNullOrEmpty(ws.ActiveEdgeIp) ? "Авто (Anycast)" : ws.ActiveEdgeIp;
-                edgeVal = edgeIp + " · " + ws.ActiveCarrierCount + "c/" + ws.ActiveFlows + "f";
-            }
-            DrawSummaryChip(g, new Rectangle(d.X + pad + cellW + cellGap, row1Y, innerW - cellW - cellGap, cellH),
-                "EDGE / КАНАЛЫ", edgeVal, warpActive ? NetPulse7Theme.Emerald : NetPulse7Theme.TextSecondary, false);
-
+            // Card 1: DoH Provider
             string dohVal = string.IsNullOrEmpty(_cachedDohProvider) ? (DohResolver.LastActiveProvider ?? "Авто") : _cachedDohProvider;
-            DrawSummaryChip(g, new Rectangle(d.X + pad, row2Y, cellW, cellH),
+            DrawSummaryChip(g, new Rectangle(d.X + pad, row1Y, cellW, cellH),
                 "DoH ПРОВАЙДЕР", dohVal, _bypassActive ? NetPulse7Theme.Cyan : NetPulse7Theme.TextMuted, false);
 
-            string reasonVal;
-            Color reasonClr;
-            if (!warpOptIn)
-            {
-                reasonVal = "0 WARP-запросов · 0 МБ";
-                reasonClr = NetPulse7Theme.TextSecondary;
-            }
-            else if (ws.LastFailCooldownRemainingMs > 0)
-            {
-                long sec = Math.Max(1, (ws.LastFailCooldownRemainingMs + 999) / 1000);
-                reasonVal = "Пауза " + sec + "с" + (!string.IsNullOrEmpty(ws.LastFailureReason) ? (" · " + ws.LastFailureReason) : "");
-                reasonClr = NetPulse7Theme.Amber;
-            }
-            else if (!string.IsNullOrEmpty(ws.LastFailureReason))
-            {
-                reasonVal = ws.LastFailureReason;
-                reasonClr = NetPulse7Theme.Amber;
-            }
-            else
-            {
-                reasonVal = ws.ConsecutiveFailures > 0 ? ("Сбоев: " + ws.ConsecutiveFailures) : "Без ошибок (0)";
-                reasonClr = ws.ConsecutiveFailures > 0 ? NetPulse7Theme.Amber : NetPulse7Theme.Emerald;
-            }
+            // Card 2: Active Strategy / Wins
+            string stratVal = _cachedStrategyWins > 0
+                ? ("Кэш " + _cachedStrategyWins + (_cachedSelfHealCount > 0 ? (" · H:" + _cachedSelfHealCount) : ""))
+                : (_bypassActive ? "Нативный" : "Ожидание");
+            DrawSummaryChip(g, new Rectangle(d.X + pad + cellW + cellGap, row1Y, innerW - cellW - cellGap, cellH),
+                "СТРАТЕГИЯ / WINS", stratVal, _bypassActive ? NetPulse7Theme.Emerald : NetPulse7Theme.TextSecondary, false);
+
+            // Card 3: Routes / Flows
+            string flowVal = wintunUp
+                ? (_cachedRouteCount + " маршр · " + _cachedTcpFlows + "T/" + _cachedUdpSessions + "U")
+                : (_cachedTcpFlows > 0 ? ("0 маршр · " + _cachedTcpFlows + "T") : "0 маршр · 0 потоков");
+            DrawSummaryChip(g, new Rectangle(d.X + pad, row2Y, cellW, cellH),
+                "МАРШРУТЫ / ПОТОКИ", flowVal, wintunUp ? NetPulse7Theme.Emerald : NetPulse7Theme.TextSecondary, false);
+
+            // Card 4: RAM / Uptime
+            long ramMb = _cachedWorkingSetMb;
+            string upStr = FormatUptimeShort(_cachedUptimeSeconds);
+            string ramVal = (ramMb > 0 ? (ramMb + " МБ") : "—") + " · " + upStr;
+            Color ramClr = (ramMb > 0 && ramMb <= 50)
+                ? NetPulse7Theme.Emerald
+                : ((ramMb > 0 && ramMb <= 85) ? NetPulse7Theme.Cyan : NetPulse7Theme.Amber);
             DrawSummaryChip(g, new Rectangle(d.X + pad + cellW + cellGap, row2Y, innerW - cellW - cellGap, cellH),
-                "СОСТОЯНИЕ / ПРИЧИНА", reasonVal, reasonClr, false);
+                "ОЗУ / UPTIME", ramVal, ramClr, false);
 
             // Bottom buttons: Обновить сеть + Проверить
             bool busyRefresh = Volatile.Read(ref _refreshInFlight) != 0 || Volatile.Read(ref _transitionInFlight) != 0;
             bool busyProbe = Volatile.Read(ref _probeInFlight) != 0;
             NetPulse7Renderer.DrawDockActionButton(
                 g,
-                _warpRefreshBtnBounds,
+                _netRefreshBtnBounds,
                 busyRefresh ? "Обновление..." : "Обновить сеть",
                 PillGlyphKind.Refresh,
                 _hoverTarget == 13,
@@ -3783,7 +4179,7 @@ namespace NetPulse.Bypass
                 _uiRes);
             NetPulse7Renderer.DrawDockActionButton(
                 g,
-                _warpProbeBtnBounds,
+                _netProbeBtnBounds,
                 busyProbe ? "Проверка..." : "Проверить",
                 PillGlyphKind.Probe,
                 _hoverTarget == 14,
@@ -3850,11 +4246,8 @@ namespace NetPulse.Bypass
             long wsMb = _cachedWorkingSetMb;
             if (wsMb <= 0)
             {
-                try
-                {
-                    using (Process p = Process.GetCurrentProcess()) { wsMb = Math.Max(1, p.WorkingSet64 / (1024L * 1024L)); }
-                }
-                catch { }
+                RefreshWorkingSetCache(force: false);
+                wsMb = _cachedWorkingSetMb;
             }
             string upStr = FormatUptimeShort(_cachedUptimeSeconds);
             string line1 = string.Format("{0} · RAM: {1} МБ · Аптайм: {2}", NetPulseBuild.DisplayName, wsMb, upStr);
@@ -4130,9 +4523,14 @@ namespace NetPulse.Bypass
         public NetPulseCubeFace ActiveCubeFace { get { return _activeFace; } }
         internal ContextMenuStrip TrayMenuForTest { get { return _trayMenu; } }
         internal Rectangle TelegramButtonBoundsForTest { get { return _telegramBtnBounds; } }
-        internal Rectangle WarpReserveToggleBoundsForTest { get { return _warpReserveToggleBounds; } }
-        internal string CachedWarpStatusSummaryForTest { get { SyncWarpSnapshotLockFree(); return _cachedWarpSnap.StatusSummary ?? ""; } }
-        internal void SetWarpReserveEnabledForTest(bool enabled) { SetWarpReserveFallbackUi(enabled); }
+        internal Rectangle ShieldNetChipBoundsForTest { get { return _shieldNetChipBounds; } }
+        internal Rectangle NetRefreshButtonBoundsForTest { get { return _netRefreshBtnBounds; } }
+        internal Rectangle NetProbeButtonBoundsForTest { get { return _netProbeBtnBounds; } }
+        public int GamePingMsForTest { get { return _lastGamePingRttMs; } }
+        public int GameJitterMsForTest { get { return _lastGameJitterMs; } }
+        public int GameLossPctForTest { get { return _lastGameLossPct; } }
+        public string ActiveGameProcessForTest { get { return _activeGameProcessName ?? ""; } }
+        public long CachedWorkingSetMbForTest { get { return _cachedWorkingSetMb; } }
         public Rectangle DrawerToggleBoundsForTest { get { return _drawerToggleBounds; } }
         public Rectangle StatusBoundsForTest { get { return _statusBounds; } }
         public Rectangle HealthCardBoundsForTest { get { return _healthCardBounds; } }
@@ -4244,6 +4642,14 @@ namespace NetPulse.Bypass
                 try { _pulseTimer.Stop(); } catch { }
                 try { _pulseTimer.Dispose(); } catch { }
                 _pulseTimer = null;
+            }
+
+            if (_gamePingTimer != null)
+            {
+                try { _gamePingTimer.Stop(); } catch { }
+                try { _gamePingTimer.Tick -= OnGamePingTimerTick; } catch { }
+                try { _gamePingTimer.Dispose(); } catch { }
+                _gamePingTimer = null;
             }
 
             System.Threading.Timer watchdogTimer = Interlocked.Exchange(ref _wintunWatchdogTimer, null);

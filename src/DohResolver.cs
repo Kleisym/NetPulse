@@ -337,18 +337,18 @@ namespace NetPulse.Bypass
             catch { return false; }
         }
 
-        private const int MaxAddressCacheEntries = 2048;
-        private const int PrunedAddressCacheTarget = 1536;
-        private const int MaxWireCacheEntries = 2048;
-        private const int PrunedWireCacheTarget = 1536;
+        private const int MaxAddressCacheEntries = 1024;
+        private const int PrunedAddressCacheTarget = 768;
+        private const int MaxWireCacheEntries = 1024;
+        private const int PrunedWireCacheTarget = 768;
         private const int MaxPooledTlsPerEndpoint = 2;
-        public const int DohMaxConnectionsPerEndpoint = 12;
-        internal const int DohKeepAliveDrainMinFreeSlots = 4;
+        public const int DohMaxConnectionsPerEndpoint = 4;
+        internal const int DohKeepAliveDrainMinFreeSlots = 2;
         public const int DohServicePointLeaseTimeoutMs = 90000;
         public const int DohServicePointMaxIdleTimeMs = 120000;
         public const int KeepWarmMaxConcurrency = 2;
-        internal const int RawTlsFallbackDelayMs = 180;
-        internal const int RawTlsEcsFallbackDelayMs = 210;
+        internal const int RawTlsFallbackDelayMs = 80;
+        internal const int RawTlsEcsFallbackDelayMs = 95;
         internal const int GgcSiblingPreWarmMaxNode = 5;
         internal static int MaxPooledTlsPerEndpointForTest => MaxPooledTlsPerEndpoint;
         private const int MaxBypassTargetIps = 4096;
@@ -485,10 +485,26 @@ namespace NetPulse.Bypass
         private static int _keepWarmProcessExitHooked;
 
         public const int WireReplyMinTtlSeconds = 30;
-        public const int WireReplyMaxTtlSeconds = 120;
+        public const int WireReplyMaxTtlSeconds = 300;
         public const int StaleGraceSeconds = 300;
         public const int StaleReplyWireTtlSeconds = 15;
-        public const int KeepWarmIntervalSeconds = 45;
+        public const int KeepWarmIntervalSeconds = 180;
+        public const int KeepWarmIdlePauseSeconds = 300;
+        public const int KeepWarmTopDomainLimit = 15;
+        public const int NxDomainNegativeCacheTtlSeconds = 15;
+        public const int TransientNegativeCacheTtlSeconds = 2;
+        private static readonly long BypassTargetClassTtlTicks = TimeSpan.FromMinutes(30).Ticks;
+        private static long _lastDnsActivityTicks = DateTime.UtcNow.Ticks;
+
+        private static void MarkDnsActivity()
+        {
+            long now = DateTime.UtcNow.Ticks;
+            long prev = Volatile.Read(ref _lastDnsActivityTicks);
+            if (now - prev >= TimeSpan.TicksPerSecond)
+            {
+                Interlocked.Exchange(ref _lastDnsActivityTicks, now);
+            }
+        }
 
         public static readonly string[] CoreKeepWarmDomains = new string[]
         {
@@ -857,16 +873,15 @@ namespace NetPulse.Bypass
                     return Math.Max(FastDohHedgeDelayMs, Math.Min(YoutubeGgcDohHedgeMaxMs, ema + 15));
                 }
             }
-            return Math.Max(FastDohHedgeDelayMs, Math.Min(180, ema + 25));
+            return Math.Max(FastDohHedgeDelayMs, Math.Min(65, ema + 25));
         }
 
         internal static int ComputeRawTlsFallbackDelayMs(bool ecsSensitive)
         {
             if (!HasAnyHealthyDohUrl()) return 0;
-            int baseDelay = ecsSensitive ? RawTlsEcsFallbackDelayMs : RawTlsFallbackDelayMs;
-            int primaryEma = GetBestHealthyDohEmaRttMs(0);
-            int adaptive = primaryEma > 0 ? Math.Min(450, primaryEma * 3) : baseDelay;
-            return Math.Max(baseDelay, adaptive);
+            // Keep healthy DoH fallback pinned to baseDelay (80ms / 95ms) so fast EMA samples
+            // don't prematurely trigger raw TLS fallback when a cold or ECS lookup takes 60-90ms.
+            return ecsSensitive ? RawTlsEcsFallbackDelayMs : RawTlsFallbackDelayMs;
         }
         internal static void ResetHttpRecycleCooldownForTest() => Interlocked.Exchange(ref _lastHttpRecycleTicks, 0);
         internal static void TriggerHttpPoolFailureForTest(string url) => RecordHttpPoolFailure(url);
@@ -993,8 +1008,11 @@ namespace NetPulse.Bypass
                                  TelegramWssFront.PrewarmedWsPool.IsActive;
             if (!explicitMode && !enginesActive)
                 return;
-            // Skip background DoH sweeps while paused for a third-party full-tunnel VPN (zero idle churn/DNS clash)
+            // Skip background DoH sweeps while paused for a third-party full-tunnel VPN or >5 min idle (zero idle churn/DNS clash)
             if (!explicitMode && NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive)
+                return;
+            long wallNowTicks = DateTime.UtcNow.Ticks;
+            if (!explicitMode && (wallNowTicks - Volatile.Read(ref _lastDnsActivityTicks)) >= TimeSpan.FromSeconds(KeepWarmIdlePauseSeconds).Ticks)
                 return;
 
             if (Interlocked.CompareExchange(ref _keepWarmInFlight, 1, 0) != 0)
@@ -1003,12 +1021,12 @@ namespace NetPulse.Bypass
             long epoch = Interlocked.Read(ref _networkEpoch);
             long nowTicks = NowUtcTicks();
             long refreshLeadTicks = TimeSpan.FromSeconds(60).Ticks;
-            long staleGraceTicks = TimeSpan.FromSeconds(StaleGraceSeconds).Ticks;
 
-            var dueDomains = new List<string>(CoreKeepWarmDomains.Length + 6);
+            int maxKeepWarm = Math.Min(CoreKeepWarmDomains.Length, KeepWarmTopDomainLimit);
+            var dueDomains = new List<string>(maxKeepWarm);
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            for (int i = 0; i < CoreKeepWarmDomains.Length; i++)
+            for (int i = 0; i < maxKeepWarm; i++)
             {
                 string d = CoreKeepWarmDomains[i];
                 string key = d + "|1";
@@ -1017,27 +1035,6 @@ namespace NetPulse.Bypass
                     (e.ExpiresAtTicks - nowTicks) <= refreshLeadTicks)
                 {
                     if (seen.Add(d)) dueDomains.Add(d);
-                }
-            }
-
-            // Also keep up to 6 active YouTube/Shorts GGC shards warm in tray for <1ms playback resume
-            int ggcAdded = 0;
-            foreach (var kv in WireCache)
-            {
-                if (ggcAdded >= 6) break;
-                string k = kv.Key;
-                WireCacheEntry e = kv.Value;
-                if (e == null || !k.EndsWith("|1", StringComparison.Ordinal)) continue;
-                string host = k.Substring(0, k.Length - 2);
-                if (!host.EndsWith(".googlevideo.com", StringComparison.OrdinalIgnoreCase)) continue;
-                if ((e.ExpiresAtTicks - nowTicks) <= refreshLeadTicks &&
-                    (nowTicks - e.ExpiresAtTicks) < staleGraceTicks)
-                {
-                    if (seen.Add(host))
-                    {
-                        dueDomains.Add(host);
-                        ggcAdded++;
-                    }
                 }
             }
 
@@ -1276,45 +1273,69 @@ namespace NetPulse.Bypass
         private static readonly ConcurrentDictionary<string, long> StrictTspuIpv6s =
             new ConcurrentDictionary<string, long>();
 
-        private static readonly ConcurrentDictionary<uint, byte> CachedDomesticOrAntiCheatIpv4s =
-            new ConcurrentDictionary<uint, byte>();
+        private static readonly ConcurrentDictionary<uint, long> CachedDomesticOrAntiCheatIpv4s =
+            new ConcurrentDictionary<uint, long>();
 
-        private static readonly ConcurrentDictionary<uint, byte> CachedAntiCheatIpv4s =
-            new ConcurrentDictionary<uint, byte>();
+        private static readonly ConcurrentDictionary<uint, long> CachedAntiCheatIpv4s =
+            new ConcurrentDictionary<uint, long>();
 
-        private static readonly ConcurrentDictionary<uint, byte> CachedPassthroughGameIpv4s =
-            new ConcurrentDictionary<uint, byte>();
+        private static readonly ConcurrentDictionary<uint, long> CachedPassthroughGameIpv4s =
+            new ConcurrentDictionary<uint, long>();
 
-        private static readonly ConcurrentDictionary<Ipv6Key128, byte> CachedDomesticOrAntiCheatIpv6s =
-            new ConcurrentDictionary<Ipv6Key128, byte>();
+        private static readonly ConcurrentDictionary<Ipv6Key128, long> CachedDomesticOrAntiCheatIpv6s =
+            new ConcurrentDictionary<Ipv6Key128, long>();
 
-        private static readonly ConcurrentDictionary<Ipv6Key128, byte> CachedAntiCheatIpv6s =
-            new ConcurrentDictionary<Ipv6Key128, byte>();
+        private static readonly ConcurrentDictionary<Ipv6Key128, long> CachedAntiCheatIpv6s =
+            new ConcurrentDictionary<Ipv6Key128, long>();
 
-        private static readonly ConcurrentDictionary<Ipv6Key128, byte> CachedPassthroughGameIpv6s =
-            new ConcurrentDictionary<Ipv6Key128, byte>();
+        private static readonly ConcurrentDictionary<Ipv6Key128, long> CachedPassthroughGameIpv6s =
+            new ConcurrentDictionary<Ipv6Key128, long>();
 
         internal static bool IsCachedDomesticOrGameIpv4Fast(uint dstIpHostOrder, bool ispGameThrottlingDetected)
         {
             // v6.5: Only pure domestic Russian/CIS/LAN IPs stay untouched passthrough; games & anti-cheat CDNs
             // receive 100% RFC-safe 0-fake in-order TLS splitting on Packet #1 and are NEVER skipped as domestic.
-            return CachedDomesticOrAntiCheatIpv4s.ContainsKey(dstIpHostOrder);
+            long exp;
+            if (!CachedDomesticOrAntiCheatIpv4s.TryGetValue(dstIpHostOrder, out exp)) return false;
+            if (exp > DateTime.UtcNow.Ticks) return true;
+            long ignored;
+            CachedDomesticOrAntiCheatIpv4s.TryRemove(dstIpHostOrder, out ignored);
+            return false;
         }
 
         internal static bool IsCachedDomesticOrGameIpv6Fast(ulong hi, ulong lo, bool ispGameThrottlingDetected)
         {
             if (CachedDomesticOrAntiCheatIpv6s.IsEmpty) return false;
-            return CachedDomesticOrAntiCheatIpv6s.ContainsKey(new Ipv6Key128(hi, lo));
+            var key = new Ipv6Key128(hi, lo);
+            long exp;
+            if (!CachedDomesticOrAntiCheatIpv6s.TryGetValue(key, out exp)) return false;
+            if (exp > DateTime.UtcNow.Ticks) return true;
+            long ignored;
+            CachedDomesticOrAntiCheatIpv6s.TryRemove(key, out ignored);
+            return false;
         }
 
         internal static bool IsCachedAntiCheatIpv4Fast(uint dstIpHostOrder)
         {
-            return !CachedAntiCheatIpv4s.IsEmpty && CachedAntiCheatIpv4s.ContainsKey(dstIpHostOrder);
+            if (CachedAntiCheatIpv4s.IsEmpty) return false;
+            long exp;
+            if (!CachedAntiCheatIpv4s.TryGetValue(dstIpHostOrder, out exp)) return false;
+            if (exp > DateTime.UtcNow.Ticks) return true;
+            long ignored;
+            CachedAntiCheatIpv4s.TryRemove(dstIpHostOrder, out ignored);
+            return false;
         }
 
         internal static bool IsCachedAntiCheatIpv6Fast(ulong hi, ulong lo)
         {
-            return !CachedAntiCheatIpv6s.IsEmpty && CachedAntiCheatIpv6s.ContainsKey(new Ipv6Key128(hi, lo));
+            if (CachedAntiCheatIpv6s.IsEmpty) return false;
+            var key = new Ipv6Key128(hi, lo);
+            long exp;
+            if (!CachedAntiCheatIpv6s.TryGetValue(key, out exp)) return false;
+            if (exp > DateTime.UtcNow.Ticks) return true;
+            long ignored;
+            CachedAntiCheatIpv6s.TryRemove(key, out ignored);
+            return false;
         }
 
         private static bool IsExcludedDohIp(IPAddress ip)
@@ -1404,6 +1425,7 @@ namespace NetPulse.Bypass
             if (h.Length == 0) return;
             if (PacketDesyncCodec.IsPureDomesticDomain(h))
             {
+                long classExpiresAt = DateTime.UtcNow.Ticks + BypassTargetClassTtlTicks;
                 if (CachedDomesticOrAntiCheatIpv4s.Count >= MaxBypassTargetIps) EvictHalfEntries(CachedDomesticOrAntiCheatIpv4s);
                 if (CachedDomesticOrAntiCheatIpv6s.Count >= MaxBypassTargetIps) EvictHalfEntries(CachedDomesticOrAntiCheatIpv6s);
                 for (int i = 0; i < ips.Length; i++)
@@ -1413,7 +1435,7 @@ namespace NetPulse.Bypass
                     if (ip.AddressFamily == AddressFamily.InterNetwork)
                     {
                         uint v4 = ReadBigEndianIpv4(ip.GetAddressBytes());
-                        CachedDomesticOrAntiCheatIpv4s[v4] = 1;
+                        CachedDomesticOrAntiCheatIpv4s[v4] = classExpiresAt;
                     }
                     else if (ip.AddressFamily == AddressFamily.InterNetworkV6)
                     {
@@ -1422,7 +1444,7 @@ namespace NetPulse.Bypass
                                    ((ulong)b[4] << 24) | ((ulong)b[5] << 16) | ((ulong)b[6] << 8) | b[7];
                         ulong lo = ((ulong)b[8] << 56) | ((ulong)b[9] << 48) | ((ulong)b[10] << 40) | ((ulong)b[11] << 32) |
                                    ((ulong)b[12] << 24) | ((ulong)b[13] << 16) | ((ulong)b[14] << 8) | b[15];
-                        CachedDomesticOrAntiCheatIpv6s[new Ipv6Key128(hi, lo)] = 1;
+                        CachedDomesticOrAntiCheatIpv6s[new Ipv6Key128(hi, lo)] = classExpiresAt;
                     }
                 }
                 return;
@@ -1434,6 +1456,7 @@ namespace NetPulse.Bypass
 
             if (PacketDesyncCodec.IsAntiCheatDomain(h) || PacketDesyncCodec.IsPassthroughGameDomain(h))
             {
+                long classExpiresAt = DateTime.UtcNow.Ticks + BypassTargetClassTtlTicks;
                 bool isAc = PacketDesyncCodec.IsAntiCheatDomain(h);
                 var targetV4 = isAc ? CachedAntiCheatIpv4s : CachedPassthroughGameIpv4s;
                 var targetV6 = isAc ? CachedAntiCheatIpv6s : CachedPassthroughGameIpv6s;
@@ -1446,7 +1469,7 @@ namespace NetPulse.Bypass
                     if (ip.AddressFamily == AddressFamily.InterNetwork)
                     {
                         uint v4 = ReadBigEndianIpv4(ip.GetAddressBytes());
-                        targetV4[v4] = 1;
+                        targetV4[v4] = classExpiresAt;
                     }
                     else if (ip.AddressFamily == AddressFamily.InterNetworkV6)
                     {
@@ -1455,7 +1478,7 @@ namespace NetPulse.Bypass
                                    ((ulong)b[4] << 24) | ((ulong)b[5] << 16) | ((ulong)b[6] << 8) | b[7];
                         ulong lo = ((ulong)b[8] << 56) | ((ulong)b[9] << 48) | ((ulong)b[10] << 40) | ((ulong)b[11] << 32) |
                                    ((ulong)b[12] << 24) | ((ulong)b[13] << 16) | ((ulong)b[14] << 8) | b[15];
-                        targetV6[new Ipv6Key128(hi, lo)] = 1;
+                        targetV6[new Ipv6Key128(hi, lo)] = classExpiresAt;
                     }
                 }
                 return;
@@ -1512,15 +1535,16 @@ namespace NetPulse.Bypass
 
             if (PacketDesyncCodec.IsPureDomesticDomain(h))
             {
+                long classExpiresAt = DateTime.UtcNow.Ticks + BypassTargetClassTtlTicks;
                 if (v4Count > 0 && CachedDomesticOrAntiCheatIpv4s.Count >= MaxBypassTargetIps) EvictHalfEntries(CachedDomesticOrAntiCheatIpv4s);
                 if (v6Count > 0 && CachedDomesticOrAntiCheatIpv6s.Count >= MaxBypassTargetIps) EvictHalfEntries(CachedDomesticOrAntiCheatIpv6s);
                 for (int i = 0; i < v4Count; i++)
                 {
-                    if (ipv4s[i] != 0) CachedDomesticOrAntiCheatIpv4s[ipv4s[i]] = 1;
+                    if (ipv4s[i] != 0) CachedDomesticOrAntiCheatIpv4s[ipv4s[i]] = classExpiresAt;
                 }
                 for (int i = 0; i < v6Count; i++)
                 {
-                    if (ipv6Hi[i] != 0 || ipv6Lo[i] != 0) CachedDomesticOrAntiCheatIpv6s[new Ipv6Key128(ipv6Hi[i], ipv6Lo[i])] = 1;
+                    if (ipv6Hi[i] != 0 || ipv6Lo[i] != 0) CachedDomesticOrAntiCheatIpv6s[new Ipv6Key128(ipv6Hi[i], ipv6Lo[i])] = classExpiresAt;
                 }
                 return;
             }
@@ -1569,6 +1593,7 @@ namespace NetPulse.Bypass
 
             if (PacketDesyncCodec.IsAntiCheatDomain(h) || PacketDesyncCodec.IsPassthroughGameDomain(h))
             {
+                long classExpiresAt = DateTime.UtcNow.Ticks + BypassTargetClassTtlTicks;
                 bool isAc = PacketDesyncCodec.IsAntiCheatDomain(h);
                 var targetV4 = isAc ? CachedAntiCheatIpv4s : CachedPassthroughGameIpv4s;
                 var targetV6 = isAc ? CachedAntiCheatIpv6s : CachedPassthroughGameIpv6s;
@@ -1576,11 +1601,11 @@ namespace NetPulse.Bypass
                 if (v6Count > 0 && targetV6.Count >= MaxBypassTargetIps) EvictHalfEntries(targetV6);
                 for (int i = 0; i < v4Count; i++)
                 {
-                    if (ipv4s[i] != 0) targetV4[ipv4s[i]] = 1;
+                    if (ipv4s[i] != 0) targetV4[ipv4s[i]] = classExpiresAt;
                 }
                 for (int i = 0; i < v6Count; i++)
                 {
-                    if (ipv6Hi[i] != 0 || ipv6Lo[i] != 0) targetV6[new Ipv6Key128(ipv6Hi[i], ipv6Lo[i])] = 1;
+                    if (ipv6Hi[i] != 0 || ipv6Lo[i] != 0) targetV6[new Ipv6Key128(ipv6Hi[i], ipv6Lo[i])] = classExpiresAt;
                 }
                 return;
             }
@@ -2076,7 +2101,7 @@ namespace NetPulse.Bypass
                     if (Interlocked.Read(ref _networkEpoch) != expectedEpoch) return;
                     if (outcome != null && outcome.Rcode == 3)
                     {
-                        StoreNegativeCache(cleanHost, Math.Max(5, Math.Min(30, outcome.TtlSeconds)), expectedEpoch);
+                        StoreNegativeCache(cleanHost, Math.Max(TransientNegativeCacheTtlSeconds, Math.Min(NxDomainNegativeCacheTtlSeconds, outcome.TtlSeconds > 0 ? outcome.TtlSeconds : NxDomainNegativeCacheTtlSeconds)), expectedEpoch, true);
                     }
                     else if (outcome != null && outcome.Addresses != null && outcome.Addresses.Length > 0)
                     {
@@ -2279,6 +2304,7 @@ namespace NetPulse.Bypass
         {
             ips = null;
             if (string.IsNullOrWhiteSpace(hostname)) return false;
+            MarkDnsActivity();
             string clean = FastNormalizeHost(hostname);
             if (clean.StartsWith("[") && clean.EndsWith("]") && clean.Length > 2)
             {
@@ -2346,6 +2372,7 @@ namespace NetPulse.Bypass
         private static IPAddress[] ResolveInternal(string hostname, int timeoutMs, bool allowFastOsUdp)
         {
             if (string.IsNullOrWhiteSpace(hostname)) return new IPAddress[0];
+            MarkDnsActivity();
             string clean = hostname.Trim().TrimEnd('.');
             if (clean.StartsWith("[") && clean.EndsWith("]") && clean.Length > 2)
             {
@@ -2403,7 +2430,7 @@ namespace NetPulse.Bypass
 
             if (authoritativeNxDomain)
             {
-                StoreNegativeCache(clean, Math.Max(5, Math.Min(30, resolvedTtl)), reqEpoch);
+                StoreNegativeCache(clean, Math.Max(TransientNegativeCacheTtlSeconds, Math.Min(NxDomainNegativeCacheTtlSeconds, resolvedTtl > 0 ? resolvedTtl : NxDomainNegativeCacheTtlSeconds)), reqEpoch, true);
                 return new IPAddress[0];
             }
 
@@ -2421,12 +2448,13 @@ namespace NetPulse.Bypass
                 return emergency;
             }
 
-            // Never negative-cache transient timeouts/failures (only authoritative RCODE==3 NXDOMAIN is negative-cached).
             if (staleFallback != null && staleFallback.Length > 0)
             {
                 StoreStaleFallbackInCache(clean, staleFallback, _lastActiveProvider, 15, reqEpoch);
                 return staleFallback;
             }
+            // Short 2s negative cache on SERVFAIL/timeout prevents retry storms while recovering fast (verified NXDOMAIN stays 15s).
+            StoreNegativeCache(clean, TransientNegativeCacheTtlSeconds, reqEpoch, false);
             return new IPAddress[0];
         }
 
@@ -3466,6 +3494,9 @@ namespace NetPulse.Bypass
                 StrictTspuIpv4s.IsEmpty && StrictTspuIpv6s.IsEmpty &&
                 BypassTargetIpv4s.IsEmpty && BypassTargetIpv6s.IsEmpty &&
                 DynamicPoisonedDomains.IsEmpty && PreWarmedGgcClusters.IsEmpty &&
+                CachedDomesticOrAntiCheatIpv4s.IsEmpty && CachedDomesticOrAntiCheatIpv6s.IsEmpty &&
+                CachedAntiCheatIpv4s.IsEmpty && CachedAntiCheatIpv6s.IsEmpty &&
+                CachedPassthroughGameIpv4s.IsEmpty && CachedPassthroughGameIpv6s.IsEmpty &&
                 WireCache.IsEmpty && InFlightWireQueries.IsEmpty)
             {
                 return;
@@ -3606,12 +3637,12 @@ namespace NetPulse.Bypass
                 PruneExpiredTicksMap(DynamicPoisonedDomains, nowTicks, MaxDynamicPoisonedDomains);
                 PruneExpiredTicksMap(PreWarmedGgcClusters, nowTicks, MaxPreWarmedGgcClusters);
 
-                if (CachedDomesticOrAntiCheatIpv4s.Count > MaxBypassTargetIps) EvictHalfEntries(CachedDomesticOrAntiCheatIpv4s);
-                if (CachedDomesticOrAntiCheatIpv6s.Count > MaxBypassTargetIps) EvictHalfEntries(CachedDomesticOrAntiCheatIpv6s);
-                if (CachedAntiCheatIpv4s.Count > MaxBypassTargetIps) EvictHalfEntries(CachedAntiCheatIpv4s);
-                if (CachedAntiCheatIpv6s.Count > MaxBypassTargetIps) EvictHalfEntries(CachedAntiCheatIpv6s);
-                if (CachedPassthroughGameIpv4s.Count > MaxBypassTargetIps) EvictHalfEntries(CachedPassthroughGameIpv4s);
-                if (CachedPassthroughGameIpv6s.Count > MaxBypassTargetIps) EvictHalfEntries(CachedPassthroughGameIpv6s);
+                PruneExpiredTicksMap(CachedDomesticOrAntiCheatIpv4s, wallNowTicks, MaxBypassTargetIps);
+                PruneExpiredTicksMap(CachedDomesticOrAntiCheatIpv6s, wallNowTicks, MaxBypassTargetIps);
+                PruneExpiredTicksMap(CachedAntiCheatIpv4s, wallNowTicks, MaxBypassTargetIps);
+                PruneExpiredTicksMap(CachedAntiCheatIpv6s, wallNowTicks, MaxBypassTargetIps);
+                PruneExpiredTicksMap(CachedPassthroughGameIpv4s, wallNowTicks, MaxBypassTargetIps);
+                PruneExpiredTicksMap(CachedPassthroughGameIpv6s, wallNowTicks, MaxBypassTargetIps);
                 if (InFlightBackgroundWireRefreshes.Count > 512) EvictHalfEntries(InFlightBackgroundWireRefreshes);
                 if (TcpProbeInFlight.Count > 512) EvictHalfEntries(TcpProbeInFlight);
 
@@ -3678,19 +3709,21 @@ namespace NetPulse.Bypass
             if (map.Count > maxEntries) EvictHalfEntries(map);
         }
 
-        private static void StoreNegativeCache(string cleanHost, int ttlSeconds, long expectedEpoch = -1)
+        private static void StoreNegativeCache(string cleanHost, int ttlSeconds, long expectedEpoch = -1, bool isVerifiedNxDomain = true)
         {
             if (expectedEpoch >= 0 && Interlocked.Read(ref _networkEpoch) != expectedEpoch)
                 return;
             long nowTicks = DateTime.UtcNow.Ticks;
             if (Cache.Count > MaxAddressCacheEntries) PruneAddressCaches(nowTicks);
-            int clamped = Math.Max(5, Math.Min(30, ttlSeconds));
+            int clamped = isVerifiedNxDomain
+                ? Math.Max(TransientNegativeCacheTtlSeconds, Math.Min(NxDomainNegativeCacheTtlSeconds, ttlSeconds > 0 ? ttlSeconds : NxDomainNegativeCacheTtlSeconds))
+                : TransientNegativeCacheTtlSeconds;
             Cache[cleanHost] = new CacheEntry
             {
                 Addresses = new IPAddress[0],
                 CreatedAtTicks = nowTicks,
                 ExpiresAtTicks = nowTicks + TimeSpan.FromSeconds(clamped).Ticks,
-                Provider = "NXDOMAIN / Negative Cache",
+                Provider = isVerifiedNxDomain ? "NXDOMAIN / Negative Cache" : "SERVFAIL / Timeout (2s)",
                 IsNegative = true,
                 RefreshStarted = 0
             };
@@ -4880,6 +4913,7 @@ namespace NetPulse.Bypass
         {
             wireResponse = null;
             if (string.IsNullOrEmpty(qname)) return false;
+            MarkDnsActivity();
             string clean = FastNormalizeHost(qname);
             string key = qtype == 1 ? (clean + "|1") : (clean + "|" + qtype);
             long nowTicks = NowUtcTicks();
@@ -5028,8 +5062,8 @@ namespace NetPulse.Bypass
 
             int rcode = wireResponse[3] & 0x0F;
             int ttlSec = (rcode == 3)
-                ? Math.Max(5, Math.Min(30, rawTtlSeconds > 0 ? rawTtlSeconds : 15))
-                : ClampTtlSeconds(clean, rawTtlSeconds);
+                ? Math.Max(TransientNegativeCacheTtlSeconds, Math.Min(NxDomainNegativeCacheTtlSeconds, rawTtlSeconds > 0 ? rawTtlSeconds : NxDomainNegativeCacheTtlSeconds))
+                : ((rcode != 0) ? TransientNegativeCacheTtlSeconds : ClampTtlSeconds(clean, rawTtlSeconds));
             WireCache[key] = new WireCacheEntry
             {
                 WireResponse = wireResponse,
@@ -5057,6 +5091,7 @@ namespace NetPulse.Bypass
         public static async Task<byte[]> ResolveDnsPacketWireAsync(byte[] queryWire, string qname, ushort qtype, int timeoutMs = 2000)
         {
             if (queryWire == null || queryWire.Length < 17 || string.IsNullOrEmpty(qname)) return null;
+            MarkDnsActivity();
 
             long reqEpoch = Interlocked.Read(ref _networkEpoch);
             byte[] cached;
@@ -5111,6 +5146,7 @@ namespace NetPulse.Bypass
         private static async Task<IPAddress[]> ResolveAsync(string hostname, int timeoutMs = 2500)
         {
             if (string.IsNullOrWhiteSpace(hostname)) return new IPAddress[0];
+            MarkDnsActivity();
             string clean = hostname.Trim().TrimEnd('.');
             if (clean.StartsWith("[") && clean.EndsWith("]") && clean.Length > 2)
                 clean = clean.Substring(1, clean.Length - 2);
@@ -5151,7 +5187,7 @@ namespace NetPulse.Bypass
 
             if (resolveOutcome != null && resolveOutcome.Rcode == 3)
             {
-                StoreNegativeCache(clean, Math.Max(5, Math.Min(30, resolveOutcome.TtlSeconds)), reqEpoch);
+                StoreNegativeCache(clean, Math.Max(TransientNegativeCacheTtlSeconds, Math.Min(NxDomainNegativeCacheTtlSeconds, resolveOutcome.TtlSeconds > 0 ? resolveOutcome.TtlSeconds : NxDomainNegativeCacheTtlSeconds)), reqEpoch, true);
                 return new IPAddress[0];
             }
             if (resolveOutcome != null && resolveOutcome.Addresses != null && resolveOutcome.Addresses.Length > 0)
@@ -5735,8 +5771,11 @@ namespace NetPulse.Bypass
                             RecordEndpointFailure(url);
                             return default(WireQueryResult);
                         }
-                        RecordEndpointSuccess(url, (int)sw.ElapsedMilliseconds);
-                        RecordHttpPoolSuccess();
+                        if (ReferenceEquals(client, _sharedDohHttpClient))
+                        {
+                            RecordEndpointSuccess(url, (int)sw.ElapsedMilliseconds);
+                            RecordHttpPoolSuccess();
+                        }
                         string label = GetDohPoolLabel(url);
                         _lastActiveProvider = label;
                         return new WireQueryResult { Wire = body, Provider = label };
@@ -5885,8 +5924,11 @@ namespace NetPulse.Bypass
                         TryParseDnsResponseWire(body, out rawIps, out rcode, out ttlSec);
                         if (rcode == 3)
                         {
-                            RecordEndpointSuccess(url, (int)sw.ElapsedMilliseconds);
-                            RecordHttpPoolSuccess();
+                            if (ReferenceEquals(client, _sharedDohHttpClient))
+                            {
+                                RecordEndpointSuccess(url, (int)sw.ElapsedMilliseconds);
+                                RecordHttpPoolSuccess();
+                            }
                             return new DohResolveOutcome
                             {
                                 Addresses = new IPAddress[0],
@@ -5907,8 +5949,11 @@ namespace NetPulse.Bypass
                             RecordEndpointFailure(url);
                             return null;
                         }
-                        RecordEndpointSuccess(url, (int)sw.ElapsedMilliseconds);
-                        RecordHttpPoolSuccess();
+                        if (ReferenceEquals(client, _sharedDohHttpClient))
+                        {
+                            RecordEndpointSuccess(url, (int)sw.ElapsedMilliseconds);
+                            RecordHttpPoolSuccess();
+                        }
                         _lastActiveProvider = providerLabel;
                         return new DohResolveOutcome
                         {

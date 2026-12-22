@@ -174,34 +174,40 @@ namespace NetPulse.Bypass
     }
 
     /// <summary>
-    /// Compact RFC 793 IPv4 userspace TCP endpoint for Wintun Split-Tunnel:
+    /// Compact RFC 793/2018/6298 IPv4 userspace TCP endpoint for Wintun Split-Tunnel:
     /// - Instant TCP RST+ACK for stale pre-launch sockets (srcIp != tunIp)
-    /// - Full SYN MSS + Window Scale (WS=8) negotiation, adaptive 256 KB -> 512 KB -> 2 MB Rx ring (auto-shrinks idle after 120s back to 256 KB floor), 2 MB unacked Tx cap, 128 KB burst
-    /// - 3-dup-ACK fast retransmit + single 150ms sweep RTO/FIN/TimeWait/liveness-aware zero-window-probe timer (1s->30s backoff, 120s unresponsive / 600s cap)
+    /// - Full SYN MSS + Window Scale (WS=8) + SACK-Permitted negotiation; zero-LOH 64 KB -> 192 KB -> 512 KB -> 1 MB adaptive Rx ring (shrinks idle after 20s back to 64 KB floor), 2 MB unacked Tx cap, 128 KB burst
+    /// - Immediate ACK on interactive &lt;16 KB turns (8ms delayed-ACK cap), RFC 6298 SRTT/RTTVAR RTO (40ms floor, 20ms active-unacked fast sweep), RFC 2018 SACK selective recovery, 3-dup-ACK fast retransmit, liveness-aware zero-window persist (200ms->30s backoff, 120s unresponsive / 600s cap)
     /// - Injectable packet sink and accept callback for deterministic in-memory self-tests.
     /// </summary>
     public sealed class UserspaceTcpStack : IDisposable
     {
         private const int MaxFlows = 1024;
-        public const int InitialRxRingCapacity = 262144;              // 256 KB initial per flow (avoids slow-start clamp & shrink thrash on big uploads/POSTs)
-        public const int MediumRxRingCapacity = 524288;               // 512 KB intermediate bulk tier
-        public const int MaxRxRingCapacity = 2097152;                 // 2 MB upsized per active bulk flow
-        private const int RxRingMediumUpsizeThresholdBytes = 131072;  // Upsize 256 KB -> 512 KB at >= 128 KB received or > 50% fill
-        private const int RxRingUpsizeThresholdBytes = 262144;        // Upsize 512 KB -> 2 MB at >= 256 KB received or > 50% fill
-        internal const int RxRingIdleShrinkSeconds = 120;             // Shrink idle upsized rings back to 256 KB floor after 120s with 0 RX (no 30s active-stream thrash!)
+        public const int InitialRxRingCapacity = 65536;               // 64 KB initial per flow (strictly < 85 KB LOH threshold!)
+        public const int MediumRxRingCapacity = 196608;               // 192 KB intermediate bulk tier
+        internal const int LargeRxRingCapacity = 524288;              // 512 KB sustained bulk tier
+        public const int MaxRxRingCapacity = 1048576;                 // 1 MB upsized cap for sustained high-BDP bulk flows
+        private const int RxRingMediumUpsizeThresholdBytes = 131072;  // Upsize 64 KB -> 192 KB after >= 128 KB sustained bulk (or > 75% fill)
+        private const int RxRingLargeUpsizeThresholdBytes = 524288;   // Upsize 192 KB -> 512 KB after >= 512 KB sustained bulk (or > 75% fill)
+        private const int RxRingMaxUpsizeThresholdBytes = 1048576;    // Upsize 512 KB -> 1 MB after >= 1 MB sustained bulk (or > 75% fill)
+        private const long RxRingSustainedBulkBytesPerSec = 524288L;  // >= 512 KB/s sustained rate required to leave 64 KB without backpressure
+        internal const int RxRingIdleShrinkSeconds = 20;              // Shrink idle upsized rings back to 64 KB floor after 20s with 0 RX
         public const int MaxUnackedBytes = 2097152;                   // 2 MB in-flight per flow (dynamically bounded by ClientWnd)
         public const int MaxTxBurstBytes = 131072;                    // 128 KB per burst for 250+ Mbps high-BDP line-rate
         internal const int TxLockChunkBytes = 32768;                  // Cap per-lock TX slice to 32 KB (wire build + checksums run outside tcb.Lock!)
-        internal const int BaseRtoMs = 120;                           // 120ms base RTO (3x above 40ms Windows Delayed-ACK; snappier Wintun tail-loss recovery)
-        internal const int DataRtoMaxShift = 6;                       // 120ms -> 7.68s cap => ~61.32s total data abort budget across 12 retries (>= 45s!)
-        internal const int FinRtoMaxShift = 4;                        // 120ms -> 1.92s cap => ~19.08s FIN RTO budget (aligned with 20s HalfClosedFinTimeoutSeconds)
-        internal const int SweepDelayedAckIntervalMs = 20;            // 20ms sweep ONLY while any flow has PendingAckSegments > 0
-        internal const int SweepFastIntervalMs = 50;                  // 50ms sweep ONLY while any flow has UnackedTx
+        internal const int BaseRtoMs = 100;                           // 100ms RFC 6298 RTO floor (avoids spurious retx on 40ms Windows Delayed-ACK)
+        internal const int InitialRtoMs = 120;                        // Conservative initial RTO until first Karn-safe RTT sample arrives
+        internal const int MaxDataRtoMs = 10000;                      // 10s cap across retries
+        internal const int MaxFinRtoMs = 1920;                        // 1.92s FIN RTO cap (aligned with 20s HalfClosedFinTimeoutSeconds)
+        internal const int DataRtoMaxShift = 8;                       // 100ms << 8 -> capped at MaxDataRtoMs (10s)
+        internal const int FinRtoMaxShift = 6;                        // 100ms << 6 -> capped at MaxFinRtoMs (1.92s)
+        internal const int SweepDelayedAckIntervalMs = 8;             // 8ms delayed-ACK sweep (capped in 5-10ms) ONLY while PendingAckSegments > 0
+        internal const int SweepFastIntervalMs = 20;                  // 20ms fast sweep ONLY while any flow has UnackedTx
         internal const int SweepIdleFlowIntervalMs = 150;             // 150ms sweep when flows are open & idle (0 flows stays suspended!)
         private const int MaxOooSegments = 256;
         private const int DefaultMss = 1460;
         public const int ServerWindowShift = 8;                       // Advertises up to 16 MB window (65535 << 8)
-        private const int IdleTimeoutMinutes = 90;
+        private const int IdleTimeoutMinutes = 30;
         private const int HalfClosedFinTimeoutSeconds = 20;
         private const int FinWait2TimeoutSeconds = 60;
         private const int CloseWaitTimeoutSeconds = 120;
@@ -210,7 +216,7 @@ namespace NetPulse.Bypass
         internal static int FinWait2TimeoutSecondsForTest => FinWait2TimeoutSeconds;
         internal static int CloseWaitTimeoutSecondsForTest => CloseWaitTimeoutSeconds;
         public const int MaxConsecutiveUnansweredZeroWndProbes = 15;  // Hard upper bound on unanswered persist probes
-        public const int ZeroWindowProbeInitialIntervalMs = 1000;     // RFC 9293 §3.8.6.1 exponential persist backoff: 1s -> 2s -> 4s -> 8s -> 16s -> 30s
+        public const int ZeroWindowProbeInitialIntervalMs = 200;      // Exponential persist backoff: 200ms -> 400 -> 800 -> 1.6s -> 3.2s -> 6.4s -> 12.8s -> 25.6s -> 30s
         public const int ZeroWindowProbeMaxIntervalMs = 30000;        // 30s capped zero-window persist probe interval
         public const int ZeroWindowUnresponsiveTimeoutSeconds = 120;  // Only abort silent zero-window peer after >= 120s with zero ACK response
         internal const int MinUnansweredZeroWndProbesForTimeout = 3;  // Require >= 3 unanswered probes before elapsed timeout aborts (sleep/clock-jump safe)
@@ -227,8 +233,28 @@ namespace NetPulse.Bypass
             public int PayloadLength;
             public bool PayloadPooled;
             public bool IsFin;
+            public bool WasRetransmitted;
+            public bool Sacked;
             public long SentTicks;
             public int RetransmitCount;
+        }
+
+        private struct SackBlock
+        {
+            public uint Left;
+            public uint Right;
+        }
+
+        private struct SackSpan
+        {
+            public int Left;
+            public int Right;
+        }
+
+        private struct SackBlocks4
+        {
+            public int Count;
+            public uint L0, R0, L1, R1, L2, R2, L3, R3;
         }
 
         internal sealed class OutOfOrderSegment
@@ -246,25 +272,33 @@ namespace NetPulse.Bypass
             public bool Pooled;
         }
 
-        internal const int MaxPooledRxRings = 16;         // Max 16 * 256 KB = 4 MB active burst pool (trimmed down to 4 = 1 MB after 30s idle)
-        private const int MaxPooledMediumRxRings = 2;     // Max 2 * 512 KB = 1 MB while bulk active (trimmed to 0 on idle)
-        private const int MaxPooledLargeRxRings = 1;      // Max 1 * 2 MB while bulk active (trimmed to 0 after 10s idle)
+        internal const int MaxPooledRxRings = 2;          // Max 2 * 64 KB = 128 KB zero-LOH idle pool cap
+        private const int MaxPooledMediumRxRings = 1;     // Max 1 * 192 KB while bulk active (trimmed to 0 when no bulk RX)
+        private const int MaxPooledLargeRxRings = 1;      // Max 1 * 512 KB while bulk active (trimmed to 0 when no bulk RX)
+        private const int MaxPooledMaxRxRings = 1;        // Max 1 * 1 MB while bulk active (trimmed to 0 when no bulk RX)
         private static readonly ConcurrentStack<byte[]> _rxRingPool = new ConcurrentStack<byte[]>();
         private static readonly ConcurrentStack<byte[]> _mediumRxRingPool = new ConcurrentStack<byte[]>();
         private static readonly ConcurrentStack<byte[]> _largeRxRingPool = new ConcurrentStack<byte[]>();
+        private static readonly ConcurrentStack<byte[]> _maxRxRingPool = new ConcurrentStack<byte[]>();
         private static readonly ConcurrentStack<byte[]> _segmentSlabPool = new ConcurrentStack<byte[]>();
         private static long _leasedRxRings;
         private static long _lastSmallRingReturnUtcTicks;
         private static long _lastMediumRingReturnUtcTicks;
         private static long _lastLargeRingReturnUtcTicks;
+        private static long _lastMaxRingReturnUtcTicks;
         private static long _lastSlabActivityUtcTicks;
         [ThreadStatic]
         private static int _tlsSweepAntiThrottleEpochPlusOne;
+        [ThreadStatic]
+        private static SackBlock[] _tlsSackInBuf;
+        [ThreadStatic]
+        private static SackSpan[] _tlsSackSortBuf;
 
         public static long LeasedRxRingCount => Math.Max(0, Interlocked.Read(ref _leasedRxRings));
         internal static int PooledSmallRxRingCountForTest => _rxRingPool.Count;
         internal static int PooledMediumRxRingCountForTest => _mediumRxRingPool.Count;
         internal static int PooledLargeRxRingCountForTest => _largeRxRingPool.Count;
+        internal static int PooledMaxRxRingCountForTest => _maxRxRingPool.Count;
 
         private static byte[] RentRxRing()
         {
@@ -281,7 +315,13 @@ namespace NetPulse.Bypass
         private static byte[] RentLargeRxRing()
         {
             byte[] ring;
-            return _largeRxRingPool.TryPop(out ring) ? ring : new byte[MaxRxRingCapacity];
+            return _largeRxRingPool.TryPop(out ring) ? ring : new byte[LargeRxRingCapacity];
+        }
+
+        private static byte[] RentMaxRxRing()
+        {
+            byte[] ring;
+            return _maxRxRingPool.TryPop(out ring) ? ring : new byte[MaxRxRingCapacity];
         }
 
         private static void ReturnRxRing(byte[] ring)
@@ -304,13 +344,21 @@ namespace NetPulse.Bypass
                     Interlocked.Exchange(ref _lastMediumRingReturnUtcTicks, now);
                 }
             }
-            else if (ring.Length == MaxRxRingCapacity)
+            else if (ring.Length == LargeRxRingCapacity)
             {
-                // Keep at most 1 large 2 MB ring briefly for back-to-back bulk handoffs; periodic sweep drops it after 10s idle
                 if (_largeRxRingPool.Count < MaxPooledLargeRxRings)
                 {
                     _largeRxRingPool.Push(ring);
                     Interlocked.Exchange(ref _lastLargeRingReturnUtcTicks, now);
+                }
+            }
+            else if (ring.Length == MaxRxRingCapacity)
+            {
+                // Keep at most 1 max 1 MB ring briefly for back-to-back bulk handoffs; periodic sweep drops it immediately when no bulk RX remains
+                if (_maxRxRingPool.Count < MaxPooledMaxRxRings)
+                {
+                    _maxRxRingPool.Push(ring);
+                    Interlocked.Exchange(ref _lastMaxRingReturnUtcTicks, now);
                 }
             }
         }
@@ -367,10 +415,16 @@ namespace NetPulse.Bypass
             public int PeerMss = DefaultMss;
             public int ClientWsShift = -1; // -1 if client did not send Window Scale
             public int OurWsShift;
+            public bool SackPermitted;
             public uint ClientWnd = 65535;
             public int DupAckCount;
             public bool InFastRecovery;
             public uint RecoverSeq;
+            public bool HasRttSample;
+            public double SrttMs;
+            public double RttVarMs;
+            public int RtoMs = InitialRtoMs;
+            public long SynAckSentTicks;
 
             public byte[] RxRing;
             public int RxCapacity = InitialRxRingCapacity;
@@ -379,6 +433,8 @@ namespace NetPulse.Bypass
             public int RxCount;
             public long TotalRxBytes;
             public long RxBytesSinceShrink;
+            public long RxRateWindowStartTicks;
+            public long RxRateWindowBytes;
             public int LastAdvertisedFree = InitialRxRingCapacity;
             public int PendingAckSegments;
             public long FirstUnackedRxTicks;
@@ -572,16 +628,17 @@ namespace NetPulse.Bypass
 
         internal static int ComputeZeroWindowProbeIntervalMs(int consecutiveUnanswered)
         {
-            int shift = Math.Max(0, Math.Min(5, consecutiveUnanswered));
-            int ms = ZeroWindowProbeInitialIntervalMs << shift; // 1000, 2000, 4000, 8000, 16000, 32000 -> capped at 30000
+            int shift = Math.Max(0, Math.Min(8, consecutiveUnanswered));
+            int ms = ZeroWindowProbeInitialIntervalMs << shift; // 200, 400, 800, 1600, 3200, 6400, 12800, 25600, 51200 -> capped at 30000
             return Math.Min(ZeroWindowProbeMaxIntervalMs, ms);
         }
 
         internal static int ComputeRtoMsForTest(int retransmitCount, bool isFin)
         {
             int maxShift = isFin ? FinRtoMaxShift : DataRtoMaxShift;
+            int maxRto = isFin ? MaxFinRtoMs : MaxDataRtoMs;
             int shift = Math.Max(0, Math.Min(retransmitCount, maxShift));
-            return BaseRtoMs * (1 << shift);
+            return Math.Min(maxRto, BaseRtoMs << shift);
         }
 
         internal int GetFlowRxRingCapacityForTest(ushort clientPort)
@@ -682,10 +739,12 @@ namespace NetPulse.Bypass
 
         private static void TrimIdleRxRingPool(int maxRetain)
         {
+            int cap = Math.Max(0, Math.Min(maxRetain, MaxPooledRxRings));
             byte[] dropped;
-            while (_rxRingPool.Count > maxRetain && _rxRingPool.TryPop(out dropped)) { }
+            while (_rxRingPool.Count > cap && _rxRingPool.TryPop(out dropped)) { }
             while (_mediumRxRingPool.TryPop(out dropped)) { }
             while (_largeRxRingPool.TryPop(out dropped)) { }
+            while (_maxRxRingPool.TryPop(out dropped)) { }
         }
 
         private void TrimStaleIdlePoolsPeriodic(long nowTicks, bool hasActiveBulkRx)
@@ -698,6 +757,15 @@ namespace NetPulse.Bypass
 
             long wallNow = DateTime.UtcNow.Ticks;
             byte[] dropped;
+            bool lowActivity = !hasActiveBulkRx && _flows.Count <= 2;
+            if (_maxRxRingPool.Count > 0)
+            {
+                long lastMax = Interlocked.Read(ref _lastMaxRingReturnUtcTicks);
+                if (!hasActiveBulkRx || (wallNow - lastMax) >= TimeSpan.FromSeconds(10).Ticks)
+                {
+                    while (_maxRxRingPool.TryPop(out dropped)) { }
+                }
+            }
             if (_largeRxRingPool.Count > 0)
             {
                 long lastLarge = Interlocked.Read(ref _lastLargeRingReturnUtcTicks);
@@ -714,20 +782,28 @@ namespace NetPulse.Bypass
                     while (_mediumRxRingPool.TryPop(out dropped)) { }
                 }
             }
-            if (_rxRingPool.Count > 4)
+            if (lowActivity)
             {
-                long lastSmall = Interlocked.Read(ref _lastSmallRingReturnUtcTicks);
-                if ((wallNow - lastSmall) >= TimeSpan.FromSeconds(30).Ticks)
+                TrimIdleRxRingPool(MaxPooledRxRings);
+                if (_segmentSlabPool.Count > 64)
                 {
-                    while (_rxRingPool.Count > 4 && _rxRingPool.TryPop(out dropped)) { }
+                    long lastSlab = Interlocked.Read(ref _lastSlabActivityUtcTicks);
+                    if ((wallNow - lastSlab) >= TimeSpan.FromSeconds(10).Ticks)
+                    {
+                        TrimSegmentSlabPool(64);
+                    }
                 }
             }
-            if (_segmentSlabPool.Count > 256)
+            else if (_rxRingPool.Count > MaxPooledRxRings)
+            {
+                while (_rxRingPool.Count > MaxPooledRxRings && _rxRingPool.TryPop(out dropped)) { }
+            }
+            if (_segmentSlabPool.Count > 128)
             {
                 long lastSlab = Interlocked.Read(ref _lastSlabActivityUtcTicks);
                 if ((wallNow - lastSlab) >= TimeSpan.FromSeconds(15).Ticks)
                 {
-                    TrimSegmentSlabPool(256);
+                    TrimSegmentSlabPool(128);
                 }
             }
         }
@@ -959,7 +1035,7 @@ namespace NetPulse.Bypass
         internal static int ComputeTargetMinThreads(int processorCount)
         {
             int cores = processorCount > 0 ? processorCount : 4;
-            return Math.Max(64, Math.Min(96, cores * 8));
+            return Math.Max(16, Math.Min(24, cores * 2));
         }
 
         public static int TargetMinThreads
@@ -1025,6 +1101,10 @@ namespace NetPulse.Bypass
                     }
                     if (sameIsn)
                     {
+                        lock (oldTcb.Lock)
+                        {
+                            oldTcb.SynAckSentTicks = 0; // Karn's rule: do not sample RTT across retried SYN-ACK
+                        }
                         SendSynAck(oldTcb);
                         return;
                     }
@@ -1045,7 +1125,8 @@ namespace NetPulse.Bypass
                 }
 
                 int peerMss, clientWsShift;
-                ParseSynOptions(buf, pkt.L4Offset, pkt.L4HeaderLength, out peerMss, out clientWsShift);
+                bool sackPermitted;
+                ParseSynOptions(buf, pkt.L4Offset, pkt.L4HeaderLength, out peerMss, out clientWsShift, out sackPermitted);
                 ushort rawWnd = ParsedPacket.ReadUInt16Be(buf, pkt.L4Offset + 14);
 
                 var tcb = new TcpTcb(key, nowTicks);
@@ -1057,6 +1138,7 @@ namespace NetPulse.Bypass
                 tcb.PeerMss = Math.Min(peerMss, EffectiveMss);
                 tcb.ClientWsShift = clientWsShift;
                 tcb.OurWsShift = (clientWsShift >= 0) ? ServerWindowShift : 0;
+                tcb.SackPermitted = sackPermitted;
                 // RFC 7323 §2.2: SYN window field itself is NEVER scaled (scaling starts on post-SYN ACK segments)
                 tcb.ClientWnd = rawWnd;
                 if (tcb.ClientWnd == 0)
@@ -1086,10 +1168,12 @@ namespace NetPulse.Bypass
 
             bool dispatchAccepted = false;
             PooledPacket fastRetransmitPkt = default(PooledPacket);
+            List<PooledPacket> extraSackRetransmits = null;
             PooledPacket deferredFinPkt = default(PooledPacket);
             bool sendAckNow = false;
             uint ackSeqToSend = 0, ackAckToSend = 0;
             ushort ackWndToSend = 0;
+            SackBlocks4 sackOutToSend = default(SackBlocks4);
             bool removeFlowNow = false;
             byte[] earlyDetachedRing = null;
             Action rxCb = null;
@@ -1172,6 +1256,11 @@ namespace NetPulse.Bypass
                         {
                             if (pkt.TcpAck == existing.SndNxt)
                             {
+                                if (existing.SynAckRetries == 0 && existing.SynAckSentTicks > 0)
+                                {
+                                    UpdateRttLocked(existing, existing.SynAckSentTicks, nowTicks);
+                                    existing.SynAckSentTicks = 0;
+                                }
                                 existing.SndUna = existing.SndNxt;
                                 existing.State = TcpTcbState.Established;
                                 existing.StateTimestampTicks = nowTicks;
@@ -1192,20 +1281,29 @@ namespace NetPulse.Bypass
                             existing.DupAckCount = 0;
                             existing.ConsecutiveUnansweredZeroWndProbes = 0;
                             existing.FirstZeroWndProbeSentTicks = 0;
-                            PruneAckedSegmentsLocked(existing, pkt.TcpAck);
+                            PruneAckedSegmentsLocked(existing, pkt.TcpAck, nowTicks);
                             existing.ZeroWindowStartTicks = (existing.ClientWnd == 0) ? nowTicks : 0;
                             existing.ZeroWindowLastAckTicks = (existing.ClientWnd == 0) ? nowTicks : 0;
+
+                            uint maxSackRight = 0;
+                            bool hasSacked = existing.SackPermitted && pkt.L4HeaderLength > 20 && existing.UnackedTx.Count > 0 &&
+                                ParseAndApplySackBlocksLocked(existing, buf, pkt.L4Offset, pkt.L4HeaderLength, out maxSackRight);
 
                             if (existing.InFastRecovery)
                             {
                                 if (SeqLessThan(pkt.TcpAck, existing.RecoverSeq) && existing.UnackedTx.Count > 0)
                                 {
-                                    // RFC 6582 NewReno Partial ACK: retransmit next unacked segment (including FIN) immediately!
+                                    // RFC 6582 NewReno Partial ACK (+ SACK hole fill): retransmit next unsacked hole immediately!
                                     UnackedSegment nextLost = existing.UnackedTx.First.Value;
                                     nextLost.SentTicks = nowTicks;
+                                    nextLost.WasRetransmitted = true;
                                     bool setPsh = !nextLost.IsFin && existing.UnackedTx.Count == 1;
                                     fastRetransmitPkt = BuildDataPacket(existing, nextLost, setPsh);
                                     Interlocked.Increment(ref _fastRetransmits);
+                                    if (hasSacked)
+                                    {
+                                        extraSackRetransmits = BuildExtraSackHoleRetransmitsLocked(existing, nextLost, maxSackRight, nowTicks, 2);
+                                    }
                                 }
                                 else
                                 {
@@ -1231,6 +1329,10 @@ namespace NetPulse.Bypass
                         }
                         else if (pkt.TcpAck == existing.SndUna && pkt.PayloadLength == 0 && !isFin && existing.UnackedTx.Count > 0)
                         {
+                            uint maxSackRight = 0;
+                            bool hasSacked = existing.SackPermitted && pkt.L4HeaderLength > 20 &&
+                                ParseAndApplySackBlocksLocked(existing, buf, pkt.L4Offset, pkt.L4HeaderLength, out maxSackRight);
+
                             // RFC 5681 §2: Pure Window-Update ACKs (newClientWnd != prevClientWnd) and Zero-Window persist ACKs
                             // (newClientWnd == 0) are NEVER duplicate ACKs that trigger full-MSS FastRetransmit!
                             if (newClientWnd == prevClientWnd && newClientWnd > 0)
@@ -1250,9 +1352,14 @@ namespace NetPulse.Bypass
                                             existing.RecoverSeq = existing.SndNxt;
                                         }
                                         headSeg.SentTicks = nowTicks;
+                                        headSeg.WasRetransmitted = true;
                                         bool setPsh = !headSeg.IsFin && existing.UnackedTx.Count == 1;
                                         fastRetransmitPkt = BuildDataPacket(existing, headSeg, setPsh);
                                         Interlocked.Increment(ref _fastRetransmits);
+                                        if (hasSacked)
+                                        {
+                                            extraSackRetransmits = BuildExtraSackHoleRetransmitsLocked(existing, headSeg, maxSackRight, nowTicks, 3);
+                                        }
                                     }
                                 }
                             }
@@ -1278,7 +1385,8 @@ namespace NetPulse.Bypass
                         }
                         int segMss = Math.Max(536, Math.Min(existing.PeerMss, EffectiveMss));
                         bool isFullMssInOrder = isExactNext && accepted == pkt.PayloadLength && pkt.PayloadLength >= segMss && existing.OooList.Count == 0;
-                        if (!isFullMssInOrder || isPsh || ShouldSendWindowUpdateLocked(existing))
+                        bool isInteractiveFirstBytes = existing.TotalRxBytes <= 16384;
+                        if (!isFullMssInOrder || isInteractiveFirstBytes || isPsh || ShouldSendWindowUpdateLocked(existing))
                         {
                             existing.PendingAckSegments = 0;
                             existing.FirstUnackedRxTicks = 0;
@@ -1374,6 +1482,10 @@ namespace NetPulse.Bypass
                         ackSeqToSend = existing.SndNxt;
                         ackAckToSend = existing.RcvNxt;
                         ackWndToSend = ComputeAdvertisedWindowLocked(existing);
+                        if (existing.SackPermitted && existing.OooList.Count > 0)
+                        {
+                            sackOutToSend = BuildOutboundSackBlocksLocked(existing);
+                        }
                     }
                 }
             }
@@ -1398,14 +1510,26 @@ namespace NetPulse.Bypass
             {
                 SendAndReleasePacket(fastRetransmitPkt);
             }
+            if (extraSackRetransmits != null)
+            {
+                SendAndReleasePacketBatch(extraSackRetransmits);
+            }
             if (deferredFinPkt.Buffer != null)
             {
                 SendAndReleasePacket(deferredFinPkt);
             }
             if (sendAckNow)
             {
-                SendControlPacket(key.ServerIp, key.ServerPort, key.ClientIp, key.ClientPort,
-                    ackSeqToSend, ackAckToSend, PacketDesyncCodec.TcpFlagAck, ackWndToSend);
+                if (sackOutToSend.Count > 0)
+                {
+                    SendAckWithSack(key.ServerIp, key.ServerPort, key.ClientIp, key.ClientPort,
+                        ackSeqToSend, ackAckToSend, ackWndToSend, sackOutToSend);
+                }
+                else
+                {
+                    SendControlPacket(key.ServerIp, key.ServerPort, key.ClientIp, key.ClientPort,
+                        ackSeqToSend, ackAckToSend, PacketDesyncCodec.TcpFlagAck, ackWndToSend);
+                }
             }
             if (rxCb != null) ScheduleCallback(rxCb);
             if (txCb != null) ScheduleCallback(txCb);
@@ -1422,6 +1546,19 @@ namespace NetPulse.Bypass
             }
         }
 
+        private bool IsSustainedBulkRxLocked(TcpTcb tcb, long nowTicks)
+        {
+            if (tcb.RxRateWindowStartTicks == 0) return false;
+            long elapsedTicks = nowTicks - tcb.RxRateWindowStartTicks;
+            if (elapsedTicks <= 0)
+            {
+                // Instantaneous burst within same tick (e.g. high-speed loopback or synthetic unit test)
+                return tcb.RxRateWindowBytes >= RxRingMediumUpsizeThresholdBytes;
+            }
+            double bytesPerSec = (double)tcb.RxRateWindowBytes * ((double)TimeSpan.TicksPerSecond / (double)elapsedTicks);
+            return bytesPerSec >= RxRingSustainedBulkBytesPerSec;
+        }
+
         private void MaybeUpsizeRxRingLocked(TcpTcb tcb, int incomingBytes)
         {
             if (tcb == null || tcb.EventsDisposed || tcb.Aborted || tcb.RemoteFinProcessed || tcb.State == TcpTcbState.Closed)
@@ -1432,25 +1569,42 @@ namespace NetPulse.Bypass
 
             int oldCap = oldRing.Length;
             int targetCap = 0;
-            if (oldCap < MediumRxRingCapacity)
+            int projectedFill = tcb.RxCount + incomingBytes;
+            long nowTicks = NowUtcTicks();
+            bool sustainedBulk = IsSustainedBulkRxLocked(tcb, nowTicks);
+
+            // Allow direct jump to smallest tier fitting an explicit large incoming/OOO requirement
+            if (incomingBytes > LargeRxRingCapacity)
             {
-                // Stage 1: 256 KB -> 512 KB (or direct -> 2 MB on massive burst)
-                if (tcb.RxBytesSinceShrink >= RxRingUpsizeThresholdBytes ||
-                    (tcb.RxCount + incomingBytes) > (MediumRxRingCapacity >> 1))
-                {
-                    targetCap = MaxRxRingCapacity;
-                }
-                else if (tcb.RxBytesSinceShrink >= RxRingMediumUpsizeThresholdBytes ||
-                         (tcb.RxCount + incomingBytes) > (oldCap >> 1))
+                targetCap = MaxRxRingCapacity;
+            }
+            else if (incomingBytes > MediumRxRingCapacity && oldCap < LargeRxRingCapacity)
+            {
+                targetCap = LargeRxRingCapacity;
+            }
+            else if (oldCap < MediumRxRingCapacity)
+            {
+                // Stage 1: 64 KB -> 192 KB (only on sustained bulk >= 512 KB/s or > 75% ring pressure / OOO > 64 KB)
+                if (projectedFill > ((oldCap * 3) >> 2) || incomingBytes > oldCap ||
+                    (tcb.RxBytesSinceShrink >= RxRingMediumUpsizeThresholdBytes && sustainedBulk))
                 {
                     targetCap = MediumRxRingCapacity;
                 }
             }
+            else if (oldCap < LargeRxRingCapacity)
+            {
+                // Stage 2: 192 KB -> 512 KB
+                if (projectedFill > ((oldCap * 3) >> 2) ||
+                    (tcb.RxBytesSinceShrink >= RxRingLargeUpsizeThresholdBytes && sustainedBulk))
+                {
+                    targetCap = LargeRxRingCapacity;
+                }
+            }
             else if (oldCap < MaxRxRingCapacity)
             {
-                // Stage 2: 512 KB -> 2 MB for sustained high-BDP bulk flows
-                if (tcb.RxBytesSinceShrink >= RxRingUpsizeThresholdBytes ||
-                    (tcb.RxCount + incomingBytes) > (oldCap >> 1))
+                // Stage 3: 512 KB -> 1 MB for sustained high-BDP bulk flows
+                if (projectedFill > ((oldCap * 3) >> 2) ||
+                    (tcb.RxBytesSinceShrink >= RxRingMaxUpsizeThresholdBytes && sustainedBulk))
                 {
                     targetCap = MaxRxRingCapacity;
                 }
@@ -1458,7 +1612,9 @@ namespace NetPulse.Bypass
             if (targetCap <= oldCap)
                 return;
 
-            byte[] newRing = (targetCap >= MaxRxRingCapacity) ? RentLargeRxRing() : RentMediumRxRing();
+            byte[] newRing = (targetCap >= MaxRxRingCapacity)
+                ? RentMaxRxRing()
+                : ((targetCap >= LargeRxRingCapacity) ? RentLargeRxRing() : RentMediumRxRing());
             int unread = tcb.RxCount;
             if (unread > 0)
             {
@@ -1496,6 +1652,8 @@ namespace NetPulse.Bypass
             tcb.RxHead = 0;
             tcb.RxTail = 0;
             tcb.RxBytesSinceShrink = 0;
+            tcb.RxRateWindowStartTicks = 0;
+            tcb.RxRateWindowBytes = 0;
             if (tcb.LastAdvertisedFree > compact.Length)
             {
                 tcb.LastAdvertisedFree = compact.Length;
@@ -1636,7 +1794,7 @@ namespace NetPulse.Bypass
             return drained;
         }
 
-        private static void WriteToRingLocked(TcpTcb tcb, byte[] src, int srcOff, int count)
+        private void WriteToRingLocked(TcpTcb tcb, byte[] src, int srcOff, int count)
         {
             byte[] ring = tcb.RxRing;
             if (ring == null || count <= 0) return;
@@ -1652,6 +1810,19 @@ namespace NetPulse.Bypass
             tcb.RxCount += count;
             tcb.TotalRxBytes += count;
             tcb.RxBytesSinceShrink += count;
+            long nowTicks = NowUtcTicks();
+            long twoSecTicks = TimeSpan.FromSeconds(2).Ticks;
+            if (tcb.RxRateWindowStartTicks == 0 ||
+                (nowTicks - tcb.LastRxTicks) > twoSecTicks ||
+                (nowTicks - tcb.RxRateWindowStartTicks) > twoSecTicks)
+            {
+                tcb.RxRateWindowStartTicks = nowTicks;
+                tcb.RxRateWindowBytes = count;
+            }
+            else
+            {
+                tcb.RxRateWindowBytes += count;
+            }
         }
 
         private static int ReadFromRingLocked(TcpTcb tcb, byte[] dst, int dstOff, int maxCount)
@@ -2446,7 +2617,7 @@ namespace NetPulse.Bypass
                 long idleCutoff = TimeSpan.FromMinutes(IdleTimeoutMinutes).Ticks;
                 long zeroWndUnresponsiveCutoff = TimeSpan.FromSeconds(ZeroWindowUnresponsiveTimeoutSeconds).Ticks;
                 long zeroWndZombieCutoff = TimeSpan.FromSeconds(ZeroWindowZombieCapSeconds).Ticks;
-                long delayedAckCutoff = TimeSpan.FromMilliseconds(20).Ticks;
+                long delayedAckCutoff = TimeSpan.FromMilliseconds(SweepDelayedAckIntervalMs).Ticks;
                 bool anyBulkRxFlow = false;
                 bool anyPendingDelayedAck = false;
                 bool anyUnackedTx = false;
@@ -2571,7 +2742,7 @@ namespace NetPulse.Bypass
                         }
                         else
                         {
-                            // Shrink idle upsized 512 KB / 2 MB RX rings back to 256 KB floor after 120s idle so long-lived sockets never pin 2 MB RAM
+                            // Shrink idle upsized 192 KB / 512 KB / 1 MB RX rings back to 64 KB floor after 20s idle so long-lived sockets never pin LOH RAM
                             if (tcb.RxCapacity > InitialRxRingCapacity)
                             {
                                 shrunkOrDetachedRing = TryShrinkIdleRxRingLocked(tcb, nowTicks);
@@ -2697,7 +2868,10 @@ namespace NetPulse.Bypass
                                 anyUnackedTx = true;
                                 UnackedSegment head = tcb.UnackedTx.First.Value;
                                 int maxShift = head.IsFin ? FinRtoMaxShift : DataRtoMaxShift;
-                                long rtoTicks = TimeSpan.FromMilliseconds(BaseRtoMs * (1 << Math.Min(head.RetransmitCount, maxShift))).Ticks;
+                                int maxRtoMs = head.IsFin ? MaxFinRtoMs : MaxDataRtoMs;
+                                int baseRtoMs = Math.Max(BaseRtoMs, Math.Min(maxRtoMs, tcb.RtoMs));
+                                long rtoMs = Math.Min((long)maxRtoMs, (long)baseRtoMs << Math.Min(head.RetransmitCount, maxShift));
+                                long rtoTicks = rtoMs * TimeSpan.TicksPerMillisecond;
                                 if ((nowTicks - head.SentTicks) >= rtoTicks)
                                 {
                                     if (head.RetransmitCount >= 12)
@@ -2720,22 +2894,34 @@ namespace NetPulse.Bypass
                                         tcb.InFastRecovery = false;
                                         tcb.PendingAckSegments = 0;
                                         tcb.FirstUnackedRxTicks = 0;
+                                        // RFC 2018 §5 reneging safety: on a 2nd+ consecutive RTO clear all SACK bits so reneged data is resent.
+                                        if (head.RetransmitCount >= 1)
+                                        {
+                                            foreach (var s in tcb.UnackedTx) s.Sacked = false;
+                                        }
                                         retransmits = new List<PooledPacket>(Math.Min(8, tcb.UnackedTx.Count));
                                         int maxResend = 8;
-                                        int resendIdx = 0;
-                                        int totalUnacked = tcb.UnackedTx.Count;
-                                        foreach (var seg in tcb.UnackedTx)
+                                        bool lastWasData = false;
+                                        for (var node = tcb.UnackedTx.First; node != null && maxResend > 0; node = node.Next)
                                         {
-                                            if (maxResend-- <= 0) break;
-                                            resendIdx++;
+                                            UnackedSegment seg = node.Value;
+                                            bool isHead = ReferenceEquals(seg, head);
+                                            if (!isHead && seg.Sacked) continue;
+                                            maxResend--;
                                             seg.SentTicks = nowTicks;
+                                            seg.WasRetransmitted = true;
                                             // Only burn RTO retry budget on head; trailing burst segments keep fresh retry counts!
-                                            if (ReferenceEquals(seg, head))
+                                            if (isHead)
                                             {
                                                 seg.RetransmitCount++;
                                             }
-                                            bool setPsh = !seg.IsFin && (resendIdx == totalUnacked || maxResend == 0);
+                                            bool setPsh = !seg.IsFin && (node.Next == null || maxResend == 0);
                                             retransmits.Add(BuildDataPacket(tcb, seg, setPsh));
+                                            lastWasData = !seg.IsFin;
+                                        }
+                                        if (lastWasData && retransmits.Count > 0)
+                                        {
+                                            SetPshFlagOnLastPacket(retransmits[retransmits.Count - 1]);
                                         }
                                     }
                                 }
@@ -2844,8 +3030,210 @@ namespace NetPulse.Bypass
             }
         }
 
-        private static void PruneAckedSegmentsLocked(TcpTcb tcb, uint ack)
+        private static void UpdateRttLocked(TcpTcb tcb, long sentTicks, long nowTicks)
         {
+            if (sentTicks <= 0 || nowTicks < sentTicks) return;
+            double rttMs = (double)(nowTicks - sentTicks) / (double)TimeSpan.TicksPerMillisecond;
+            if (rttMs < 0.1) rttMs = 0.1;
+            else if (rttMs > 30000.0) rttMs = 30000.0;
+
+            const double gMs = 10.0; // Fine clock granularity for Wintun userspace timer
+            if (!tcb.HasRttSample)
+            {
+                tcb.HasRttSample = true;
+                tcb.SrttMs = rttMs;
+                tcb.RttVarMs = rttMs * 0.5;
+            }
+            else
+            {
+                double diff = Math.Abs(tcb.SrttMs - rttMs);
+                tcb.RttVarMs = 0.75 * tcb.RttVarMs + 0.25 * diff;
+                tcb.SrttMs = 0.875 * tcb.SrttMs + 0.125 * rttMs;
+            }
+
+            double rto = tcb.SrttMs + Math.Max(gMs, 4.0 * tcb.RttVarMs);
+            if (rto < BaseRtoMs) rto = BaseRtoMs;
+            else if (rto > MaxDataRtoMs) rto = MaxDataRtoMs;
+            tcb.RtoMs = (int)Math.Ceiling(rto);
+        }
+
+        private static bool ParseAndApplySackBlocksLocked(TcpTcb tcb, byte[] buf, int tcpOff, int tcpHdrLen, out uint maxSackRight)
+        {
+            maxSackRight = tcb.SndUna;
+            int optEnd = tcpOff + tcpHdrLen;
+            int pos = tcpOff + 20;
+            if (optEnd > buf.Length) optEnd = buf.Length;
+
+            SackBlock[] blocks = _tlsSackInBuf;
+            int count = 0;
+            while (pos < optEnd)
+            {
+                byte kind = buf[pos];
+                if (kind == 0) break;
+                if (kind == 1) { pos++; continue; }
+                if (pos + 1 >= optEnd) break;
+                int optLen = buf[pos + 1] & 0xFF;
+                if (optLen < 2 || pos + optLen > optEnd) break;
+                if (kind == 5 && optLen >= 10 && ((optLen - 2) % 8) == 0)
+                {
+                    if (blocks == null)
+                    {
+                        blocks = new SackBlock[4];
+                        _tlsSackInBuf = blocks;
+                    }
+                    int n = (optLen - 2) / 8;
+                    int bPos = pos + 2;
+                    for (int i = 0; i < n && count < 4; i++)
+                    {
+                        uint left = ParsedPacket.ReadUInt32Be(buf, bPos);
+                        uint right = ParsedPacket.ReadUInt32Be(buf, bPos + 4);
+                        bPos += 8;
+                        // Strict RFC 2018 validation: SndUna <= Left < Right <= SndNxt
+                        if (SeqLessThan(left, right) && SeqLessOrEqual(tcb.SndUna, left) && SeqLessOrEqual(right, tcb.SndNxt))
+                        {
+                            blocks[count].Left = left;
+                            blocks[count].Right = right;
+                            count++;
+                        }
+                    }
+                }
+                pos += optLen;
+            }
+
+            if (count == 0)
+            {
+                // Still check whether previously SACKed segments exist in UnackedTx
+                bool anyExistingSack = false;
+                foreach (var seg in tcb.UnackedTx)
+                {
+                    if (seg.Sacked && !seg.IsFin)
+                    {
+                        uint segEnd = unchecked(seg.Seq + (uint)seg.PayloadLength);
+                        if (!anyExistingSack || SeqLessThan(maxSackRight, segEnd)) maxSackRight = segEnd;
+                        anyExistingSack = true;
+                    }
+                }
+                return anyExistingSack;
+            }
+
+            bool anySacked = false;
+            foreach (var seg in tcb.UnackedTx)
+            {
+                if (seg.IsFin || seg.PayloadLength <= 0) continue;
+                uint segEnd = unchecked(seg.Seq + (uint)seg.PayloadLength);
+                if (!seg.Sacked)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (SeqLessOrEqual(blocks[i].Left, seg.Seq) && SeqLessOrEqual(segEnd, blocks[i].Right))
+                        {
+                            seg.Sacked = true;
+                            break;
+                        }
+                    }
+                }
+                if (seg.Sacked)
+                {
+                    if (!anySacked || SeqLessThan(maxSackRight, segEnd)) maxSackRight = segEnd;
+                    anySacked = true;
+                }
+            }
+            return anySacked;
+        }
+
+        private List<PooledPacket> BuildExtraSackHoleRetransmitsLocked(
+            TcpTcb tcb, UnackedSegment skipSeg, uint maxSackRight, long nowTicks, int maxExtra)
+        {
+            if (maxExtra <= 0 || tcb.UnackedTx.Count <= 1) return null;
+            long repaceTicks = TimeSpan.FromMilliseconds(100).Ticks;
+            List<PooledPacket> extra = null;
+            int added = 0;
+            foreach (var seg in tcb.UnackedTx)
+            {
+                if (added >= maxExtra) break;
+                if (ReferenceEquals(seg, skipSeg) || seg.IsFin || seg.Sacked || seg.PayloadLength <= 0) continue;
+                uint segEnd = unchecked(seg.Seq + (uint)seg.PayloadLength);
+                if (!SeqLessOrEqual(segEnd, maxSackRight)) break;
+                if (seg.WasRetransmitted && (nowTicks - seg.SentTicks) < repaceTicks) continue;
+
+                seg.SentTicks = nowTicks;
+                seg.WasRetransmitted = true;
+                if (extra == null) extra = new List<PooledPacket>(maxExtra);
+                extra.Add(BuildDataPacket(tcb, seg, false));
+                Interlocked.Increment(ref _fastRetransmits);
+                added++;
+            }
+            return extra;
+        }
+
+        private static SackBlocks4 BuildOutboundSackBlocksLocked(TcpTcb tcb)
+        {
+            SackBlocks4 result = default(SackBlocks4);
+            int oooCount = tcb.OooList.Count;
+            if (oooCount == 0) return result;
+
+            SackSpan[] spans = _tlsSackSortBuf;
+            if (spans == null || spans.Length < MaxOooSegments)
+            {
+                spans = new SackSpan[MaxOooSegments];
+                _tlsSackSortBuf = spans;
+            }
+
+            uint rcvNxt = tcb.RcvNxt;
+            int n = 0;
+            for (int i = 0; i < oooCount && n < spans.Length; i++)
+            {
+                OutOfOrderSegment seg = tcb.OooList[i];
+                if (seg == null || seg.Length <= 0) continue;
+                int left = unchecked((int)(seg.Seq - rcvNxt));
+                if (left <= 0) continue;
+                long rightLong = (long)left + seg.Length;
+                if (rightLong <= left || rightLong > int.MaxValue) continue;
+                int right = (int)rightLong;
+
+                // Insertion sort ascending by Left (wraparound-safe relative int offsets)
+                int insertAt = n;
+                while (insertAt > 0 && spans[insertAt - 1].Left > left)
+                {
+                    spans[insertAt] = spans[insertAt - 1];
+                    insertAt--;
+                }
+                spans[insertAt].Left = left;
+                spans[insertAt].Right = right;
+                n++;
+            }
+            if (n == 0) return result;
+
+            // Merge overlapping/adjacent ranges and keep up to 4 blocks
+            int mergedCount = 0;
+            int curL = spans[0].Left;
+            int curR = spans[0].Right;
+            for (int i = 1; i <= n; i++)
+            {
+                if (i < n && spans[i].Left <= curR)
+                {
+                    if (spans[i].Right > curR) curR = spans[i].Right;
+                    continue;
+                }
+                uint bL = unchecked(rcvNxt + (uint)curL);
+                uint bR = unchecked(rcvNxt + (uint)curR);
+                if (mergedCount == 0) { result.L0 = bL; result.R0 = bR; }
+                else if (mergedCount == 1) { result.L1 = bL; result.R1 = bR; }
+                else if (mergedCount == 2) { result.L2 = bL; result.R2 = bR; }
+                else if (mergedCount == 3) { result.L3 = bL; result.R3 = bR; }
+                mergedCount++;
+                if (mergedCount >= 4 || i >= n) break;
+                curL = spans[i].Left;
+                curR = spans[i].Right;
+            }
+            result.Count = mergedCount;
+            return result;
+        }
+
+        private static void PruneAckedSegmentsLocked(TcpTcb tcb, uint ack, long nowTicks)
+        {
+            bool anyRetransmitted = false;
+            long sampleSentTicks = 0;
             while (tcb.UnackedTx.Count > 0)
             {
                 UnackedSegment head = tcb.UnackedTx.First.Value;
@@ -2854,6 +3242,14 @@ namespace NetPulse.Bypass
                 if (SeqLessOrEqual(segEnd, ack))
                 {
                     tcb.UnackedTx.RemoveFirst();
+                    if (head.WasRetransmitted || head.RetransmitCount > 0)
+                    {
+                        anyRetransmitted = true;
+                    }
+                    else if (!head.IsFin && head.SentTicks > 0 && sampleSentTicks == 0)
+                    {
+                        sampleSentTicks = head.SentTicks;
+                    }
                     if (!head.IsFin && head.PayloadLength > 0)
                     {
                         tcb.UnackedBytes = Math.Max(0, tcb.UnackedBytes - head.PayloadLength);
@@ -2876,6 +3272,8 @@ namespace NetPulse.Bypass
                         head.PayloadLength = remaining;
                         head.Seq = ack;
                         head.RetransmitCount = 0;
+                        head.WasRetransmitted = false;
+                        head.Sacked = false;
                         tcb.UnackedBytes = Math.Max(0, tcb.UnackedBytes - ackedPrefix);
                     }
                     break;
@@ -2884,6 +3282,11 @@ namespace NetPulse.Bypass
                 {
                     break;
                 }
+            }
+            // RFC 6298 / Karn's algorithm: update SRTT/RTTVAR strictly when no ACKed segment was retransmitted
+            if (!anyRetransmitted && sampleSentTicks > 0)
+            {
+                UpdateRttLocked(tcb, sampleSentTicks, nowTicks);
             }
             if (tcb.UnackedTx.Count == 0)
             {
@@ -2908,21 +3311,31 @@ namespace NetPulse.Bypass
         private void SendSynAck(TcpTcb tcb)
         {
             bool includeWs;
+            bool includeSack;
             uint seq, ack;
             ushort wnd;
             int advMss = EffectiveMss;
             lock (tcb.Lock)
             {
                 includeWs = (tcb.ClientWsShift >= 0);
+                includeSack = tcb.SackPermitted;
                 seq = tcb.ServerIsn;
                 ack = tcb.RcvNxt;
                 int free = Math.Max(0, tcb.RxCapacity - tcb.RxCount);
                 // RFC 7323 §2.2: Window field in SYN-ACK itself is NEVER scaled
                 wnd = (ushort)Math.Min(65535, free);
                 tcb.LastAdvertisedFree = wnd;
+                if (tcb.SynAckRetries == 0)
+                {
+                    tcb.SynAckSentTicks = NowUtcTicks();
+                }
+                else
+                {
+                    tcb.SynAckSentTicks = 0; // Karn's rule
+                }
             }
 
-            int optLen = includeWs ? 8 : 4;
+            int optLen = 4 + (includeWs ? 4 : 0) + (includeSack ? 4 : 0);
             int tcpHdrLen = 20 + optLen;
             int totalLen = 20 + tcpHdrLen;
             byte[] pkt = new byte[totalLen];
@@ -2945,14 +3358,77 @@ namespace NetPulse.Bypass
             PacketDesyncCodec.WriteUInt16Be(pkt, 34, wnd);
 
             // MSS clamped to interface MTU - 40 (e.g. 1360 on Wintun MTU=1400, 1460 on default 1500)
-            pkt[40] = 2; pkt[41] = 4;
-            PacketDesyncCodec.WriteUInt16Be(pkt, 42, (ushort)advMss);
+            int optPos = 40;
+            pkt[optPos++] = 2; pkt[optPos++] = 4;
+            PacketDesyncCodec.WriteUInt16Be(pkt, optPos, (ushort)advMss);
+            optPos += 2;
             if (includeWs)
             {
                 // NOP + Window Scale = ServerWindowShift (8 -> up to 16 MB advertised window)
-                pkt[44] = 1;
-                pkt[45] = 3; pkt[46] = 3; pkt[47] = ServerWindowShift;
+                pkt[optPos++] = 1;
+                pkt[optPos++] = 3; pkt[optPos++] = 3; pkt[optPos++] = ServerWindowShift;
             }
+            if (includeSack)
+            {
+                // NOP + NOP + SACK-Permitted (RFC 2018 kind 4, len 2)
+                pkt[optPos++] = 1; pkt[optPos++] = 1;
+                pkt[optPos++] = 4; pkt[optPos++] = 2;
+            }
+
+            PacketDesyncCodec.UpdateChecksums(pkt, totalLen);
+            WriteSafe(pkt, totalLen);
+        }
+
+        private void SendAckWithSack(uint srcIp, ushort srcPort, uint dstIp, ushort dstPort,
+            uint seq, uint ack, ushort window, SackBlocks4 sack)
+        {
+            int count = sack.Count;
+            if (count <= 0)
+            {
+                SendControlPacket(srcIp, srcPort, dstIp, dstPort, seq, ack, PacketDesyncCodec.TcpFlagAck, window);
+                return;
+            }
+            if (count > 4) count = 4;
+            int sackOptLen = 2 + count * 8;
+            int optLen = 2 + sackOptLen; // 2 NOPs + SACK option (4-byte aligned)
+            int tcpHdrLen = 20 + optLen;
+            int totalLen = 20 + tcpHdrLen;
+            byte[] pkt = _tlsCtlScratch;
+            if (pkt == null || pkt.Length < totalLen)
+            {
+                pkt = new byte[96];
+                _tlsCtlScratch = pkt;
+            }
+            pkt[0] = 0x45;
+            pkt[1] = 0;
+            PacketDesyncCodec.WriteUInt16Be(pkt, 2, (ushort)totalLen);
+            PacketDesyncCodec.WriteUInt16Be(pkt, 4, (ushort)(dstPort ^ 0x4321));
+            pkt[6] = 0x40;
+            pkt[7] = 0;
+            pkt[8] = 64;
+            pkt[9] = 6;
+            PacketDesyncCodec.WriteUInt32Be(pkt, 12, srcIp);
+            PacketDesyncCodec.WriteUInt32Be(pkt, 16, dstIp);
+
+            PacketDesyncCodec.WriteUInt16Be(pkt, 20, srcPort);
+            PacketDesyncCodec.WriteUInt16Be(pkt, 22, dstPort);
+            PacketDesyncCodec.WriteUInt32Be(pkt, 24, seq);
+            PacketDesyncCodec.WriteUInt32Be(pkt, 28, ack);
+            pkt[32] = (byte)((tcpHdrLen / 4) << 4);
+            pkt[33] = PacketDesyncCodec.TcpFlagAck;
+            PacketDesyncCodec.WriteUInt16Be(pkt, 34, window);
+            pkt[38] = 0;
+            pkt[39] = 0;
+
+            int optPos = 40;
+            pkt[optPos++] = 1; // NOP
+            pkt[optPos++] = 1; // NOP
+            pkt[optPos++] = 5; // SACK (RFC 2018)
+            pkt[optPos++] = (byte)sackOptLen;
+            if (count >= 1) { PacketDesyncCodec.WriteUInt32Be(pkt, optPos, sack.L0); PacketDesyncCodec.WriteUInt32Be(pkt, optPos + 4, sack.R0); optPos += 8; }
+            if (count >= 2) { PacketDesyncCodec.WriteUInt32Be(pkt, optPos, sack.L1); PacketDesyncCodec.WriteUInt32Be(pkt, optPos + 4, sack.R1); optPos += 8; }
+            if (count >= 3) { PacketDesyncCodec.WriteUInt32Be(pkt, optPos, sack.L2); PacketDesyncCodec.WriteUInt32Be(pkt, optPos + 4, sack.R2); optPos += 8; }
+            if (count >= 4) { PacketDesyncCodec.WriteUInt32Be(pkt, optPos, sack.L3); PacketDesyncCodec.WriteUInt32Be(pkt, optPos + 4, sack.R3); }
 
             PacketDesyncCodec.UpdateChecksums(pkt, totalLen);
             WriteSafe(pkt, totalLen);
@@ -2962,18 +3438,19 @@ namespace NetPulse.Bypass
             uint seq, uint ack, byte flags, ushort window)
         {
             const int totalLen = 40;
-            // Zero-alloc [ThreadStatic] 64B ACK/RST scratch buffer: lock-free & GC-free on RxLoop!
+            // Zero-alloc [ThreadStatic] 96B ACK/RST/SACK scratch buffer: lock-free & GC-free on RxLoop!
             byte[] pkt = _tlsCtlScratch;
-            if (pkt == null)
+            if (pkt == null || pkt.Length < 96)
             {
-                pkt = new byte[64];
+                pkt = new byte[96];
                 _tlsCtlScratch = pkt;
             }
-            Array.Clear(pkt, 0, totalLen);
             pkt[0] = 0x45;
+            pkt[1] = 0;
             PacketDesyncCodec.WriteUInt16Be(pkt, 2, totalLen);
             PacketDesyncCodec.WriteUInt16Be(pkt, 4, (ushort)(dstPort ^ 0x4321));
             pkt[6] = 0x40;
+            pkt[7] = 0;
             pkt[8] = 64;
             pkt[9] = 6;
             PacketDesyncCodec.WriteUInt32Be(pkt, 12, srcIp);
@@ -2986,6 +3463,8 @@ namespace NetPulse.Bypass
             pkt[32] = 0x50;
             pkt[33] = flags;
             PacketDesyncCodec.WriteUInt16Be(pkt, 34, window);
+            pkt[38] = 0;
+            pkt[39] = 0;
 
             PacketDesyncCodec.UpdateChecksums(pkt, totalLen);
             WriteSafe(pkt, totalLen);
@@ -3010,11 +3489,12 @@ namespace NetPulse.Bypass
         {
             int totalLen = 40 + payloadLen;
             byte[] pkt = RentSegmentSlab(totalLen);
-            Array.Clear(pkt, 0, 40);
             pkt[0] = 0x45;
+            pkt[1] = 0;
             PacketDesyncCodec.WriteUInt16Be(pkt, 2, (ushort)totalLen);
             PacketDesyncCodec.WriteUInt16Be(pkt, 4, (ushort)((seq ^ key.ClientPort) & 0xFFFF));
             pkt[6] = 0x40;
+            pkt[7] = 0;
             pkt[8] = 64;
             pkt[9] = 6;
             PacketDesyncCodec.WriteUInt32Be(pkt, 12, key.ServerIp);
@@ -3029,6 +3509,8 @@ namespace NetPulse.Bypass
             if (psh && payloadLen > 0) flags |= PacketDesyncCodec.TcpFlagPsh;
             pkt[33] = flags;
             PacketDesyncCodec.WriteUInt16Be(pkt, 34, advWnd);
+            pkt[38] = 0;
+            pkt[39] = 0;
 
             if (payloadLen > 0)
             {
@@ -3043,11 +3525,12 @@ namespace NetPulse.Bypass
             int payloadLen = (!seg.IsFin && seg.Payload != null) ? seg.PayloadLength : 0;
             int totalLen = 40 + payloadLen;
             byte[] pkt = RentSegmentSlab(totalLen);
-            Array.Clear(pkt, 0, 40);
             pkt[0] = 0x45;
+            pkt[1] = 0;
             PacketDesyncCodec.WriteUInt16Be(pkt, 2, (ushort)totalLen);
             PacketDesyncCodec.WriteUInt16Be(pkt, 4, (ushort)((seg.Seq ^ tcb.Key.ClientPort) & 0xFFFF));
             pkt[6] = 0x40;
+            pkt[7] = 0;
             pkt[8] = 64;
             pkt[9] = 6;
             PacketDesyncCodec.WriteUInt32Be(pkt, 12, tcb.Key.ServerIp);
@@ -3063,6 +3546,8 @@ namespace NetPulse.Bypass
             else if (psh && payloadLen > 0) flags |= PacketDesyncCodec.TcpFlagPsh;
             pkt[33] = flags;
             PacketDesyncCodec.WriteUInt16Be(pkt, 34, ComputeAdvertisedWindowLocked(tcb));
+            pkt[38] = 0;
+            pkt[39] = 0;
 
             if (payloadLen > 0)
             {
@@ -3076,11 +3561,12 @@ namespace NetPulse.Bypass
         {
             const int totalLen = 41;
             byte[] pkt = RentSegmentSlab(totalLen);
-            Array.Clear(pkt, 0, 40);
             pkt[0] = 0x45;
+            pkt[1] = 0;
             PacketDesyncCodec.WriteUInt16Be(pkt, 2, totalLen);
             PacketDesyncCodec.WriteUInt16Be(pkt, 4, (ushort)((seq ^ tcb.Key.ClientPort) & 0xFFFF));
             pkt[6] = 0x40;
+            pkt[7] = 0;
             pkt[8] = 64;
             pkt[9] = 6;
             PacketDesyncCodec.WriteUInt32Be(pkt, 12, tcb.Key.ServerIp);
@@ -3093,6 +3579,8 @@ namespace NetPulse.Bypass
             pkt[32] = 0x50;
             pkt[33] = PacketDesyncCodec.TcpFlagAck;
             PacketDesyncCodec.WriteUInt16Be(pkt, 34, ComputeAdvertisedWindowLocked(tcb));
+            pkt[38] = 0;
+            pkt[39] = 0;
             pkt[40] = probeByte;
 
             PacketDesyncCodec.UpdateChecksums(pkt, totalLen);
@@ -3195,10 +3683,11 @@ namespace NetPulse.Bypass
             try { _writePacket(pkt, len); } catch { }
         }
 
-        private static void ParseSynOptions(byte[] buf, int tcpOff, int tcpHdrLen, out int mss, out int wsShift)
+        private static void ParseSynOptions(byte[] buf, int tcpOff, int tcpHdrLen, out int mss, out int wsShift, out bool sackPermitted)
         {
             mss = DefaultMss;
             wsShift = -1;
+            sackPermitted = false;
             int optEnd = tcpOff + tcpHdrLen;
             int pos = tcpOff + 20;
             while (pos < optEnd && pos < buf.Length)
@@ -3217,6 +3706,10 @@ namespace NetPulse.Bypass
                 else if (kind == 3 && optLen == 3)
                 {
                     wsShift = Math.Min(14, buf[pos + 2] & 0xFF);
+                }
+                else if (kind == 4 && optLen == 2)
+                {
+                    sackPermitted = true;
                 }
                 pos += optLen;
             }

@@ -920,6 +920,7 @@ namespace NetPulse.Bypass
             var sniSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int quicDecryptOk = 0;
 
+            PolymorphicStealthCodec.WarmQuicRingBlockingForTest(128, 4000);
             for (int i = 0; i < 100; i++)
             {
                 byte[] ch = PolymorphicStealthCodec.BuildPolymorphicTlsClientHello();

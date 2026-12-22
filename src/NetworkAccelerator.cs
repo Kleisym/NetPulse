@@ -29,6 +29,7 @@ namespace NetPulse.Bypass
         private const string MmcssKeyPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
         private const string AfdParametersKeyPath = @"SYSTEM\CurrentControlSet\Services\AFD\Parameters";
         private const string TcpInterfacesKeyPath = @"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces";
+        private const string NicClassRootKeyPath = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
         private const string BackupRootPath = @"Software\NetPulse\NetAccelBackup";
         private const string LegacyBackupRootPath = @"Software\NetPulseBypass\NetAccelBackup";
         private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -134,13 +135,19 @@ namespace NetPulse.Bypass
         private static int _trayEnsureHighPriorityFlag;
         private static long _lastTrafficActivityUtcTicks;
         private static long _lastGuardProcCpuTicks = -1;
+        private static long _lastGuardCheckUtcTicks;
         private static int _consecutiveIdleGuardTicks;
         private static long _lastIdleLohCompactUtcTicks;
         private static long _idleLohCompactionCount;
         private static int _idleLohCompactInFlight;
-        private const long IdleLohCompactMinManagedBytes = 64L * 1024L * 1024L;
-        private const long IdleLohCompactCooldownMinutes = 10L;
-        private const long IdleLohCompactCpuQuietThresholdMs = 30L;
+        private const long IdleLohCompactMinManagedBytes = 40L * 1024L * 1024L;
+        private const long IdleLohCompactCooldownMinutes = 15L;
+        private const long IdleLohCompactCpuQuietThresholdMs = 20L;
+        private const int IdleLohCompactMaxActiveBridges = 4;
+        private const long GameDetectCacheMs = 2000L;
+        private static long _lastGameDetectTimestamp;
+        private static string _cachedRunningGameName;
+        private static bool _nicHardwareTweaksApplied;
         private static int _lastDetectedMtu = 1500;
         private static long _lastMtuDetectedUtcTicks;
         private static string _lastSummary = "Готов к ускорению";
@@ -454,22 +461,16 @@ namespace NetPulse.Bypass
         {
             try
             {
-                // Never run a blocking Gen2 compacting GC while bypass engines are actively forwarding traffic
-                if (WinDivertEngine.IsAnyInstanceRunning || WintunHybridEngine.IsAnyInstanceRunning)
-                {
-                    Volatile.Write(ref _consecutiveIdleGuardTicks, 0);
-                    return;
-                }
-
                 long nowTicks = DateTime.UtcNow.Ticks;
                 long lastTraffic = Interlocked.Read(ref _lastTrafficActivityUtcTicks);
                 long lastTg = TelegramWssFront.LastTelegramProxyActivityTicks;
                 long idleThresholdTicks = TimeSpan.FromSeconds(30).Ticks;
 
                 bool busyTraffic =
-                    TelegramWssFront.ActiveBridgeCount > 0 ||
+                    TelegramWssFront.ActiveBridgeCount > IdleLohCompactMaxActiveBridges ||
                     (lastTraffic > 0 && (nowTicks - lastTraffic) < idleThresholdTicks) ||
-                    (lastTg > 0 && (nowTicks - lastTg) < idleThresholdTicks);
+                    (lastTg > 0 && (nowTicks - lastTg) < idleThresholdTicks) ||
+                    DetectRunningGameProcess() != null;
 
                 long curCpuTicks = -1;
                 try
@@ -481,9 +482,26 @@ namespace NetPulse.Bypass
                 }
                 catch { }
 
-                long prevCpuTicks = Interlocked.Exchange(ref _lastGuardProcCpuTicks, curCpuTicks);
-                bool cpuQuiet = prevCpuTicks >= 0 && curCpuTicks >= prevCpuTicks &&
-                    (curCpuTicks - prevCpuTicks) <= TimeSpan.FromMilliseconds(IdleLohCompactCpuQuietThresholdMs).Ticks;
+                long prevCheckTicks = Interlocked.Read(ref _lastGuardCheckUtcTicks);
+                long prevCpuTicks = Interlocked.Read(ref _lastGuardProcCpuTicks);
+                bool windowReady = prevCheckTicks > 0 && prevCpuTicks >= 0 &&
+                    (nowTicks - prevCheckTicks) >= TimeSpan.FromSeconds(25).Ticks;
+
+                if (!windowReady)
+                {
+                    if (prevCheckTicks == 0 || prevCpuTicks < 0)
+                    {
+                        Interlocked.Exchange(ref _lastGuardCheckUtcTicks, nowTicks);
+                        Interlocked.Exchange(ref _lastGuardProcCpuTicks, curCpuTicks);
+                    }
+                    return;
+                }
+
+                Interlocked.Exchange(ref _lastGuardCheckUtcTicks, nowTicks);
+                Interlocked.Exchange(ref _lastGuardProcCpuTicks, curCpuTicks);
+
+                bool cpuQuiet = curCpuTicks >= prevCpuTicks &&
+                    (curCpuTicks - prevCpuTicks) < TimeSpan.FromMilliseconds(IdleLohCompactCpuQuietThresholdMs).Ticks;
 
                 if (busyTraffic || !cpuQuiet)
                 {
@@ -491,9 +509,8 @@ namespace NetPulse.Bypass
                     return;
                 }
 
-                int idleTicks = Interlocked.Increment(ref _consecutiveIdleGuardTicks);
-                // Require at least 2 consecutive quiet 15s ticks (>= 30s true idle) before considering LOH compaction
-                if (idleTicks < 2) return;
+                // A full >=25-30s quiet window with CPU delta < 20ms and <= 4 active bridges qualifies for non-blocking background Gen2 GC
+                Interlocked.Increment(ref _consecutiveIdleGuardTicks);
 
                 long lastCompact = Interlocked.Read(ref _lastIdleLohCompactUtcTicks);
                 if (lastCompact != 0 &&
@@ -502,7 +519,7 @@ namespace NetPulse.Bypass
                     return;
                 }
 
-                if (GC.GetTotalMemory(false) < IdleLohCompactMinManagedBytes)
+                if (GC.GetTotalMemory(false) <= IdleLohCompactMinManagedBytes)
                 {
                     return;
                 }
@@ -516,6 +533,7 @@ namespace NetPulse.Bypass
                 {
                     try
                     {
+                        // Non-blocking background Gen2 (ZERO EmptyWorkingSet thrash!) keeps 24/7 steady-state WS lean
                         GC.Collect(2, GCCollectionMode.Optimized, false, false);
                         Interlocked.Increment(ref _idleLohCompactionCount);
                     }
@@ -1763,6 +1781,7 @@ namespace NetPulse.Bypass
                     }
                 }
                 _kernelTweaksApplied = false;
+                _nicHardwareTweaksApplied = false;
             }
             return recovered;
         }
@@ -1808,6 +1827,7 @@ namespace NetPulse.Bypass
                     }
                     catch { }
                     _kernelTweaksApplied = false;
+                    _nicHardwareTweaksApplied = false;
                 }
             }
             if (!WinDivertEngine.IsAnyInstanceRunning && !WintunHybridEngine.IsAnyInstanceRunning)
@@ -1864,6 +1884,10 @@ namespace NetPulse.Bypass
                     }
                 }
             }
+
+            RestoreNicClassHardwareValues(
+                backup,
+                subKeyName => Registry.LocalMachine.OpenSubKey(NicClassRootKeyPath + "\\" + subKeyName, true));
         }
 
         private static void BackupIfUnset(RegistryKey backupKey, RegistryKey targetKey, string valueName)
@@ -2336,6 +2360,370 @@ namespace NetPulse.Bypass
                 if (root != null) { try { Marshal.FinalReleaseComObject(root); } catch { } }
                 if (svc != null) { try { Marshal.FinalReleaseComObject(svc); } catch { } }
             }
+        }
+
+        // --- GearUp-style optional, fully reversible physical NIC hardware tuning (Registry only, zero netsh breakage) ---
+
+        public static bool AreNicHardwareTweaksApplied => _nicHardwareTweaksApplied;
+
+        /// <summary>
+        /// Safely tunes active physical NIC NDIS advanced properties (*EEE=0, *InterruptModeration=0, *RSS=1)
+        /// via Registry (Admin required). Properties unsupported by the driver are silently skipped.
+        /// Original values are backed up under HKCU\Software\NetPulse\NetAccelBackup\NicClass and automatically
+        /// restored on Exit / RestoreSystemTweaks() / startup crash recovery. Does NOT bounce live NICs.
+        /// </summary>
+        public static int ApplyOptionalNicHardwareTweaks(
+            bool disableEee = true,
+            bool disableInterruptModeration = true,
+            bool enableRss = true)
+        {
+            if (!WinDivertNative.IsAdministrator()) return 0;
+            if (!disableEee && !disableInterruptModeration && !enableRss) return 0;
+
+            int tunedCount = 0;
+            lock (SyncLock)
+            {
+                try
+                {
+                    List<string> activeAdapterIds;
+                    DetectActiveInterfaceMtu(out activeAdapterIds);
+                    if (activeAdapterIds == null || activeAdapterIds.Count == 0) return 0;
+
+                    var activeSet = new HashSet<string>(activeAdapterIds, StringComparer.OrdinalIgnoreCase);
+                    using (RegistryKey classRoot = Registry.LocalMachine.OpenSubKey(NicClassRootKeyPath, false))
+                    using (RegistryKey backupRoot = Registry.CurrentUser.CreateSubKey(BackupRootPath + @"\NicClass"))
+                    {
+                        if (classRoot == null || backupRoot == null) return 0;
+                        foreach (string subName in classRoot.GetSubKeyNames())
+                        {
+                            if (subName.Length != 4) continue;
+                            bool allDigits = true;
+                            for (int i = 0; i < subName.Length; i++)
+                            {
+                                if (subName[i] < '0' || subName[i] > '9') { allDigits = false; break; }
+                            }
+                            if (!allDigits) continue;
+
+                            try
+                            {
+                                using (RegistryKey nicKey = classRoot.OpenSubKey(subName, true))
+                                {
+                                    if (nicKey == null) continue;
+                                    string cfgId = nicKey.GetValue("NetCfgInstanceId") as string;
+                                    if (string.IsNullOrWhiteSpace(cfgId) || !activeSet.Contains(cfgId))
+                                        continue;
+
+                                    bool anyOnNic = false;
+                                    string[] nicProps = new string[] { "*EEE", "*InterruptModeration", "*RSS" };
+                                    string[] nicTargets = new string[] { "0", "0", "1" };
+                                    bool[] nicFlags = new bool[] { disableEee, disableInterruptModeration, enableRss };
+                                    RegistryKey nicBackup = null;
+                                    try
+                                    {
+                                        for (int pi = 0; pi < nicProps.Length; pi++)
+                                        {
+                                            if (!nicFlags[pi]) continue;
+                                            if (TryApplySupportedNicStringProp(nicKey, () => nicBackup ?? (nicBackup = backupRoot.CreateSubKey(subName)), nicProps[pi], nicTargets[pi]))
+                                                anyOnNic = true;
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        if (nicBackup != null) nicBackup.Dispose();
+                                    }
+                                    if (anyOnNic) tunedCount++;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    if (tunedCount > 0) _nicHardwareTweaksApplied = true;
+                }
+                catch { }
+            }
+            return tunedCount;
+        }
+
+        public static void RestoreOptionalNicHardwareTweaks()
+        {
+            if (!WinDivertNative.IsAdministrator())
+            {
+                _nicHardwareTweaksApplied = false;
+                return;
+            }
+            lock (SyncLock)
+            {
+                try
+                {
+                    using (RegistryKey backup = Registry.CurrentUser.OpenSubKey(BackupRootPath, false))
+                    {
+                        if (backup != null)
+                        {
+                            RestoreNicClassHardwareValues(
+                                backup,
+                                subKeyName => Registry.LocalMachine.OpenSubKey(NicClassRootKeyPath + "\\" + subKeyName, true));
+                        }
+                    }
+                    try { Registry.CurrentUser.DeleteSubKeyTree(BackupRootPath + @"\NicClass", false); } catch { }
+                }
+                catch { }
+                _nicHardwareTweaksApplied = false;
+            }
+        }
+
+        private static bool TryApplySupportedNicStringProp(RegistryKey nicKey, Func<RegistryKey> getNicBackup, string propName, string targetValue)
+        {
+            try
+            {
+                object existing = nicKey.GetValue(propName);
+                bool hasEnumParam = false;
+                bool targetAllowed = false;
+                using (RegistryKey enumKey = nicKey.OpenSubKey(@"Ndi\params\" + propName + @"\enum", false))
+                {
+                    if (enumKey != null)
+                    {
+                        hasEnumParam = true;
+                        targetAllowed = enumKey.GetValue(targetValue) != null;
+                    }
+                }
+
+                if (hasEnumParam)
+                {
+                    if (!targetAllowed) return false;
+                }
+                else
+                {
+                    if (existing == null) return false;
+                }
+
+                RegistryKey nicBackup = getNicBackup();
+                if (nicBackup == null) return false;
+
+                string savedFlag = propName + "_Saved";
+                if (nicBackup.GetValue(savedFlag) == null)
+                {
+                    if (existing == null)
+                    {
+                        nicBackup.SetValue(savedFlag, 0, RegistryValueKind.DWord);
+                    }
+                    else
+                    {
+                        RegistryValueKind kind = nicKey.GetValueKind(propName);
+                        nicBackup.SetValue(savedFlag, 1, RegistryValueKind.DWord);
+                        nicBackup.SetValue(propName + "_Kind", (int)kind, RegistryValueKind.DWord);
+                        if (kind == RegistryValueKind.DWord)
+                        {
+                            nicBackup.SetValue(propName + "_Orig", Convert.ToInt32(existing), RegistryValueKind.DWord);
+                        }
+                        else
+                        {
+                            nicBackup.SetValue(propName + "_Orig", Convert.ToString(existing) ?? "", RegistryValueKind.String);
+                        }
+                    }
+                }
+
+                RegistryValueKind writeKind = existing != null ? nicKey.GetValueKind(propName) : RegistryValueKind.String;
+                if (writeKind == RegistryValueKind.DWord)
+                {
+                    int targetDw;
+                    if (!int.TryParse(targetValue, out targetDw)) return false;
+                    nicKey.SetValue(propName, targetDw, RegistryValueKind.DWord);
+                }
+                else
+                {
+                    nicKey.SetValue(propName, targetValue, RegistryValueKind.String);
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void RestoreNicClassHardwareValues(RegistryKey backup, Func<string, RegistryKey> openNicClassKey)
+        {
+            if (backup == null || openNicClassKey == null) return;
+            try
+            {
+                using (RegistryKey nicClassBackup = backup.OpenSubKey("NicClass", false))
+                {
+                    if (nicClassBackup == null) return;
+                    string[] props = new string[] { "*EEE", "*InterruptModeration", "*RSS" };
+                    foreach (string subName in nicClassBackup.GetSubKeyNames())
+                    {
+                        try
+                        {
+                            using (RegistryKey nb = nicClassBackup.OpenSubKey(subName, false))
+                            using (RegistryKey nicKey = openNicClassKey(subName))
+                            {
+                                if (nb == null || nicKey == null) continue;
+                                for (int i = 0; i < props.Length; i++)
+                                {
+                                    string prop = props[i];
+                                    object saved = nb.GetValue(prop + "_Saved");
+                                    if (saved == null) continue;
+                                    if (Convert.ToInt32(saved) == 1)
+                                    {
+                                        object orig = nb.GetValue(prop + "_Orig");
+                                        if (orig != null)
+                                        {
+                                            object kindObj = nb.GetValue(prop + "_Kind");
+                                            RegistryValueKind restoreKind = kindObj != null
+                                                ? (RegistryValueKind)Convert.ToInt32(kindObj)
+                                                : RegistryValueKind.String;
+                                            if (restoreKind == RegistryValueKind.DWord)
+                                            {
+                                                nicKey.SetValue(prop, Convert.ToInt32(orig), RegistryValueKind.DWord);
+                                            }
+                                            else
+                                            {
+                                                nicKey.SetValue(prop, Convert.ToString(orig) ?? "", RegistryValueKind.String);
+                                            }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        try { nicKey.DeleteValue(prop, false); } catch { }
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        // --- Lightweight Game Process Detector (Toolhelp32 snapshot — zero Process/SafeHandle leaks) ---
+
+        private const uint TH32CS_SNAPPROCESS = 0x00000002u;
+        private static readonly IntPtr InvalidSnapshotHandle = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct PROCESSENTRY32W
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public UIntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        private static readonly Dictionary<string, string> KnownGameExes =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "cs2", "CS2" },
+                { "valorant-win64-shipping", "Valorant" },
+                { "valorant", "Valorant" },
+                { "deadbydaylight-win64-shipping", "Dead by Daylight" },
+                { "deadbydaylight-egs-shipping", "Dead by Daylight" },
+                { "deadbydaylight-wingdk-shipping", "Dead by Daylight" },
+                { "deadbydaylight", "Dead by Daylight" },
+                { "fortniteclient-win64-shipping", "Fortnite" },
+                { "fortnite", "Fortnite" },
+                { "robloxplayerbeta", "Roblox" },
+                { "robloxplayerlauncher", "Roblox" },
+                { "dota2", "Dota 2" },
+                { "r5apex", "Apex Legends" },
+                { "r5apex_dx12", "Apex Legends" },
+                { "tslgame", "PUBG" },
+                { "tslgame_be", "PUBG" },
+                { "escapefromtarkov", "Escape from Tarkov" },
+                { "escapefromtarkov_be", "Escape from Tarkov" },
+                { "rustclient", "Rust" },
+                { "overwatch", "Overwatch" },
+                { "warframe.x64", "Warframe" },
+                { "warframe", "Warframe" },
+                { "genshinimpact", "Genshin Impact" },
+                { "yuanshen", "Genshin Impact" },
+                { "minecraft.windows", "Minecraft" },
+                { "league of legends", "League of Legends" },
+                { "leagueclientux", "League of Legends" },
+                { "leagueclient", "League of Legends" }
+            };
+
+        internal static bool TryMatchGameProcessName(string exeFile, out string displayName)
+        {
+            displayName = null;
+            if (string.IsNullOrEmpty(exeFile)) return false;
+            string stem = exeFile.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                ? exeFile.Substring(0, exeFile.Length - 4)
+                : exeFile;
+            return KnownGameExes.TryGetValue(stem, out displayName);
+        }
+
+        /// <summary>
+        /// Lightweight Toolhelp32 scan returning the display name of any running popular game
+        /// (cached for 2s to avoid per-tick overhead), or null if none is detected.
+        /// </summary>
+        public static string DetectRunningGameProcess()
+        {
+            long nowTs = Stopwatch.GetTimestamp();
+            long prevTs = Interlocked.Read(ref _lastGameDetectTimestamp);
+            if (prevTs != 0 && nowTs >= prevTs &&
+                (nowTs - prevTs) < (GameDetectCacheMs * Stopwatch.Frequency) / 1000L)
+            {
+                return Volatile.Read(ref _cachedRunningGameName);
+            }
+
+            string found = null;
+            IntPtr hSnap = IntPtr.Zero;
+            try
+            {
+                hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if (hSnap != IntPtr.Zero && hSnap != InvalidSnapshotHandle)
+                {
+                    var pe = new PROCESSENTRY32W();
+                    pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+                    if (Process32FirstW(hSnap, ref pe))
+                    {
+                        do
+                        {
+                            string display;
+                            if (TryMatchGameProcessName(pe.szExeFile, out display))
+                            {
+                                found = display;
+                                break;
+                            }
+                        } while (Process32NextW(hSnap, ref pe));
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (hSnap != IntPtr.Zero && hSnap != InvalidSnapshotHandle)
+                {
+                    try { CloseHandle(hSnap); } catch { }
+                }
+            }
+
+            Volatile.Write(ref _cachedRunningGameName, found);
+            Interlocked.Exchange(ref _lastGameDetectTimestamp, nowTs);
+            return found;
         }
     }
 

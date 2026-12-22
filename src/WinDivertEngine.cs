@@ -408,8 +408,8 @@ namespace NetPulse.Bypass
         public const int TelegramNatFinGraceSeconds = 15;     // Keep half-closed NAT entries alive 15s after FIN
         private const int MaxInboundNatTcpPayload = 1440;     // MTU-safe LSOv2 segmentation bound for inbound NAT injection
         internal const ulong KernelQueueLength = 16384;
-        internal const ulong KernelQueueTimeMs = 2000;
-        internal const ulong KernelQueueSizeBytes = 33554432; // 32 MB Main ring buffer (prevents burst drops on YouTube + Discord Voice!)
+        internal const ulong KernelQueueTimeMs = 250;
+        internal const ulong KernelQueueSizeBytes = 8388608; // 8 MB Main ring buffer (lean queue — eliminates 2s bufferbloat)
         private const int MultiSegHelloExpirySeconds = 5;
         private const int AutoDpiLearnMinutes = 60;
         private const int HostStrategyTierTtlMinutes = 15;
@@ -759,7 +759,7 @@ namespace NetPulse.Bypass
             PassthroughAndTrackGameRescue = 3
         }
 
-        private const int VoiceFlowIdleEvictionMinutes = 240;
+        private const int VoiceFlowIdleEvictionMinutes = 30;
         private const int VoiceFlowWindowResetSeconds = 15;
         private const int VoiceFlowMaxBurstsPerWindow = 32;
         private const int VoiceFlowDiscoveryCooldownMs = 30;
@@ -1073,8 +1073,10 @@ namespace NetPulse.Bypass
 
             try
             {
-                int minWorkers = Math.Max(32, Math.Min(40, Environment.ProcessorCount * 4));
-                ThreadPool.SetMinThreads(minWorkers, minWorkers);
+                int curW, curIo;
+                ThreadPool.GetMinThreads(out curW, out curIo);
+                int minWorkers = Math.Max(64, Environment.ProcessorCount * 4);
+                ThreadPool.SetMinThreads(Math.Max(curW, minWorkers), Math.Max(curIo, minWorkers));
             }
             catch { }
 
@@ -1114,8 +1116,8 @@ namespace NetPulse.Bypass
             }
 
             ConfigureHandleQueues(hData, KernelQueueLength, KernelQueueTimeMs, KernelQueueSizeBytes);
-            ConfigureHandleQueues(hTg, 4096, KernelQueueTimeMs, 8388608);
-            ConfigureHandleQueues(hDns, 2048, KernelQueueTimeMs, 4194304);
+            ConfigureHandleQueues(hTg, 4096, KernelQueueTimeMs, 4194304);
+            ConfigureHandleQueues(hDns, 2048, KernelQueueTimeMs, 2097152);
 
             _weLoadedWinDivert = !wasServiceRunningBefore;
             _fatalWorkerExit = false;
@@ -1299,7 +1301,7 @@ namespace NetPulse.Bypass
                 _tgThread = new Thread(TelegramCaptureLoop)
                 {
                     IsBackground = true,
-                    Priority = ThreadPriority.Highest,
+                    Priority = ThreadPriority.AboveNormal,
                     Name = "NetPulse-WinDivert-TG"
                 };
                 _tgThread.Start();
@@ -1310,7 +1312,7 @@ namespace NetPulse.Bypass
                 _dnsThread = new Thread(DnsCaptureLoop)
                 {
                     IsBackground = true,
-                    Priority = ThreadPriority.Highest,
+                    Priority = ThreadPriority.AboveNormal,
                     Name = "NetPulse-WinDivert-DNS"
                 };
                 _dnsThread.Start();
@@ -1398,8 +1400,8 @@ namespace NetPulse.Bypass
                 }
 
                 ConfigureHandleQueues(newData, KernelQueueLength, KernelQueueTimeMs, KernelQueueSizeBytes);
-                ConfigureHandleQueues(newTg, 4096, KernelQueueTimeMs, 8388608);
-                ConfigureHandleQueues(newDns, 2048, KernelQueueTimeMs, 4194304);
+                ConfigureHandleQueues(newTg, 4096, KernelQueueTimeMs, 4194304);
+                ConfigureHandleQueues(newDns, 2048, KernelQueueTimeMs, 2097152);
 
                 _handle = newData;
                 _tgHandle = newTg;
@@ -1540,7 +1542,7 @@ namespace NetPulse.Bypass
                         _tgThread = new Thread(TelegramCaptureLoop)
                         {
                             IsBackground = true,
-                            Priority = ThreadPriority.Highest,
+                            Priority = ThreadPriority.AboveNormal,
                             Name = "NetPulse-WinDivert-TG"
                         };
                         _tgThread.Start();
@@ -1552,7 +1554,7 @@ namespace NetPulse.Bypass
                         _dnsThread = new Thread(DnsCaptureLoop)
                         {
                             IsBackground = true,
-                            Priority = ThreadPriority.Highest,
+                            Priority = ThreadPriority.AboveNormal,
                             Name = "NetPulse-WinDivert-DNS"
                         };
                         _dnsThread.Start();

@@ -12,16 +12,16 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("NetPulse")]
-[assembly: AssemblyDescription("NetPulse 2.2.2 — YouTube/Shorts v7 Parity, 4-Carrier Striped WARP & Smart Stall Recovery")]
+[assembly: AssemblyDescription("NetPulse 2.3.0 — Zero-Lag Native DPI Bypass, Instant YouTube/Shorts & Game Accelerator")]
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("NetPulse")]
 [assembly: AssemblyProduct("NetPulse")]
 [assembly: AssemblyCopyright("Copyright © 2026 NetPulse")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
-[assembly: AssemblyVersion("2.2.2.0")]
-[assembly: AssemblyFileVersion("2.2.2.0")]
-[assembly: AssemblyInformationalVersion("2.2.2.0")]
+[assembly: AssemblyVersion("2.3.0.0")]
+[assembly: AssemblyFileVersion("2.3.0.0")]
+[assembly: AssemblyInformationalVersion("2.3.0")]
 
 namespace NetPulse.Bypass
 {
@@ -435,8 +435,10 @@ namespace NetPulse.Bypass
             DohResolver.ConfigureSafeGlobalTls();
             try
             {
-                int minWorkers = UserspaceTcpStack.TargetMinThreads;
-                ThreadPool.SetMinThreads(minWorkers, minWorkers);
+                int curW, curIo;
+                ThreadPool.GetMinThreads(out curW, out curIo);
+                int minWorkers = Math.Max(64, UserspaceTcpStack.TargetMinThreads);
+                ThreadPool.SetMinThreads(Math.Max(curW, minWorkers), Math.Max(curIo, minWorkers));
             }
             catch { }
             try
@@ -463,6 +465,7 @@ namespace NetPulse.Bypass
                         string.Equals(arg, "-selftest", StringComparison.OrdinalIgnoreCase))
                     {
                         try { AttachConsole(ATTACH_PARENT_PROCESS); } catch { }
+#if NETPULSE_SELFTEST
                         using (var sw = new StringWriter())
                         {
                             int code = SelfTestRunner.RunAllTests(sw);
@@ -476,6 +479,10 @@ namespace NetPulse.Bypass
                             catch { }
                             return code;
                         }
+#else
+                        try { Console.WriteLine("Self-test suite is not bundled in release NetPulse.exe. Run build.ps1 -RunSelfTest to build and execute NetPulse.SelfTest.exe."); } catch { }
+                        return 2;
+#endif
                     }
                     if (string.Equals(arg, "--probe-live", StringComparison.OrdinalIgnoreCase))
                     {

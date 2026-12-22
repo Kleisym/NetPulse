@@ -602,12 +602,76 @@ namespace NetPulse.Bypass
             return ConnectThroughRelayInternal(relay, targetHost, targetPort, timeoutMs, CancellationToken.None);
         }
 
+        private static bool ConnectSocketWithTimeout(Socket sock, IPAddress ip, int port, int timeoutMs, CancellationToken ct)
+        {
+            if (sock == null || ip == null || ct.IsCancellationRequested) return false;
+            var saea = new SocketAsyncEventArgs
+            {
+                RemoteEndPoint = new IPEndPoint(ip, port)
+            };
+            var done = new ManualResetEventSlim(false);
+            int refs = 2; // caller + async completion callback
+            Action release = () =>
+            {
+                if (Interlocked.Decrement(ref refs) == 0)
+                {
+                    try { done.Dispose(); } catch { }
+                    try { saea.Dispose(); } catch { }
+                }
+            };
+            EventHandler<SocketAsyncEventArgs> onCompleted = (sender, e) =>
+            {
+                try { done.Set(); } catch { }
+                release();
+            };
+            saea.Completed += onCompleted;
+            bool pending;
+            try
+            {
+                pending = sock.ConnectAsync(saea);
+            }
+            catch
+            {
+                saea.Completed -= onCompleted;
+                try { done.Dispose(); } catch { }
+                try { saea.Dispose(); } catch { }
+                return false;
+            }
+            if (!pending)
+            {
+                bool ok = saea.SocketError == SocketError.Success && !ct.IsCancellationRequested;
+                saea.Completed -= onCompleted;
+                try { done.Dispose(); } catch { }
+                try { saea.Dispose(); } catch { }
+                return ok;
+            }
+
+            bool signaled = false;
+            int waitMs = timeoutMs <= 0 ? 0 : timeoutMs;
+            try
+            {
+                signaled = ct.CanBeCanceled ? done.Wait(waitMs, ct) : done.Wait(waitMs);
+            }
+            catch (OperationCanceledException)
+            {
+                signaled = false;
+            }
+            if (!signaled || ct.IsCancellationRequested || saea.SocketError != SocketError.Success)
+            {
+                try { Socket.CancelConnectAsync(saea); } catch { }
+                try { sock.Close(); } catch { }
+                release();
+                return false;
+            }
+            release();
+            return true;
+        }
+
         private static Socket ConnectThroughRelayInternal(L3RelayEndpoint relay, string targetHost, int targetPort, int timeoutMs, CancellationToken ct)
         {
             if (relay == null || ct.IsCancellationRequested) return null;
             var sw = Stopwatch.StartNew();
             Socket sock = null;
-            CancellationTokenRegistration cancelReg = default(CancellationTokenRegistration);
             try
             {
                 IPAddress relayIp = DohResolver.ResolvePreferredIPv4(relay.Host, timeoutMs);
@@ -623,41 +687,31 @@ namespace NetPulse.Bypass
                 sock.SendTimeout = timeoutMs;
                 PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, relayIp);
 
-                if (ct.CanBeCanceled)
+                Socket capturedSock = sock;
+                using (CancellationTokenRegistration cancelReg = ct.CanBeCanceled
+                    ? ct.Register(() => { try { capturedSock.Close(); } catch { } })
+                    : default(CancellationTokenRegistration))
                 {
-                    Socket capturedSock = sock;
-                    cancelReg = ct.Register(() => { try { capturedSock.Close(); } catch { } });
-                }
-
-                IAsyncResult ar = sock.BeginConnect(relayIp, relay.Port, null, null);
-                using (WaitHandle wh = ar.AsyncWaitHandle)
-                {
-                    WaitHandle[] waits = ct.CanBeCanceled ? new WaitHandle[] { wh, ct.WaitHandle } : new WaitHandle[] { wh };
-                    int signaled = WaitHandle.WaitAny(waits, timeoutMs);
-                    if (signaled != 0 || ct.IsCancellationRequested)
+                    if (!ConnectSocketWithTimeout(sock, relayIp, relay.Port, timeoutMs, ct))
                     {
                         try { sock.Close(); } catch { }
                         if (!ct.IsCancellationRequested) RecordRelayFailure(relay);
                         return null;
                     }
-                }
-                sock.EndConnect(ar);
-                if (ct.IsCancellationRequested)
-                {
-                    try { sock.Close(); } catch { }
-                    return null;
-                }
 
-                var ns = new NetworkStream(sock, false);
-                bool ok = relay.IsSocks5
-                    ? PerformSegmentedSocks5Connect(sock, ns, targetHost, targetPort, relay.Username, relay.Password)
-                    : PerformSegmentedHttpConnect(sock, ns, targetHost, targetPort, relay.Username, relay.Password);
+                    using (var ns = new NetworkStream(sock, false))
+                    {
+                        bool ok = relay.IsSocks5
+                            ? PerformSegmentedSocks5Connect(sock, ns, targetHost, targetPort, relay.Username, relay.Password)
+                            : PerformSegmentedHttpConnect(sock, ns, targetHost, targetPort, relay.Username, relay.Password);
 
-                if (!ok || ct.IsCancellationRequested)
-                {
-                    try { sock.Close(); } catch { }
-                    if (!ct.IsCancellationRequested) RecordRelayFailure(relay);
-                    return null;
+                        if (!ok || ct.IsCancellationRequested)
+                        {
+                            try { sock.Close(); } catch { }
+                            if (!ct.IsCancellationRequested) RecordRelayFailure(relay);
+                            return null;
+                        }
+                    }
                 }
 
                 sw.Stop();
@@ -675,10 +729,6 @@ namespace NetPulse.Bypass
                 }
                 if (!ct.IsCancellationRequested) RecordRelayFailure(relay);
                 return null;
-            }
-            finally
-            {
-                try { cancelReg.Dispose(); } catch { }
             }
         }
 
@@ -714,48 +764,62 @@ namespace NetPulse.Bypass
                 L3RelayEndpoint relay = candidates[i];
                 Interlocked.Increment(ref refs);
                 spawned++;
-                ThreadPool.QueueUserWorkItem(_ =>
+                bool queued = false;
+                try
                 {
-                    Socket s = null;
-                    bool kept = false;
-                    try
+                    queued = ThreadPool.QueueUserWorkItem(_ =>
                     {
-                        if (!cts.IsCancellationRequested && !winEvent.IsSet)
+                        Socket s = null;
+                        bool kept = false;
+                        try
                         {
-                            s = ConnectThroughRelayInternal(relay, targetHost, targetPort, timeoutMs, cts.Token);
-                            if (s != null)
+                            if (!cts.IsCancellationRequested && !winEvent.IsSet)
                             {
-                                lock (lockObj)
+                                s = ConnectThroughRelayInternal(relay, targetHost, targetPort, timeoutMs, cts.Token);
+                                if (s != null)
                                 {
-                                    if (winner == null)
+                                    lock (lockObj)
                                     {
-                                        winner = s;
-                                        kept = true;
-                                        try { cts.Cancel(); } catch { }
-                                        try { winEvent.Set(); } catch { }
+                                        if (winner == null)
+                                        {
+                                            winner = s;
+                                            kept = true;
+                                            try { cts.Cancel(); } catch { }
+                                            try { winEvent.Set(); } catch { }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    catch { }
-                    finally
+                        catch { }
+                        finally
+                        {
+                            if (!kept && s != null)
+                            {
+                                try { s.Close(); } catch { }
+                            }
+                            if (Interlocked.Decrement(ref remaining) <= 0)
+                            {
+                                try { winEvent.Set(); } catch { }
+                            }
+                            if (Interlocked.Decrement(ref refs) == 0)
+                            {
+                                try { winEvent.Dispose(); } catch { }
+                                try { cts.Dispose(); } catch { }
+                            }
+                        }
+                    });
+                }
+                catch { queued = false; }
+                if (!queued)
+                {
+                    spawned--;
+                    if (Interlocked.Decrement(ref remaining) <= 0)
                     {
-                        if (!kept && s != null)
-                        {
-                            try { s.Close(); } catch { }
-                        }
-                        if (Interlocked.Decrement(ref remaining) <= 0)
-                        {
-                            try { winEvent.Set(); } catch { }
-                        }
-                        if (Interlocked.Decrement(ref refs) == 0)
-                        {
-                            try { winEvent.Dispose(); } catch { }
-                            try { cts.Dispose(); } catch { }
-                        }
+                        try { winEvent.Set(); } catch { }
                     }
-                });
+                    Interlocked.Decrement(ref refs);
+                }
             }
 
             if (spawned > 0) winEvent.Wait(timeoutMs + 250);
@@ -815,45 +879,58 @@ namespace NetPulse.Bypass
 
             foreach (var cand in candidates)
             {
-                ThreadPool.QueueUserWorkItem(_ =>
+                bool queued = false;
+                try
                 {
-                    try
+                    queued = ThreadPool.QueueUserWorkItem(_ =>
                     {
-                        if (Volatile.Read(ref scanDone) != 0) return;
-                        var sw = Stopwatch.StartNew();
-                        Socket s = ConnectThroughRelay(cand, "1.1.1.1", 443, 1800);
-                        sw.Stop();
-                        if (s != null)
+                        try
                         {
-                            try { s.Close(); } catch { }
-                            cand.LatencyMs = (int)sw.ElapsedMilliseconds;
-                            lock (winLock)
+                            if (Volatile.Read(ref scanDone) != 0) return;
+                            var sw = Stopwatch.StartNew();
+                            Socket s = ConnectThroughRelay(cand, "1.1.1.1", 443, 1800);
+                            sw.Stop();
+                            if (s != null)
                             {
-                                if (winners.Count < maxWinners)
+                                try { s.Close(); } catch { }
+                                cand.LatencyMs = (int)sw.ElapsedMilliseconds;
+                                lock (winLock)
                                 {
-                                    winners.Add(cand);
-                                    if (winners.Count >= maxWinners)
+                                    if (winners.Count < maxWinners)
                                     {
-                                        Volatile.Write(ref scanDone, 1);
-                                        try { doneEvent.Set(); } catch { }
+                                        winners.Add(cand);
+                                        if (winners.Count >= maxWinners)
+                                        {
+                                            Volatile.Write(ref scanDone, 1);
+                                            try { doneEvent.Set(); } catch { }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    catch { }
-                    finally
+                        catch { }
+                        finally
+                        {
+                            if (Interlocked.Decrement(ref remaining) == 0)
+                            {
+                                try { doneEvent.Set(); } catch { }
+                            }
+                            if (Interlocked.Decrement(ref handleRefs) == 0)
+                            {
+                                try { doneEvent.Dispose(); } catch { }
+                            }
+                        }
+                    });
+                }
+                catch { queued = false; }
+                if (!queued)
+                {
+                    if (Interlocked.Decrement(ref remaining) == 0)
                     {
-                        if (Interlocked.Decrement(ref remaining) == 0)
-                        {
-                            try { doneEvent.Set(); } catch { }
-                        }
-                        if (Interlocked.Decrement(ref handleRefs) == 0)
-                        {
-                            try { doneEvent.Dispose(); } catch { }
-                        }
+                        try { doneEvent.Set(); } catch { }
                     }
-                });
+                    Interlocked.Decrement(ref handleRefs);
+                }
             }
 
             doneEvent.Wait(4500);
@@ -901,16 +978,10 @@ namespace NetPulse.Bypass
                 sock.ReceiveTimeout = timeoutMs;
                 sock.SendTimeout = timeoutMs;
                 PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, ip);
-                IAsyncResult ar = sock.BeginConnect(ip, uri.Port > 0 ? uri.Port : 443, null, null);
-                using (WaitHandle wh = ar.AsyncWaitHandle)
+                if (!ConnectSocketWithTimeout(sock, ip, uri.Port > 0 ? uri.Port : 443, timeoutMs, CancellationToken.None))
                 {
-                    if (!wh.WaitOne(timeoutMs))
-                    {
-                        try { sock.Close(); } catch { }
-                        return null;
-                    }
+                    return null;
                 }
-                sock.EndConnect(ar);
 
                 using (var ns = new NetworkStream(sock, false))
                 using (var ds = new DesyncStream(sock, ns, BypassProfile.SmartMultiSplit, 10))
