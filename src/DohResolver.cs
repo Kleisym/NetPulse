@@ -343,7 +343,7 @@ namespace NetPulse.Bypass
         private const int PrunedWireCacheTarget = 768;
         private const int MaxPooledTlsPerEndpoint = 2;
         public const int DohMaxConnectionsPerEndpoint = 12;
-        internal const int DohKeepAliveDrainMinFreeSlots = 2;
+        internal const int DohKeepAliveDrainMinFreeSlots = 6;
         public const int DohServicePointLeaseTimeoutMs = 90000;
         public const int DohServicePointMaxIdleTimeMs = 120000;
         public const int KeepWarmMaxConcurrency = 2;
@@ -486,7 +486,7 @@ namespace NetPulse.Bypass
 
         public const int WireReplyMinTtlSeconds = 30;
         public const int WireReplyMaxTtlSeconds = 300;
-        public const int StaleGraceSeconds = 300;
+        public const int StaleGraceSeconds = 90;
         public const int StaleReplyWireTtlSeconds = 15;
         public const int KeepWarmIntervalSeconds = 180;
         public const int KeepWarmIdlePauseSeconds = 300;
@@ -1293,13 +1293,26 @@ namespace NetPulse.Bypass
 
         internal static bool IsCachedDomesticOrGameIpv4Fast(uint dstIpHostOrder, bool ispGameThrottlingDetected)
         {
-            // v6.5: Only pure domestic Russian/CIS/LAN IPs stay untouched passthrough; games & anti-cheat CDNs
-            // receive 100% RFC-safe 0-fake in-order TLS splitting on Packet #1 and are NEVER skipped as domestic.
+            // Pure domestic IPs and anti-cheat CDNs always stay excluded from TUN/capture routing;
+            // passthrough game IPs are excluded unless ISP game throttling forces RFC-safe splitting.
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (CheckAndPruneIpv4TicksMap(CachedDomesticOrAntiCheatIpv4s, dstIpHostOrder, nowTicks))
+                return true;
+            if (CheckAndPruneIpv4TicksMap(CachedAntiCheatIpv4s, dstIpHostOrder, nowTicks))
+                return true;
+            if (!ispGameThrottlingDetected && CheckAndPruneIpv4TicksMap(CachedPassthroughGameIpv4s, dstIpHostOrder, nowTicks))
+                return true;
+            return false;
+        }
+
+        private static bool CheckAndPruneIpv4TicksMap(ConcurrentDictionary<uint, long> map, uint ipHostOrder, long nowTicks)
+        {
+            if (map.IsEmpty) return false;
             long exp;
-            if (!CachedDomesticOrAntiCheatIpv4s.TryGetValue(dstIpHostOrder, out exp)) return false;
-            if (exp > DateTime.UtcNow.Ticks) return true;
+            if (!map.TryGetValue(ipHostOrder, out exp)) return false;
+            if (exp > nowTicks) return true;
             long ignored;
-            CachedDomesticOrAntiCheatIpv4s.TryRemove(dstIpHostOrder, out ignored);
+            map.TryRemove(ipHostOrder, out ignored);
             return false;
         }
 
@@ -1450,10 +1463,8 @@ namespace NetPulse.Bypass
                 return;
             }
 
-            // v6.5 Dynamic Route Event: notify subscribers (e.g. WintunHybridEngine) for ALL non-domestic foreign domains
-            // (including newly visited sites, games, DBD/BHVR/GameLift/AWS, and anti-cheat CDNs) so /32 routes inject in real time!
-            NotifyForeignIpsResolved(h, ips);
-
+            // Populate anti-cheat / passthrough game IP caches BEFORE firing OnForeignIpsResolved so
+            // synchronous IsSafeForTunRoute checks immediately exclude them on first resolution.
             if (PacketDesyncCodec.IsAntiCheatDomain(h) || PacketDesyncCodec.IsPassthroughGameDomain(h))
             {
                 long classExpiresAt = DateTime.UtcNow.Ticks + BypassTargetClassTtlTicks;
@@ -1481,8 +1492,12 @@ namespace NetPulse.Bypass
                         targetV6[new Ipv6Key128(hi, lo)] = classExpiresAt;
                     }
                 }
+                NotifyForeignIpsResolved(h, ips);
                 return;
             }
+
+            // v6.5 Dynamic Route Event: notify subscribers (e.g. WintunHybridEngine) for non-domestic foreign domains
+            NotifyForeignIpsResolved(h, ips);
 
             bool trackable = NeedsDohOverride(h) ||
                              IsGoogleOrYouTubeDomain(h) ||
@@ -1549,6 +1564,27 @@ namespace NetPulse.Bypass
                 return;
             }
 
+            // Populate anti-cheat / passthrough game IP caches BEFORE firing OnForeignIpsResolved so
+            // synchronous IsSafeForTunRoute checks immediately exclude them on first resolution.
+            bool isAcOrGame = PacketDesyncCodec.IsAntiCheatDomain(h) || PacketDesyncCodec.IsPassthroughGameDomain(h);
+            if (isAcOrGame)
+            {
+                long classExpiresAt = DateTime.UtcNow.Ticks + BypassTargetClassTtlTicks;
+                bool isAc = PacketDesyncCodec.IsAntiCheatDomain(h);
+                var targetV4 = isAc ? CachedAntiCheatIpv4s : CachedPassthroughGameIpv4s;
+                var targetV6 = isAc ? CachedAntiCheatIpv6s : CachedPassthroughGameIpv6s;
+                if (v4Count > 0 && targetV4.Count >= MaxBypassTargetIps) EvictHalfEntries(targetV4);
+                if (v6Count > 0 && targetV6.Count >= MaxBypassTargetIps) EvictHalfEntries(targetV6);
+                for (int i = 0; i < v4Count; i++)
+                {
+                    if (ipv4s[i] != 0) targetV4[ipv4s[i]] = classExpiresAt;
+                }
+                for (int i = 0; i < v6Count; i++)
+                {
+                    if (ipv6Hi[i] != 0 || ipv6Lo[i] != 0) targetV6[new Ipv6Key128(ipv6Hi[i], ipv6Lo[i])] = classExpiresAt;
+                }
+            }
+
             Action<string, IPAddress[]> foreignHandler = OnForeignIpsResolved;
             if (foreignHandler != null)
             {
@@ -1591,24 +1627,8 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (PacketDesyncCodec.IsAntiCheatDomain(h) || PacketDesyncCodec.IsPassthroughGameDomain(h))
-            {
-                long classExpiresAt = DateTime.UtcNow.Ticks + BypassTargetClassTtlTicks;
-                bool isAc = PacketDesyncCodec.IsAntiCheatDomain(h);
-                var targetV4 = isAc ? CachedAntiCheatIpv4s : CachedPassthroughGameIpv4s;
-                var targetV6 = isAc ? CachedAntiCheatIpv6s : CachedPassthroughGameIpv6s;
-                if (v4Count > 0 && targetV4.Count >= MaxBypassTargetIps) EvictHalfEntries(targetV4);
-                if (v6Count > 0 && targetV6.Count >= MaxBypassTargetIps) EvictHalfEntries(targetV6);
-                for (int i = 0; i < v4Count; i++)
-                {
-                    if (ipv4s[i] != 0) targetV4[ipv4s[i]] = classExpiresAt;
-                }
-                for (int i = 0; i < v6Count; i++)
-                {
-                    if (ipv6Hi[i] != 0 || ipv6Lo[i] != 0) targetV6[new Ipv6Key128(ipv6Hi[i], ipv6Lo[i])] = classExpiresAt;
-                }
+            if (isAcOrGame)
                 return;
-            }
 
             bool trackable = NeedsDohOverride(h) ||
                              IsGoogleOrYouTubeDomain(h) ||
@@ -2638,7 +2658,8 @@ namespace NetPulse.Bypass
                 NeedsDohOverride(clean) ||
                 (WinDivertEngine.IspGameThrottlingDetected && ShouldRescueGameDns(clean));
             Task<IPAddress[]> udpTask = null;
-            if (allowFastUdp && !isPoisonProne)
+            // Skip OS DNS fallback when Wintun is active so universal NRPT (. -> 10.254.254.1) cannot re-enter NetPulse.
+            if (allowFastUdp && !isPoisonProne && !WintunHybridEngine.IsAnyInstanceRunning)
             {
                 udpTask = Task.Run(async () =>
                 {
@@ -2907,7 +2928,7 @@ namespace NetPulse.Bypass
                 };
             }
 
-            if ((resolved == null || resolved.Length == 0) && udpTask != null)
+            if ((resolved == null || resolved.Length == 0) && udpTask != null && !WintunHybridEngine.IsAnyInstanceRunning)
             {
                 try
                 {
@@ -2996,11 +3017,10 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// True for ECS-divergent GeoDNS steering hosts: all Google/YouTube frontends &amp; APIs
+        /// True strictly for GeoDNS-critical steering hosts: Google/YouTube frontends &amp; APIs
         /// (www.youtube.com, m.youtube.com, youtubei.googleapis.com, i.ytimg.com, ggpht.com, youtu.be,
-        /// manifest/redirector.googlevideo.com) so Google DNS (8.8.8.8/8.8.4.4 with ECS) steers player/SABR
-        /// URLs to healthy nearby GGCs instead of remote EU nodes, plus Discord voice/gateway, Twitch &amp; games.
-        /// Cluster-pinned rr*---sn-* GGCs stay excluded (zero ECS grace; resolve identically on any fast resolver).
+        /// manifest/redirector.googlevideo.com) plus discord.media voice servers.
+        /// Cluster-pinned rr*---sn-* GGCs and game/CDN domains stay excluded so they avoid ECS grace stalls.
         /// </summary>
         internal static bool IsTrueEcsDivergentHost(string host)
         {
@@ -3014,17 +3034,7 @@ namespace NetPulse.Bypass
             if (IsGoogleOrYouTubeDomain(h))
                 return true;
 
-            if (IsDiscordVoiceOrGatewayDomain(h) ||
-                ShouldRescueGameDns(h) ||
-                PacketDesyncCodec.IsPassthroughGameDomain(h))
-                return true;
-
-            return h == "twitch.tv" || h.EndsWith(".twitch.tv", StringComparison.Ordinal) ||
-                   h == "ttvnw.net" || h.EndsWith(".ttvnw.net", StringComparison.Ordinal) ||
-                   h == "jtvnw.net" || h.EndsWith(".jtvnw.net", StringComparison.Ordinal) ||
-                   h == "pvp.net" || h.EndsWith(".pvp.net", StringComparison.Ordinal) ||
-                   h == "unrealengine.com" || h.EndsWith(".unrealengine.com", StringComparison.Ordinal) ||
-                   h == "faceit.com" || h.EndsWith(".faceit.com", StringComparison.Ordinal);
+            return h == "discord.media" || h.EndsWith(".discord.media", StringComparison.Ordinal);
         }
 
         private static readonly string[] DohOverrideDomains = new string[]
@@ -4600,7 +4610,7 @@ namespace NetPulse.Bypass
                             if (fallbackWinner == null)
                             {
                                 fallbackWinner = outcome;
-                                int graceMs = Math.Min(85, Math.Max(45, timeoutMs / 5));
+                                int graceMs = Math.Min(40, Math.Max(25, timeoutMs / 5));
                                 graceDeadline = Task.Delay(graceMs, timerCts.Token);
                             }
                         }
@@ -4748,6 +4758,15 @@ namespace NetPulse.Bypass
                 RefreshIpv6ConnectivityAsync();
             }
             return state == 1;
+        }
+
+        /// <summary>
+        /// Returns true ONLY when the background probe confirmed no global IPv6 connectivity
+        /// (_ipv6ConnectivityState == 0), never while unprobed (-1) or available (1).
+        /// </summary>
+        public static bool HasConfirmedNoGlobalIpv6()
+        {
+            return Volatile.Read(ref _ipv6ConnectivityState) == 0;
         }
 
         public static Task<bool> RefreshIpv6ConnectivityAsync()
@@ -4955,8 +4974,8 @@ namespace NetPulse.Bypass
                 return true;
             }
 
-            // Serve-Stale-While-Revalidate (StaleGraceSeconds = 300):
-            // If a NOERROR entry expired < 300s ago, return cached wire packet immediately (<1ms)
+            // Serve-Stale-While-Revalidate (StaleGraceSeconds = 90):
+            // If a NOERROR entry expired < 90s ago, return cached wire packet immediately (<1ms)
             // with short 15s TTL clamped on wire while kicking off a deduplicated single-flight background refresh.
             long staleAgeTicks = nowTicks - entry.ExpiresAtTicks;
             if (rcode == 0 && qtype != 64 && qtype != 65 &&
@@ -5592,7 +5611,7 @@ namespace NetPulse.Bypass
                                 if (fallbackReply.Wire == null)
                                 {
                                     fallbackReply = res;
-                                    int graceMs = Math.Min(85, Math.Max(45, timeoutMs / 5));
+                                    int graceMs = Math.Min(40, Math.Max(25, timeoutMs / 5));
                                     graceDeadline = Task.Delay(graceMs, timerCts.Token);
                                 }
                             }
@@ -5751,7 +5770,7 @@ namespace NetPulse.Bypass
                 {
                     req.Content = new ByteArrayContent(wireQuery);
                     req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/dns-message");
-                    // Drain losing hedged requests cleanly (CancellationToken.None) ONLY when endpointGate has >= 4 free slots
+                    // Drain losing hedged requests cleanly (CancellationToken.None) ONLY when endpointGate has >= 6 free slots
                     // AND the endpoint has no recent failures; otherwise pass waitCt so blackholes cannot pin all 12/12 slots for 1150ms!
                     CancellationToken sendCt = ShouldDrainDohHttpKeepAlive(endpointGate.CurrentCount, HasRecentEndpointFailure(url))
                         ? CancellationToken.None
@@ -5903,7 +5922,7 @@ namespace NetPulse.Bypass
                 {
                     req.Content = new ByteArrayContent(wireQuery);
                     req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/dns-message");
-                    // Drain losing hedged requests cleanly (CancellationToken.None) ONLY when endpointGate has >= 4 free slots
+                    // Drain losing hedged requests cleanly (CancellationToken.None) ONLY when endpointGate has >= 6 free slots
                     // AND the endpoint has no recent failures; otherwise pass waitCt so blackholes cannot pin all 12/12 slots for 1150ms!
                     CancellationToken sendCt = ShouldDrainDohHttpKeepAlive(endpointGate.CurrentCount, HasRecentEndpointFailure(url))
                         ? CancellationToken.None

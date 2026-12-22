@@ -121,7 +121,7 @@ namespace NetPulse.Bypass
         private int _stickyGameGatewayFails;
         private long _lastGamePingAttemptTicks;
         private static readonly byte[] GameIcmpPayload = new byte[32];
-        private static readonly string[] GameProbeGateways = new string[] { "185.25.183.1", "162.254.197.40" };
+        private static readonly string[] GameProbeGateways = new string[] { "77.88.8.8", "1.1.1.1" };
         private const string GameProbeFallbackIp = "1.1.1.1";
 
         // Bounded recent logs ring for Logs dock face (thread-safe lock, zero GC churn when idle)
@@ -1783,9 +1783,9 @@ namespace NetPulse.Bypass
                         lossPct = _gamePingSampleCount > 0 ? ((failCount * 100) / _gamePingSampleCount) : 0;
                     }
 
-                    string targetLabel = string.Equals(chosenTarget, GameProbeFallbackIp, StringComparison.Ordinal)
-                        ? GameProbeFallbackIp
-                        : "Valve EU";
+                    string targetLabel = !string.IsNullOrEmpty(chosenTarget)
+                        ? chosenTarget
+                        : GameProbeFallbackIp;
 
                     _activeGameProcessName = detectedGame ?? "";
                     _lastGameProbeTarget = targetLabel;

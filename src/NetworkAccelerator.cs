@@ -2367,7 +2367,8 @@ namespace NetPulse.Bypass
         public static bool AreNicHardwareTweaksApplied => _nicHardwareTweaksApplied;
 
         /// <summary>
-        /// Safely tunes active physical NIC NDIS advanced properties (*EEE=0, *InterruptModeration=0, *RSS=1)
+        /// Safely tunes active physical NIC NDIS advanced properties (*EEE=0, EEELinkAdvertisement=0,
+        /// *InterruptModeration=0, *FlowControl=0, *RSS=1)
         /// via Registry (Admin required). Properties unsupported by the driver are silently skipped.
         /// Original values are backed up under HKCU\Software\NetPulse\NetAccelBackup\NicClass and automatically
         /// restored on Exit / RestoreSystemTweaks() / startup crash recovery. Does NOT bounce live NICs.
@@ -2414,9 +2415,9 @@ namespace NetPulse.Bypass
                                         continue;
 
                                     bool anyOnNic = false;
-                                    string[] nicProps = new string[] { "*EEE", "*InterruptModeration", "*RSS" };
-                                    string[] nicTargets = new string[] { "0", "0", "1" };
-                                    bool[] nicFlags = new bool[] { disableEee, disableInterruptModeration, enableRss };
+                                    string[] nicProps = new string[] { "*EEE", "EEELinkAdvertisement", "*InterruptModeration", "*FlowControl", "*RSS" };
+                                    string[] nicTargets = new string[] { "0", "0", "0", "0", "1" };
+                                    bool[] nicFlags = new bool[] { disableEee, disableEee, disableInterruptModeration, disableInterruptModeration, enableRss };
                                     RegistryKey nicBackup = null;
                                     try
                                     {
@@ -2549,7 +2550,7 @@ namespace NetPulse.Bypass
                 using (RegistryKey nicClassBackup = backup.OpenSubKey("NicClass", false))
                 {
                     if (nicClassBackup == null) return;
-                    string[] props = new string[] { "*EEE", "*InterruptModeration", "*RSS" };
+                    string[] props = new string[] { "*EEE", "EEELinkAdvertisement", "*InterruptModeration", "*FlowControl", "*RSS" };
                     foreach (string subName in nicClassBackup.GetSubKeyNames())
                     {
                         try

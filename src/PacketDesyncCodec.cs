@@ -394,30 +394,40 @@ namespace NetPulse.Bypass
 
         /// <summary>
         /// Major online game gameplay UDP port blocks (0ms passthrough, never receive voice decoys):
-        /// Valheim (2456-2458), Xbox/CoD (3074, 4380), STUN/games (3478-3479), EA/BF (3659),
+        /// Overwatch/Blizzard (1119, 3724, 6113, 26503-26520), DayZ/Arma (2302-2305), Valheim (2456-2458),
+        /// Xbox/CoD (3074, 4380), STUN/games (3478-3479), EA/BF (3659), Warframe (4950-4955),
         /// Riot/LoL (5000-5500), GTA (6672), Valorant+DBD/Unreal (7000-8500), Fortnite/Epic (9000-9100),
-        /// Minecraft Bedrock/Java (19132-19133, 25565), Steam SDR/CS2/Dota2 (27000-27200),
-        /// Rust (28015-28016), Palworld/EFT (30000-30009), Apex/EA (37000-40000).
+        /// PUBG/BattlEye (14000-14100), Minecraft Bedrock/Java (19132-19133, 25565), War Thunder/WoT (20000-20020, 32800-32900),
+        /// HoYoverse (22101-22102), Steam SDR/CS2/Dota2 (27000-27200), Rust (28015-28016),
+        /// Palworld/EFT (30000-30009), FiveM (30120), Apex/EA (37000-40000).
         /// </summary>
         public static bool IsKnownGameUdpPort(ushort port)
         {
-            return (port >= 2456 && port <= 2458) ||
+            return port == 1119 ||
+                   (port >= 2302 && port <= 2305) ||   // DayZ / Arma
+                   (port >= 2456 && port <= 2458) ||   // Valheim
                    port == 3074 ||
                    (port >= 3478 && port <= 3479) ||
                    port == 3659 ||
+                   port == 3724 ||                     // Overwatch / Blizzard
                    port == 4380 ||
                    (port >= 4950 && port <= 4955) ||   // Warframe
                    (port >= 5000 && port <= 5500) ||   // Riot/LoL + Photon (5055-5058)
+                   port == 6113 ||                     // Overwatch / Blizzard
                    port == 6672 ||
                    (port >= 7000 && port <= 8500) ||   // Valorant/DBD/Unreal
                    (port >= 9000 && port <= 9100) ||   // Fortnite/Epic
                    (port >= 14000 && port <= 14100) || // PUBG / BattlEye match
                    (port >= 19132 && port <= 19133) || // Minecraft Bedrock
+                   (port >= 20000 && port <= 20020) || // War Thunder / WoT
                    (port >= 22101 && port <= 22102) || // HoYoverse / Genshin
                    port == 25565 ||                    // Minecraft Java
+                   (port >= 26503 && port <= 26520) || // Overwatch / Blizzard
                    (port >= 27000 && port <= 27200) || // Steam SDR / CS2 / Dota 2
                    (port >= 28015 && port <= 28016) || // Rust
                    (port >= 30000 && port <= 30009) || // Palworld / EFT
+                   port == 30120 ||                    // FiveM
+                   (port >= 32800 && port <= 32900) || // War Thunder / WoT
                    (port >= 37000 && port <= 40000);   // Apex / EA
         }
 
@@ -742,7 +752,6 @@ namespace NetPulse.Bypass
                    MatchesDomainSuffix(h, "vanguard.riotgames.com") ||
                    MatchesDomainSuffix(h, "vgk.riotgames.com") ||
                    MatchesDomainSuffix(h, "vgc.riotgames.com") ||
-                   MatchesDomainSuffix(h, "vanguard") ||
                    MatchesDomainSuffix(h, "eaanticheat.com") ||
                    MatchesDomainSuffix(h, "anticheatexpert.com") ||
                    MatchesDomainSuffix(h, "byfron.com") ||
@@ -1084,8 +1093,8 @@ namespace NetPulse.Bypass
         {
             if (buf == null || offset < 0 || len < 1200 || offset + len > buf.Length) return false;
             byte first = buf[offset];
-            // Long Header form bit (0x80) + Fixed bit (0x40)
-            if ((first & 0xC0) != 0xC0) return false;
+            // Long Header form bit (0x80); allow RFC 9287 GREASE fixed bit (0x40) 0 or 1.
+            if ((first & 0x80) == 0) return false;
 
             // Version field bytes [1..4] must be non-zero (not Version Negotiation) and match Initial packet type
             uint ver = ParsedPacket.ReadUInt32Be(buf, offset + 1);

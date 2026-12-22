@@ -29,7 +29,7 @@ namespace NetPulse.Bypass
     /// </summary>
     public sealed class WintunHybridEngine : IDisposable
     {
-        public const string EngineVersion = "2.3.2";
+        public const string EngineVersion = "2.3.3";
         public static string GetEngineVersion() { return EngineVersion; }
 
         public const string AdapterName = "NetPulse Tunnel";
@@ -53,9 +53,10 @@ namespace NetPulse.Bypass
             ".localhost", ".local", ".localdomain", ".lan", ".home", ".home.arpa", ".arpa",
             ".internal", ".corp", ".intranet", ".mshome.net", ".ts.net",
             ".msftconnecttest.com", ".msftncsi.com",
-            ".vk.com", ".vk.me", ".vk-cdn.net", ".userapi.com", ".vkuservideo.net",
+            ".vk.com", ".vk.me", ".vk.cc", ".vk-cdn.net", ".vk-portal.net", ".userapi.com",
+            ".vkuservideo.net", ".vkuseraudio.net", ".vkuserphoto.net", ".vkuserlive.net",
             ".yandex.ru", ".yandex.net", ".yastatic.net", ".yandex.st", ".yandex.com",
-            ".avito.st", ".mycdn.me", ".ozonusercontent.com", ".wbstatic.net", ".sber.me",
+            ".avito.st", ".mycdn.me", ".ozonusercontent.com", ".wbstatic.net", ".sber.me", ".sberdevices.net",
             ".gosuslugi.ru", ".sberbank.ru"
         };
 
@@ -363,19 +364,20 @@ namespace NetPulse.Bypass
         internal const int GameSingleRecordStaggerMs = 80;
         internal const int GameParallelRaceBudgetMs = 1400;
         internal const int SingleRecordOnlyHostTtlMinutes = 30;
-        internal const int PostTlsStallThresholdMs = 2000;
-        internal const int GlobalGgcMidVideoStallThresholdMs = 2000;
+        internal const int PostTlsStallThresholdMs = 5000;
+        internal const int GlobalGgcMidVideoStallThresholdMs = 6000;
         internal const long PostTlsStallMaxRxBytes = 65536;
         internal const int PostTlsStallMaxGlobalCallbacks = 6;
-        internal const int LocalIspGgcPostTlsStallThresholdMs = 600;
-        internal const int LocalIspGgcRetryStallThresholdMs = 450;
-        internal const int LocalIspGgcReusedPostTlsStallThresholdMs = 2000;
+        internal const int LocalIspGgcPostTlsStallThresholdMs = 3500;
+        internal const int LocalIspGgcRetryStallThresholdMs = 4000;
+        internal const int LocalIspGgcReusedPostTlsStallThresholdMs = 6000;
         internal const long LocalIspGgcReusedMinRxBytes = 262144;
         internal const int LocalIspGgcReusedMinResponses = 4;
-        internal const int LocalIspGgcRetryStallWindowMs = 2000;
+        internal const int LocalIspGgcRetryStallWindowMs = 10000;
         internal const int LocalIspGgcRetryStallCountThreshold = 2;
         internal const int LocalIspGgcMinRequestBytesForStall = 80;
         internal const int LocalIspGgcMinWriteBytesForStall = 44;
+        private const int MinRealGgcTlsAppDataRecordBytes = 160;
         private const long PostTlsStallThresholdTicks = PostTlsStallThresholdMs * TimeSpan.TicksPerMillisecond;
         private const long GlobalGgcMidVideoStallThresholdTicks = GlobalGgcMidVideoStallThresholdMs * TimeSpan.TicksPerMillisecond;
         private const long LocalIspGgcPostTlsStallThresholdTicks = LocalIspGgcPostTlsStallThresholdMs * TimeSpan.TicksPerMillisecond;
@@ -1591,7 +1593,7 @@ namespace NetPulse.Bypass
                     _rxThread = new Thread(RxLoop)
                     {
                         IsBackground = true,
-                        Priority = ThreadPriority.Highest,
+                        Priority = ThreadPriority.AboveNormal,
                         Name = "NetPulse-Wintun-Rx"
                     };
                     _rxThread.Start();
@@ -2200,6 +2202,30 @@ namespace NetPulse.Bypass
                    h == "dns.controld.com" || h.EndsWith(".freedns.controld.com", StringComparison.Ordinal);
         }
 
+        internal static bool IsPureGameMatchServerHost(string h)
+        {
+            if (string.IsNullOrEmpty(h)) return false;
+            if (h.EndsWith(".amazonaws.com", StringComparison.Ordinal))
+            {
+                if (h.StartsWith("gamelift.", StringComparison.Ordinal) ||
+                    h.IndexOf(".gamelift.", StringComparison.Ordinal) >= 0 ||
+                    h.StartsWith("ec2.", StringComparison.Ordinal) ||
+                    h.IndexOf(".ec2.", StringComparison.Ordinal) >= 0 ||
+                    h.StartsWith("ec2-", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return h == "steamserver.net" || h.EndsWith(".steamserver.net", StringComparison.Ordinal) ||
+                   h == "multiplay.com" || h.EndsWith(".multiplay.com", StringComparison.Ordinal) ||
+                   h == "hathora.dev" || h.EndsWith(".hathora.dev", StringComparison.Ordinal) ||
+                   h == "edgegap.com" || h.EndsWith(".edgegap.com", StringComparison.Ordinal) ||
+                   h == "photonengine.com" || h.EndsWith(".photonengine.com", StringComparison.Ordinal) ||
+                   h == "photoncloud.com" || h.EndsWith(".photoncloud.com", StringComparison.Ordinal) ||
+                   h == "i3d.net" || h.EndsWith(".i3d.net", StringComparison.Ordinal) ||
+                   h == "zenlayer.com" || h.EndsWith(".zenlayer.com", StringComparison.Ordinal);
+        }
+
         internal static bool IsDynamicTunRouteEligibleHost(string host)
         {
             if (string.IsNullOrWhiteSpace(host)) return true; // IP-only cached ISP strategy entries
@@ -2212,6 +2238,9 @@ namespace NetPulse.Bypass
                 BypassProxyEngine.IsPureDomesticOrLocalHost(h) ||
                 PacketDesyncCodec.IsAntiCheatDomain(h) ||
                 IsExcludedDoHHost(h))
+                return false;
+
+            if (!WinDivertEngine.IspGameThrottlingDetected && IsPureGameMatchServerHost(h))
                 return false;
 
             IPAddress parsedIp;
@@ -2852,7 +2881,10 @@ namespace NetPulse.Bypass
 
         private bool IsKnownQuicBlockedTargetInternal(uint dstIpHostOrder, string hostHintOverride)
         {
-            if (DohResolver.IsCachedDomesticOrGameIpv4Fast(dstIpHostOrder, false))
+            if (DohResolver.IsCachedDomesticOrGameIpv4Fast(dstIpHostOrder, false) ||
+                WinDivertEngine.IsExcludedDoHIpv4(dstIpHostOrder) ||
+                IsDomesticRussianKnownIpv4(dstIpHostOrder) ||
+                IsRobloxSubnetIpv4(dstIpHostOrder))
                 return false;
 
             string hostHint = hostHintOverride;
@@ -2899,6 +2931,17 @@ namespace NetPulse.Bypass
                 (b0 == 185u && b1 == 60u && b2 >= 216u && b2 <= 219u) ||  // Meta
                 (b0 == 57u && b1 >= 144u && b1 <= 147u))                  // Meta
                 return true;
+
+            // v2.3.3: On DirectQuicBlocked ISPs, treat dynamic-routed non-domestic/non-game/non-DoH UDP:443 targets
+            // as QUIC-blocked even when _hostHintByIp is null (e.g. cached regional ISP GGCs seeded without host hints).
+            if (string.IsNullOrEmpty(hostHint) && _knownDynamicRouteExpiry.ContainsKey(dstIpHostOrder))
+            {
+                IspTopologyProfile dynProf = IspStrategyCore.ActiveProfile;
+                if (dynProf == null || (!dynProf.IsCleanIsp && dynProf.DirectQuicBlocked))
+                {
+                    return true;
+                }
+            }
 
             return false;
         }
@@ -2985,21 +3028,35 @@ namespace NetPulse.Bypass
                 (IspStrategyCore.ActiveProfile == null || !IspStrategyCore.ActiveProfile.IsCleanIsp || IspStrategyCore.ActiveProfile.DirectQuicBlocked) &&
                 !WinDivertEngine.IsExcludedDoHIpv4(pkt.IPv4DstAddr) &&
                 !IsDomesticRussianKnownIpv4(pkt.IPv4DstAddr) &&
-                IsKnownQuicBlockedTarget(pkt.IPv4DstAddr) &&
-                PacketDesyncCodec.IsQuicInitial(rxBuf, pkt.PayloadOffset, pkt.PayloadLength))
+                IsKnownQuicBlockedTarget(pkt.IPv4DstAddr))
             {
-                int vnLen = PacketDesyncCodec.BuildInboundQuicVersionNegotiationInto(rxBuf, len, pkt, _quicVnScratch);
-                if (vnLen > 0)
+                if (PacketDesyncCodec.IsQuicInitial(rxBuf, pkt.PayloadOffset, pkt.PayloadLength))
                 {
-                    WriteHighPriorityPacketToTun(_quicVnScratch, vnLen);
+                    int vnLen = PacketDesyncCodec.BuildInboundQuicVersionNegotiationInto(rxBuf, len, pkt, _quicVnScratch);
+                    if (vnLen > 0)
+                    {
+                        WriteHighPriorityPacketToTun(_quicVnScratch, vnLen);
+                    }
+                    int icmpLen = PacketDesyncCodec.BuildInboundIcmpPortUnreachableInto(rxBuf, len, pkt, _quicVnScratch);
+                    if (icmpLen > 0)
+                    {
+                        WriteHighPriorityPacketToTun(_quicVnScratch, icmpLen);
+                    }
+                    Interlocked.Increment(ref _quicFastFallbacksCount);
+                    return;
                 }
-                int icmpLen = PacketDesyncCodec.BuildInboundIcmpPortUnreachableInto(rxBuf, len, pkt, _quicVnScratch);
-                if (icmpLen > 0)
+                else if (IspStrategyCore.ActiveProfile == null || (!IspStrategyCore.ActiveProfile.IsCleanIsp && IspStrategyCore.ActiveProfile.DirectQuicBlocked))
                 {
-                    WriteHighPriorityPacketToTun(_quicVnScratch, icmpLen);
+                    // Non-Initial UDP:443 (e.g. pre-launch QUIC short-header / 0-RTT) to a known QUIC-blocked target:
+                    // emit ICMP Port Unreachable immediately instead of relaying into a TSPU blackhole!
+                    int icmpLen = PacketDesyncCodec.BuildInboundIcmpPortUnreachableInto(rxBuf, len, pkt, _quicVnScratch);
+                    if (icmpLen > 0)
+                    {
+                        WriteHighPriorityPacketToTun(_quicVnScratch, icmpLen);
+                    }
+                    Interlocked.Increment(ref _quicFastFallbacksCount);
+                    return;
                 }
-                Interlocked.Increment(ref _quicFastFallbacksCount);
-                return;
             }
 
             var natKey = new UdpNatKey(pkt.IPv4SrcAddr, pkt.SrcPort);
@@ -3690,6 +3747,7 @@ namespace NetPulse.Bypass
 
         private static readonly byte[] DefaultOutboundKeepAliveValues = BuildTcpKeepAliveValues(1, 60000, 10000);
         private const int DefaultOutboundSocketBufferSize = 4194304; // 4 MB kernel R/S buffers (Window Scale negotiated on SYN; 0 bytes process WS!)
+        private const int RaceLegSocketBufferSize = 131072;          // 128 KB kernel R/S buffers for speculative race legs (upsized only on winning socket!)
 
         private static byte[] BuildTcpKeepAliveValues(uint onOff, uint keepAliveTimeMs, uint keepAliveIntervalMs)
         {
@@ -3746,16 +3804,18 @@ namespace NetPulse.Bypass
             int timeoutMs,
             out int synRttMs,
             Action<Socket> registerInFlightSocket = null,
-            Func<bool> isCancelled = null)
+            Func<bool> isCancelled = null,
+            int socketBufferSize = DefaultOutboundSocketBufferSize)
         {
             synRttMs = 0;
             if (isCancelled != null && isCancelled()) return null;
             Socket s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             try
             {
+                int sockBufSize = socketBufferSize > 0 ? socketBufferSize : DefaultOutboundSocketBufferSize;
                 try { s.NoDelay = true; } catch { }
-                try { s.ReceiveBufferSize = DefaultOutboundSocketBufferSize; } catch { }
-                try { s.SendBufferSize = DefaultOutboundSocketBufferSize; } catch { }
+                try { s.ReceiveBufferSize = sockBufSize; } catch { }
+                try { s.SendBufferSize = sockBufSize; } catch { }
                 ApplyDefaultTcpKeepAlive(s);
                 PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(s, dstIp);
                 if (registerInFlightSocket != null)
@@ -4165,23 +4225,35 @@ namespace NetPulse.Bypass
         {
             if (buf == null || len < LocalIspGgcMinWriteBytesForStall || off < 0 || off + len > buf.Length)
                 return false;
-            // Detect coalesced TLS 1.1/1.2/1.3 ApplicationData H2 control frames (31B SETTINGS ACK, 35B WINDOW_UPDATE/RST_STREAM, 39B PING).
-            if (len >= 5 && buf[off] == 0x17 && buf[off + 1] == 0x03 && buf[off + 2] >= 0x01 && buf[off + 2] <= 0x03)
+            // Reject TLS handshake completion flights (0x14 CCS + Finished + H2 preface), alerts (0x15), and handshake records (0x16),
+            // as well as coalesced TLS 1.1/1.2/1.3 ApplicationData (0x17) H2 control frames (SETTINGS, WINDOW_UPDATE, PING, RST_STREAM bursts)
+            // and split/incomplete TLS records (pos + recTotal > end).
+            if (len >= 5 && buf[off + 1] == 0x03 && buf[off + 2] <= 0x04)
             {
-                int pos = off;
-                int end = off + len;
-                while (pos + 5 <= end)
+                byte firstRecType = buf[off];
+                if (firstRecType == 0x14 || firstRecType == 0x15 || firstRecType == 0x16)
+                    return false;
+                if (firstRecType == 0x17)
                 {
-                    if (buf[pos] != 0x17 || buf[pos + 1] != 0x03 || buf[pos + 2] < 0x01 || buf[pos + 2] > 0x03)
-                        return true;
-                    int recTotal = 5 + ((buf[pos + 3] << 8) | buf[pos + 4]);
-                    if (recTotal >= LocalIspGgcMinWriteBytesForStall || pos + recTotal > end)
-                        return true;
-                    pos += recTotal;
+                    int pos = off;
+                    int end = off + len;
+                    bool foundRealAppRecord = false;
+                    while (pos + 5 <= end)
+                    {
+                        byte recType = buf[pos];
+                        if (recType != 0x17 || buf[pos + 1] != 0x03 || buf[pos + 2] > 0x04)
+                            return false;
+                        int recTotal = 5 + ((buf[pos + 3] << 8) | buf[pos + 4]);
+                        if (pos + recTotal > end)
+                            return false;
+                        if (recTotal >= MinRealGgcTlsAppDataRecordBytes)
+                            foundRealAppRecord = true;
+                        pos += recTotal;
+                    }
+                    return pos == end && foundRealAppRecord;
                 }
-                return pos != end;
             }
-            return true;
+            return len >= LocalIspGgcMinRequestBytesForStall;
         }
 
         internal static bool ShouldUpgradeLazyYoutubeClientHello(string hostHint, uint dstIpHostOrder)
@@ -4384,17 +4456,18 @@ namespace NetPulse.Bypass
             }
             bool isLocalIspGgc = IsLocalIspOrNonGoogleGgc(dstIpHostOrder, strategyKey);
             // Local ISP GGC cold SABR cache misses (e.g. 95.181.16.12 hanging on uncached Short):
-            // abort ONLY the stalled request at 600ms (700ms on retry within 2s, 2000ms on heavily-reused streams)
+            // abort ONLY the stalled request at 3500ms (4000ms on retry within 2s, 6000ms on heavily-reused streams)
             // and NEVER evict its healthy strategy cache or blacklist its IP (hot videos stream at 320-400 Mbps on the same cached strategy!).
             if (!isLocalIspGgc && !string.IsNullOrEmpty(strategyKey))
             {
                 EvictTunStrategyCache(strategyKey);
             }
-            // Fresh global GGC stall (<64KB && <=6 responses at 2000ms): non-persisted fast-fail promotion only.
-            // Mid-video global GGC stall (>=64KB || >6 responses at 1800ms): abort & evict cache so reconnect races cleanly without IP blacklisting.
+            // Fresh global GGC stall (<64KB && <=6 responses at 5000ms): gate behind 2-strike RecordGgcRaceFailure
+            // (NEVER 1-strike blacklist a healthy global GGC IP into _dead443GgcIps for 30m!).
+            // Mid-video global GGC stall (>=64KB || >6 responses at 6000ms): abort & evict cache so reconnect races cleanly without IP blacklisting.
             if (!isMidVideoGlobalStall && dstIpHostOrder != 0 && IsGoogleGlobalGgcIpv4(dstIpHostOrder))
             {
-                RecordDead443GgcIp(dstIpHostOrder, false);
+                RecordGgcRaceFailure(dstIpHostOrder);
             }
         }
 
@@ -4829,6 +4902,14 @@ namespace NetPulse.Bypass
             return ladder[(idx >= 0 ? idx + 1 : 1) % ladder.Length];
         }
 
+        private static bool HasGlobalIpv6OrUnprobed()
+        {
+            // Trigger background IPv6 probe/refresh when unprobed or expired, but treat unprobed (-1) as "keep AAAA"
+            // and strip AAAA ONLY when DohResolver.HasConfirmedNoGlobalIpv6() confirms state == 0!
+            DohResolver.HasGlobalIpv6Connectivity();
+            return !DohResolver.HasConfirmedNoGlobalIpv6();
+        }
+
         internal static bool ShouldStripWintunDnsQuery(string qname, ushort qtype, bool hasGlobalIpv6, bool ispGameThrottling)
         {
             WinDivertEngine.DnsQueryAction action = WinDivertEngine.ClassifyOutboundDnsQuery(
@@ -4849,14 +4930,27 @@ namespace NetPulse.Bypass
                 return false;
             }
 
-            // V2.2 Universal Wintun DNS strip on ALL non-domestic/non-local/non-NCSI/non-AC foreign domains:
-            // - Strip AAAA (28) when the host lacks global IPv6 connectivity (<0.1ms empty NOERROR, halves burst DoH load).
-            // - Strip HTTPS (65) & SVCB (64) to prevent 65-1716ms DoH stalls and broken unlisted H3/ECH upgrades.
+            // V2.3.3 Wintun DNS strip:
+            // - Strip AAAA (28) ONLY when confirmed no global IPv6 connectivity (never while unprobed on cold start!).
+            // - Scope HTTPS (65) & SVCB (64) stripping strictly to DohResolver.ShouldStripSvcbHttpsRecord(qname).
             if (qtype == 28 && !hasGlobalIpv6)
                 return true;
-            if (qtype == 65 || qtype == 64)
+            if ((qtype == 65 || qtype == 64) && DohResolver.ShouldStripSvcbHttpsRecord(qname))
                 return true;
             return false;
+        }
+
+        private void EmitTunDnsServFailOnRxLoop(byte[] rxBuf, in ParsedPacket pkt, ushort txId)
+        {
+            byte[] sfWire = PacketDesyncCodec.BuildDnsServFailWire(rxBuf, pkt.PayloadOffset, pkt.PayloadLength);
+            if (sfWire != null)
+            {
+                int rlen = PacketDesyncCodec.BuildInboundDnsReplyPacketInto(rxBuf, pkt, sfWire, txId, _dnsReplyScratch);
+                if (rlen > 0)
+                {
+                    WriteHighPriorityPacketToTun(_dnsReplyScratch, rlen);
+                }
+            }
         }
 
         internal byte[] ProcessTunDnsQueryForTest(
@@ -4873,7 +4967,7 @@ namespace NetPulse.Bypass
                 out txId, out qname, out qtype, out qclass) || qclass != 1)
                 return null;
 
-            if (ShouldStripWintunDnsQuery(qname, qtype, DohResolver.HasGlobalIpv6Connectivity(), WinDivertEngine.IspGameThrottlingDetected))
+            if (ShouldStripWintunDnsQuery(qname, qtype, HasGlobalIpv6OrUnprobed(), WinDivertEngine.IspGameThrottlingDetected))
             {
                 byte[] emptyWire = PacketDesyncCodec.BuildEmptyNoErrorDnsWire(rxBuf, pkt.PayloadOffset, pkt.PayloadLength);
                 if (emptyWire != null)
@@ -4949,8 +5043,8 @@ namespace NetPulse.Bypass
                 out txId, out qname, out qtype, out qclass) || qclass != 1)
                 return;
 
-            // Fast-path 1 (<0.1ms): Strip HTTPS (65) / SVCB (64) and IPv4-only AAAA (28) on ALL foreign domains
-            if (ShouldStripWintunDnsQuery(qname, qtype, DohResolver.HasGlobalIpv6Connectivity(), WinDivertEngine.IspGameThrottlingDetected))
+            // Fast-path 1 (<0.1ms): Strip HTTPS (65) / SVCB (64) on scoped targets and AAAA (28) only when confirmed no IPv6
+            if (ShouldStripWintunDnsQuery(qname, qtype, HasGlobalIpv6OrUnprobed(), WinDivertEngine.IspGameThrottlingDetected))
             {
                 byte[] emptyWire = PacketDesyncCodec.BuildEmptyNoErrorDnsWire(rxBuf, pkt.PayloadOffset, pkt.PayloadLength);
                 if (emptyWire != null)
@@ -4995,6 +5089,7 @@ namespace NetPulse.Bypass
                             if (Interlocked.Increment(ref _pendingTunDnsDohQueries) > 128)
                             {
                                 Interlocked.Decrement(ref _pendingTunDnsDohQueries);
+                                EmitTunDnsServFailOnRxLoop(rxBuf, pkt, txId);
                                 return;
                             }
                             Task.Run(() =>
@@ -5035,6 +5130,7 @@ namespace NetPulse.Bypass
                 if (Interlocked.Increment(ref _pendingTunDnsPhysicalQueries) > 64)
                 {
                     Interlocked.Decrement(ref _pendingTunDnsPhysicalQueries);
+                    EmitTunDnsServFailOnRxLoop(rxBuf, pkt, txId);
                     return;
                 }
             }
@@ -5043,6 +5139,7 @@ namespace NetPulse.Bypass
                 if (Interlocked.Increment(ref _pendingTunDnsDohQueries) > 128)
                 {
                     Interlocked.Decrement(ref _pendingTunDnsDohQueries);
+                    EmitTunDnsServFailOnRxLoop(rxBuf, pkt, txId);
                     return;
                 }
             }
@@ -5067,7 +5164,7 @@ namespace NetPulse.Bypass
                     byte[] wireResp = null;
                     if (isPhysBudget)
                     {
-                        wireResp = await ForwardDnsUdpToPhysicalAsync(querySlice, 1200).ConfigureAwait(false);
+                        wireResp = await ForwardDnsUdpToPhysicalAsync(querySlice, 1200, reqQname).ConfigureAwait(false);
                         if (wireResp == null && !PacketDesyncCodec.IsLocalOnlyHostname(reqQname))
                         {
                             wireResp = await DohResolver.ResolveDnsPacketWireAsync(querySlice, reqQname, reqQtype, 1800).ConfigureAwait(false);
@@ -5078,11 +5175,16 @@ namespace NetPulse.Bypass
                         wireResp = await DohResolver.ResolveDnsPacketWireAsync(querySlice, reqQname, reqQtype, 2000).ConfigureAwait(false);
                         if (wireResp == null)
                         {
-                            wireResp = await ForwardDnsUdpToPhysicalAsync(querySlice, 1200).ConfigureAwait(false);
+                            byte[] physFallback = await ForwardDnsUdpToPhysicalAsync(querySlice, 1200, reqQname).ConfigureAwait(false);
+                            if (physFallback != null &&
+                                (IsAmbiguousOrCorpDnsName(reqQname) || !PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(physFallback, 0, physFallback.Length, reqQname)))
+                            {
+                                wireResp = physFallback;
+                            }
                         }
                         else if (IsDnsNxdomainReply(wireResp) && IsAmbiguousOrCorpDnsName(reqQname))
                         {
-                            byte[] physResp = await ForwardDnsUdpToPhysicalAsync(querySlice, 800).ConfigureAwait(false);
+                            byte[] physResp = await ForwardDnsUdpToPhysicalAsync(querySlice, 800, reqQname).ConfigureAwait(false);
                             if (physResp != null && physResp.Length >= 12 && (physResp[3] & 0x0F) == 0)
                             {
                                 wireResp = physResp;
@@ -5092,7 +5194,7 @@ namespace NetPulse.Bypass
 
                     if (wireResp != null && _running)
                     {
-                        if (!isPhysBudget)
+                        if (!isPhysBudget && !PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(wireResp, 0, wireResp.Length, reqQname))
                         {
                             RegisterDynamicRoutesFromDnsWire(reqQname, wireResp, bypassRunningCheck: false);
                         }
@@ -5101,6 +5203,18 @@ namespace NetPulse.Bypass
                         {
                             WriteHighPriorityPacketToTun(replyPkt, replyPkt.Length);
                             Interlocked.Increment(ref _tunDnsHandledCount);
+                        }
+                    }
+                    else if (_running)
+                    {
+                        byte[] sfWire = PacketDesyncCodec.BuildDnsServFailWire(querySlice, 0, querySlice.Length);
+                        if (sfWire != null)
+                        {
+                            byte[] sfPkt = PacketDesyncCodec.BuildInboundDnsReplyPacket(pktCopy, pktCopyMeta, sfWire, reqTxId);
+                            if (sfPkt != null)
+                            {
+                                WriteHighPriorityPacketToTun(sfPkt, sfPkt.Length);
+                            }
                         }
                     }
                 }
@@ -5115,7 +5229,7 @@ namespace NetPulse.Bypass
             });
         }
 
-        private async Task<byte[]> ForwardDnsUdpToPhysicalAsync(byte[] queryWire, int timeoutMs)
+        private async Task<byte[]> ForwardDnsUdpToPhysicalAsync(byte[] queryWire, int timeoutMs, string qnameForValidation = null)
         {
             if (queryWire == null || queryWire.Length < 12) return null;
             IPAddress upstream = _cachedPhysicalDnsServer ?? PhysicalInterfaceRouter.FindPhysicalIpv4DnsServer();
@@ -5154,6 +5268,15 @@ namespace NetPulse.Bypass
                 {
                     byte[] exact = new byte[n];
                     Buffer.BlockCopy(rbuf, 0, exact, 0, n);
+                    if (!string.IsNullOrEmpty(qnameForValidation) &&
+                        !IsAmbiguousOrCorpDnsName(qnameForValidation) &&
+                        !PacketDesyncCodec.IsLocalOnlyHostname(qnameForValidation) &&
+                        !PacketDesyncCodec.IsNcsiOrConnectivityDomain(qnameForValidation) &&
+                        !IsNcsiOrConnectivityCheckDomain(qnameForValidation) &&
+                        PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(exact, 0, exact.Length, qnameForValidation))
+                    {
+                        return null;
+                    }
                     return exact;
                 }
             }
@@ -5363,7 +5486,7 @@ namespace NetPulse.Bypass
                     if (!PacketDesyncCodec.TryParseDnsQuery(query, 0, msgLen, out txId, out qname, out qtype, out qclass) || qclass != 1)
                         return;
 
-                    if (ShouldStripWintunDnsQuery(qname, qtype, DohResolver.HasGlobalIpv6Connectivity(), WinDivertEngine.IspGameThrottlingDetected))
+                    if (ShouldStripWintunDnsQuery(qname, qtype, HasGlobalIpv6OrUnprobed(), WinDivertEngine.IspGameThrottlingDetected))
                     {
                         byte[] emptyTcpWire = PacketDesyncCodec.BuildEmptyNoErrorDnsWire(query, 0, msgLen);
                         if (emptyTcpWire != null && emptyTcpWire.Length >= 12)
@@ -5389,7 +5512,7 @@ namespace NetPulse.Bypass
                     byte[] wireResp = null;
                     if (preferPhysicalLanDns)
                     {
-                        try { wireResp = ForwardDnsUdpToPhysicalAsync(query, 1200).GetAwaiter().GetResult(); }
+                        try { wireResp = ForwardDnsUdpToPhysicalAsync(query, 1200, qname).GetAwaiter().GetResult(); }
                         catch { wireResp = null; }
                         if (wireResp == null && !PacketDesyncCodec.IsLocalOnlyHostname(qname))
                         {
@@ -5403,14 +5526,22 @@ namespace NetPulse.Bypass
                         catch { wireResp = null; }
                         if (wireResp == null)
                         {
-                            try { wireResp = ForwardDnsUdpToPhysicalAsync(query, 1200).GetAwaiter().GetResult(); }
+                            try
+                            {
+                                byte[] physFallback = ForwardDnsUdpToPhysicalAsync(query, 1200, qname).GetAwaiter().GetResult();
+                                if (physFallback != null &&
+                                    (IsAmbiguousOrCorpDnsName(qname) || !PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(physFallback, 0, physFallback.Length, qname)))
+                                {
+                                    wireResp = physFallback;
+                                }
+                            }
                             catch { wireResp = null; }
                         }
                         else if (IsDnsNxdomainReply(wireResp) && IsAmbiguousOrCorpDnsName(qname))
                         {
                             try
                             {
-                                byte[] physResp = ForwardDnsUdpToPhysicalAsync(query, 800).GetAwaiter().GetResult();
+                                byte[] physResp = ForwardDnsUdpToPhysicalAsync(query, 800, qname).GetAwaiter().GetResult();
                                 if (physResp != null && physResp.Length >= 12 && (physResp[3] & 0x0F) == 0)
                                     wireResp = physResp;
                             }
@@ -5419,7 +5550,7 @@ namespace NetPulse.Bypass
                     }
                     if (wireResp == null || wireResp.Length < 12) return;
 
-                    if (!preferPhysicalLanDns)
+                    if (!preferPhysicalLanDns && !PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(wireResp, 0, wireResp.Length, qname))
                     {
                         RegisterDynamicRoutesFromDnsWire(qname, wireResp, bypassRunningCheck: false);
                     }
@@ -5490,7 +5621,7 @@ namespace NetPulse.Bypass
             private readonly WintunHybridEngine _owner;
             private readonly int _id;
             private readonly TunTcpStream _tunStream;
-            private readonly Socket _remoteSock;
+            private Socket _remoteSock;
             private volatile string _strategyKey;
             private readonly string _dstIpStr;
             private readonly uint _dstIpHostOrder;
@@ -5641,6 +5772,7 @@ namespace NetPulse.Bypass
                     {
                         if (Volatile.Read(ref _aborted) != 0 ||
                             Volatile.Read(ref _r2cFinished) != 0 ||
+                            Volatile.Read(ref _c2rFinished) != 0 ||
                             Interlocked.Read(ref _awaitingRemoteSinceTicks) == 0)
                         {
                             return;
@@ -5674,6 +5806,7 @@ namespace NetPulse.Bypass
                     return false;
                 if (Volatile.Read(ref _aborted) != 0 ||
                     Volatile.Read(ref _r2cFinished) != 0 ||
+                    Volatile.Read(ref _c2rFinished) != 0 ||
                     Volatile.Read(ref _r2cRemoteEof) != 0 ||
                     Volatile.Read(ref _r2cPendingLen) > 0)
                     return false;
@@ -5694,9 +5827,8 @@ namespace NetPulse.Bypass
                 if (lastSend <= 0 || lastSend < lastRecv)
                     return false;
 
-                // Require minimum real request bytes (>=80B from >=44B writes) on BOTH local ISP and global Google GGCs
-                // so tiny H2 SETTINGS ACK (31B), WINDOW_UPDATE (35B), RST_STREAM (35B), and PING (39B) frames NEVER arm a false stall abort,
-                // while HPACK-compressed H2 HEADERS SABR/videoplayback requests (>=48-90B) arm reliably.
+                // Require minimum real request bytes (>=80B) on BOTH local ISP and global Google GGCs
+                // so H2 control frames (SETTINGS ACK, WINDOW_UPDATE, RST_STREAM bursts, PING) NEVER arm a false stall abort.
                 if (reqBytes < LocalIspGgcMinRequestBytesForStall)
                     return false;
 
@@ -5705,8 +5837,8 @@ namespace NetPulse.Bypass
                 long thresholdTicks;
                 if (isLocalIspGgc)
                 {
-                    // Local ISP GGC (e.g. 95.181.16.12): protect heavily-reused live video streams (>=256KB & >4 responses)
-                    // up to 2000ms; fresh sockets abort cold-SABR misses at 600ms (700ms on retry within 2s).
+                    // Local ISP GGC: protect heavily-reused live video streams (>=256KB & >4 responses)
+                    // up to 6000ms; fresh sockets abort cold-SABR misses at 3500ms (4000ms on retry within 2s).
                     bool isHeavilyReused = Interlocked.Read(ref _remoteBytesForwarded) >= LocalIspGgcReusedMinRxBytes &&
                         Volatile.Read(ref _postTlsRemoteResponsesReceived) > LocalIspGgcReusedMinResponses;
                     if (isHeavilyReused)
@@ -5723,8 +5855,8 @@ namespace NetPulse.Bypass
                 else
                 {
                     // Global Google GGC (74.125.*, 173.194.*, 208.117.224+):
-                    // - Fresh/low-RX (<64KB && <=6 callbacks): abort at 2000ms (+ non-persisted dead-443).
-                    // - Mid-video (>=64KB || >6 callbacks): abort at 1800ms so mid-stream TSPU/CDN freezes NEVER spin infinitely!
+                    // - Fresh/low-RX (<64KB && <=6 callbacks): abort at 5000ms (2-strike RecordGgcRaceFailure).
+                    // - Mid-video (>=64KB || >6 callbacks): abort at 6000ms without IP blacklisting.
                     if (Interlocked.Read(ref _remoteBytesForwarded) >= PostTlsStallMaxRxBytes ||
                         Volatile.Read(ref _postTlsRemoteResponsesReceived) > PostTlsStallMaxGlobalCallbacks)
                     {
@@ -5757,7 +5889,10 @@ namespace NetPulse.Bypass
                 _owner._activeBridges[_id] = this;
                 Interlocked.Increment(ref _owner._activeAsyncTcpBridges);
                 _owner.EnsureCleanupTimerArmed();
-                TriggerR2C();
+                if (Volatile.Read(ref _remoteSock) != null)
+                {
+                    TriggerR2C();
+                }
                 TriggerC2R();
             }
 
@@ -5852,7 +5987,7 @@ namespace NetPulse.Bypass
                 if (Interlocked.CompareExchange(ref _aborted, 1, 0) != 0) return;
                 MarkAwaitingGgcRemote(false);
                 DisarmR2cRetryTimer(false);
-                AbortCloseRaceSocket(_remoteSock);
+                AbortCloseRaceSocket(Volatile.Read(ref _remoteSock));
                 try { _tunStream.Abort(); } catch { }
                 if (Volatile.Read(ref _r2cFinished) == 0)
                 {
@@ -5994,7 +6129,7 @@ namespace NetPulse.Bypass
                             long totalRxNow = Interlocked.Add(ref _remoteBytesForwarded, _r2cIoBytes);
                             if (totalRxNow > 262144L && Interlocked.CompareExchange(ref _bulkBuffersUpsized, 1, 0) == 0)
                             {
-                                BypassProxyEngine.UpsizeSocketBuffersForBulk(_remoteSock);
+                                BypassProxyEngine.UpsizeSocketBuffersForBulk(Volatile.Read(ref _remoteSock));
                             }
                             long r2cNowTicks = _owner.NowUtcTicks();
                             Interlocked.Exchange(ref LastActivityTicks, r2cNowTicks);
@@ -6082,6 +6217,14 @@ namespace NetPulse.Bypass
                         continue;
                     }
 
+                    Socket r2cSock = Volatile.Read(ref _remoteSock);
+                    if (r2cSock == null)
+                    {
+                        if (Interlocked.CompareExchange(ref _r2cPumpState, 0, 1) == 1) return;
+                        Volatile.Write(ref _r2cPumpState, 1);
+                        continue;
+                    }
+
                     bool pending;
                     try
                     {
@@ -6090,7 +6233,7 @@ namespace NetPulse.Bypass
                             _r2cSaea.SetBuffer(0, _r2cBuf.Length);
                         }
                         Volatile.Write(ref _r2cIoPending, 1);
-                        pending = _remoteSock.ReceiveAsync(_r2cSaea);
+                        pending = r2cSock.ReceiveAsync(_r2cSaea);
                     }
                     catch (SocketException se)
                     {
@@ -6174,7 +6317,8 @@ namespace NetPulse.Bypass
                                     _dstPort == 443 &&
                                     HasRealGgcRequestBytes(_c2rBuf, sentOff, _c2rIoBytes) &&
                                     Volatile.Read(ref _aborted) == 0 &&
-                                    Volatile.Read(ref _r2cFinished) == 0)
+                                    Volatile.Read(ref _r2cFinished) == 0 &&
+                                    Volatile.Read(ref _c2rFinished) == 0)
                                 {
                                     _awaitingRequestBytes += _c2rIoBytes;
                                     if (_awaitingRequestBytes >= LocalIspGgcMinRequestBytesForStall &&
@@ -6206,13 +6350,21 @@ namespace NetPulse.Bypass
                             continue;
                         }
 
+                        Socket c2rSock = Volatile.Read(ref _remoteSock);
+                        if (c2rSock == null)
+                        {
+                            AbortBridge();
+                            FinishC2R(isError: true);
+                            return;
+                        }
+
                         bool pending;
                         try
                         {
                             _c2rSaea.SetBuffer(_c2rPendingOff, _c2rPendingLen);
                             lock (_r2cTimerLock) { _c2rSendRecvSeq = _remoteRecvSeq; }
                             Volatile.Write(ref _c2rIoPending, 1);
-                            pending = _remoteSock.SendAsync(_c2rSaea);
+                            pending = c2rSock.SendAsync(_c2rSaea);
                         }
                         catch
                         {
@@ -6311,6 +6463,12 @@ namespace NetPulse.Bypass
                             Volatile.Write(ref _lazyClientHelloPending, 0);
                             int plainLen = _lazyHelloAccumLen;
                             _lazyHelloAccumLen = 0;
+                            if (!EnsureDeferredRemoteSockConnected())
+                            {
+                                AbortBridge();
+                                FinishC2R(isError: true);
+                                return;
+                            }
                             Interlocked.Add(ref _clientBytesSent, plainLen);
                             _c2rPendingOff = 0;
                             _c2rPendingLen = plainLen;
@@ -6323,6 +6481,12 @@ namespace NetPulse.Bypass
                             {
                                 int flushLen = _lazyHelloAccumLen;
                                 _lazyHelloAccumLen = 0;
+                                if (!EnsureDeferredRemoteSockConnected())
+                                {
+                                    AbortBridge();
+                                    FinishC2R(isError: true);
+                                    return;
+                                }
                                 Interlocked.Add(ref _clientBytesSent, flushLen);
                                 _c2rPendingOff = 0;
                                 _c2rPendingLen = flushLen;
@@ -6383,11 +6547,44 @@ namespace NetPulse.Bypass
                 }
             }
 
+            private bool EnsureDeferredRemoteSockConnected()
+            {
+                if (Volatile.Read(ref _remoteSock) != null) return true;
+                if (Volatile.Read(ref _aborted) != 0 || !IsOwnerRunning) return false;
+                IPAddress dstIp;
+                if (!IPAddress.TryParse(_dstIpStr, out dstIp)) return false;
+                bool isLocalGgcIp = IsLocalIspGgcIpv4(_dstIpHostOrder);
+                int synTimeoutMs = isLocalGgcIp ? LocalIspGgcSynTimeoutMs : (_dstPort == 443 ? ForeignHttpsSynTimeoutMs : 3500);
+                int ignoredRtt;
+                Socket dialed = _owner.DialPhysicalOutboundTcp(dstIp, _dstPort, synTimeoutMs, out ignoredRtt);
+                if (dialed == null) return false;
+                if (Volatile.Read(ref _aborted) != 0 || !IsOwnerRunning)
+                {
+                    AbortCloseRaceSocket(dialed);
+                    return false;
+                }
+                if (Interlocked.CompareExchange(ref _remoteSock, dialed, null) != null)
+                {
+                    AbortCloseRaceSocket(dialed);
+                    return true;
+                }
+                if (Volatile.Read(ref _aborted) != 0 || !IsOwnerRunning)
+                {
+                    AbortCloseRaceSocket(dialed);
+                    return false;
+                }
+                ThreadPool.UnsafeQueueUserWorkItem(_ => TriggerR2C(), null);
+                return true;
+            }
+
             // Returns: 2 = handed off to full native YouTube/GGC race pipeline, 1 = bypassed & sent synchronously, 0 = send intact via async path, -1 = abort/error
             private int TrySendLazyClientHello(byte[] buf, int len, int totalAccum)
             {
                 bool fullVpn = _owner._vpnPausedRoutes || NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive;
-                if (fullVpn) return 0;
+                if (fullVpn)
+                {
+                    return EnsureDeferredRemoteSockConnected() ? 0 : -1;
+                }
 
                 string sni = TlsDpiSplitter.ExtractSniHostname(buf, len);
                 bool isSharedCdnIp = IspStrategyCore.IsSharedAnycastCdnIpv4(_dstIpHostOrder);
@@ -6400,7 +6597,9 @@ namespace NetPulse.Bypass
                 TunTcpHandlingMode mode = ClassifyTunTcpMode(hostHint, false);
 
                 if (mode == TunTcpHandlingMode.DirectPassthrough || mode == TunTcpHandlingMode.RfcSafeAntiCheatSplit)
-                    return 0;
+                {
+                    return EnsureDeferredRemoteSockConnected() ? 0 : -1;
+                }
 
                 bool lazyIsYoutube = (mode == TunTcpHandlingMode.YoutubeShortsOobSplit);
                 bool lazyIsGgcWatchdog = lazyIsYoutube && IsGoogleVideoHost(strategyKey);
@@ -6441,7 +6640,7 @@ namespace NetPulse.Bypass
 
                     MarkAwaitingGgcRemote(false);
                     DisarmR2cRetryTimer(false);
-                    AbortCloseRaceSocket(_remoteSock);
+                    AbortCloseRaceSocket(Volatile.Read(ref _remoteSock));
                     if (Volatile.Read(ref _r2cFinished) == 0)
                     {
                         ThreadPool.UnsafeQueueUserWorkItem(_ => TriggerR2C(), null);
@@ -6511,8 +6710,8 @@ namespace NetPulse.Bypass
                     }
                     else
                     {
-                        chosenStrat = UserspaceDesyncStrategy.OobSniSplit;
-                        usePreOob = true;
+                        chosenStrat = UserspaceDesyncStrategy.Compact4Tcp16;
+                        usePreOob = false;
                     }
                 }
                 else
@@ -6541,20 +6740,27 @@ namespace NetPulse.Bypass
                     }
                 }
 
+                if (!EnsureDeferredRemoteSockConnected())
+                {
+                    return -1;
+                }
+                Socket lazySock = Volatile.Read(ref _remoteSock);
+                if (lazySock == null) return -1;
+
                 try
                 {
-                    try { _remoteSock.SendTimeout = 5000; } catch { }
+                    try { lazySock.SendTimeout = 5000; } catch { }
                     if (useOobHostileSend)
                     {
-                        SendOobHostileStrategyPacket(_remoteSock, buf, len, chosenStrat, strategyKey);
+                        SendOobHostileStrategyPacket(lazySock, buf, len, chosenStrat, strategyKey);
                     }
                     else if (useSingleRecordGameSend)
                     {
-                        BypassProxyEngine.SendRfcSafeGameClientHelloSplit(_remoteSock, buf, len, preserveSingleTlsRecord: true);
+                        BypassProxyEngine.SendRfcSafeGameClientHelloSplit(lazySock, buf, len, preserveSingleTlsRecord: true);
                     }
                     else
                     {
-                        BypassProxyEngine.SendUserspaceStrategyPacket(_remoteSock, buf, len, chosenStrat, strategyKey, attempt, usePreOob);
+                        BypassProxyEngine.SendUserspaceStrategyPacket(lazySock, buf, len, chosenStrat, strategyKey, attempt, usePreOob);
                     }
                 }
                 catch
@@ -6563,7 +6769,7 @@ namespace NetPulse.Bypass
                 }
                 finally
                 {
-                    try { _remoteSock.SendTimeout = 0; } catch { }
+                    try { lazySock.SendTimeout = 0; } catch { }
                 }
 
                 _strategyKey = strategyKey;
@@ -6623,9 +6829,16 @@ namespace NetPulse.Bypass
             private void FinishC2R(bool isError)
             {
                 if (Interlocked.Exchange(ref _c2rFinished, 1) != 0) return;
-                if (!isError)
+                lock (_r2cTimerLock)
                 {
-                    try { _remoteSock.Shutdown(SocketShutdown.Send); } catch { }
+                    _awaitingRemoteSinceTicks = 0;
+                    _awaitingRequestBytes = 0;
+                }
+                MarkAwaitingGgcRemote(false);
+                Socket rs = Volatile.Read(ref _remoteSock);
+                if (!isError && rs != null)
+                {
+                    try { rs.Shutdown(SocketShutdown.Send); } catch { }
                 }
                 DisposeC2rSaea();
                 byte[] b = Interlocked.Exchange(ref _c2rBuf, null);
@@ -6633,6 +6846,11 @@ namespace NetPulse.Bypass
                 if (Interlocked.Decrement(ref _remainingDirs) == 0)
                 {
                     FinalDispose();
+                }
+                else if (rs == null && Volatile.Read(ref _r2cFinished) == 0 && Volatile.Read(ref _aborted) == 0)
+                {
+                    // Deferred preconnect closed by client before any data/dial: finish R2C cleanly so the bridge doesn't linger!
+                    FinishR2C(isError: isError);
                 }
             }
 
@@ -6648,20 +6866,21 @@ namespace NetPulse.Bypass
                 {
                     Interlocked.Decrement(ref _owner._activeAsyncTcpBridges);
                 }
+                Socket rs = Volatile.Read(ref _remoteSock);
                 int abortState = Volatile.Read(ref _aborted);
                 if (abortState == 2)
                 {
                     // Ownership of _tunStream was transferred to the upgraded YouTube/GGC race pipeline.
-                    AbortCloseRaceSocket(_remoteSock);
+                    AbortCloseRaceSocket(rs);
                 }
                 else if (abortState != 0)
                 {
-                    AbortCloseRaceSocket(_remoteSock);
+                    AbortCloseRaceSocket(rs);
                     try { _tunStream.Abort(); } catch { }
                 }
                 else
                 {
-                    try { _remoteSock.Close(); } catch { }
+                    if (rs != null) { try { rs.Close(); } catch { } }
                     try { _tunStream.Dispose(); } catch { }
                 }
             }
@@ -6770,21 +6989,23 @@ namespace NetPulse.Bypass
                 firstLen = 0;
             }
 
-            if (firstLen > 0 && firstLen < 5 && firstBuf[0] == 0x16)
+            if (firstLen > 0 && firstLen < 11 && firstBuf[0] == 0x16)
             {
                 try
                 {
                     tunStream.ReadTimeout = 800;
-                    while (firstLen < 5)
+                    while (firstLen < 11 &&
+                           (firstLen < 2 || firstBuf[1] == 0x03) &&
+                           (firstLen < 6 || firstBuf[5] == 0x01))
                     {
-                        int more = tunStream.Read(firstBuf, firstLen, 5 - firstLen);
+                        int more = tunStream.Read(firstBuf, firstLen, 11 - firstLen);
                         if (more <= 0) break;
                         firstLen += more;
                     }
                 }
                 catch { }
             }
-            if (firstLen >= 5 && TlsDpiSplitter.LooksLikeClientHello(firstBuf, firstLen))
+            if (firstLen >= 11 && TlsDpiSplitter.LooksLikeClientHello(firstBuf, firstLen))
             {
                 int expectedHelloLen = TlsDpiSplitter.ExpectedClientHelloLength(firstBuf, firstLen);
                 if (expectedHelloLen > firstLen && expectedHelloLen <= firstBuf.Length)
@@ -6831,8 +7052,28 @@ namespace NetPulse.Bypass
             out UserspaceDesyncStrategy[] legStrategies,
             out int[] legAttempts,
             out bool[] legForcePreOob,
-            out int[] legDelayMs)
+            out int[] legDelayMs,
+            bool isDiscordRace = false)
         {
+            if (isDiscordRace || IsDiscordTcpRaceHost(strategyKey))
+            {
+                // v2.3.3: Discord/Cloudflare edge can glitch/stall WS on OOB URG bytes —
+                // lead Leg 0 with 0-OOB Compact4Tcp16 and keep OobSniSplit(pre=true) as secondary leg!
+                legStrategies = new UserspaceDesyncStrategy[]
+                {
+                    UserspaceDesyncStrategy.Compact4Tcp16,
+                    UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.Micro4FullFlush,
+                    UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
+                    UserspaceDesyncStrategy.Compact4Record,
+                    UserspaceDesyncStrategy.OobSniSplit
+                };
+                legAttempts = new int[] { 0, 0, 0, 0, 0, 1 };
+                legForcePreOob = new bool[] { false, true, false, false, false, false };
+                legDelayMs = new int[] { 0, 0, 0, 0, 0, 0 };
+                return;
+            }
+
             bool isGoogleApisHost = !string.IsNullOrEmpty(strategyKey) &&
                 strategyKey.EndsWith(".googleapis.com", StringComparison.OrdinalIgnoreCase);
             if (isGoogleApisHost)
@@ -6855,10 +7096,9 @@ namespace NetPulse.Bypass
 
             if (IsGlobalGoogleGgcVideoTarget(dstIpHostOrder, strategyKey))
             {
-                // Live-proven v2.3.2: on strict international TSPUs, each global Google GGC TCP flow passes OobPre ~35-50%
-                // (ECMP/core hash independent of srcPort parity/flush wait/OOB byte), while non-OobPre strategies pass ~0%.
-                // Wave 1 (t=0ms): 8x OobPre + Compact4Tcp16 + SldRecord3Tcp1BFlush (~98.3% win in 1x RTT).
-                // Wave 2 (t=240ms, cancelled instantly on Wave 1 win): 6x OobPre (>99.9% total win; near-zero false dead443!).
+                // v2.3.3 ThreadPool-safe hedged global Google GGC race (6 + 4 = 10 legs; Wave 2 scheduled via single Timer!):
+                // Wave 1 (t=0ms): 5x OobPre + 1x Compact4Tcp16 (~97%+ win in 1x RTT without ThreadPool starvation).
+                // Wave 2 (t=240ms, queued ONLY if Wave 1 hasn't won): 4x OobPre (>99.8% total win).
                 legStrategies = new UserspaceDesyncStrategy[]
                 {
                     UserspaceDesyncStrategy.OobSniSplit,
@@ -6866,30 +7106,24 @@ namespace NetPulse.Bypass
                     UserspaceDesyncStrategy.OobSniSplit,
                     UserspaceDesyncStrategy.OobSniSplit,
                     UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
                     UserspaceDesyncStrategy.Compact4Tcp16,
-                    UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
                     UserspaceDesyncStrategy.OobSniSplit,
                     UserspaceDesyncStrategy.OobSniSplit,
                     UserspaceDesyncStrategy.OobSniSplit,
                     UserspaceDesyncStrategy.OobSniSplit
                 };
-                legAttempts = new int[16];
+                legAttempts = new int[10];
                 legForcePreOob = new bool[]
                 {
-                    true, true, true, true, true, true, true, true,
-                    false, false,
-                    true, true, true, true, true, true
+                    true, true, true, true, true,
+                    false,
+                    true, true, true, true
                 };
                 legDelayMs = new int[]
                 {
-                    0, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0,
-                    240, 240, 240, 240, 240, 240
+                    0, 0, 0, 0, 0,
+                    0,
+                    240, 240, 240, 240
                 };
                 return;
             }
@@ -6910,17 +7144,20 @@ namespace NetPulse.Bypass
             int firstLen,
             int timeoutMs,
             bool isPriorityGgc,
+            bool isDiscordRace,
             out UserspaceDesyncStrategy winningStrategy,
             out bool winningPreferPreHeaderOob,
             out byte[] initialReplyBuf,
             out int initialReplyLen,
-            out int winningElapsedMs)
+            out int winningElapsedMs,
+            out int winningSynRttMs)
         {
-            winningStrategy = UserspaceDesyncStrategy.OobSniSplit;
-            winningPreferPreHeaderOob = true;
+            winningStrategy = isDiscordRace ? UserspaceDesyncStrategy.Compact4Tcp16 : UserspaceDesyncStrategy.OobSniSplit;
+            winningPreferPreHeaderOob = !isDiscordRace;
             initialReplyBuf = null;
             initialReplyLen = 0;
             winningElapsedMs = 0;
+            winningSynRttMs = 0;
 
             if (firstBuf == null || firstLen <= 0 || dstIp == null)
             {
@@ -6935,13 +7172,14 @@ namespace NetPulse.Bypass
             int[] legAttempts;
             bool[] legForcePreOob;
             int[] legDelayMs;
-            BuildGgcParallelRacePlan(dstIpHostOrder, strategyKey, out legStrategies, out legAttempts, out legForcePreOob, out legDelayMs);
+            BuildGgcParallelRacePlan(dstIpHostOrder, strategyKey, out legStrategies, out legAttempts, out legForcePreOob, out legDelayMs, isDiscordRace);
 
             int legCount = legStrategies.Length;
             object raceLock = new object();
             Socket[] legSockets = new Socket[legCount];
             bool raceEnded = false;
             int winnerIdx = -1;
+            int winnerSynRtt = 0;
             byte[] winnerBuf = null;
             int winnerLen = 0;
             int remainingLegs = 1; // spawn-phase sentinel
@@ -6951,18 +7189,18 @@ namespace NetPulse.Bypass
             var doneEvent = new ManualResetEventSlim(false);
             long deadlineTicks = DateTime.UtcNow.AddMilliseconds(budgetMs).Ticks;
 
-            Action<int, bool> executeGgcLeg = delegate(int legIdx, bool isBackground)
+            Action<int, bool, int> executeGgcLeg = delegate(int legIdx, bool isBackground, int residualDelayMs)
             {
                 if (isBackground) SyncWorkerThreadAntiThrottle();
-                int delayMs = (isBackground && legDelayMs != null && legIdx < legDelayMs.Length) ? legDelayMs[legIdx] : 0;
                 Socket sock = null;
                 byte[] recvBuf = null;
                 bool wonThisLeg = false;
+                int legSynRtt = 0;
                 try
                 {
-                    if (delayMs > 0)
+                    if (isBackground && residualDelayMs > 0)
                     {
-                        try { doneEvent.Wait(delayMs); } catch { }
+                        try { doneEvent.Wait(residualDelayMs); } catch { }
                         lock (raceLock) { if (raceEnded || !_running) return; }
                     }
                     if (legIdx == 0 && primarySock != null)
@@ -6984,9 +7222,8 @@ namespace NetPulse.Bypass
                         int remConnMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
                         if (remConnMs > 180 && _running)
                         {
-                            int ignoredLegRtt;
                             sock = DialPhysicalOutboundTcp(
-                                dstIp, dstPort, Math.Min(remConnMs, 900), out ignoredLegRtt,
+                                dstIp, dstPort, Math.Min(remConnMs, 900), out legSynRtt,
                                 delegate(Socket s)
                                 {
                                     bool abortNow = false;
@@ -6997,7 +7234,8 @@ namespace NetPulse.Bypass
                                     }
                                     if (abortNow) AbortCloseRaceSocket(s);
                                 },
-                                delegate() { lock (raceLock) { return raceEnded || !_running; } });
+                                delegate() { lock (raceLock) { return raceEnded || !_running; } },
+                                socketBufferSize: RaceLegSocketBufferSize);
                         }
                     }
 
@@ -7047,6 +7285,7 @@ namespace NetPulse.Bypass
                             if (!raceEnded && winnerIdx < 0)
                             {
                                 winnerIdx = legIdx;
+                                winnerSynRtt = legSynRtt;
                                 winnerBuf = recvBuf;
                                 winnerLen = totalRead;
                                 wonThisLeg = true;
@@ -7105,9 +7344,20 @@ namespace NetPulse.Bypass
 
             bool runLeg0Inline = false;
             int spawnedLegs = 0;
+            List<int> wave2LegIndices = null;
+            int wave2DelayMs = 0;
+
             for (int i = 0; i < legCount; i++)
             {
                 int legIdx = i;
+                int legDel = (legDelayMs != null && i < legDelayMs.Length) ? legDelayMs[i] : 0;
+                if (legDel > 0)
+                {
+                    if (wave2LegIndices == null) wave2LegIndices = new List<int>(legCount - i);
+                    wave2LegIndices.Add(legIdx);
+                    wave2DelayMs = (wave2DelayMs == 0) ? legDel : Math.Min(wave2DelayMs, legDel);
+                    continue;
+                }
                 if (!TryAcquireTlsRaceLegSlot(isPriorityGgc))
                 {
                     if (legIdx == 0)
@@ -7126,7 +7376,7 @@ namespace NetPulse.Bypass
                     {
                         try
                         {
-                            executeGgcLeg(legIdx, true);
+                            executeGgcLeg(legIdx, true, 0);
                         }
                         finally
                         {
@@ -7156,15 +7406,107 @@ namespace NetPulse.Bypass
                 }
             }
 
+            // Schedule ONE Timer for Wave-2 (delayMs > 0) instead of parking blocked ThreadPool workers at t=0ms!
+            Timer wave2Timer = null;
+            int wave2State = 0; // 0=pending, 1=fired, 2=cancelled
+            if (!runLeg0Inline && wave2LegIndices != null && wave2LegIndices.Count > 0 && wave2DelayMs > 0)
+            {
+                bool shouldScheduleWave2;
+                lock (raceLock) { shouldScheduleWave2 = !raceEnded && _running; }
+                if (shouldScheduleWave2)
+                {
+                    Interlocked.Increment(ref remainingLegs);
+                    Interlocked.Increment(ref eventRefs);
+                    try
+                    {
+                        wave2Timer = new Timer(delegate(object timerState)
+                        {
+                            if (Interlocked.CompareExchange(ref wave2State, 1, 0) != 0)
+                                return;
+                            try
+                            {
+                                bool shouldSpawnWave2;
+                                lock (raceLock) { shouldSpawnWave2 = !raceEnded && _running; }
+                                if (shouldSpawnWave2)
+                                {
+                                    for (int wi = 0; wi < wave2LegIndices.Count; wi++)
+                                    {
+                                        int wLegIdx = wave2LegIndices[wi];
+                                        bool stillOpen;
+                                        lock (raceLock) { stillOpen = !raceEnded && _running; }
+                                        if (!stillOpen) break;
+                                        if (!TryAcquireTlsRaceLegSlot(isPriorityGgc))
+                                            continue;
+                                        int wResidual = (legDelayMs != null && wLegIdx < legDelayMs.Length)
+                                            ? Math.Max(0, legDelayMs[wLegIdx] - wave2DelayMs)
+                                            : 0;
+                                        Interlocked.Increment(ref remainingLegs);
+                                        Interlocked.Increment(ref eventRefs);
+                                        try
+                                        {
+                                            ThreadPool.QueueUserWorkItem(delegate(object s2)
+                                            {
+                                                try
+                                                {
+                                                    executeGgcLeg(wLegIdx, true, wResidual);
+                                                }
+                                                finally
+                                                {
+                                                    ReleaseTlsRaceLegSlot();
+                                                    if (Interlocked.Decrement(ref remainingLegs) == 0)
+                                                    {
+                                                        try { doneEvent.Set(); } catch { }
+                                                    }
+                                                    if (Interlocked.Decrement(ref eventRefs) == 0)
+                                                    {
+                                                        try { doneEvent.Dispose(); } catch { }
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        catch
+                                        {
+                                            ReleaseTlsRaceLegSlot();
+                                            Interlocked.Decrement(ref remainingLegs);
+                                            Interlocked.Decrement(ref eventRefs);
+                                        }
+                                    }
+                                }
+                            }
+                            catch { }
+                            finally
+                            {
+                                if (Interlocked.Decrement(ref remainingLegs) == 0)
+                                {
+                                    try { doneEvent.Set(); } catch { }
+                                }
+                                if (Interlocked.Decrement(ref eventRefs) == 0)
+                                {
+                                    try { doneEvent.Dispose(); } catch { }
+                                }
+                            }
+                        }, null, wave2DelayMs, Timeout.Infinite);
+                    }
+                    catch
+                    {
+                        if (Interlocked.CompareExchange(ref wave2State, 2, 0) == 0)
+                        {
+                            Interlocked.Decrement(ref remainingLegs);
+                            Interlocked.Decrement(ref eventRefs);
+                        }
+                    }
+                }
+            }
+
             if (runLeg0Inline)
             {
                 Interlocked.Increment(ref _tlsRaceInlineFallbacks);
-                executeGgcLeg(0, false);
+                executeGgcLeg(0, false, 0);
                 bool tryInlineLeg1 = false;
                 lock (raceLock) { tryInlineLeg1 = !raceEnded && winnerIdx < 0 && _running && legCount > 1; }
                 if (tryInlineLeg1 && ((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond) > 250)
                 {
-                    executeGgcLeg(1, false);
+                    executeGgcLeg(1, false, 0);
                 }
                 Interlocked.Decrement(ref remainingLegs);
             }
@@ -7175,7 +7517,7 @@ namespace NetPulse.Bypass
                     try { doneEvent.Set(); } catch { }
                 }
 
-                if (spawnedLegs > 0)
+                if (spawnedLegs > 0 || wave2Timer != null)
                 {
                     try { doneEvent.Wait(budgetMs); } catch { }
                 }
@@ -7196,6 +7538,7 @@ namespace NetPulse.Bypass
                     initialReplyBuf = winnerBuf;
                     initialReplyLen = winnerLen;
                     winningElapsedMs = (int)Math.Min(int.MaxValue, raceSw.ElapsedMilliseconds);
+                    winningSynRttMs = winnerSynRtt;
                     winnerBuf = null;
                 }
                 for (int i = 0; i < legCount; i++)
@@ -7205,6 +7548,22 @@ namespace NetPulse.Bypass
                         if (leftoverClosers == null) leftoverClosers = new Socket[legCount];
                         leftoverClosers[i] = legSockets[i];
                         legSockets[i] = null;
+                    }
+                }
+            }
+            if (wave2Timer != null)
+            {
+                try { wave2Timer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+                try { wave2Timer.Dispose(); } catch { }
+                if (Interlocked.CompareExchange(ref wave2State, 2, 0) == 0)
+                {
+                    if (Interlocked.Decrement(ref remainingLegs) == 0)
+                    {
+                        try { doneEvent.Set(); } catch { }
+                    }
+                    if (Interlocked.Decrement(ref eventRefs) == 0)
+                    {
+                        try { doneEvent.Dispose(); } catch { }
                     }
                 }
             }
@@ -7225,6 +7584,7 @@ namespace NetPulse.Bypass
             if (winnerSocket != null)
             {
                 try { winnerSocket.ReceiveTimeout = 0; } catch { }
+                BypassProxyEngine.UpsizeSocketBuffersForBulk(winnerSocket);
             }
 
             return winnerSocket;
@@ -7357,7 +7717,8 @@ namespace NetPulse.Bypass
                                     }
                                     if (abortNow) AbortCloseRaceSocket(s);
                                 },
-                                delegate() { lock (raceLock) { return raceEnded || !_running; } });
+                                delegate() { lock (raceLock) { return raceEnded || !_running; } },
+                                socketBufferSize: RaceLegSocketBufferSize);
                         }
                     }
 
@@ -7588,6 +7949,7 @@ namespace NetPulse.Bypass
             if (winnerSocket != null)
             {
                 try { winnerSocket.ReceiveTimeout = 0; } catch { }
+                BypassProxyEngine.UpsizeSocketBuffersForBulk(winnerSocket);
             }
 
             return winnerSocket;
@@ -7908,7 +8270,8 @@ namespace NetPulse.Bypass
                                     }
                                     if (abortNow) AbortCloseRaceSocket(s);
                                 },
-                                delegate() { lock (raceLock) { return raceEnded || !_running; } });
+                                delegate() { lock (raceLock) { return raceEnded || !_running; } },
+                                socketBufferSize: RaceLegSocketBufferSize);
                         }
                     }
 
@@ -8287,6 +8650,7 @@ namespace NetPulse.Bypass
             if (winnerSocket != null)
             {
                 try { winnerSocket.ReceiveTimeout = 0; } catch { }
+                BypassProxyEngine.UpsizeSocketBuffersForBulk(winnerSocket);
             }
 
             return winnerSocket;
@@ -8342,40 +8706,55 @@ namespace NetPulse.Bypass
                 IPAddress dstIp = IPAddress.Parse(dstIpStr);
                 bool isLocalGgcIp = IsLocalIspGgcIpv4(origDstIpHostOrder);
                 int synTimeoutMs = isLocalGgcIp ? LocalIspGgcSynTimeoutMs : (origDstPort == 443 ? ForeignHttpsSynTimeoutMs : 3500);
-                int synRttMs;
-                remoteSock = DialPhysicalOutboundTcp(dstIp, origDstPort, synTimeoutMs, out synRttMs);
-                if (remoteSock == null)
+                int synRttMs = 0;
+                // Skip 2000ms client-first read wait for non-TLS/non-HTTP ports (SSH/SMTP/FTP/custom server-speaks-first game protocols!)
+                bool skipClientFirstRead = origDstPort == 443 && IsServerSpeaksFirstPort443Host(acceptHostHint);
+                // v2.3.3: Defer DialPhysicalOutboundTcp on inspectable port 443 until after ReadInitialClientHelloFromTun
+                // so idle Chrome Shorts preconnects never open/FIN an upstream socket prematurely AND global GGC jumps
+                // straight into parallel Wave 1 without wasting 1 serial SYN RTT!
+                bool deferPort443Dial = origDstPort == 443 && !skipClientFirstRead && !fullVpnAtAccept;
+
+                Func<bool> ensurePrimaryRemoteSock = delegate()
                 {
-                    bool vpnNowSyn = fullVpnAtAccept || _vpnPausedRoutes || NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive;
-                    if (origDstPort == 443 && !vpnNowSyn && isLocalGgcIp)
+                    if (remoteSock != null) return true;
+                    remoteSock = DialPhysicalOutboundTcp(dstIp, origDstPort, synTimeoutMs, out synRttMs);
+                    if (remoteSock == null)
                     {
-                        // Local ISP GGC node timed out on TCP SYN:
-                        // track dead-443 fast-fail (45s TTL / 20s probe) so Shorts fail over in <1ms instead of hanging!
-                        RecordGgcRaceFailure(origDstIpHostOrder);
-                        Interlocked.Increment(ref _blackholedGgcFastFailsCount);
+                        bool vpnNowSyn = fullVpnAtAccept || _vpnPausedRoutes || NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive;
+                        if (origDstPort == 443 && !vpnNowSyn && isLocalGgcIp)
+                        {
+                            // Local ISP GGC node timed out on TCP SYN:
+                            // track dead-443 fast-fail (45s TTL / 20s probe) so Shorts fail over in <1ms instead of hanging!
+                            RecordGgcRaceFailure(origDstIpHostOrder);
+                            Interlocked.Increment(ref _blackholedGgcFastFailsCount);
+                            tunStream.Abort();
+                            return false;
+                        }
+                        // Physical TCP SYN blackholed on foreign TCP:443: native 2-strike promotion for global GGC + fast-abort (RST).
+                        if (origDstPort == 443 && !vpnNowSyn)
+                        {
+                            if (!isSharedCdnIp && IsGoogleGlobalGgcIpv4(origDstIpHostOrder) && RecordGgcRaceFailure(origDstIpHostOrder))
+                            {
+                                bool isPinnedSyn = !string.IsNullOrEmpty(acceptHostHint) && DohResolver.IsClusterPinnedGgcHost(acceptHostHint);
+                                PromoteConfirmedDead443GlobalGgc(origDstIpHostOrder, acceptHostHint, isPinnedSyn);
+                            }
+                            else
+                            {
+                                IspStrategyCore.RecordBlackholedTcp443Ip(origDstIpHostOrder, acceptHostHint, false);
+                            }
+                            Interlocked.Increment(ref _blackholedGgcFastFailsCount);
+                        }
                         tunStream.Abort();
-                        return;
+                        return false;
                     }
-                    // Physical TCP SYN blackholed on foreign TCP:443: native 2-strike promotion for global GGC + fast-abort (RST).
-                    if (origDstPort == 443 && !vpnNowSyn)
-                    {
-                        if (!isSharedCdnIp && IsGoogleGlobalGgcIpv4(origDstIpHostOrder) && RecordGgcRaceFailure(origDstIpHostOrder))
-                        {
-                            bool isPinnedSyn = !string.IsNullOrEmpty(acceptHostHint) && DohResolver.IsClusterPinnedGgcHost(acceptHostHint);
-                            PromoteConfirmedDead443GlobalGgc(origDstIpHostOrder, acceptHostHint, isPinnedSyn);
-                        }
-                        else
-                        {
-                            IspStrategyCore.RecordBlackholedTcp443Ip(origDstIpHostOrder, acceptHostHint, false);
-                        }
-                        Interlocked.Increment(ref _blackholedGgcFastFailsCount);
-                    }
-                    tunStream.Abort();
+                    return true;
+                };
+
+                if (!deferPort443Dial && !ensurePrimaryRemoteSock())
+                {
                     return;
                 }
 
-                // Skip 2000ms client-first read wait for non-TLS/non-HTTP ports (SSH/SMTP/FTP/custom server-speaks-first game protocols!)
-                bool skipClientFirstRead = origDstPort == 443 && IsServerSpeaksFirstPort443Host(acceptHostHint);
                 int firstLen = 0;
                 bool initialReadTimedOut = false;
                 if (IsInspectableHttpOrTlsPort(origDstPort) && !skipClientFirstRead)
@@ -8385,8 +8764,11 @@ namespace NetPulse.Bypass
                     if (firstLen <= 0 && !initialReadTimedOut && origDstPort == 443 && !fullVpnAtAccept && !IsServerSpeaksFirstPort443Host(acceptHostHint))
                     {
                         // Real EOF or client-side reset before sending ClientHello: abort cleanly without lingering.
-                        AbortCloseRaceSocket(remoteSock);
-                        remoteSock = null;
+                        if (remoteSock != null)
+                        {
+                            AbortCloseRaceSocket(remoteSock);
+                            remoteSock = null;
+                        }
                         tunStream.Abort();
                         return;
                     }
@@ -8398,6 +8780,11 @@ namespace NetPulse.Bypass
                 bool bridgeIsTlsBypassed = false;
                 bool bridgeIsYoutube = false;
                 long initialRemoteBytes = 0;
+
+                if (firstLen <= 0 && !lazyClientHelloBypass && !ensurePrimaryRemoteSock())
+                {
+                    return;
+                }
 
                 if (firstLen > 0)
                 {
@@ -8416,11 +8803,13 @@ namespace NetPulse.Bypass
 
                         if (mode == TunTcpHandlingMode.DirectPassthrough)
                         {
+                            if (!ensurePrimaryRemoteSock()) return;
                             TlsDpiSplitter.SendAllSocket(remoteSock, firstBuf, 0, firstLen);
                         }
                         else if (mode == TunTcpHandlingMode.RfcSafeAntiCheatSplit)
                         {
                             // NEVER apply OobSniSplit or any TLS split to Anti-Cheat domains (even when IspGameThrottlingDetected == true)!
+                            if (!ensurePrimaryRemoteSock()) return;
                             TlsDpiSplitter.SendAllSocket(remoteSock, firstBuf, 0, firstLen);
                         }
                         else if (mode == TunTcpHandlingMode.RfcSafeGameSplit)
@@ -8439,6 +8828,11 @@ namespace NetPulse.Bypass
                                                  cachedGameStrat.UpdatedAtTicks >= gameCutoff &&
                                                  cachedGameStrat.Strategy != UserspaceDesyncStrategy.OobSniSplit &&
                                                  (!isSingleRecordGame || !IsMultiRecordDesyncStrategy(cachedGameStrat.Strategy));
+
+                            if (hasCachedGame && !ensurePrimaryRemoteSock())
+                            {
+                                return;
+                            }
 
                             byte[] probeBuf = RentHelloBuffer();
                             try
@@ -8611,6 +9005,7 @@ namespace NetPulse.Bypass
                                     bool cfHandled = false;
                                     if (hasCachedForeign && curStrat != UserspaceDesyncStrategy.OobSniSplit)
                                     {
+                                        if (!ensurePrimaryRemoteSock()) return;
                                         byte[] cfFastBuf = RentHelloBuffer();
                                         try
                                         {
@@ -8725,6 +9120,7 @@ namespace NetPulse.Bypass
                                     //    (PlainIntact priority hold <=120ms applies ONLY to bank/WAF allowlist hosts).
                                     // 4. Cold STRICT TSPU host (isStrictTspuHost): race immediately with 0ms delay!
                                     bool foreignHandled = false;
+                                    bool hadWarmCacheAttempt = false;
                                     bool isSingleRecordOnly = IsSingleRecordOnlyHost(strategyKey);
                                     if (isSingleRecordOnly && hasCachedForeign && IsMultiRecordDesyncStrategy(curStrat))
                                     {
@@ -8736,6 +9132,8 @@ namespace NetPulse.Bypass
 
                                     if (hasCachedForeign)
                                     {
+                                        hadWarmCacheAttempt = true;
+                                        if (!ensurePrimaryRemoteSock()) return;
                                         byte[] foreignFastBuf = RentHelloBuffer();
                                         try
                                         {
@@ -8810,11 +9208,13 @@ namespace NetPulse.Bypass
                                               !PacketDesyncCodec.IsPassthroughGameDomain(hostHint)));
 
                                         Socket foreignWinner;
-                                        if (primaryForeign != null && ShouldProbePlainIntactFirst(isStrictTspuHost, hasCachedForeign, isSingleRecordOnly))
+                                        if (!hadWarmCacheAttempt && ShouldProbePlainIntactFirst(isStrictTspuHost, hasCachedForeign, isSingleRecordOnly))
                                         {
-                                            // v2.3.0 Zero-Stagger Parallel Plain-First Race:
-                                            // - t=0ms: PlainIntact + SldRecord3Tcp1BFlush + Compact4Tcp16 + PreOob + Micro4FullFlush in parallel!
-                                            // - PlainIntact priority hold (<=120ms) applies ONLY to known bank/WAF allowlist hosts.
+                                            // v2.3.3 OOB-Safe Parallel Plain-First Race:
+                                            // - Non-strict unlisted foreign hosts: PlainIntact + Sld3 + Compact4Tcp16 + Micro4FullFlush @ 0ms,
+                                            //   while keeping OobSniSplit staggered at PlainFirstMultiRecordStaggerMs (150ms) so OOB-hostile
+                                            //   custom origins aren't poisoned at t=0ms!
+                                            // - Known bank/WAF allowlist hosts keep full 150ms stagger + PlainIntact priority window.
                                             UserspaceDesyncStrategy[] stStrats;
                                             bool[] stPre;
                                             int[] stAtt;
@@ -8824,7 +9224,13 @@ namespace NetPulse.Bypass
                                             bool isBankOrWaf = IsPlainFirstBankOrWafHost(hostHint);
                                             if (!isBankOrWaf && stDelays != null)
                                             {
-                                                for (int di = 0; di < stDelays.Length; di++) stDelays[di] = 0;
+                                                for (int di = 0; di < stDelays.Length; di++)
+                                                {
+                                                    if (stStrats[di] != UserspaceDesyncStrategy.OobSniSplit)
+                                                    {
+                                                        stDelays[di] = 0;
+                                                    }
+                                                }
                                             }
                                             int plainWindowMs = isBankOrWaf ? NonStrictPlainFirstTimeoutMs : 0;
                                             foreignWinner = TryRaceWintunForeignTlsHandshakeCore(
@@ -8903,6 +9309,7 @@ namespace NetPulse.Bypass
                     }
                     else if (!fullVpn && TlsDpiSplitter.FindHttpHostSplit(firstBuf, firstLen) > 0)
                     {
+                        if (!ensurePrimaryRemoteSock()) return;
                         string httpHost = TryExtractHttpHostHeader(firstBuf, firstLen);
                         if (!string.IsNullOrEmpty(httpHost) &&
                             (PacketDesyncCodec.IsPureDomesticDomain(httpHost) ||
@@ -8922,6 +9329,7 @@ namespace NetPulse.Bypass
                     }
                     else
                     {
+                        if (!ensurePrimaryRemoteSock()) return;
                         TlsDpiSplitter.SendAllSocket(remoteSock, firstBuf, 0, firstLen);
                     }
                 }
@@ -8995,13 +9403,44 @@ namespace NetPulse.Bypass
             UserspaceDesyncStrategy cachedStrat;
             bool cachedPreOob;
             int cachedLastMs;
-            // On global Google GGC video shards (OobPre ~35-50% per flow on strict TSPUs), skip the flaky 1-socket
-            // 350ms fast-probe and enter the 10+6 hedged OobPre parallel race immediately (zero stall, >99.9% win rate!).
-            // On *.googleapis.com, skip stale non-OobPre cache entries so youtubei.googleapis.com upgrades straight to OobPre (6/6, 77ms).
-            if (!isGlobalGgcVideo && remoteSock != null &&
+            // On global Google GGC video shards, skip the serial primary dial + flaky 1-socket fast-probe and enter
+            // the 6+4 hedged OobPre parallel race immediately (zero wasted serial SYN RTT!).
+            // On *.googleapis.com, skip stale non-OobPre cache entries so youtubei.googleapis.com upgrades straight to OobPre.
+            if (!isGlobalGgcVideo &&
                 TryGetCachedTunStrategy(strategyKey, out cachedStrat, out cachedPreOob, out cachedLastMs) &&
                 (!isGoogleApisTarget || cachedStrat == UserspaceDesyncStrategy.OobSniSplit))
             {
+                if (remoteSock == null)
+                {
+                    bool isLocalGgcIpFast = IsLocalIspGgcIpv4(origDstIpHostOrder);
+                    int fastSynTimeoutMs = isLocalGgcIpFast ? LocalIspGgcSynTimeoutMs : (origDstPort == 443 ? ForeignHttpsSynTimeoutMs : 3500);
+                    remoteSock = DialPhysicalOutboundTcp(dstIp, origDstPort, fastSynTimeoutMs, out synRttMs);
+                    if (remoteSock == null)
+                    {
+                        bool vpnNowFast = fullVpn || _vpnPausedRoutes || NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive;
+                        if (origDstPort == 443 && !vpnNowFast && isLocalGgcIpFast)
+                        {
+                            RecordGgcRaceFailure(origDstIpHostOrder);
+                            Interlocked.Increment(ref _blackholedGgcFastFailsCount);
+                            return false;
+                        }
+                        if (origDstPort == 443 && !vpnNowFast && !isDiscordRace)
+                        {
+                            if (!IspStrategyCore.IsSharedAnycastCdnIpv4(origDstIpHostOrder) &&
+                                IsGoogleGlobalGgcIpv4(origDstIpHostOrder) &&
+                                RecordGgcRaceFailure(origDstIpHostOrder))
+                            {
+                                PromoteConfirmedDead443GlobalGgc(origDstIpHostOrder, hostHint, isPinnedGgc443);
+                            }
+                            else
+                            {
+                                IspStrategyCore.RecordBlackholedTcp443Ip(origDstIpHostOrder, hostHint, false);
+                            }
+                            Interlocked.Increment(ref _blackholedGgcFastFailsCount);
+                        }
+                        return false;
+                    }
+                }
                 byte[] fastProbeBuf = RentHelloBuffer();
                 try
                 {
@@ -9015,14 +9454,16 @@ namespace NetPulse.Bypass
                     fastSw.Stop();
                     if (fastRead > 0)
                     {
-                        RecordTunStrategySuccess(strategyKey, cachedStrat, cachedPreOob, (int)Math.Min(int.MaxValue, fastSw.ElapsedMilliseconds), dstIpStr);
+                        int fastElapsedMs = (int)Math.Min(int.MaxValue, fastSw.ElapsedMilliseconds);
+                        RecordTunStrategySuccess(strategyKey, cachedStrat, cachedPreOob, fastElapsedMs, dstIpStr);
                         if (origDstPort == 443)
                         {
                             ClearDead443GgcIp(origDstIpHostOrder);
                             IspStrategyCore.ClearBlackholedTcp443Ip(origDstIpHostOrder, hostHint);
                             if (isPinnedGgc443)
                             {
-                                DohResolver.RecordPopHealthFeedback(origDstIpHostOrder, 10, false);
+                                int feedbackRttMs = synRttMs > 0 ? synRttMs : Math.Max(1, Math.Min(10000, fastElapsedMs));
+                                DohResolver.RecordPopHealthFeedback(origDstIpHostOrder, feedbackRttMs, false);
                             }
                         }
                         try { tunStream.WriteTimeout = 5000; } catch { }
@@ -9037,7 +9478,7 @@ namespace NetPulse.Bypass
                     }
                     else
                     {
-                        // Warm fast-path missed -> ALWAYS evict stale strategy cache & fall straight into parallel 5-leg race!
+                        // Warm fast-path missed -> ALWAYS evict stale strategy cache & fall straight into parallel race!
                         EvictTunStrategyCache(strategyKey);
                         AbortCloseRaceSocket(remoteSock);
                         remoteSock = null;
@@ -9056,12 +9497,13 @@ namespace NetPulse.Bypass
             byte[] winReplyBuf;
             int winReplyLen;
             int winElapsedMs;
+            int winSynRttMs;
             int ggcBudgetMs = ComputeGgcRaceBudgetMs(origDstIpHostOrder, hostHint, synRttMs);
 
             Socket raceWinner = TryRaceWintunGgcTlsHandshake(
                 primaryForRace, dstIp, origDstIpHostOrder, origDstPort, strategyKey,
-                firstBuf, firstLen, ggcBudgetMs, isPriorityGgc: !isDiscordRace,
-                out winStrat, out winPreOob, out winReplyBuf, out winReplyLen, out winElapsedMs);
+                firstBuf, firstLen, ggcBudgetMs, isPriorityGgc: !isDiscordRace, isDiscordRace: isDiscordRace,
+                out winStrat, out winPreOob, out winReplyBuf, out winReplyLen, out winElapsedMs, out winSynRttMs);
 
             if (raceWinner != null)
             {
@@ -9073,7 +9515,10 @@ namespace NetPulse.Bypass
                     IspStrategyCore.ClearBlackholedTcp443Ip(origDstIpHostOrder, hostHint);
                     if (isPinnedGgc443)
                     {
-                        DohResolver.RecordPopHealthFeedback(origDstIpHostOrder, 10, false);
+                        int raceFeedbackRttMs = winSynRttMs > 0
+                            ? winSynRttMs
+                            : (synRttMs > 0 ? synRttMs : Math.Max(1, Math.Min(10000, winElapsedMs)));
+                        DohResolver.RecordPopHealthFeedback(origDstIpHostOrder, raceFeedbackRttMs, false);
                     }
                 }
                 try
@@ -9166,32 +9611,37 @@ namespace NetPulse.Bypass
                 }
 
                 IPAddress dstIp = IPAddress.Parse(dstIpStr);
-                bool isLocalGgcIp = IsLocalIspGgcIpv4(origDstIpHostOrder);
-                int synTimeoutMs = isLocalGgcIp ? LocalIspGgcSynTimeoutMs : (origDstPort == 443 ? ForeignHttpsSynTimeoutMs : 3500);
-                int synRttMs;
-                remoteSock = DialPhysicalOutboundTcp(dstIp, origDstPort, synTimeoutMs, out synRttMs);
-                if (remoteSock == null)
+                int synRttMs = 0;
+                // Defer dial into TryCompleteYoutubeGgcTlsFlow on port 443 so upgraded lazy global GGC preconnects
+                // jump straight into parallel Wave 1 without wasting 1 serial SYN RTT!
+                if (origDstPort != 443 || fullVpn)
                 {
-                    bool vpnNowSyn = fullVpn || _vpnPausedRoutes || NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive;
-                    if (origDstPort == 443 && !vpnNowSyn && isLocalGgcIp)
+                    bool isLocalGgcIp = IsLocalIspGgcIpv4(origDstIpHostOrder);
+                    int synTimeoutMs = isLocalGgcIp ? LocalIspGgcSynTimeoutMs : (origDstPort == 443 ? ForeignHttpsSynTimeoutMs : 3500);
+                    remoteSock = DialPhysicalOutboundTcp(dstIp, origDstPort, synTimeoutMs, out synRttMs);
+                    if (remoteSock == null)
                     {
-                        RecordGgcRaceFailure(origDstIpHostOrder);
-                        Interlocked.Increment(ref _blackholedGgcFastFailsCount);
+                        bool vpnNowSyn = fullVpn || _vpnPausedRoutes || NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive;
+                        if (origDstPort == 443 && !vpnNowSyn && isLocalGgcIp)
+                        {
+                            RecordGgcRaceFailure(origDstIpHostOrder);
+                            Interlocked.Increment(ref _blackholedGgcFastFailsCount);
+                            return;
+                        }
+                        if (origDstPort == 443 && !vpnNowSyn)
+                        {
+                            if (!isSharedCdnIp && IsGoogleGlobalGgcIpv4(origDstIpHostOrder) && RecordGgcRaceFailure(origDstIpHostOrder))
+                            {
+                                PromoteConfirmedDead443GlobalGgc(origDstIpHostOrder, hostHint, isPinnedGgc443);
+                            }
+                            else
+                            {
+                                IspStrategyCore.RecordBlackholedTcp443Ip(origDstIpHostOrder, hostHint, false);
+                            }
+                            Interlocked.Increment(ref _blackholedGgcFastFailsCount);
+                        }
                         return;
                     }
-                    if (origDstPort == 443 && !vpnNowSyn)
-                    {
-                        if (!isSharedCdnIp && IsGoogleGlobalGgcIpv4(origDstIpHostOrder) && RecordGgcRaceFailure(origDstIpHostOrder))
-                        {
-                            PromoteConfirmedDead443GlobalGgc(origDstIpHostOrder, hostHint, isPinnedGgc443);
-                        }
-                        else
-                        {
-                            IspStrategyCore.RecordBlackholedTcp443Ip(origDstIpHostOrder, hostHint, false);
-                        }
-                        Interlocked.Increment(ref _blackholedGgcFastFailsCount);
-                    }
-                    return;
                 }
 
                 string bridgeStrategyKey;
@@ -9245,16 +9695,31 @@ namespace NetPulse.Bypass
 
         private static int TryReadFirstValidTlsReply(Socket sock, byte[] buf, int timeoutMs)
         {
-            if (sock == null || buf == null || buf.Length == 0) return -1;
+            if (sock == null || buf == null || buf.Length < 5) return -1;
             try
             {
-                sock.ReceiveTimeout = timeoutMs;
-                int n = sock.Receive(buf, 0, buf.Length, SocketFlags.None);
+                long deadlineTicks = DateTime.UtcNow.AddMilliseconds(Math.Max(50, timeoutMs)).Ticks;
+                int totalRead = 0;
+                while (totalRead < 5)
+                {
+                    int remMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
+                    if (remMs <= 10) break;
+                    sock.ReceiveTimeout = remMs;
+                    int n = sock.Receive(buf, totalRead, buf.Length - totalRead, SocketFlags.None);
+                    if (n <= 0) break;
+                    totalRead += n;
+                    if (totalRead >= 1 && buf[0] != 0x16) break;
+                    if (totalRead >= 2 && buf[1] != 0x03) break;
+                }
                 sock.ReceiveTimeout = 0;
-                if (n <= 0) return -1;
-                if (TlsDpiSplitter.LooksLikeFatalTlsAlert(buf, n) || TlsDpiSplitter.LooksLikeIspBlockRedirect(buf, n))
-                    return -1;
-                return n;
+                if (totalRead >= 5 &&
+                    buf[0] == 0x16 && buf[1] == 0x03 &&
+                    !TlsDpiSplitter.LooksLikeFatalTlsAlert(buf, totalRead) &&
+                    !TlsDpiSplitter.LooksLikeIspBlockRedirect(buf, totalRead))
+                {
+                    return totalRead;
+                }
+                return -1;
             }
             catch
             {
@@ -9361,23 +9826,20 @@ namespace NetPulse.Bypass
             {
                 while (idx < count && _running)
                 {
-                    // Yield immediately BEFORE locking whenever high-priority game/voice UDP or small ACKs are queued!
+                    // Yield immediately BEFORE locking whenever high-priority game/voice UDP or small ACKs are queued
+                    // without blocking 1-15.6ms inside Monitor.Wait(_tunHighPrioGate, 1)!
                     if (Volatile.Read(ref _tunHighPrioPending) > 0)
                     {
-                        lock (_tunHighPrioGate)
-                        {
-                            if (Volatile.Read(ref _tunHighPrioPending) > 0 && _running)
-                                Monitor.Wait(_tunHighPrioGate, 1);
-                        }
+                        Thread.Yield();
                         if (!_running) return;
                     }
                     bool ringFull = false;
                     int chunkWritten = 0;
-                    // Max 4 bulk packets per lock acquisition AND immediate break if ANY high-priority waiter arrives!
+                    // Max 16 bulk packets per lock acquisition AND immediate break if ANY high-priority waiter arrives!
                     lock (_tunSendLock)
                     {
                         if (!_running || _session == IntPtr.Zero) return;
-                        while (idx < count && chunkWritten < 4)
+                        while (idx < count && chunkWritten < 16)
                         {
                             if (chunkWritten > 0 && Volatile.Read(ref _tunHighPrioPending) > 0)
                                 break;

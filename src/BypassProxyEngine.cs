@@ -4215,11 +4215,11 @@ namespace NetPulse.Bypass
                 : Math.Max(4, len / 2);
 
             TlsDpiSplitter.SendAllSocket(socket, buf, 0, 2);
-            TlsDpiSplitter.WaitMicroFlush(20);
+            TlsDpiSplitter.WaitMicroFlush(100);
             if (midSplit > 2 && midSplit < len)
             {
                 TlsDpiSplitter.SendAllSocket(socket, buf, 2, midSplit - 2);
-                TlsDpiSplitter.WaitMicroFlush(20);
+                TlsDpiSplitter.WaitMicroFlush(100);
                 TlsDpiSplitter.SendAllSocket(socket, buf, midSplit, len - midSplit);
             }
             else

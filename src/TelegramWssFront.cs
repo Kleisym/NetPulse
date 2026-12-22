@@ -60,7 +60,7 @@ namespace NetPulse.Bypass
         internal static Func<int, bool, BypassProfile, Tuple<SslStream, Socket, ushort>> FailoverDialOverrideForTest;
         internal static Action<Socket> OnDialSocketCreatedForTest;
 
-        public const int PooledFirstServerByteWatchdogMs = 450;
+        public const int PooledFirstServerByteWatchdogMs = 1200;
 
         public static readonly string[] WhitelistSpoofSnis = PolymorphicStealthCodec.WhitelistBenignSnis;
 
@@ -107,8 +107,8 @@ namespace NetPulse.Bypass
         internal const int NonEuDcEdgeCooldownRepeatSec = 60;
         internal const int NonEuDcDeadCooldownSec = 20;
         internal const int DeepIdleHotFloorPerPrimaryDc = 0;
-        public const int ActiveBridgeSilentWriteDeadPeerMs = 6000;
-        public const int ActiveMediaBridgeSilentWriteDeadPeerMs = 12000;
+        public const int ActiveBridgeSilentWriteDeadPeerMs = 10000;
+        public const int ActiveMediaBridgeSilentWriteDeadPeerMs = 20000;
 
         public static bool IsDeadDc135Candidate(int dcId)
         {
@@ -4728,8 +4728,8 @@ namespace NetPulse.Bypass
 
                     UserspaceDesyncStrategy[] strats = new UserspaceDesyncStrategy[]
                     {
-                        UserspaceDesyncStrategy.Compact4Record,
-                        UserspaceDesyncStrategy.Hdr2Sni2Bulk,
+                        UserspaceDesyncStrategy.Compact4Tcp16,
+                        UserspaceDesyncStrategy.OobSniSplit,
                         UserspaceDesyncStrategy.SldRecord3Tcp1BFlush
                     };
 
@@ -5052,7 +5052,7 @@ namespace NetPulse.Bypass
             long nowInit = DateTime.UtcNow.Ticks;
             long lastActivityTicks = nowInit;
             long lastSrvTicks = nowInit;
-            long firstUnansweredCliTicks = nowInit;
+            long firstUnansweredCliTicks = 0L;
             int silentLimitMs = ActiveMediaBridgeSilentWriteDeadPeerMs;
             long silentLimitTicks = TimeSpan.FromMilliseconds(silentLimitMs).Ticks;
             long idleCapTicks = TimeSpan.FromMinutes(30).Ticks;
