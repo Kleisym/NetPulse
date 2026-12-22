@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "2.4.0";
-        public const string Version = "2.4.0.0";
-        public const string SemVer = "2.4.0";
+        public const string ShortVersion = "2.4.1";
+        public const string Version = "2.4.1.0";
+        public const string SemVer = "2.4.1";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -86,7 +86,8 @@ namespace NetPulse.Bypass
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "2.4.0";
+        public const string CacheVersionString = "2.4.1";
+        internal const int CacheSchemaVersion = 7;
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
 
@@ -1048,24 +1049,7 @@ namespace NetPulse.Bypass
                     winSums[idx] += Math.Max(1, snap.SuccessCount);
                 }
 
-                // Prefer proven RFC-5961/disorder winners in priority order S1 -> S2 -> S4 -> S3 -> S6 -> S5
-                int[] order = new int[] { 1, 2, 4, 3, 6, 5 };
-                int bestIdx = -1;
-                int bestLocks = 0;
-                int bestWins = 0;
-                for (int i = 0; i < order.Length; i++)
-                {
-                    int s = order[i];
-                    if (lockCounts[s] >= 2 || winSums[s] >= 3)
-                    {
-                        if (bestIdx < 0 || lockCounts[s] > bestLocks || (lockCounts[s] == bestLocks && winSums[s] > bestWins))
-                        {
-                            bestIdx = s;
-                            bestLocks = lockCounts[s];
-                            bestWins = winSums[s];
-                        }
-                    }
-                }
+                int bestIdx = SelectDominantStrategy(lockCounts, winSums);
                 if (bestIdx > 0)
                     return (KernelTlsStrategy)bestIdx;
             }
@@ -1274,13 +1258,17 @@ namespace NetPulse.Bypass
                 items.Add(kv);
             }
 
-            // Sort unlocked/oldest first and evict 64 slots at once so subsequent inserts are O(1)
+            // Sort unlocked/cold first while keeping high-win (SuccessCount >= 10) locked d:/h: entries last
             items.Sort(delegate(KeyValuePair<string, TargetStrategyEntry> a, KeyValuePair<string, TargetStrategyEntry> b)
             {
-                bool aLocked = a.Value != null && a.Value.Locked;
-                bool bLocked = b.Value != null && b.Value.Locked;
-                int lockCmp = aLocked.CompareTo(bLocked);
-                if (lockCmp != 0) return lockCmp;
+                int aTier = GetEvictionKeepTier(a.Key, a.Value);
+                int bTier = GetEvictionKeepTier(b.Key, b.Value);
+                int tierCmp = aTier.CompareTo(bTier);
+                if (tierCmp != 0) return tierCmp;
+                int aSucc = a.Value != null ? a.Value.SuccessCount : 0;
+                int bSucc = b.Value != null ? b.Value.SuccessCount : 0;
+                int succCmp = aSucc.CompareTo(bSucc);
+                if (succCmp != 0) return succCmp;
                 long aTicks = a.Value != null ? a.Value.LastUsedTicks : 0L;
                 long bTicks = b.Value != null ? b.Value.LastUsedTicks : 0L;
                 return aTicks.CompareTo(bTicks);
@@ -1295,6 +1283,15 @@ namespace NetPulse.Bypass
                 _targets.Remove(key);
                 _hotSnapshots.TryRemove(key, out ignored);
             }
+        }
+
+        private static int GetEvictionKeepTier(string key, TargetStrategyEntry e)
+        {
+            if (e == null || !e.Locked) return 0;
+            bool isDomainOrHost = key != null &&
+                (key.StartsWith("d:", StringComparison.Ordinal) || key.StartsWith("h:", StringComparison.Ordinal));
+            if (isDomainOrHost && e.SuccessCount >= 10) return 2;
+            return 1;
         }
 
         public static int PruneStaleEntries()
@@ -1595,6 +1592,37 @@ namespace NetPulse.Bypass
             }
         }
 
+        private static int SelectDominantStrategy(int[] lockCounts, int[] winSums)
+        {
+            // Rank fake-bearing DPI strategies by total winSums first (requiring >= 2 locks or >= 5 wins),
+            // tie-breaking by lockCounts and disorder-first order S2 -> S6 -> S4 -> S1 -> S3.
+            // Fake-less S0 (FakeLessCompactDisorder) and S5 (FakeLessMicroInOrder) are intentionally excluded
+            // so massive non-DPI wins (e.g. googleapis.com/stripe.com) never hijack PreferredIspStrategy.
+            int[] order = new int[] { 2, 6, 4, 1, 3 };
+            int bestIdx = -1;
+            int bestWins = 0;
+            int bestLocks = 0;
+            for (int i = 0; i < order.Length; i++)
+            {
+                int s = order[i];
+                if (s == (int)KernelTlsStrategy.FakeLessCompactDisorder ||
+                    s == (int)KernelTlsStrategy.FakeLessMicroInOrder)
+                {
+                    continue;
+                }
+                if (lockCounts[s] >= 2 || winSums[s] >= 5)
+                {
+                    if (bestIdx < 0 || winSums[s] > bestWins || (winSums[s] == bestWins && lockCounts[s] > bestLocks))
+                    {
+                        bestIdx = s;
+                        bestWins = winSums[s];
+                        bestLocks = lockCounts[s];
+                    }
+                }
+            }
+            return bestIdx;
+        }
+
         private static int ComputeDominantWinningStrategyLocked(long now)
         {
             int[] lockCounts = new int[StrategyCount];
@@ -1611,24 +1639,7 @@ namespace NetPulse.Bypass
                 winSums[idx] += Math.Max(1, e.SuccessCount);
             }
 
-            int[] order = new int[] { 1, 2, 4, 3, 6, 5 };
-            int bestIdx = -1;
-            int bestLocks = 0;
-            int bestWins = 0;
-            for (int i = 0; i < order.Length; i++)
-            {
-                int s = order[i];
-                if (lockCounts[s] >= 2 || winSums[s] >= 3)
-                {
-                    if (bestIdx < 0 || lockCounts[s] > bestLocks || (lockCounts[s] == bestLocks && winSums[s] > bestWins))
-                    {
-                        bestIdx = s;
-                        bestLocks = lockCounts[s];
-                        bestWins = winSums[s];
-                    }
-                }
-            }
-            return bestIdx;
+            return SelectDominantStrategy(lockCounts, winSums);
         }
 
         private static KernelTlsStrategy PickNextUntriedStrategy(int curIdx, int combinedThrottledMask)
@@ -2087,6 +2098,14 @@ namespace NetPulse.Bypass
                             SyncHotSnapshotLocked(kv.Key, kv.Value);
                         }
                     }
+                    if (sanitized.PreferredIspStrategy < 0)
+                    {
+                        int recomputedPref = ComputeDominantWinningStrategyLocked(now);
+                        if (recomputedPref > 0)
+                        {
+                            sanitized.PreferredIspStrategy = recomputedPref;
+                        }
+                    }
                     if (match.Dead443SchemaVersion >= CurrentDead443SchemaVersion && match.Dead443GlobalGgcIps != null)
                     {
                         long maxExp = now + PersistedDead443GlobalGgcTtlTicks;
@@ -2358,7 +2377,7 @@ namespace NetPulse.Bypass
         private static string SerializeCacheFileJson(Dictionary<string, NetworkCacheRecord> records)
         {
             var sb = new StringBuilder(4096);
-            sb.Append("{\n  \"version\": 6,\n  \"networks\": {");
+            sb.Append("{\n  \"version\": ").Append(CacheSchemaVersion.ToString(CultureInfo.InvariantCulture)).Append(",\n  \"networks\": {");
             bool firstNet = true;
             foreach (var netKv in records)
             {
@@ -2464,6 +2483,10 @@ namespace NetPulse.Bypass
             var root = rootObj as Dictionary<string, object>;
             if (root == null) return null;
 
+            int fileSchemaVersion = (int)GetJsonLong(root, "version", 0);
+            bool migratePreV7 = fileSchemaVersion < CacheSchemaVersion;
+            int s2ThrottleBit = 1 << (int)KernelTlsStrategy.ExactSeqBadSumDisorder;
+
             object networksObj;
             if (!root.TryGetValue("networks", out networksObj)) return null;
             var networksDict = networksObj as Dictionary<string, object>;
@@ -2485,10 +2508,10 @@ namespace NetPulse.Bypass
                     p.EstimatedTspuHop = (int)GetJsonLong(pDict, "estimatedTspuHop", 0);
                     p.ActiveMtu = (int)GetJsonLong(pDict, "activeMtu", 1500);
                     p.DirectQuicBlocked = GetJsonBool(pDict, "directQuicBlocked", true);
-                    p.Has16KbThrottle = GetJsonBool(pDict, "has16KbThrottle", false);
+                    p.Has16KbThrottle = migratePreV7 ? false : GetJsonBool(pDict, "has16KbThrottle", false);
                     p.HasDnsPoisoning = GetJsonBool(pDict, "hasDnsPoisoning", false);
                     p.IsCleanIsp = GetJsonBool(pDict, "isCleanIsp", false);
-                    int loadedPref = (int)GetJsonLong(pDict, "preferredIspStrategy", -1);
+                    int loadedPref = migratePreV7 ? -1 : (int)GetJsonLong(pDict, "preferredIspStrategy", -1);
                     p.PreferredIspStrategy = (loadedPref >= 0 && loadedPref < StrategyCount) ? loadedPref : -1;
                     p.UpdatedAtUtcTicks = GetJsonLong(pDict, "updatedAtUtcTicks", 0);
                 }
@@ -2506,11 +2529,24 @@ namespace NetPulse.Bypass
                         if (string.IsNullOrEmpty(key)) continue;
                         int strat = (int)GetJsonLong(td, "strategy", 0);
                         if (strat < 0 || strat >= StrategyCount) strat = 0;
+                        int successCount = (int)GetJsonLong(td, "successCount", 0);
 
                         long thrUntil = GetJsonLong(td, "throttledUntilUtcTicks", 0);
                         int thrMask = (int)GetJsonLong(td, "throttledMask", 0);
                         long loadNow = NowUtcTicks();
-                        if (thrMask != 0 && (thrUntil <= 0 || loadNow >= thrUntil || ((thrMask & AllStrategiesMask) == AllStrategiesMask)))
+                        if (migratePreV7)
+                        {
+                            // Auto-heal v2.4.0 poisoned S2 BadSum-disorder throttle entries and clear false throttle masks.
+                            if ((thrMask & s2ThrottleBit) != 0 &&
+                                strat != (int)KernelTlsStrategy.ExactSeqBadSumDisorder &&
+                                successCount >= 3)
+                            {
+                                strat = (int)KernelTlsStrategy.ExactSeqBadSumDisorder;
+                            }
+                            thrMask = 0;
+                            thrUntil = 0;
+                        }
+                        else if (thrMask != 0 && (thrUntil <= 0 || loadNow >= thrUntil || ((thrMask & AllStrategiesMask) == AllStrategiesMask)))
                         {
                             thrMask = 0;
                             thrUntil = 0;
@@ -2519,7 +2555,7 @@ namespace NetPulse.Bypass
                         {
                             Strategy = (KernelTlsStrategy)strat,
                             Locked = GetJsonBool(td, "locked", false),
-                            SuccessCount = (int)GetJsonLong(td, "successCount", 0),
+                            SuccessCount = successCount,
                             ProvisionalWins = (int)GetJsonLong(td, "provisionalWins", 0),
                             RotationCount = (int)GetJsonLong(td, "rotationCount", 0),
                             ThrottledMask = thrMask,

@@ -24,7 +24,7 @@ namespace NetPulse.Bypass
             {
 
             log.WriteLine("==================================================================");
-            log.WriteLine(" NetPulse 2.4.0 (Windows PC) — Automated Self-Test Suite v2.4.0");
+            log.WriteLine(" NetPulse 2.4.1 (Windows PC) — Automated Self-Test Suite v2.4.1");
             log.WriteLine("==================================================================");
 
             // 1. TLS ClientHello SNI Multi-Splitter Test (Zero-Sleep 2-Record SNI Midpoint Split + 3-Record Aggressive)
@@ -448,7 +448,7 @@ namespace NetPulse.Bypass
                 string expectedRoot = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "NetPulse", "drivers", WinDivertNative.DriverBinaryCacheDirName);
-                if (WinDivertNative.NativeCacheVersion != "v2.4.0" ||
+                if (WinDivertNative.NativeCacheVersion != "v2.4.1" ||
                     WinDivertNative.DriverBinaryCacheDirName != "windivert-2.2.2" ||
                     string.IsNullOrEmpty(activeDir) ||
                     !activeDir.StartsWith(expectedRoot, StringComparison.OrdinalIgnoreCase))
@@ -1352,6 +1352,18 @@ namespace NetPulse.Bypass
             catch (Exception ex)
             {
                 log.WriteLine("[FAIL] 73. NetPulse v2.4.0 (Kernel-First WinDivert, GREASE QUIC, Zapret S6/TSopt, Shared GGC Rewrite, Anti-Flap 2-Strike & Lean AC-Wintun): " + ex.Message);
+                failed++;
+            }
+
+            // 74. NetPulse v2.4.1 (Pure S2/S1/S3 Strategy Isolation, 180s/2-Attempt GGC SYN Confirm, 45s GGC Wire TTL, Schema-7 Auto-Heal & winSums Dominant Ranking, Single-Packet TG NAT, IPv6 ICMPv6 Fallback & Direct .220 TLS)
+            try
+            {
+                RunTest74_NetPulseV241StrategyIsolationSchema7AndIpv6Fallback(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 74. NetPulse v2.4.1 (Pure S2/S1/S3 Strategy Isolation, 180s/2-Attempt GGC SYN Confirm, 45s GGC Wire TTL, Schema-7 Auto-Heal & winSums Dominant Ranking, Single-Packet TG NAT, IPv6 ICMPv6 Fallback & Direct .220 TLS): " + ex.Message);
                 failed++;
             }
 
@@ -6143,17 +6155,17 @@ namespace NetPulse.Bypass
             string manualPath = Path.Combine(projRoot, "dist", "HOW_TO_USE_RU.txt");
             if (buildPs1.Contains("Stop-Process"))
                 throw new Exception("build.ps1 still contains unsafe Stop-Process");
-            if (!programCs.Contains("[assembly: AssemblyVersion(\"2.4.0.0\")]") ||
-                (!mainFormCs.Contains("NetPulse 2.4.0") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
+            if (!programCs.Contains("[assembly: AssemblyVersion(\"2.4.1.0\")]") ||
+                (!mainFormCs.Contains("NetPulse 2.4.1") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
                 mainFormCs.Contains("ShowBalloonTip") ||
-                !buildPs1.Contains("NetPulse v2.4.0"))
+                !buildPs1.Contains("NetPulse v2.4.1"))
                 throw new Exception("AssemblyVersion / MainForm title / build.ps1 / zero-ShowBalloonTip check failed");
             bool runningUnderProjectTree = AppDomain.CurrentDomain.BaseDirectory.StartsWith(projRoot, StringComparison.OrdinalIgnoreCase);
             if (runningUnderProjectTree && File.Exists(manualPath))
             {
                 string manualText = File.ReadAllText(manualPath, Encoding.UTF8);
-                if (!manualText.Contains("v2.4.0") && !manualText.Contains("2.4.0"))
-                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v2.4.0 version notes");
+                if (!manualText.Contains("v2.4.1") && !manualText.Contains("2.4.1"))
+                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v2.4.1 version notes");
             }
 
             // 6. v6.4 LAN Router DNS capture + Fake-IP/VPN exclusion in DnsCaptureFilter, CompactFallbackFilter Discord voice,
@@ -6617,7 +6629,7 @@ namespace NetPulse.Bypass
                         int n;
                         while ((n = client.Receive(rx)) > 0) ms.Write(rx, 0, n);
                         string statusResp = Encoding.UTF8.GetString(ms.ToArray());
-                        if (!statusResp.Contains("\"version\":\"2.4.0.0\"") ||
+                        if (!statusResp.Contains("\"version\":\"2.4.1.0\"") ||
                             !statusResp.Contains("\"voiceDecoyTtls\":[") ||
                             !statusResp.Contains("\"strategySummary\":") ||
                             !statusResp.Contains("\"estimatedTspuHop\":"))
@@ -6630,9 +6642,9 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (Program.AppVersionString != "2.4.0.0" ||
+            if (Program.AppVersionString != "2.4.1.0" ||
                 string.IsNullOrEmpty(Program.ShutdownForUpgradeEventName))
-                throw new Exception("Program v2.4.0 upgrade constants missing");
+                throw new Exception("Program v2.4.1 upgrade constants missing");
 
             byte[] stunReq = LiveBenchmarkRunner.BuildStunBindingRequest(new byte[12]);
             if (stunReq.Length != 20 || !PacketDesyncCodec.IsStunPacket(stunReq, 0, stunReq.Length))
@@ -6992,13 +7004,13 @@ namespace NetPulse.Bypass
             }
 
             // 5. Version & Source Integrity Audit (Zero TTL=117, 3-Domain DNS Probe, >=32KB Throttle Probe, Build Manifest)
-            if (Program.AppVersionString != "2.4.0.0" ||
-                IspStrategyCore.CacheVersionString != "2.4.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.4.0" ||
-                WintunNative.NativeCacheVersion != "v2.4.0" ||
-                NetPulseBuild.ShortVersion != "2.4.0" ||
-                NetPulseBuild.Version != "2.4.0.0")
-                throw new Exception("v2.4.0.0 version constant mismatch");
+            if (Program.AppVersionString != "2.4.1.0" ||
+                IspStrategyCore.CacheVersionString != "2.4.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.4.1" ||
+                WintunNative.NativeCacheVersion != "v2.4.1" ||
+                NetPulseBuild.ShortVersion != "2.4.1" ||
+                NetPulseBuild.Version != "2.4.1.0")
+                throw new Exception("v2.4.1.0 version constant mismatch");
 
             string[] srcCandidates = new string[]
             {
@@ -8356,9 +8368,9 @@ namespace NetPulse.Bypass
                 try
                 {
                     EngineHealthSnapshot snap = healthProxy.GetHealthSnapshot();
-                    if (snap == null || snap.Version != "2.4.0.0" || snap.WorkingSetMb <= 0 ||
+                    if (snap == null || snap.Version != "2.4.1.0" || snap.WorkingSetMb <= 0 ||
                         !snap.YoutubeShortsReady || string.IsNullOrEmpty(snap.ActiveStrategySummary) ||
-                        !snap.ActiveStrategySummary.StartsWith("v2.4.0", StringComparison.Ordinal))
+                        !snap.ActiveStrategySummary.StartsWith("v2.4.1", StringComparison.Ordinal))
                         throw new Exception("EngineHealthSnapshot v7.0 invariant failed: ver=" +
                             (snap != null ? snap.Version : "null") + ", sum=" + (snap != null ? snap.ActiveStrategySummary : "null"));
 
@@ -8417,14 +8429,14 @@ namespace NetPulse.Bypass
         private static void RunV64ZeroDegradationAndUnifiedEngineTests(TextWriter log)
         {
             // 1. Version & Driver Cache Constants (v7.0.0)
-            if (NetPulseBuild.ShortVersion != "2.4.0" ||
-                NetPulseBuild.Version != "2.4.0.0" ||
-                NetPulseBuild.SemVer != "2.4.0" ||
-                IspStrategyCore.CacheVersionString != "2.4.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.4.0" ||
-                WintunNative.NativeCacheVersion != "v2.4.0")
+            if (NetPulseBuild.ShortVersion != "2.4.1" ||
+                NetPulseBuild.Version != "2.4.1.0" ||
+                NetPulseBuild.SemVer != "2.4.1" ||
+                IspStrategyCore.CacheVersionString != "2.4.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.4.1" ||
+                WintunNative.NativeCacheVersion != "v2.4.1")
             {
-                throw new Exception("NetPulse v2.4.0 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
+                throw new Exception("NetPulse v2.4.1 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
                     ", ver=" + NetPulseBuild.Version + ", wd=" + WinDivertNative.NativeCacheVersion + ", wt=" + WintunNative.NativeCacheVersion);
             }
 
@@ -8828,9 +8840,9 @@ namespace NetPulse.Bypass
 
         private static void RunV65FullParityAcceleratorVpnAndP0FixTests(TextWriter log)
         {
-            // 1. Version & Build Constants (strictly 2.4.0)
+            // 1. Version & Build Constants (strictly 2.4.1)
             string sv = NetPulseBuild.ShortVersion;
-            if (sv != "2.4.0" ||
+            if (sv != "2.4.1" ||
                 NetPulseBuild.SemVer != sv ||
                 NetPulseBuild.Version != sv + ".0" ||
                 IspStrategyCore.CacheVersionString != sv ||
@@ -10293,9 +10305,9 @@ namespace NetPulse.Bypass
 
         private static void RunV67Tls13StackTest(TextWriter log)
         {
-            // Verify build version constants stay pinned to 2.4.0
+            // Verify build version constants stay pinned to 2.4.1
             string svTls = NetPulseBuild.ShortVersion;
-            if (svTls != "2.4.0" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
+            if (svTls != "2.4.1" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
                 throw new Exception("Version drift detected: " + NetPulseBuild.Version);
 
             // Verify TLS 1.3 helper: Win11/Server2022+ enables Tls13 (12288) | Tls12; Win10/Win7 safely falls back to Tls12
@@ -14588,16 +14600,16 @@ namespace NetPulse.Bypass
 
         private static void RunTest64_NetPulseV2WarpSoundCloudAndUiRedesign(TextWriter log)
         {
-            // 1. Version & branding strictly NetPulse 2.4.0 (2.4.0 / 2.4.0.0 / v2.4.0)
-            if (NetPulseBuild.ShortVersion != "2.4.0" ||
-                NetPulseBuild.Version != "2.4.0.0" ||
-                NetPulseBuild.SemVer != "2.4.0" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.4.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.4.0" ||
-                WintunNative.NativeCacheVersion != "v2.4.0" ||
-                WintunHybridEngine.GetEngineVersion() != "2.4.0")
+            // 1. Version & branding strictly NetPulse 2.4.1 (2.4.1 / 2.4.1.0 / v2.4.1)
+            if (NetPulseBuild.ShortVersion != "2.4.1" ||
+                NetPulseBuild.Version != "2.4.1.0" ||
+                NetPulseBuild.SemVer != "2.4.1" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.4.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.4.1" ||
+                WintunNative.NativeCacheVersion != "v2.4.1" ||
+                WintunHybridEngine.GetEngineVersion() != "2.4.1")
             {
-                throw new Exception("NetPulse v2.4.0 branding/version constants mismatch: " + NetPulseBuild.DisplayName + " / " + NetPulseBuild.Version);
+                throw new Exception("NetPulse v2.4.1 branding/version constants mismatch: " + NetPulseBuild.DisplayName + " / " + NetPulseBuild.Version);
             }
 
             // 2. SoundCloud 5-domain end-to-end coverage (DoH, SVCB-strip, Desync, Wintun NRPT, Smart PAC)
@@ -15203,8 +15215,8 @@ namespace NetPulse.Bypass
 
         private static void RunTest68_NetPulseV213PureNativeUniversalBypassDohTcpWarpAndTelemetry(TextWriter log)
         {
-            // 1. v2.4.0 Pure-Native Engine (zero WARP/MASQUE runtime, version 2.4.0)
-            if (WintunHybridEngine.GetEngineVersion() != "2.4.0" ||
+            // 1. v2.4.1 Pure-Native Engine (zero WARP/MASQUE runtime, version 2.4.1)
+            if (WintunHybridEngine.GetEngineVersion() != "2.4.1" ||
                 WintunHybridEngine.WintunRingCapacity != 0x1000000)
             {
                 throw new Exception("v2.3.0 WintunHybridEngine native version or ring capacity mismatch");
@@ -15714,8 +15726,8 @@ namespace NetPulse.Bypass
         private static void RunTest69_NetPulseV214CertSafeUniversalYoutubeRescueAndZeroLagGames(TextWriter log)
         {
             // 1. Version bump & PlainIntact-first / SingleRecordOnly policy invariants (v2.3.0: 120ms bank/WAF, 0ms stagger, 80ms game stagger)
-            if (NetPulseBuild.ShortVersion != "2.4.0" || NetPulseBuild.Version != "2.4.0.0" ||
-                IspStrategyCore.CacheVersionString != "2.4.0")
+            if (NetPulseBuild.ShortVersion != "2.4.1" || NetPulseBuild.Version != "2.4.1.0" ||
+                IspStrategyCore.CacheVersionString != "2.4.1")
             {
                 throw new Exception("NetPulse v2.3.0 version constants mismatch: " +
                     NetPulseBuild.ShortVersion + " / " + NetPulseBuild.Version + " / " + IspStrategyCore.CacheVersionString);
@@ -15989,14 +16001,14 @@ namespace NetPulse.Bypass
 
         private static void RunTest70_NetPulseV220AuditFixesAndReleaseVerification(TextWriter log)
         {
-            // 1. Version bump pinned to 2.4.0 / 2.4.0.0 / v2.4.0
-            if (NetPulseBuild.ShortVersion != "2.4.0" ||
-                NetPulseBuild.Version != "2.4.0.0" ||
-                NetPulseBuild.SemVer != "2.4.0" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.4.0" ||
-                IspStrategyCore.CacheVersionString != "2.4.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.4.0" ||
-                WintunNative.NativeCacheVersion != "v2.4.0")
+            // 1. Version bump pinned to 2.4.1 / 2.4.1.0 / v2.4.1
+            if (NetPulseBuild.ShortVersion != "2.4.1" ||
+                NetPulseBuild.Version != "2.4.1.0" ||
+                NetPulseBuild.SemVer != "2.4.1" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.4.1" ||
+                IspStrategyCore.CacheVersionString != "2.4.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.4.1" ||
+                WintunNative.NativeCacheVersion != "v2.4.1")
             {
                 throw new Exception("NetPulse v2.3.0 version constant mismatch");
             }
@@ -16411,14 +16423,14 @@ namespace NetPulse.Bypass
 
         private static void RunTest71_NetPulseV221BackgroundStabilityAndZeroWindowFix(TextWriter log)
         {
-            // 1. Version bump strictly 2.4.0 / 2.4.0.0 / v2.4.0
-            if (NetPulseBuild.ShortVersion != "2.4.0" ||
-                NetPulseBuild.Version != "2.4.0.0" ||
-                NetPulseBuild.SemVer != "2.4.0" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.4.0" ||
-                IspStrategyCore.CacheVersionString != "2.4.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.4.0" ||
-                WintunNative.NativeCacheVersion != "v2.4.0")
+            // 1. Version bump strictly 2.4.1 / 2.4.1.0 / v2.4.1
+            if (NetPulseBuild.ShortVersion != "2.4.1" ||
+                NetPulseBuild.Version != "2.4.1.0" ||
+                NetPulseBuild.SemVer != "2.4.1" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.4.1" ||
+                IspStrategyCore.CacheVersionString != "2.4.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.4.1" ||
+                WintunNative.NativeCacheVersion != "v2.4.1")
             {
                 throw new Exception("NetPulse v2.3.0 version constant mismatch!");
             }
@@ -17093,17 +17105,17 @@ namespace NetPulse.Bypass
 
         private static void RunTest72_NetPulseV222YoutubeV7ParityAnd4CarrierWarp(TextWriter log)
         {
-            // 1. Version bump strictly 2.4.0 / 2.4.0.0 / v2.4.0
-            if (NetPulseBuild.ShortVersion != "2.4.0" ||
-                NetPulseBuild.Version != "2.4.0.0" ||
-                NetPulseBuild.SemVer != "2.4.0" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.4.0" ||
-                IspStrategyCore.CacheVersionString != "2.4.0" ||
-                WinDivertNative.NativeCacheVersion != "v2.4.0" ||
-                WintunNative.NativeCacheVersion != "v2.4.0" ||
-                WintunHybridEngine.GetEngineVersion() != "2.4.0")
+            // 1. Version bump strictly 2.4.1 / 2.4.1.0 / v2.4.1
+            if (NetPulseBuild.ShortVersion != "2.4.1" ||
+                NetPulseBuild.Version != "2.4.1.0" ||
+                NetPulseBuild.SemVer != "2.4.1" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.4.1" ||
+                IspStrategyCore.CacheVersionString != "2.4.1" ||
+                WinDivertNative.NativeCacheVersion != "v2.4.1" ||
+                WintunNative.NativeCacheVersion != "v2.4.1" ||
+                WintunHybridEngine.GetEngineVersion() != "2.4.1")
             {
-                throw new Exception("NetPulse v2.4.0 version constant mismatch!");
+                throw new Exception("NetPulse v2.4.1 version constant mismatch!");
             }
 
             // 2. DohResolver v2.3.0: Google ECS geo-steering + snappy YouTube/GGC hedge (30ms cluster-pinned, <=65ms YouTube)
@@ -17586,8 +17598,8 @@ namespace NetPulse.Bypass
             {
                 throw new Exception("WinDivert capture filters must use GREASE-compatible udp.Payload[0] >= 0x80 without <= 0xDF!");
             }
-            if (WinDivertEngine.BlackholedGgcRetransmitThreshold != 2 ||
-                WinDivertEngine.BlackholedGgcMinElapsedMs != 800 ||
+            if (WinDivertEngine.BlackholedGgcRetransmitThreshold != 3 ||
+                WinDivertEngine.BlackholedGgcMinElapsedMs != 1800 ||
                 !WinDivertEngine.IsSplitTunnelOverlayVpnName("Radmin VPN") ||
                 WinDivertEngine.IsSplitTunnelOverlayVpnName("Wintun Userspace Tunnel"))
             {
@@ -18040,6 +18052,254 @@ namespace NetPulse.Bypass
             }
 
             log.WriteLine("[PASS] 73. NetPulse v2.4.0 (Kernel-First WinDivert, GREASE QUIC, Zapret S6/TSopt, Shared GGC Rewrite, Anti-Flap 2-Strike & Lean AC-Wintun) verified");
+        }
+
+        private static void RunTest74_NetPulseV241StrategyIsolationSchema7AndIpv6Fallback(TextWriter log)
+        {
+            // 1. Pure S2 isolation: EVERY fake action in ExactSeqBadSumDisorder must have BadTcpChecksum == true
+            const string ggcHost74 = "rr1---sn-xapbiu-ov1e.googlevideo.com";
+            byte[] ggcHello74 = BuildSampleTlsClientHelloWithMinLength(ggcHost74, 420);
+            byte[] cliIp74 = new byte[] { 192, 168, 1, 74 };
+            byte[] dstIp74 = new byte[] { 95, 181, 16, 12 };
+            byte[] rawGgc74 = BuildSyntheticIpv4TcpPacket(
+                cliIp74, dstIp74, 57401, 443, 0x74000000u, 0x84000000u,
+                (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 128, ggcHello74);
+            ParsedPacket pGgc74;
+            if (!ParsedPacket.TryParse(rawGgc74, rawGgc74.Length, out pGgc74))
+                throw new Exception("TryParse failed on synthetic v2.4.1 GGC ClientHello!");
+
+            byte[] hopCases74 = new byte[] { 10, 20 };
+            try
+            {
+                IspStrategyCore.ResetForTest();
+                IspStrategyCore.UpdateTopologyProfile(new IspTopologyProfile
+                {
+                    NetworkFingerprint = "v241-s2-isolation",
+                    EstimatedTspuHop = 6,
+                    Has16KbThrottle = false,
+                    IsCleanIsp = false
+                }, false);
+
+                for (int c = 0; c < hopCases74.Length; c++)
+                {
+                    byte measuredHops = hopCases74[c];
+                    List<DesyncPacketAction> s2Acts = PacketDesyncCodec.BuildDesyncTlsPacketsForStrategy(
+                        rawGgc74, rawGgc74.Length, pGgc74, 8, measuredHops, KernelTlsStrategy.ExactSeqBadSumDisorder, false);
+                    int s2FakeCount = 0;
+                    int s2RealCount = 0;
+                    for (int i = 0; i < s2Acts.Count; i++)
+                    {
+                        DesyncPacketAction act = s2Acts[i];
+                        if (act.IsFake)
+                        {
+                            s2FakeCount++;
+                            if (!act.BadTcpChecksum)
+                            {
+                                throw new Exception("S2 emitted valid-checksum fake action (BadTcpChecksum=false) for measuredHops=" +
+                                    measuredHops + " at index " + i);
+                            }
+                        }
+                        else
+                        {
+                            s2RealCount++;
+                        }
+                    }
+                    if (s2FakeCount < 1 || s2RealCount < 1)
+                    {
+                        throw new Exception("S2 expected >=1 fake and >=1 real segment for measuredHops=" +
+                            measuredHops + ", got fakes=" + s2FakeCount + " real=" + s2RealCount);
+                    }
+                }
+
+                // 2. TryComputeSafeAutoTtlForBurst +4 safety margin
+                int estTspu74 = IspStrategyCore.ActiveProfile != null ? IspStrategyCore.ActiveProfile.EstimatedTspuHop : 0;
+                if (estTspu74 != 6)
+                    throw new Exception("Expected sanitized EstimatedTspuHop == 6, got " + estTspu74);
+                byte safeHopTtl74;
+                if (PacketDesyncCodec.TryComputeSafeAutoTtlForBurst(6, (byte)(estTspu74 + 2), out safeHopTtl74))
+                    throw new Exception("TryComputeSafeAutoTtlForBurst must return false at measuredHops=estTspu+2, got ttl=" + safeHopTtl74);
+                if (PacketDesyncCodec.TryComputeSafeAutoTtlForBurst(6, (byte)(estTspu74 + 3), out safeHopTtl74))
+                    throw new Exception("TryComputeSafeAutoTtlForBurst must return false at measuredHops=estTspu+3, got ttl=" + safeHopTtl74);
+                byte okHopsMin = (byte)(estTspu74 + 4);
+                if (!PacketDesyncCodec.TryComputeSafeAutoTtlForBurst(6, okHopsMin, out safeHopTtl74) || safeHopTtl74 > okHopsMin - 4)
+                    throw new Exception("TryComputeSafeAutoTtlForBurst failed at measuredHops=estTspu+4! ttl=" + safeHopTtl74);
+                byte okHopsWide = (byte)(estTspu74 + 8);
+                if (!PacketDesyncCodec.TryComputeSafeAutoTtlForBurst(12, okHopsWide, out safeHopTtl74) || safeHopTtl74 > okHopsWide - 4)
+                    throw new Exception("TryComputeSafeAutoTtlForBurst failed at measuredHops=estTspu+8! ttl=" + safeHopTtl74);
+            }
+            finally
+            {
+                IspStrategyCore.ResetForTest();
+            }
+
+            // 3. BuildInboundIcmpv6DestUnreachableForSynInto (fe80::1 -> 2001:b28:f23d:f001::a:443)
+            byte[] srcV6_74 = IPAddress.Parse("fe80::1").GetAddressBytes();
+            byte[] dstV6_74 = IPAddress.Parse("2001:b28:f23d:f001::a").GetAddressBytes();
+            byte[] synV6_74 = BuildSyntheticIpv6TcpSynPacket(srcV6_74, dstV6_74, 57402, 443);
+            ParsedPacket pSynV6_74;
+            if (!ParsedPacket.TryParse(synV6_74, synV6_74.Length, out pSynV6_74))
+                throw new Exception("TryParse failed on synthetic IPv6 TCP SYN!");
+            byte[] icmp6Out74 = new byte[160];
+            int icmp6Len74 = PacketDesyncCodec.BuildInboundIcmpv6DestUnreachableForSynInto(synV6_74, pSynV6_74, icmp6Out74);
+            if (icmp6Len74 != 40 + 8 + synV6_74.Length ||
+                (icmp6Out74[0] >> 4) != 6 ||
+                icmp6Out74[6] != 58 ||
+                icmp6Out74[40] != 1 ||
+                icmp6Out74[41] != 0)
+            {
+                throw new Exception("BuildInboundIcmpv6DestUnreachableForSynInto emitted invalid ICMPv6 header! len=" + icmp6Len74 +
+                    " nextHdr=" + icmp6Out74[6] + " type=" + icmp6Out74[40] + " code=" + icmp6Out74[41]);
+            }
+            for (int i = 0; i < 16; i++)
+            {
+                if (icmp6Out74[8 + i] != dstV6_74[i] || icmp6Out74[24 + i] != srcV6_74[i])
+                    throw new Exception("BuildInboundIcmpv6DestUnreachableForSynInto did not swap IPv6 src/dst at byte " + i);
+            }
+            ushort icmp6CsumField74 = ParsedPacket.ReadUInt16Be(icmp6Out74, 42);
+            if (icmp6CsumField74 == 0)
+                throw new Exception("BuildInboundIcmpv6DestUnreachableForSynInto produced zero ICMPv6 checksum!");
+            int icmp6PayloadLen74 = icmp6Len74 - 40;
+            byte[] pseudo6_74 = new byte[40 + icmp6PayloadLen74];
+            Buffer.BlockCopy(icmp6Out74, 8, pseudo6_74, 0, 16);
+            Buffer.BlockCopy(icmp6Out74, 24, pseudo6_74, 16, 16);
+            PacketDesyncCodec.WriteUInt32Be(pseudo6_74, 32, (uint)icmp6PayloadLen74);
+            pseudo6_74[39] = 58;
+            Buffer.BlockCopy(icmp6Out74, 40, pseudo6_74, 40, icmp6PayloadLen74);
+            if (ComputeOnesComplement16(pseudo6_74, 0, pseudo6_74.Length) != 0)
+                throw new Exception("BuildInboundIcmpv6DestUnreachableForSynInto failed RFC 4443 ICMPv6 pseudo-header checksum verification!");
+
+            // 4. DohResolver v2.4.1 constants & non-clobber alive
+            System.Reflection.BindingFlags bindStatic74 = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+            if (DohResolver.GgcSynTimeoutStrikeWindowSeconds != 180 ||
+                DohResolver.GgcSynProbeMaxAttempts != 2 ||
+                DohResolver.GgcWireReplyMaxTtlSeconds != 45)
+            {
+                throw new Exception("DohResolver v2.4.1 constants mismatch! window=" + DohResolver.GgcSynTimeoutStrikeWindowSeconds +
+                    " attempts=" + DohResolver.GgcSynProbeMaxAttempts + " wireTtl=" + DohResolver.GgcWireReplyMaxTtlSeconds);
+            }
+
+            uint testIp74 = (198u << 24) | (51u << 16) | (100u << 8) | 244u;
+            try
+            {
+                DohResolver.MarkGgcSiblingDead(testIp74, 45);
+                if (!DohResolver.IsGgcSiblingKnownDead(testIp74))
+                    throw new Exception("MarkGgcSiblingDead failed to mark testIp74 dead!");
+                if (DohResolver.MarkGgcSiblingAliveIfNotDead(testIp74))
+                    throw new Exception("MarkGgcSiblingAliveIfNotDead illegally cleared active dead mark!");
+                if (!DohResolver.IsGgcSiblingKnownDead(testIp74))
+                    throw new Exception("testIp74 did not remain known dead after MarkGgcSiblingAliveIfNotDead!");
+                DohResolver.MarkGgcSiblingAlive(testIp74);
+                if (DohResolver.IsGgcSiblingKnownDead(testIp74))
+                    throw new Exception("MarkGgcSiblingAlive failed to clear dead mark on testIp74!");
+            }
+            finally
+            {
+                DohResolver.MarkGgcSiblingAlive(testIp74);
+                System.Reflection.FieldInfo deadFld74 = typeof(DohResolver).GetField("GgcDeadSiblingsV4", bindStatic74);
+                System.Reflection.FieldInfo aliveFld74 = typeof(DohResolver).GetField("GgcAliveSiblingsV4", bindStatic74);
+                ConcurrentDictionary<uint, long> deadMap74 = deadFld74 != null ? deadFld74.GetValue(null) as ConcurrentDictionary<uint, long> : null;
+                ConcurrentDictionary<uint, long> aliveMap74 = aliveFld74 != null ? aliveFld74.GetValue(null) as ConcurrentDictionary<uint, long> : null;
+                long rm74;
+                if (deadMap74 != null) deadMap74.TryRemove(testIp74, out rm74);
+                if (aliveMap74 != null) aliveMap74.TryRemove(testIp74, out rm74);
+            }
+
+            // 5. IspStrategyCore v2.4.1 CacheSchemaVersion == 7, schema-6->7 auto-heal & winSums dominant ranking
+            if (IspStrategyCore.CacheSchemaVersion != 7)
+                throw new Exception("Expected IspStrategyCore.CacheSchemaVersion == 7, got " + IspStrategyCore.CacheSchemaVersion);
+
+            string tmpV7Cache74 = Path.Combine(Path.GetTempPath(), "np_v241_schema6_" + Guid.NewGuid().ToString("N") + ".json");
+            long now74 = DateTime.UtcNow.Ticks;
+            long thrExp74 = now74 + TimeSpan.FromHours(1).Ticks;
+            string schema6Json74 =
+                "{\n" +
+                "  \"version\": 6,\n" +
+                "  \"networks\": {\n" +
+                "    \"v241-heal-net\": {\n" +
+                "      \"profile\": {\n" +
+                "        \"networkFingerprint\": \"v241-heal-net\",\n" +
+                "        \"ispCoreMaxHop\": 4,\n" +
+                "        \"estimatedTspuHop\": 6,\n" +
+                "        \"activeMtu\": 1500,\n" +
+                "        \"directQuicBlocked\": true,\n" +
+                "        \"has16KbThrottle\": true,\n" +
+                "        \"hasDnsPoisoning\": true,\n" +
+                "        \"isCleanIsp\": false,\n" +
+                "        \"preferredIspStrategy\": 1,\n" +
+                "        \"updatedAtUtcTicks\": " + now74.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\n" +
+                "      },\n" +
+                "      \"targets\": [\n" +
+                "        {\"key\":\"d:googleapis.com\",\"strategy\":5,\"locked\":true,\"successCount\":7548,\"provisionalWins\":2,\"rotationCount\":7,\"throttledMask\":0,\"throttledUntilUtcTicks\":0,\"lastUsedTicks\":" + now74.ToString(System.Globalization.CultureInfo.InvariantCulture) + "},\n" +
+                "        {\"key\":\"d:googlevideo.com\",\"strategy\":3,\"locked\":true,\"successCount\":1083,\"provisionalWins\":0,\"rotationCount\":1,\"throttledMask\":4,\"throttledUntilUtcTicks\":" + thrExp74.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",\"lastUsedTicks\":" + now74.ToString(System.Globalization.CultureInfo.InvariantCulture) + "},\n" +
+                "        {\"key\":\"i:95.181.16.12\",\"strategy\":3,\"locked\":true,\"successCount\":686,\"provisionalWins\":0,\"rotationCount\":1,\"throttledMask\":4,\"throttledUntilUtcTicks\":" + thrExp74.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",\"lastUsedTicks\":" + now74.ToString(System.Globalization.CultureInfo.InvariantCulture) + "},\n" +
+                "        {\"key\":\"d:s1-one.example\",\"strategy\":1,\"locked\":true,\"successCount\":1,\"provisionalWins\":0,\"rotationCount\":0,\"throttledMask\":0,\"throttledUntilUtcTicks\":0,\"lastUsedTicks\":" + now74.ToString(System.Globalization.CultureInfo.InvariantCulture) + "},\n" +
+                "        {\"key\":\"d:s1-two.example\",\"strategy\":1,\"locked\":true,\"successCount\":1,\"provisionalWins\":0,\"rotationCount\":0,\"throttledMask\":0,\"throttledUntilUtcTicks\":0,\"lastUsedTicks\":" + now74.ToString(System.Globalization.CultureInfo.InvariantCulture) + "},\n" +
+                "        {\"key\":\"d:s1-three.example\",\"strategy\":1,\"locked\":true,\"successCount\":1,\"provisionalWins\":0,\"rotationCount\":0,\"throttledMask\":0,\"throttledUntilUtcTicks\":0,\"lastUsedTicks\":" + now74.ToString(System.Globalization.CultureInfo.InvariantCulture) + "},\n" +
+                "        {\"key\":\"d:s1-four.example\",\"strategy\":1,\"locked\":true,\"successCount\":1,\"provisionalWins\":0,\"rotationCount\":0,\"throttledMask\":0,\"throttledUntilUtcTicks\":0,\"lastUsedTicks\":" + now74.ToString(System.Globalization.CultureInfo.InvariantCulture) + "}\n" +
+                "      ],\n" +
+                "      \"savedAtUtcTicks\": " + now74.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\n" +
+                "    }\n" +
+                "  }\n" +
+                "}";
+            try
+            {
+                File.WriteAllText(tmpV7Cache74, schema6Json74, Encoding.UTF8);
+                IspStrategyCore.ResetForTest();
+                IspStrategyCore.UtcNowTicksOverrideForTest = delegate() { return now74; };
+                IspStrategyCore.CacheFilePathOverrideForTest = tmpV7Cache74;
+                IspStrategyCore.LoadCacheForNetwork("v241-heal-net");
+
+                if (IspStrategyCore.ActiveProfile == null || IspStrategyCore.ActiveProfile.Has16KbThrottle)
+                    throw new Exception("Schema-6->7 migration failed to clear Has16KbThrottle!");
+
+                System.Reflection.FieldInfo targetsFld74 = typeof(IspStrategyCore).GetField("_targets", bindStatic74);
+                System.Collections.IDictionary targetsDict74 = targetsFld74 != null ? targetsFld74.GetValue(null) as System.Collections.IDictionary : null;
+                if (targetsDict74 == null)
+                    throw new Exception("Could not inspect IspStrategyCore._targets via reflection!");
+
+                string[] healedKeys74 = new string[] { "d:googlevideo.com", "i:95.181.16.12" };
+                for (int i = 0; i < healedKeys74.Length; i++)
+                {
+                    string hKey = healedKeys74[i];
+                    if (!targetsDict74.Contains(hKey))
+                        throw new Exception("Healed key missing after schema-6->7 load: " + hKey);
+                    object entryObj = targetsDict74[hKey];
+                    System.Type entryType = entryObj.GetType();
+                    KernelTlsStrategy healedStrat = (KernelTlsStrategy)entryType.GetField("Strategy").GetValue(entryObj);
+                    int healedMask = (int)entryType.GetField("ThrottledMask").GetValue(entryObj);
+                    if (healedStrat != KernelTlsStrategy.ExactSeqBadSumDisorder || healedMask != 0)
+                    {
+                        throw new Exception("Schema-6->7 failed to heal " + hKey + ": strategy=" + healedStrat + " throttledMask=" + healedMask);
+                    }
+                }
+
+                if (IspStrategyCore.ActiveProfile.PreferredIspStrategy != (int)KernelTlsStrategy.ExactSeqBadSumDisorder)
+                {
+                    throw new Exception("Schema-6->7 recomputed PreferredIspStrategy expected S2 (2), got " +
+                        IspStrategyCore.ActiveProfile.PreferredIspStrategy);
+                }
+                KernelTlsStrategy globalPick74 = IspStrategyCore.GetGlobalPreferredInitialStrategy(false, false);
+                if (globalPick74 != KernelTlsStrategy.ExactSeqBadSumDisorder)
+                {
+                    throw new Exception("GetGlobalPreferredInitialStrategy winSums ranking expected S2 (ExactSeqBadSumDisorder) over S1/S5, got " + globalPick74);
+                }
+            }
+            finally
+            {
+                IspStrategyCore.UtcNowTicksOverrideForTest = null;
+                IspStrategyCore.CacheFilePathOverrideForTest = null;
+                IspStrategyCore.ResetForTest();
+                try { if (File.Exists(tmpV7Cache74)) File.Delete(tmpV7Cache74); } catch { }
+            }
+
+            // 6. TelegramWssFront direct .220 helper
+            if (!TelegramWssFront.IsDirectFastTlsTelegramEdge("149.154.167.220", 443) ||
+                TelegramWssFront.IsDirectFastTlsTelegramEdge("149.154.175.50", 443))
+            {
+                throw new Exception("TelegramWssFront.IsDirectFastTlsTelegramEdge mismatch for .220/.50!");
+            }
+
+            log.WriteLine("[PASS] 74. NetPulse v2.4.1 (Pure S2/S1/S3 Isolation, 180s/2-Attempt GGC SYN Confirm, 45s GGC Wire TTL, Schema-7 Auto-Heal & winSums Ranking, IPv6 ICMPv6 Fallback & Direct .220 TLS) verified");
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)

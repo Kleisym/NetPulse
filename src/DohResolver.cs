@@ -351,10 +351,12 @@ namespace NetPulse.Bypass
         internal const int RawTlsEcsFallbackDelayMs = 95;
         internal const int GgcSiblingPreWarmMaxNode = 8;
         internal const int GgcSynProbeTimeoutMs = 800;
+        internal const int GgcSynProbeMaxAttempts = 2;
+        internal const int GgcSynProbeRetryDelayMs = 100;
         internal const int GgcSynProbeMaxConcurrency = 8;
         public const int GgcSiblingDeadTtlSeconds = 120;
         public const int GgcSiblingAliveTtlSeconds = 300;
-        private const int GgcSynTimeoutStrikeWindowSeconds = 60;
+        internal const int GgcSynTimeoutStrikeWindowSeconds = 180;
         private const int MaxGgcLivenessEntries = 1024;
         private static readonly long GgcSiblingDeadTtlTicks = TimeSpan.FromSeconds(GgcSiblingDeadTtlSeconds).Ticks;
         private static readonly long GgcSiblingAliveTtlTicks = TimeSpan.FromSeconds(GgcSiblingAliveTtlSeconds).Ticks;
@@ -503,6 +505,7 @@ namespace NetPulse.Bypass
 
         public const int WireReplyMinTtlSeconds = 30;
         public const int WireReplyMaxTtlSeconds = 300;
+        public const int GgcWireReplyMaxTtlSeconds = 45;
         public const int StaleGraceSeconds = 300;
         public const int StaleReplyWireTtlSeconds = 15;
         public const int KeepWarmIntervalSeconds = 60;
@@ -2401,6 +2404,24 @@ namespace NetPulse.Bypass
             GgcAliveSiblingsV4[ipv4HostOrder] = now + GgcSiblingAliveTtlTicks;
         }
 
+        public static bool MarkGgcSiblingAliveIfNotDead(uint ipv4HostOrder)
+        {
+            if (ipv4HostOrder == 0u) return false;
+            // A DPI-RST'd local GGC still completes raw TCP SYN in ~5ms; never clear an active dead mark here.
+            if (IsGgcSiblingKnownDead(ipv4HostOrder)) return false;
+            long now = NowUtcTicks();
+            long ignoredStrike;
+            GgcSynTimeoutStrikesV4.TryRemove(ipv4HostOrder, out ignoredStrike);
+
+            if (GgcAliveSiblingsV4.Count >= MaxGgcLivenessEntries)
+            {
+                PruneGgcLivenessMap(GgcAliveSiblingsV4, now);
+            }
+            if (IsGgcSiblingKnownDead(ipv4HostOrder)) return false;
+            GgcAliveSiblingsV4[ipv4HostOrder] = now + GgcSiblingAliveTtlTicks;
+            return true;
+        }
+
         public static bool IsGgcSiblingKnownDead(uint ipv4HostOrder)
         {
             if (ipv4HostOrder == 0u || GgcDeadSiblingsV4.IsEmpty) return false;
@@ -2628,12 +2649,12 @@ namespace NetPulse.Bypass
                               ((uint)(rewritten[tOff + 1] & 0xFF) << 16) |
                               ((uint)(rewritten[tOff + 2] & 0xFF) << 8) |
                               (uint)(rewritten[tOff + 3] & 0xFF);
-                if (rawTtl > 60u)
+                if (rawTtl > (uint)GgcWireReplyMaxTtlSeconds)
                 {
-                    rewritten[tOff] = 0;
-                    rewritten[tOff + 1] = 0;
-                    rewritten[tOff + 2] = 0;
-                    rewritten[tOff + 3] = 60;
+                    rewritten[tOff] = (byte)((GgcWireReplyMaxTtlSeconds >> 24) & 0xFF);
+                    rewritten[tOff + 1] = (byte)((GgcWireReplyMaxTtlSeconds >> 16) & 0xFF);
+                    rewritten[tOff + 2] = (byte)((GgcWireReplyMaxTtlSeconds >> 8) & 0xFF);
+                    rewritten[tOff + 3] = (byte)(GgcWireReplyMaxTtlSeconds & 0xFF);
                 }
             }
 
@@ -2679,9 +2700,10 @@ namespace NetPulse.Bypass
             }
         }
 
-        private static void StartGgcSiblingSynProbe(uint ipv4HostOrder, long expectedEpoch)
+        private static void StartGgcSiblingSynProbe(uint ipv4HostOrder, long expectedEpoch, int attempt = 1)
         {
             if (ipv4HostOrder == 0u) return;
+            if (attempt < 1 || attempt > GgcSynProbeMaxAttempts) return;
             if (NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive) return;
             if (Interlocked.Read(ref _networkEpoch) != expectedEpoch) return;
             if (IsGgcSiblingKnownAlive(ipv4HostOrder) || IsGgcSiblingKnownDead(ipv4HostOrder))
@@ -2723,8 +2745,10 @@ namespace NetPulse.Bypass
                 if (NetworkAccelerator.GetVpnSymbiosisSnapshot().FullTunnelVpnActive) return;
                 if (connected)
                 {
-                    MarkGgcSiblingAlive(ipv4HostOrder);
-                    RecordPopHealthFeedback(ipv4HostOrder, Math.Max(1, (int)sw.ElapsedMilliseconds), false);
+                    if (MarkGgcSiblingAliveIfNotDead(ipv4HostOrder))
+                    {
+                        RecordPopHealthFeedback(ipv4HostOrder, Math.Max(1, (int)sw.ElapsedMilliseconds), false);
+                    }
                 }
                 else if (immediateRst)
                 {
@@ -2734,6 +2758,27 @@ namespace NetPulse.Bypass
                 else if (failed)
                 {
                     RecordGgcSynTimeoutStrike(ipv4HostOrder);
+                    if (attempt < GgcSynProbeMaxAttempts && !IsGgcSiblingKnownDead(ipv4HostOrder))
+                    {
+                        try
+                        {
+                            Timer retryTimer = null;
+                            retryTimer = new Timer(delegate
+                            {
+                                try { if (retryTimer != null) retryTimer.Dispose(); } catch { }
+                                StartGgcSiblingSynProbe(ipv4HostOrder, expectedEpoch, attempt + 1);
+                            }, null, Timeout.Infinite, Timeout.Infinite);
+                            try
+                            {
+                                retryTimer.Change(GgcSynProbeRetryDelayMs, Timeout.Infinite);
+                            }
+                            catch
+                            {
+                                try { retryTimer.Dispose(); } catch { }
+                            }
+                        }
+                        catch { }
+                    }
                 }
             };
 
@@ -4007,7 +4052,8 @@ namespace NetPulse.Bypass
             if (!string.IsNullOrEmpty(cleanHost) &&
                 cleanHost.EndsWith("googlevideo.com", StringComparison.OrdinalIgnoreCase))
             {
-                return Math.Max(30, Math.Min(180, ttl));
+                int maxGgcTtl = IsClusterPinnedGgcHost(cleanHost) ? GgcWireReplyMaxTtlSeconds : 180;
+                return Math.Max(30, Math.Min(maxGgcTtl, ttl));
             }
             return Math.Max(60, Math.Min(300, ttl));
         }
@@ -5661,17 +5707,21 @@ namespace NetPulse.Bypass
 
                 wireResponse = staleReply;
                 Interlocked.Increment(ref _serveStaleHits);
+                long curEpochStale = Interlocked.Read(ref _networkEpoch);
+                if (qtype == 1 && IsClusterPinnedGgcHost(clean))
+                {
+                    TriggerGgcSiblingPreWarm(clean, curEpochStale);
+                }
 
                 long prevAttempt = Interlocked.Read(ref entry.LastStaleRefreshAttemptTicks);
                 if ((prevAttempt == 0 || (nowTicks - prevAttempt) >= TimeSpan.FromSeconds(10).Ticks) &&
                     Interlocked.CompareExchange(ref entry.LastStaleRefreshAttemptTicks, nowTicks, prevAttempt) == prevAttempt)
                 {
-                    long curEpoch = Interlocked.Read(ref _networkEpoch);
-                    string dedupKey = curEpoch + "|" + key;
+                    string dedupKey = curEpochStale + "|" + key;
                     if (InFlightBackgroundWireRefreshes.TryAdd(dedupKey, 1))
                     {
                         byte[] templateQ = BuildDnsQueryWire(clean, qtype);
-                        TriggerBackgroundWireRefresh(clean, qtype, templateQ, curEpoch, dedupKey);
+                        TriggerBackgroundWireRefresh(clean, qtype, templateQ, curEpochStale, dedupKey);
                     }
                 }
                 return true;
@@ -6188,7 +6238,8 @@ namespace NetPulse.Bypass
                         }
                     }
                 }
-                rawReply = ClampDnsWireResponseTtls(rawReply, WireReplyMinTtlSeconds, WireReplyMaxTtlSeconds);
+                int wireMaxTtl = IsClusterPinnedGgcHost(qname) ? GgcWireReplyMaxTtlSeconds : WireReplyMaxTtlSeconds;
+                rawReply = ClampDnsWireResponseTtls(rawReply, WireReplyMinTtlSeconds, wireMaxTtl);
                 StoreWireCacheWithAuth(qname, qtype, rawReply, recordTtl, reqEpoch, replyIsAuthenticated);
                 return rawReply;
             }

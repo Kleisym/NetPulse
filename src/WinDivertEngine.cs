@@ -828,9 +828,8 @@ namespace NetPulse.Bypass
         private readonly ConcurrentDictionary<ushort, PendingGameDnsQuery> _pendingGameDnsQueries = new ConcurrentDictionary<ushort, PendingGameDnsQuery>();
         private readonly ConcurrentDictionary<string, long> _rescuedGameDnsHosts = new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<IpAddrKey, BlackholedGgcEntry> _blackholedGgcIps = new ConcurrentDictionary<IpAddrKey, BlackholedGgcEntry>();
-        private readonly ConcurrentDictionary<string, long> _midStreamWsizeClampHosts = new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-        internal const int BlackholedGgcRetransmitThreshold = 2;
-        internal const int BlackholedGgcMinElapsedMs = 800;
+        internal const int BlackholedGgcRetransmitThreshold = 3;
+        internal const int BlackholedGgcMinElapsedMs = 1800;
         internal const int BlackholedGeneralRetransmitThreshold = 3;
         internal const int BlackholedGeneralMinElapsedMs = 1500;
         private static readonly long BlackholedGgcTtlTicks = TimeSpan.FromMinutes(3).Ticks;
@@ -842,10 +841,13 @@ namespace NetPulse.Bypass
         private readonly byte[] _mainScratchRst = new byte[128];
         private long _blackholedGgcFastFailsCount;
         private long _deadGgcDnsRewritesCount;
+        private long _failedInboundInjections;
+        private long _lastFailedInboundLogTicks;
         private int _lastFastFailRstLenForTest;
         internal Func<long> UtcNowTicksOverrideForTest;
         public long BlackholedGgcFastFailsCount { get { return Interlocked.Read(ref _blackholedGgcFastFailsCount); } }
         public long DeadGgcDnsRewritesCount { get { return Interlocked.Read(ref _deadGgcDnsRewritesCount); } }
+        public long FailedInboundInjectionsCount { get { return Interlocked.Read(ref _failedInboundInjections); } }
         internal int LastFastFailRstLenForTest { get { return Volatile.Read(ref _lastFastFailRstLenForTest); } }
         internal bool IsBlackholedGgcIpForTest(uint ipv4HostOrder)
         {
@@ -905,6 +907,7 @@ namespace NetPulse.Bypass
         private readonly byte[] _tgBatchBuf = new byte[131072];
         private readonly WinDivertAddress[] _tgBatchAddrs = new WinDivertAddress[64];
         private readonly byte[] _tgScratchRst = new byte[128];
+        private readonly byte[] _tgScratchIcmp6 = new byte[256];
 
         private readonly byte[] _dnsScratchReply = new byte[4096];
         private readonly byte[] _dnsRecvBatchBuf = new byte[65536];
@@ -1674,7 +1677,12 @@ namespace NetPulse.Bypass
             StopDnsTimeoutTimer();
             FlushPendingLogsAndStopTimer();
             if (!_running && _handle == IntPtr.Zero && _tgHandle == IntPtr.Zero && _dnsHandle == IntPtr.Zero)
+            {
+                try { _tgBridge.Stop(); } catch { }
                 return;
+            }
+            // Stop the 10810 listener BEFORE closing _tgHandle so closing NetPulse does not strand SynReceived sockets.
+            try { _tgBridge.Stop(); } catch { }
             _running = false;
             if (Interlocked.Exchange(ref _instanceCountedRunning, 0) == 1)
             {
@@ -1714,7 +1722,6 @@ namespace NetPulse.Bypass
             _handle = IntPtr.Zero;
             _tgHandle = IntPtr.Zero;
             _dnsHandle = IntPtr.Zero;
-            _tgBridge.Stop();
 
             if (_weLoadedWinDivert)
             {
@@ -1751,10 +1758,11 @@ namespace NetPulse.Bypass
             _pendingGameDnsQueries.Clear();
             _rescuedGameDnsHosts.Clear();
             _blackholedGgcIps.Clear();
-            _midStreamWsizeClampHosts.Clear();
             Volatile.Write(ref _lastFastFailRstLenForTest, 0);
             Interlocked.Exchange(ref _blackholedGgcFastFailsCount, 0);
             Interlocked.Exchange(ref _deadGgcDnsRewritesCount, 0);
+            Interlocked.Exchange(ref _failedInboundInjections, 0);
+            Interlocked.Exchange(ref _lastFailedInboundLogTicks, 0);
             _recentRstHostWindows.Clear();
             _ispGameThrottlingSetUtcTicks = 0;
             _telegramNatTable.Clear();
@@ -1896,7 +1904,6 @@ namespace NetPulse.Bypass
                 _pendingGameDnsQueries.Clear();
                 _rescuedGameDnsHosts.Clear();
                 _blackholedGgcIps.Clear();
-                _midStreamWsizeClampHosts.Clear();
                 Volatile.Write(ref _lastFastFailRstLenForTest, 0);
                 Interlocked.Exchange(ref _blackholedGgcFastFailsCount, 0);
                 _recentRstHostWindows.Clear();
@@ -2033,7 +2040,6 @@ namespace NetPulse.Bypass
                 _pendingGameDnsQueries.Clear();
                 _rescuedGameDnsHosts.Clear();
                 _blackholedGgcIps.Clear();
-                _midStreamWsizeClampHosts.Clear();
                 Volatile.Write(ref _lastFastFailRstLenForTest, 0);
                 Interlocked.Exchange(ref _blackholedGgcFastFailsCount, 0);
                 _recentRstHostWindows.Clear();
@@ -2673,12 +2679,6 @@ namespace NetPulse.Bypass
             NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
 
             byte[] recvBuf = new byte[65536];
-            byte[] pktScratch = new byte[65536];
-            byte[] passBuf = new byte[65536];
-            byte[] passFallbackScratch = new byte[65536];
-            WinDivertAddress[] recvAddrs = new WinDivertAddress[32];
-            WinDivertAddress[] passAddrs = new WinDivertAddress[32];
-            bool useLegacyRecv = false;
             int errStreak = 0;
 
             while (_running)
@@ -2688,11 +2688,11 @@ namespace NetPulse.Bypass
                 IntPtr h = _tgHandle;
                 if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue) break;
 
+                WinDivertAddress addr = default(WinDivertAddress);
                 uint recvLen;
-                int pktCount;
-                int recvErr;
-                if (!ReceiveBatchWithFallback(h, recvBuf, recvAddrs, ref useLegacyRecv, out recvLen, out pktCount, out recvErr))
+                if (!WinDivertNative.WinDivertRecv(h, recvBuf, (uint)recvBuf.Length, out recvLen, ref addr))
                 {
+                    int recvErr = Marshal.GetLastWin32Error();
                     if (!_running || IsFatalWinDivertError(recvErr))
                     {
                         if (_running && IsFatalWinDivertError(recvErr))
@@ -2714,66 +2714,33 @@ namespace NetPulse.Bypass
                 Interlocked.Exchange(ref _tgProcStartTicks, DateTime.UtcNow.Ticks);
                 try
                 {
-                NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
-                RefreshVpnSymbiosisIfNeeded(false);
+                    NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
+                    RefreshVpnSymbiosisIfNeeded(false);
 
-                int offset = 0;
-                int passBytes = 0;
-                int passCount = 0;
-
-                for (int pi = 0; pi < pktCount && offset < (int)recvLen; pi++)
-                {
-                    int remaining = (int)recvLen - offset;
-                    bool isLast = (pi == pktCount - 1);
-                    int singleLen = pktCount == 1
-                        ? (int)recvLen
-                        : PacketDesyncCodec.DetermineBatchPacketLength(recvBuf, offset, remaining, isLast);
-                    if (singleLen <= 0 || singleLen > remaining) break;
-
-                    int pktStart = offset;
-                    WinDivertAddress addr = recvAddrs[pi];
-                    offset += singleLen;
+                    int singleLen = (int)recvLen;
+                    if (singleLen <= 0) continue;
 
                     if (ShouldPassthroughForVpn(addr.NetworkIfIdx))
                     {
-                        EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
-                            passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
+                        SendRaw(h, null, recvBuf, recvLen, ref addr);
                         continue;
-                    }
-
-                    byte[] buf = recvBuf;
-                    if (pktCount > 1)
-                    {
-                        if (singleLen > pktScratch.Length)
-                        {
-                            byte[] large = new byte[singleLen];
-                            Buffer.BlockCopy(recvBuf, pktStart, large, 0, singleLen);
-                            FlushPassthroughBatch(h, null, passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
-                            SendRaw(h, null, large, (uint)singleLen, ref addr);
-                            continue;
-                        }
-                        Buffer.BlockCopy(recvBuf, pktStart, pktScratch, 0, singleLen);
-                        buf = pktScratch;
                     }
 
                     try
                     {
                         ParsedPacket pkt;
-                        if (!ParsedPacket.TryParse(buf, singleLen, out pkt) || pkt.Protocol != 6 || !addr.Outbound)
+                        if (!ParsedPacket.TryParse(recvBuf, singleLen, out pkt) || pkt.Protocol != 6 || !addr.Outbound)
                         {
-                            EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
-                                passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
+                            SendRaw(h, null, recvBuf, recvLen, ref addr);
                             continue;
                         }
 
                         // 1. Outbound replies from local Telegram bridge -> rewrite back to Telegram.exe
                         if (!pkt.IsIPv6 && pkt.SrcPort == _tgBridge.Port)
                         {
-                            FlushPassthroughBatch(h, null, passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
-                            if (HandleTelegramBridgeReply(h, buf, singleLen, pkt, ref addr))
+                            if (HandleTelegramBridgeReply(h, recvBuf, singleLen, pkt, ref addr))
                                 continue;
-                            EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
-                                passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
+                            SendRaw(h, null, recvBuf, recvLen, ref addr);
                             continue;
                         }
 
@@ -2781,14 +2748,28 @@ namespace NetPulse.Bypass
                         if (pkt.IsIPv6 &&
                             (pkt.TcpFlags & PacketDesyncCodec.TcpFlagSyn) != 0 &&
                             (pkt.TcpFlags & PacketDesyncCodec.TcpFlagAck) == 0 &&
-                            PacketDesyncCodec.IsTelegramDcIPv6Dst(buf, singleLen) &&
+                            PacketDesyncCodec.IsTelegramDcIPv6Dst(recvBuf, singleLen) &&
                             ((_telegramNatEnabled && _tgBridge.IsRunning) || !DohResolver.HasGlobalIpv6Connectivity()))
                         {
-                            int rstLen = PacketDesyncCodec.BuildInboundTcpRstForSynInto(buf, pkt, _tgScratchRst);
+                            int rstLen = PacketDesyncCodec.BuildInboundTcpRstForSynInto(recvBuf, pkt, _tgScratchRst);
+                            bool rstSent = false;
                             if (rstLen > 0)
                             {
-                                FlushPassthroughBatch(h, null, passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
-                                InjectInboundPacket(h, null, _tgScratchRst, rstLen, true, 6, ref addr);
+                                rstSent = InjectInboundPacket(h, null, _tgScratchRst, rstLen, true, 6, ref addr);
+                            }
+                            bool isLinkLocalSrc = singleLen >= 10 &&
+                                recvBuf[8] == 0xFE && (recvBuf[9] & 0xC0) == 0x80;
+                            if (!rstSent || isLinkLocalSrc)
+                            {
+                                int icmpLen = PacketDesyncCodec.BuildInboundIcmpv6DestUnreachableForSynInto(recvBuf, pkt, _tgScratchIcmp6);
+                                if (icmpLen > 0)
+                                {
+                                    bool icmpSent = InjectInboundPacket(h, null, _tgScratchIcmp6, icmpLen, true, 58, ref addr);
+                                    if (icmpSent) rstSent = true;
+                                }
+                            }
+                            if (rstSent)
+                            {
                                 continue;
                             }
                         }
@@ -2796,39 +2777,26 @@ namespace NetPulse.Bypass
                         // 3. Outbound IPv4 TCP to Telegram DC subnets -> Transparent NAT into :10810 (skipping NetBypass's own ports)
                         if (!pkt.IsIPv6 &&
                             _telegramNatEnabled && _tgBridge.IsRunning &&
-                            !PacketDesyncCodec.IsExcludedOrPrivateIp(buf, pkt) &&
+                            !PacketDesyncCodec.IsExcludedOrPrivateIp(recvBuf, pkt) &&
                             (pkt.DstPort == 80 || pkt.DstPort == 443 || pkt.DstPort == 5222) &&
                             PacketDesyncCodec.IsTelegramDcIPv4(pkt.IPv4DstAddr) &&
-                            !PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort) &&
-                            !TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort))
+                            !PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IPv4DstAddr, pkt.DstPort) &&
+                            !TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IPv4DstAddr, pkt.DstPort))
                         {
-                            FlushPassthroughBatch(h, null, passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
-                            if (HandleTelegramOutboundNat(h, buf, singleLen, pkt, ref addr))
+                            if (HandleTelegramOutboundNat(h, recvBuf, singleLen, pkt, ref addr))
                                 continue;
                         }
 
-                        EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
-                            passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
+                        SendRaw(h, null, recvBuf, recvLen, ref addr);
                     }
                     catch
                     {
                         try
                         {
-                            FlushPassthroughBatch(h, null, passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
-                            if (pktCount == 1)
-                                SendRaw(h, null, recvBuf, (uint)singleLen, ref addr);
-                            else
-                            {
-                                byte[] errCopy = new byte[singleLen];
-                                Buffer.BlockCopy(recvBuf, pktStart, errCopy, 0, singleLen);
-                                SendRaw(h, null, errCopy, (uint)singleLen, ref addr);
-                            }
+                            SendRaw(h, null, recvBuf, recvLen, ref addr);
                         }
                         catch { }
                     }
-                }
-
-                FlushPassthroughBatch(h, null, passBuf, ref passBytes, passAddrs, ref passCount, passFallbackScratch);
                 }
                 finally
                 {
@@ -3437,10 +3405,11 @@ namespace NetPulse.Bypass
             StopDnsTimeoutTimer();
             _rescuedGameDnsHosts.Clear();
             _blackholedGgcIps.Clear();
-            _midStreamWsizeClampHosts.Clear();
             Volatile.Write(ref _lastFastFailRstLenForTest, 0);
             Interlocked.Exchange(ref _blackholedGgcFastFailsCount, 0);
             Interlocked.Exchange(ref _deadGgcDnsRewritesCount, 0);
+            Interlocked.Exchange(ref _failedInboundInjections, 0);
+            Interlocked.Exchange(ref _lastFailedInboundLogTicks, 0);
             _recentRstHostWindows.Clear();
             _ispGameThrottlingSetUtcTicks = 0;
             GameBypassAutoTriggered = false;
@@ -4495,7 +4464,11 @@ namespace NetPulse.Bypass
             bool ttlMismatch = hasSynAckHops && synAckHops > 0 && rstHops > 0 && Math.Abs((int)rstHops - (int)synAckHops) >= 2;
             bool signatureFakeRst = ((pkt.TcpFlags & PacketDesyncCodec.TcpFlagAck) == 0 && (pkt.TcpWindow == 0 || pkt.IpId == 0)) ||
                 (pkt.TcpWindow == 0 && pkt.IpId == 0);
-            bool confirmedDpiRst = ttlMismatch || signatureFakeRst;
+            bool isGoogleVideoHost = !string.IsNullOrEmpty(est.Host) &&
+                (string.Equals(est.Host, "googlevideo.com", StringComparison.OrdinalIgnoreCase) ||
+                 est.Host.EndsWith(".googlevideo.com", StringComparison.OrdinalIgnoreCase));
+            // Do not treat a single anycast TTL shift on googlevideo.com as instant 16KB DPI.
+            bool confirmedDpiRst = signatureFakeRst || (ttlMismatch && !isGoogleVideoHost);
 
             string ipStr = FormatFlowIpKey(est.DstIp);
             string rstKey = !string.IsNullOrEmpty(est.Host) ? est.Host : ipStr;
@@ -4506,13 +4479,9 @@ namespace NetPulse.Bypass
             {
                 DohResolver.RecordPopHealthFeedback(pkt.IPv4SrcAddr, -1, true);
             }
-            long wsizeExp = nowTicks + TimeSpan.FromMinutes(30).Ticks;
-            if (_midStreamWsizeClampHosts.Count >= 512) EvictHalf(_midStreamWsizeClampHosts);
-            if (!string.IsNullOrEmpty(est.Host)) _midStreamWsizeClampHosts[est.Host] = wsizeExp;
-            if (!string.IsNullOrEmpty(ipStr)) _midStreamWsizeClampHosts[ipStr] = wsizeExp;
             KernelTlsStrategy nextStrat = IspStrategyCore.RecordMidStreamThrottle(est.Host, ipStr, est.StrategyUsed);
             Interlocked.Increment(ref _strategyRotationsCount);
-            Log("Авто-DPI: mid-stream RST/16КБ дросселирование " + rstKey + " — ротация на " + nextStrat + " + wsize-фрагментация");
+            Log("Авто-DPI: mid-stream RST/16КБ дросселирование " + rstKey + " — ротация на " + nextStrat);
         }
 
         private static string FormatFlowIpKey(in IpAddrKey key)
@@ -5330,23 +5299,6 @@ namespace NetPulse.Bypass
 
                 if (_mainPool.ActionList.Count > 0)
                 {
-                    if (!isContinuation && !_midStreamWsizeClampHosts.IsEmpty)
-                    {
-                        long wExp;
-                        bool clampWsize = (!string.IsNullOrEmpty(effectiveSni) && _midStreamWsizeClampHosts.TryGetValue(effectiveSni, out wExp) && wExp > nowTicks) ||
-                            (!string.IsNullOrEmpty(dstIpStr) && _midStreamWsizeClampHosts.TryGetValue(dstIpStr, out wExp) && wExp > nowTicks);
-                        if (clampWsize)
-                        {
-                            byte[] wAckBuf = _mainPool.AcquirePacketBuffer(80);
-                            int wAckLen = PacketDesyncCodec.BuildWindowClampAckInto(
-                                buf, pkt, PacketDesyncCodec.SafeUnknownWsServerHelloWindowClamp, wAckBuf);
-                            if (wAckLen > 0)
-                            {
-                                _mainPool.ActionList.Add(_mainPool.AcquireAction(
-                                    wAckBuf, wAckLen, pkt.IsIPv6 ? 40 : 20, false, false));
-                            }
-                        }
-                    }
                     FlushMainPassthroughBatch();
                     SendBatch(_handle, null, _mainPool.ActionList, true, 6, pkt.IsIPv6, ref addr, _mainBatchBuf, _mainBatchAddrs);
                     return true;
@@ -6528,15 +6480,16 @@ namespace NetPulse.Bypass
             }
         }
 
-        private void InjectInboundPacket(IntPtr h, object sendLock, byte[] pkt, int len, bool isIPv6, byte proto, ref WinDivertAddress baseAddr, bool checksumsAlreadyValid = false)
+        private bool InjectInboundPacket(IntPtr h, object sendLock, byte[] pkt, int len, bool isIPv6, byte proto, ref WinDivertAddress baseAddr, bool checksumsAlreadyValid = false)
         {
-            if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue || !_running) return;
+            if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue || !_running) return false;
 
             WinDivertAddress inAddr = baseAddr;
             inAddr.Outbound = false;
             inAddr.Impostor = true;
             inAddr.Sniffed = false;
             inAddr.Loopback = false;
+            inAddr.IPv6 = isIPv6;
             inAddr.IPChecksum = false;
             inAddr.TCPChecksum = false;
             inAddr.UDPChecksum = false;
@@ -6547,15 +6500,36 @@ namespace NetPulse.Bypass
 
             uint sent;
             bool locked = false;
+            bool ok = false;
+            int win32Err = 0;
             try
             {
                 if (sendLock != null) Monitor.Enter(sendLock, ref locked);
-                WinDivertNative.WinDivertSend(h, pkt, (uint)len, out sent, ref inAddr);
+                ok = WinDivertNative.WinDivertSend(h, pkt, (uint)len, out sent, ref inAddr);
+                if (!ok)
+                {
+                    win32Err = Marshal.GetLastWin32Error();
+                }
             }
             finally
             {
                 if (locked) Monitor.Exit(sendLock);
             }
+
+            if (!ok)
+            {
+                long failCount = Interlocked.Increment(ref _failedInboundInjections);
+                long nowTicks = DateTime.UtcNow.Ticks;
+                long prevLog = Interlocked.Read(ref _lastFailedInboundLogTicks);
+                if ((nowTicks - prevLog) >= TimeSpan.FromSeconds(10).Ticks &&
+                    Interlocked.CompareExchange(ref _lastFailedInboundLogTicks, nowTicks, prevLog) == prevLog)
+                {
+                    Log("WinDivert inbound inject failed (ipv6=" + (isIPv6 ? "1" : "0") +
+                        ", proto=" + proto + ", len=" + len + ", ifIdx=" + inAddr.NetworkIfIdx +
+                        ", win32=" + win32Err + ", total=" + failCount + ")");
+                }
+            }
+            return ok;
         }
 
         private void SendRaw(IntPtr h, object sendLock, byte[] pkt, uint len, ref WinDivertAddress addr)

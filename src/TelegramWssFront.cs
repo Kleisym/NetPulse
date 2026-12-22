@@ -4559,6 +4559,14 @@ namespace NetPulse.Bypass
         /// (with immediate native WSS rotation and direct MTProto fallback), preserves FakeTLS
         /// ClientHello records intact (never splitting HMAC), and routes Telegram HTTPS/TLS cleanly.
         /// </summary>
+        private static long _direct220UnsplitBlockedUntilTicks;
+
+        internal static bool IsDirectFastTlsTelegramEdge(string edgeIp, int port)
+        {
+            return (port == 443 || port <= 0) &&
+                   string.Equals(edgeIp, "149.154.167.220", StringComparison.Ordinal);
+        }
+
         internal static void HandleTransparentStream(Stream clientStream, string origDstIp, int origDstPort,
             int initialReadTimeoutMs = 6000, Socket clientSocket = null)
         {
@@ -4726,6 +4734,79 @@ namespace NetPulse.Bypass
                         return;
                     }
 
+                    List<string> edgeCandidates = ResolveHttpsEdgeCandidates(detectedSni, origDstIp);
+                    byte[] peekResp = new byte[512];
+
+                    // Fast direct 1-RTT TLS 1.3 path for 149.154.167.220:443 (proven directly reachable without DPI splitting):
+                    // send intact ClientHello over plain tracked TCP instead of Compact4Tcp16 (~200ms TLS 1.3 vs 309ms TLS 1.2).
+                    // Falls back seamlessly to Compact4Tcp16/OobSniSplit below if an ISP rejects unsplit TLS.
+                    bool direct220FailedUnsplit = false;
+                    long nowDirectTicks = DateTime.UtcNow.Ticks;
+                    bool tryDirect220 = !IsEdgeOnCooldown("149.154.167.220") &&
+                        nowDirectTicks >= Interlocked.Read(ref _direct220UnsplitBlockedUntilTicks) &&
+                        (IsDirectFastTlsTelegramEdge(origDstIp, origDstPort) ||
+                         (edgeCandidates.Count > 0 && IsDirectFastTlsTelegramEdge(edgeCandidates[0], origDstPort)));
+                    if (tryDirect220)
+                    {
+                        ushort direct220Port = 0;
+                        Socket direct220Sock = DialTrackedEdgeWithRetry("149.154.167.220", 443, 1200, SynStaggerDeltasMs.Length, out direct220Port);
+                        if (direct220Sock != null)
+                        {
+                            bool clientWriteAttempted = false;
+                            try
+                            {
+                                ConfigureWssSocket(direct220Sock);
+                                direct220Sock.ReceiveTimeout = 1600;
+                                direct220Sock.SendTimeout = 2500;
+                                TlsDpiSplitter.SendAllSocket(direct220Sock, firstBuf, 0, firstLen);
+
+                                int directRespLen = direct220Sock.Receive(peekResp, 0, peekResp.Length, SocketFlags.None);
+                                if (directRespLen > 0 && !TlsDpiSplitter.LooksLikeFatalTlsAlert(peekResp, directRespLen))
+                                {
+                                    ClearEdgeCooldown("149.154.167.220");
+                                    Interlocked.Exchange(ref _direct220UnsplitBlockedUntilTicks, 0L);
+                                    direct220Sock.ReceiveTimeout = 0;
+                                    direct220Sock.SendTimeout = 0;
+                                    clientWriteAttempted = true;
+                                    clientStream.Write(peekResp, 0, directRespLen);
+                                    clientStream.Flush();
+                                    closedByBridge = true;
+                                    PumpStreamToSocketBidirectional(clientStream, direct220Sock,
+                                        delegate
+                                        {
+                                            if (clientSocket != null) AbortSocketQuietly(clientSocket, true);
+                                            else
+                                            {
+                                                IAbortableStream abStream = clientStream as IAbortableStream;
+                                                if (abStream != null) abStream.Abort();
+                                            }
+                                        },
+                                        clientSocket);
+                                    return;
+                                }
+                                direct220FailedUnsplit = true;
+                            }
+                            catch
+                            {
+                                if (clientWriteAttempted)
+                                {
+                                    sendRstOnAbort = true;
+                                    return;
+                                }
+                                direct220FailedUnsplit = true;
+                            }
+                            finally
+                            {
+                                try { direct220Sock.Close(); } catch { }
+                                if (direct220Port != 0) ReleaseTrackedLocalPort(direct220Port);
+                            }
+                        }
+                        else
+                        {
+                            MarkEdgeCooldown("149.154.167.220", 60);
+                        }
+                    }
+
                     UserspaceDesyncStrategy[] strats = new UserspaceDesyncStrategy[]
                     {
                         UserspaceDesyncStrategy.Compact4Tcp16,
@@ -4733,9 +4814,7 @@ namespace NetPulse.Bypass
                         UserspaceDesyncStrategy.SldRecord3Tcp1BFlush
                     };
 
-                    List<string> edgeCandidates = ResolveHttpsEdgeCandidates(detectedSni, origDstIp);
                     var failedEdgesInLoop = new HashSet<string>(StringComparer.Ordinal);
-                    byte[] peekResp = new byte[512];
                     for (int attempt = 0; attempt < strats.Length && edgeCandidates.Count > 0; attempt++)
                     {
                         string edgeIp = null;
@@ -4759,6 +4838,7 @@ namespace NetPulse.Bypass
                             continue;
                         }
 
+                        bool clientWriteAttempted = false;
                         try
                         {
                             ConfigureWssSocket(edgeSock);
@@ -4770,8 +4850,14 @@ namespace NetPulse.Bypass
                             if (respLen > 0 && !TlsDpiSplitter.LooksLikeFatalTlsAlert(peekResp, respLen))
                             {
                                 ClearEdgeCooldown(edgeIp);
+                                if (direct220FailedUnsplit && string.Equals(edgeIp, "149.154.167.220", StringComparison.Ordinal))
+                                {
+                                    Interlocked.Exchange(ref _direct220UnsplitBlockedUntilTicks,
+                                        DateTime.UtcNow.Ticks + TimeSpan.FromSeconds(60).Ticks);
+                                }
                                 edgeSock.ReceiveTimeout = 0;
                                 edgeSock.SendTimeout = 0;
+                                clientWriteAttempted = true;
                                 clientStream.Write(peekResp, 0, respLen);
                                 clientStream.Flush();
                                 closedByBridge = true;
@@ -4787,6 +4873,11 @@ namespace NetPulse.Bypass
                         }
                         catch
                         {
+                            if (clientWriteAttempted)
+                            {
+                                sendRstOnAbort = true;
+                                return;
+                            }
                             if (edgeCandidates.Count > 1)
                             {
                                 failedEdgesInLoop.Add(edgeIp);

@@ -1725,7 +1725,7 @@ namespace NetPulse.Bypass
         public const ushort SafeUnknownWsServerHelloWindowClamp = 256;
         public const ushort DefaultServerHelloSynMss = 536;
 
-        private static bool TryComputeSafeAutoTtlForBurst(byte autoTtl, byte measuredHops, out byte safeHopTtl)
+        internal static bool TryComputeSafeAutoTtlForBurst(byte autoTtl, byte measuredHops, out byte safeHopTtl)
         {
             safeHopTtl = 0;
             if (measuredHops < 6)
@@ -1736,18 +1736,21 @@ namespace NetPulse.Bypass
             int estTspu = prof != null ? prof.EstimatedTspuHop : 0;
             if (estTspu > 0)
             {
-                if (measuredHops < estTspu + 2)
+                // Reverse-path measuredHops can exceed forward-path hops; require >= 4 hop margin so TTL fakes never reach origin.
+                if (measuredHops < estTspu + 4)
                 {
                     return false;
                 }
-                int bounded = Math.Min(estTspu, measuredHops - 2);
+                int bounded = Math.Min(estTspu, measuredHops - 4);
                 if (bounded < 2) return false;
                 safeHopTtl = (byte)Math.Min(18, bounded);
                 return true;
             }
-            if (autoTtl >= 3 && autoTtl <= 18 && autoTtl <= measuredHops - 2)
+            if (measuredHops >= 8 && autoTtl >= 3 && autoTtl <= 18)
             {
-                safeHopTtl = autoTtl;
+                int bounded = Math.Min((int)autoTtl, measuredHops - 4);
+                if (bounded < 3) return false;
+                safeHopTtl = (byte)Math.Min(18, bounded);
                 return true;
             }
             return false;
@@ -1866,27 +1869,11 @@ namespace NetPulse.Bypass
 
                 case KernelTlsStrategy.ExactSeqBadAckSplit:
                 {
-                    // S1: RFC-5961 exact-Seq BadAck fake + strict atomic dual-fooling (repeats=2 + BadSum + hop-verified AutoTTL) + SLD split
+                    // S1: 1 exact-Seq BadAck fake (RFC 5961 dropped by origin at any hop count) + in-order 3-seg SLD split
                     byte[] fake1 = BuildPolymorphicFakeForSegment(maxSegPayload, isContinuation, payloadLen);
                     int f1Len = isContinuation ? Math.Min(payloadLen, fake1.Length) : fake1.Length;
                     actions.Add(BuildTcpSegmentAction(origBuf, pkt, fake1, 0, f1Len,
                         pkt.TcpSeq, badAck, ackPshFlags, pkt.Ttl, false, 1, false, true, pool));
-                    if (isStrictTarget && !isContinuation)
-                    {
-                        byte[] fakeSum = BuildPolymorphicFakeForSegment(maxSegPayload, false, payloadLen);
-                        actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeSum, 0, fakeSum.Length,
-                            pkt.TcpSeq, pkt.TcpAck, ackPshFlags, pkt.Ttl, false, 4, true, true, pool));
-                        byte[] fakeRep = BuildPolymorphicFakeForSegment(maxSegPayload, false, payloadLen);
-                        actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeRep, 0, fakeRep.Length,
-                            pkt.TcpSeq, badAck, ackPshFlags, pkt.Ttl, false, 5, false, true, pool));
-                        byte safeHopTtl;
-                        if (TryComputeSafeAutoTtlForBurst(autoTtl, measuredHops, out safeHopTtl))
-                        {
-                            byte[] fakeTtl = BuildPolymorphicFakeForSegment(maxSegPayload, false, payloadLen);
-                            actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeTtl, 0, fakeTtl.Length,
-                                pkt.TcpSeq, pkt.TcpAck, ackPshFlags, safeHopTtl, false, 6, false, true, pool));
-                        }
-                    }
                     if (isMultiSegPqHello)
                     {
                         byte[] fakeCont = BuildPolymorphicFakeContinuation(maxSegPayload, expectedContLen);
@@ -1908,27 +1895,11 @@ namespace NetPulse.Bypass
 
                 case KernelTlsStrategy.ExactSeqBadSumDisorder:
                 {
-                    // S2: Exact-Seq BadTcpChecksum fake + strict atomic repeats=2 dual-fooling (BadSum x2 + BadAck + AutoTTL) + compact reverse disorder
+                    // S2: 1 exact-Seq BadTcpChecksum fake + compact 4..6 segment reverse disorder (ZERO valid-checksum fakes)
                     byte[] fake1 = BuildPolymorphicFakeForSegment(maxSegPayload, isContinuation, payloadLen);
                     int f1Len = isContinuation ? Math.Min(payloadLen, fake1.Length) : fake1.Length;
                     actions.Add(BuildTcpSegmentAction(origBuf, pkt, fake1, 0, f1Len,
                         pkt.TcpSeq, pkt.TcpAck, ackPshFlags, pkt.Ttl, false, 1, true, true, pool));
-                    if (isStrictTarget && !isContinuation)
-                    {
-                        byte[] fakeRep = BuildPolymorphicFakeForSegment(maxSegPayload, false, payloadLen);
-                        actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeRep, 0, fakeRep.Length,
-                            pkt.TcpSeq, pkt.TcpAck, ackPshFlags, pkt.Ttl, false, 4, true, true, pool));
-                        byte[] fakeAck = BuildPolymorphicFakeForSegment(maxSegPayload, false, payloadLen);
-                        actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeAck, 0, fakeAck.Length,
-                            pkt.TcpSeq, badAck, ackPshFlags, pkt.Ttl, false, 5, false, true, pool));
-                        byte safeHopTtl;
-                        if (TryComputeSafeAutoTtlForBurst(autoTtl, measuredHops, out safeHopTtl))
-                        {
-                            byte[] fakeTtl = BuildPolymorphicFakeForSegment(maxSegPayload, false, payloadLen);
-                            actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeTtl, 0, fakeTtl.Length,
-                                pkt.TcpSeq, pkt.TcpAck, ackPshFlags, safeHopTtl, false, 6, false, true, pool));
-                        }
-                    }
                     if (isMultiSegPqHello)
                     {
                         byte[] fakeCont = BuildPolymorphicFakeContinuation(maxSegPayload, expectedContLen);
@@ -1950,35 +1921,19 @@ namespace NetPulse.Bypass
 
                 case KernelTlsStrategy.ExactSeqTspuTtlSplit:
                 {
-                    // S3: Hard invariant — NEVER send valid-Seq+valid-Ack+valid-Sum unless TSPU hop & server hops are BOTH verified!
+                    // S3: Hard invariant — NEVER send valid-Seq+valid-Ack+valid-Sum unless TSPU hop & server hops have >= 4 hop margin!
                     byte[] fake1 = BuildPolymorphicFakeForSegment(maxSegPayload, isContinuation, payloadLen);
                     int f1Len = isContinuation ? Math.Min(payloadLen, fake1.Length) : fake1.Length;
-                    IspTopologyProfile prof = IspStrategyCore.ActiveProfile;
-                    int estTspu = prof != null ? prof.EstimatedTspuHop : 0;
-                    bool emittedAutoTtlPrimary = false;
-                    if (estTspu > 0 && measuredHops >= estTspu + 2)
+                    byte safeHopTtl;
+                    if (TryComputeSafeAutoTtlForBurst(0, measuredHops, out safeHopTtl))
                     {
-                        byte safeHopTtl = (byte)Math.Max(2, Math.Min(18, Math.Min(estTspu, measuredHops - 2)));
                         actions.Add(BuildTcpSegmentAction(origBuf, pkt, fake1, 0, f1Len,
                             pkt.TcpSeq, pkt.TcpAck, ackPshFlags, safeHopTtl, false, 1, false, true, pool));
-                        emittedAutoTtlPrimary = true;
                     }
                     else
                     {
                         actions.Add(BuildTcpSegmentAction(origBuf, pkt, fake1, 0, f1Len,
                             pkt.TcpSeq, badAck, ackPshFlags, pkt.Ttl, false, 1, false, true, pool));
-                    }
-                    if (isStrictTarget && !isContinuation)
-                    {
-                        byte[] fakeSum = BuildPolymorphicFakeForSegment(maxSegPayload, false, payloadLen);
-                        actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeSum, 0, fakeSum.Length,
-                            pkt.TcpSeq, pkt.TcpAck, ackPshFlags, pkt.Ttl, false, 4, true, true, pool));
-                        if (emittedAutoTtlPrimary)
-                        {
-                            byte[] fakeAck = BuildPolymorphicFakeForSegment(maxSegPayload, false, payloadLen);
-                            actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeAck, 0, fakeAck.Length,
-                                pkt.TcpSeq, badAck, ackPshFlags, pkt.Ttl, false, 5, false, true, pool));
-                        }
                     }
                     if (isMultiSegPqHello)
                     {
@@ -2821,6 +2776,45 @@ namespace NetPulse.Bypass
             rst[ipHdrLen + 12] = 0x50;
             rst[ipHdrLen + 13] = (byte)(TcpFlagRst | TcpFlagAck);
             UpdateChecksums(rst, totalLen);
+            return totalLen;
+        }
+
+        /// <summary>
+        /// Builds an inbound RFC 4443 ICMPv6 Destination Unreachable (Type=1, Code=0: No route to destination)
+        /// echoing the invoking outbound IPv6 TCP SYN header + TCP header, with valid IPv6 pseudo-header checksum.
+        /// Used as fail-fast fallback when Windows drops or rejects inbound IPv6 TCP RST+ACK for Telegram DC SYNs.
+        /// </summary>
+        public static int BuildInboundIcmpv6DestUnreachableForSynInto(byte[] origOutboundIpv6Syn, in ParsedPacket pkt, byte[] outBuf)
+        {
+            if (origOutboundIpv6Syn == null || outBuf == null || !pkt.IsIPv6 || pkt.Protocol != 6)
+                return 0;
+            if (pkt.IpHdrLength < 40 || pkt.L4Offset < 40)
+                return 0;
+            int origAvail = Math.Min(pkt.TotalLength, origOutboundIpv6Syn.Length);
+            int tcpHdrLen = pkt.L4HeaderLength >= 20 ? pkt.L4HeaderLength : 20;
+            if (origAvail < pkt.L4Offset + 20)
+                return 0;
+            int innerCopyLen = Math.Min(origAvail, pkt.L4Offset + tcpHdrLen);
+            if (innerCopyLen > 1232) innerCopyLen = 1232;
+
+            int icmpLen = 8 + innerCopyLen;
+            int totalLen = 40 + icmpLen;
+            if (outBuf.Length < totalLen)
+                return 0;
+
+            Array.Clear(outBuf, 0, 48);
+            outBuf[0] = 0x60;
+            WriteUInt16Be(outBuf, 4, (ushort)icmpLen);
+            outBuf[6] = 58; // NextHdr = ICMPv6
+            outBuf[7] = 64; // HopLimit
+            Buffer.BlockCopy(origOutboundIpv6Syn, 24, outBuf, 8, 16); // Src = original Dst
+            Buffer.BlockCopy(origOutboundIpv6Syn, 8, outBuf, 24, 16); // Dst = original Src
+
+            outBuf[40] = 1; // Type = Destination Unreachable
+            outBuf[41] = 0; // Code = No route to destination
+            Buffer.BlockCopy(origOutboundIpv6Syn, 0, outBuf, 48, innerCopyLen);
+
+            UpdateChecksums(outBuf, totalLen);
             return totalLen;
         }
 
