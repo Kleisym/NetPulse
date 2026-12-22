@@ -29,7 +29,7 @@ namespace NetPulse.Bypass
     /// </summary>
     public sealed class WintunHybridEngine : IDisposable
     {
-        public const string EngineVersion = "2.3.4";
+        public const string EngineVersion = "2.3.5";
         public static string GetEngineVersion() { return EngineVersion; }
 
         public const string AdapterName = "NetPulse Tunnel";
@@ -364,12 +364,12 @@ namespace NetPulse.Bypass
         internal const int GameSingleRecordStaggerMs = 80;
         internal const int GameParallelRaceBudgetMs = 1400;
         internal const int SingleRecordOnlyHostTtlMinutes = 30;
-        internal const int PostTlsStallThresholdMs = 3500;
-        internal const int GlobalGgcMidVideoStallThresholdMs = 4000;
+        internal const int PostTlsStallThresholdMs = 2500;
+        internal const int GlobalGgcMidVideoStallThresholdMs = 3500;
         internal const long PostTlsStallMaxRxBytes = 65536;
         internal const int PostTlsStallMaxGlobalCallbacks = 6;
-        internal const int LocalIspGgcPostTlsStallThresholdMs = 1800;
-        internal const int LocalIspGgcRetryStallThresholdMs = 2400;
+        internal const int LocalIspGgcPostTlsStallThresholdMs = 950;
+        internal const int LocalIspGgcRetryStallThresholdMs = 700;
         internal const int LocalIspGgcReusedPostTlsStallThresholdMs = 4500;
         internal const long LocalIspGgcReusedMinRxBytes = 262144;
         internal const int LocalIspGgcReusedMinResponses = 4;
@@ -2123,12 +2123,27 @@ namespace NetPulse.Bypass
                         AddDynamicForeignRoutes(kv.Key, kv.Value, isDiscordMedia: IsDiscordMediaHost(kv.Key));
                     }
                 }
-                // v6.7: Seed previously learned local ISP GGC IPs (e.g. 95.181.16.12/.13/.14) from IspStrategyCore
-                // so Chromium's pre-handoff DNS cache hits Wintun immediately when switching from WinDivert to Wintun!
+                // v2.3.5: Seed ONLY confirmed GGC / Google cached IPs (e.g. 95.181.16.12/.13/.14) from IspStrategyCore —
+                // NEVER re-inject stale AWS EC2 / DBD game-server IPs (e.g. 52.59.*, 54.186.*, 54.187.*) into Wintun!
                 IPAddress[] cachedTargets = IspStrategyCore.GetCachedTargetIpv4Addresses();
                 if (cachedTargets != null && cachedTargets.Length > 0)
                 {
-                    AddDynamicForeignRoutes(null, cachedTargets, isDiscordMedia: false);
+                    List<IPAddress> ggcOnly = new List<IPAddress>(cachedTargets.Length);
+                    for (int i = 0; i < cachedTargets.Length; i++)
+                    {
+                        IPAddress cip = cachedTargets[i];
+                        if (cip == null || cip.AddressFamily != AddressFamily.InterNetwork) continue;
+                        byte[] cb = cip.GetAddressBytes();
+                        uint ipU32 = ((uint)cb[0] << 24) | ((uint)cb[1] << 16) | ((uint)cb[2] << 8) | cb[3];
+                        if (IsLocalIspGgcIpv4(ipU32) || IsGoogleGlobalGgcIpv4(ipU32) || IsKnownGgcSubnetIpv4(ipU32))
+                        {
+                            ggcOnly.Add(cip);
+                        }
+                    }
+                    if (ggcOnly.Count > 0)
+                    {
+                        AddDynamicForeignRoutes(null, ggcOnly.ToArray(), isDiscordMedia: false);
+                    }
                 }
             }
             catch { }
@@ -7164,40 +7179,59 @@ namespace NetPulse.Bypass
                 return;
             }
 
-            if (IsGlobalGoogleGgcVideoTarget(dstIpHostOrder, strategyKey))
+            if (IsGlobalGoogleGgcVideoTarget(dstIpHostOrder, strategyKey) ||
+                (!IsLocalIspGgcIpv4(dstIpHostOrder) && !string.IsNullOrEmpty(strategyKey) && IsGoogleVideoHost(strategyKey)))
             {
-                // v2.3.4 ThreadPool-safe hedged global Google GGC race (8 + 6 = 14 legs; Wave 2 scheduled via single Timer at 180ms!):
-                // Live-proven TSPU drops 35-60% of single legs even with OobPre on 74.125.* / 173.194.*:
-                // Wave 1 (t=0ms): 8x OobPre (~98.3-99.6% win in 1x RTT, cuts Wave-2 stalls ~5-8x vs 5-leg Wave 1).
-                // Wave 2 (t=180ms, queued ONLY if Wave 1 hasn't won): 5x OobPre + 1x Compact4Tcp16 (>99.92% total win).
+                // v2.3.5 Universal 3-Wave Adaptive Hedged OobPre Race for ALL non-95.181.16.* GGC nodes
+                // (Google 74.125/173.194 AND ISP GGCs like 87.245.220.* r1..r8---sn-gxuo03g-3c2s where TSPU drops 70-90% of single legs!):
+                // Wave 1 (t=0ms):   8x OobPre (wins in 1x RTT on healthy hops like 79.133.76.47=13ms & 74.125=140ms — Waves 2/3 never fire!).
+                // Wave 2 (t=160ms): 8x OobPre (chained Timer ONLY if Wave 1 hasn't won; raises p=0.15 hops to ~93%).
+                // Wave 3 (t=360ms): 5x OobPre + 1x Compact4Tcp16 (raises p=0.15 hops to ~97.2%).
                 legStrategies = new UserspaceDesyncStrategy[]
                 {
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.OobSniSplit,
-                    UserspaceDesyncStrategy.Compact4Tcp16
+                    UserspaceDesyncStrategy.OobSniSplit, UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.OobSniSplit, UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.OobSniSplit, UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.OobSniSplit, UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.OobSniSplit, UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.OobSniSplit, UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.OobSniSplit, UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.OobSniSplit, UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.OobSniSplit, UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.OobSniSplit, UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.OobSniSplit, UserspaceDesyncStrategy.Compact4Tcp16
                 };
-                legAttempts = new int[14];
+                legAttempts = new int[22];
                 legForcePreOob = new bool[]
                 {
+                    true, true, true, true, true, true, true, true,
                     true, true, true, true, true, true, true, true,
                     true, true, true, true, true, false
                 };
                 legDelayMs = new int[]
                 {
                     0, 0, 0, 0, 0, 0, 0, 0,
-                    180, 180, 180, 180, 180, 180
+                    160, 160, 160, 160, 160, 160, 160, 160,
+                    360, 360, 360, 360, 360, 360
                 };
+                return;
+            }
+
+            if (IsLocalIspGgcIpv4(dstIpHostOrder))
+            {
+                // Ultra-local ISP GGC (95.181.16.0/24, 5ms RTT, 100% OobPre): keep 6 legs led by 2x OobPre for instant drop resilience.
+                legStrategies = new UserspaceDesyncStrategy[]
+                {
+                    UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.Compact4Tcp16,
+                    UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.Micro4FullFlush,
+                    UserspaceDesyncStrategy.SldRecord3Tcp1BFlush
+                };
+                legAttempts = new int[] { 0, 0, 0, 1, 0, 0 };
+                legForcePreOob = new bool[] { true, true, false, false, false, false };
+                legDelayMs = new int[] { 0, 0, 0, 0, 0, 0 };
                 return;
             }
 
@@ -7480,93 +7514,115 @@ namespace NetPulse.Bypass
                 }
             }
 
-            // Schedule ONE Timer for Wave-2 (delayMs > 0) instead of parking blocked ThreadPool workers at t=0ms!
-            Timer wave2Timer = null;
-            int wave2State = 0; // 0=pending, 1=fired, 2=cancelled
-            if (!runLeg0Inline && wave2LegIndices != null && wave2LegIndices.Count > 0 && wave2DelayMs > 0)
+            // Schedule ONE Timer per distinct delayed wave (160ms, 360ms...) instead of parking blocked ThreadPool workers!
+            List<Timer> waveTimers = null;
+            int[] waveStates = null;
+            if (!runLeg0Inline && wave2LegIndices != null && wave2LegIndices.Count > 0)
             {
-                bool shouldScheduleWave2;
-                lock (raceLock) { shouldScheduleWave2 = !raceEnded && _running; }
-                if (shouldScheduleWave2)
+                var waveGroups = new SortedDictionary<int, List<int>>();
+                for (int wi = 0; wi < wave2LegIndices.Count; wi++)
                 {
-                    Interlocked.Increment(ref remainingLegs);
-                    Interlocked.Increment(ref eventRefs);
-                    try
+                    int idx = wave2LegIndices[wi];
+                    int d = (legDelayMs != null && idx < legDelayMs.Length) ? legDelayMs[idx] : 0;
+                    if (d <= 0) continue;
+                    List<int> bucket;
+                    if (!waveGroups.TryGetValue(d, out bucket))
                     {
-                        wave2Timer = new Timer(delegate(object timerState)
+                        bucket = new List<int>(8);
+                        waveGroups[d] = bucket;
+                    }
+                    bucket.Add(idx);
+                }
+                if (waveGroups.Count > 0)
+                {
+                    waveTimers = new List<Timer>(waveGroups.Count);
+                    waveStates = new int[waveGroups.Count]; // 0=pending, 1=fired, 2=cancelled
+                    int gIdx = 0;
+                    foreach (var wg in waveGroups)
+                    {
+                        bool shouldScheduleWave;
+                        lock (raceLock) { shouldScheduleWave = !raceEnded && _running && (cancelStream == null || !cancelStream.IsClosedOrAborted); }
+                        if (!shouldScheduleWave) break;
+                        int myGroupIdx = gIdx++;
+                        int myDelayMs = wg.Key;
+                        List<int> myLegs = wg.Value;
+                        Interlocked.Increment(ref remainingLegs);
+                        Interlocked.Increment(ref eventRefs);
+                        try
                         {
-                            if (Interlocked.CompareExchange(ref wave2State, 1, 0) != 0)
-                                return;
-                            try
+                            Timer t = new Timer(delegate(object timerState)
                             {
-                                bool shouldSpawnWave2;
-                                lock (raceLock) { shouldSpawnWave2 = !raceEnded && _running; }
-                                if (shouldSpawnWave2)
+                                if (Interlocked.CompareExchange(ref waveStates[myGroupIdx], 1, 0) != 0)
+                                    return;
+                                try
                                 {
-                                    for (int wi = 0; wi < wave2LegIndices.Count; wi++)
+                                    bool shouldSpawnWave;
+                                    lock (raceLock) { shouldSpawnWave = !raceEnded && _running && (cancelStream == null || !cancelStream.IsClosedOrAborted); }
+                                    if (shouldSpawnWave)
                                     {
-                                        int wLegIdx = wave2LegIndices[wi];
-                                        bool stillOpen;
-                                        lock (raceLock) { stillOpen = !raceEnded && _running; }
-                                        if (!stillOpen) break;
-                                        if (!TryAcquireTlsRaceLegSlot(isPriorityGgc))
-                                            continue;
-                                        int wResidual = (legDelayMs != null && wLegIdx < legDelayMs.Length)
-                                            ? Math.Max(0, legDelayMs[wLegIdx] - wave2DelayMs)
-                                            : 0;
-                                        Interlocked.Increment(ref remainingLegs);
-                                        Interlocked.Increment(ref eventRefs);
-                                        try
+                                        for (int li = 0; li < myLegs.Count; li++)
                                         {
-                                            ThreadPool.QueueUserWorkItem(delegate(object s2)
+                                            int wLegIdx = myLegs[li];
+                                            bool stillOpen;
+                                            lock (raceLock) { stillOpen = !raceEnded && _running && (cancelStream == null || !cancelStream.IsClosedOrAborted); }
+                                            if (!stillOpen) break;
+                                            if (!TryAcquireTlsRaceLegSlot(isPriorityGgc))
+                                                continue;
+                                            Interlocked.Increment(ref remainingLegs);
+                                            Interlocked.Increment(ref eventRefs);
+                                            try
                                             {
-                                                try
+                                                ThreadPool.QueueUserWorkItem(delegate(object s2)
                                                 {
-                                                    executeGgcLeg(wLegIdx, true, wResidual);
-                                                }
-                                                finally
-                                                {
-                                                    ReleaseTlsRaceLegSlot();
-                                                    if (Interlocked.Decrement(ref remainingLegs) == 0)
+                                                    try
                                                     {
-                                                        try { doneEvent.Set(); } catch { }
+                                                        executeGgcLeg(wLegIdx, true, 0);
                                                     }
-                                                    if (Interlocked.Decrement(ref eventRefs) == 0)
+                                                    finally
                                                     {
-                                                        try { doneEvent.Dispose(); } catch { }
+                                                        ReleaseTlsRaceLegSlot();
+                                                        if (Interlocked.Decrement(ref remainingLegs) == 0)
+                                                        {
+                                                            try { doneEvent.Set(); } catch { }
+                                                        }
+                                                        if (Interlocked.Decrement(ref eventRefs) == 0)
+                                                        {
+                                                            try { doneEvent.Dispose(); } catch { }
+                                                        }
                                                     }
-                                                }
-                                            });
-                                        }
-                                        catch
-                                        {
-                                            ReleaseTlsRaceLegSlot();
-                                            Interlocked.Decrement(ref remainingLegs);
-                                            Interlocked.Decrement(ref eventRefs);
+                                                });
+                                            }
+                                            catch
+                                            {
+                                                ReleaseTlsRaceLegSlot();
+                                                Interlocked.Decrement(ref remainingLegs);
+                                                Interlocked.Decrement(ref eventRefs);
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            catch { }
-                            finally
-                            {
-                                if (Interlocked.Decrement(ref remainingLegs) == 0)
+                                catch { }
+                                finally
                                 {
-                                    try { doneEvent.Set(); } catch { }
+                                    if (Interlocked.Decrement(ref remainingLegs) == 0)
+                                    {
+                                        try { doneEvent.Set(); } catch { }
+                                    }
+                                    if (Interlocked.Decrement(ref eventRefs) == 0)
+                                    {
+                                        try { doneEvent.Dispose(); } catch { }
+                                    }
                                 }
-                                if (Interlocked.Decrement(ref eventRefs) == 0)
-                                {
-                                    try { doneEvent.Dispose(); } catch { }
-                                }
-                            }
-                        }, null, wave2DelayMs, Timeout.Infinite);
-                    }
-                    catch
-                    {
-                        if (Interlocked.CompareExchange(ref wave2State, 2, 0) == 0)
+                            }, null, myDelayMs, Timeout.Infinite);
+                            waveTimers.Add(t);
+                        }
+                        catch
                         {
-                            Interlocked.Decrement(ref remainingLegs);
-                            Interlocked.Decrement(ref eventRefs);
+                            if (Interlocked.CompareExchange(ref waveStates[myGroupIdx], 2, 0) == 0)
+                            {
+                                Interlocked.Decrement(ref remainingLegs);
+                                Interlocked.Decrement(ref eventRefs);
+                            }
                         }
                     }
                 }
@@ -7591,7 +7647,7 @@ namespace NetPulse.Bypass
                     try { doneEvent.Set(); } catch { }
                 }
 
-                if (spawnedLegs > 0 || wave2Timer != null)
+                if (spawnedLegs > 0 || (waveTimers != null && waveTimers.Count > 0))
                 {
                     if (cancelStream == null)
                     {
@@ -7642,19 +7698,23 @@ namespace NetPulse.Bypass
                     }
                 }
             }
-            if (wave2Timer != null)
+            if (waveTimers != null)
             {
-                try { wave2Timer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
-                try { wave2Timer.Dispose(); } catch { }
-                if (Interlocked.CompareExchange(ref wave2State, 2, 0) == 0)
+                for (int wi = 0; wi < waveTimers.Count; wi++)
                 {
-                    if (Interlocked.Decrement(ref remainingLegs) == 0)
+                    Timer wt = waveTimers[wi];
+                    try { wt.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+                    try { wt.Dispose(); } catch { }
+                    if (Interlocked.CompareExchange(ref waveStates[wi], 2, 0) == 0)
                     {
-                        try { doneEvent.Set(); } catch { }
-                    }
-                    if (Interlocked.Decrement(ref eventRefs) == 0)
-                    {
-                        try { doneEvent.Dispose(); } catch { }
+                        if (Interlocked.Decrement(ref remainingLegs) == 0)
+                        {
+                            try { doneEvent.Set(); } catch { }
+                        }
+                        if (Interlocked.Decrement(ref eventRefs) == 0)
+                        {
+                            try { doneEvent.Dispose(); } catch { }
+                        }
                     }
                 }
             }
@@ -9491,6 +9551,7 @@ namespace NetPulse.Bypass
 
             bool isLocalGgcEntry = !isDiscordRace && IsLocalIspOrNonGoogleGgc(origDstIpHostOrder, hostHint);
             bool siblingRetried = false;
+            uint failedLocalOrigIp = 0u;
             // If this local ISP GGC IP (e.g. dead rr4..rr9 95.181.16.15-.20) is already marked dead-443,
             // transparently jump straight to a healthy sibling in the same sn-* cluster in <1ms!
             if (origDstPort == 443 && !fullVpn && isLocalGgcEntry && ShouldRouteDead443Immediately(origDstIpHostOrder, hostHint))
@@ -9499,6 +9560,7 @@ namespace NetPulse.Bypass
                 if (TryPickLiveLocalGgcSiblingIp(origDstIpHostOrder, hostHint, out deadSiblingIp))
                 {
                     if (remoteSock != null) { AbortCloseRaceSocket(remoteSock); remoteSock = null; }
+                    failedLocalOrigIp = origDstIpHostOrder;
                     origDstIpHostOrder = deadSiblingIp;
                     dstIp = Ipv4FromHostOrder(deadSiblingIp);
                     dstIpStr = PacketDesyncCodec.FormatIPv4(deadSiblingIp);
@@ -9511,14 +9573,16 @@ namespace NetPulse.Bypass
                 }
             }
 
-            bool isGlobalGgcVideo = !isDiscordRace && IsGlobalGoogleGgcVideoTarget(origDstIpHostOrder, strategyKey);
+            bool isGlobalGgcVideo = !isDiscordRace &&
+                (IsGlobalGoogleGgcVideoTarget(origDstIpHostOrder, strategyKey) ||
+                 (!IsLocalIspGgcIpv4(origDstIpHostOrder) && !string.IsNullOrEmpty(strategyKey) && IsGoogleVideoHost(strategyKey)));
             bool isGoogleApisTarget = !string.IsNullOrEmpty(strategyKey) &&
                 strategyKey.EndsWith(".googleapis.com", StringComparison.OrdinalIgnoreCase);
             UserspaceDesyncStrategy cachedStrat;
             bool cachedPreOob;
             int cachedLastMs;
-            // On global Google GGC video shards, skip the serial primary dial + flaky 1-socket fast-probe and enter
-            // the 8+6 Timer-paced OobPre parallel race immediately (zero wasted serial SYN RTT!).
+            // On ALL non-95.181.16.* GGC video shards (Google 74.125/173.194 AND ISP GGCs like 87.245.220.* / 79.133.76.*),
+            // skip the serial primary dial + flaky 1-socket fast-probe and enter the 3-wave 8+8+6 Timer-paced OobPre race immediately!
             // On *.googleapis.com, skip stale non-OobPre cache entries so youtubei.googleapis.com upgrades straight to OobPre.
             if (!isGlobalGgcVideo && !siblingRetried &&
                 TryGetCachedTunStrategy(strategyKey, out cachedStrat, out cachedPreOob, out cachedLastMs) &&
@@ -9538,6 +9602,7 @@ namespace NetPulse.Bypass
                             uint synSiblingIp;
                             if (!siblingRetried && TryPickLiveLocalGgcSiblingIp(origDstIpHostOrder, hostHint, out synSiblingIp))
                             {
+                                failedLocalOrigIp = origDstIpHostOrder;
                                 origDstIpHostOrder = synSiblingIp;
                                 dstIp = Ipv4FromHostOrder(synSiblingIp);
                                 dstIpStr = PacketDesyncCodec.FormatIPv4(synSiblingIp);
@@ -9645,6 +9710,10 @@ namespace NetPulse.Bypass
                 RecordTunStrategySuccess(strategyKey, winStrat, winPreOob, winElapsedMs, dstIpStr);
                 if (origDstPort == 443)
                 {
+                    if (failedLocalOrigIp != 0u && failedLocalOrigIp != origDstIpHostOrder)
+                    {
+                        RecordDead443GgcIp(failedLocalOrigIp, false);
+                    }
                     ClearDead443GgcIp(origDstIpHostOrder);
                     IspStrategyCore.ClearBlackholedTcp443Ip(origDstIpHostOrder, hostHint);
                     RecordLiveLocalGgcClusterIp(origDstIpHostOrder, hostHint);
@@ -9687,6 +9756,7 @@ namespace NetPulse.Bypass
                 uint failSiblingIp;
                 if (!siblingRetried && TryPickLiveLocalGgcSiblingIp(origDstIpHostOrder, hostHint, out failSiblingIp))
                 {
+                    failedLocalOrigIp = origDstIpHostOrder;
                     origDstIpHostOrder = failSiblingIp;
                     dstIp = Ipv4FromHostOrder(failSiblingIp);
                     dstIpStr = PacketDesyncCodec.FormatIPv4(failSiblingIp);

@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "2.3.4";
-        public const string Version = "2.3.4.0";
-        public const string SemVer = "2.3.4";
+        public const string ShortVersion = "2.3.5";
+        public const string Version = "2.3.5.0";
+        public const string SemVer = "2.3.5";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -83,7 +83,7 @@ namespace NetPulse.Bypass
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "2.3.4";
+        public const string CacheVersionString = "2.3.5";
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
 
@@ -1358,6 +1358,10 @@ namespace NetPulse.Bypass
                     if (System.Net.IPAddress.TryParse(ipStr, out ip) &&
                         ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
                     {
+                        byte[] b = ip.GetAddressBytes();
+                        uint hostOrder = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+                        if (!WinDivertEngine.IspGameThrottlingDetected && DohResolver.IsCachedDomesticOrGameIpv4Fast(hostOrder, false))
+                            continue;
                         list.Add(ip);
                     }
                 }

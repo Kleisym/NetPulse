@@ -2251,15 +2251,35 @@ namespace NetPulse.Bypass
         /// </summary>
         internal static bool TryParseGgcSiblingCluster(string host, out int nodeIndex, out string clusterSuffix)
         {
+            string ignoredPrefix;
+            return TryParseGgcSiblingCluster(host, out nodeIndex, out ignoredPrefix, out clusterSuffix);
+        }
+
+        internal static bool TryParseGgcSiblingCluster(string host, out int nodeIndex, out string clusterPrefix, out string clusterSuffix)
+        {
             nodeIndex = 0;
+            clusterPrefix = null;
             clusterSuffix = null;
-            if (string.IsNullOrEmpty(host) || host.Length < 22) return false;
+            if (string.IsNullOrEmpty(host) || host.Length < 21) return false;
             string h = FastNormalizeHost(host);
-            if (!h.StartsWith("rr", StringComparison.Ordinal) ||
-                (!h.EndsWith(".googlevideo.com", StringComparison.Ordinal) &&
-                 !h.EndsWith(".c.youtube.com", StringComparison.Ordinal)))
+            if (!h.EndsWith(".googlevideo.com", StringComparison.Ordinal) &&
+                !h.EndsWith(".c.youtube.com", StringComparison.Ordinal))
                 return false;
-            int pos = 2;
+            int pos;
+            if (h.StartsWith("rr", StringComparison.Ordinal))
+            {
+                clusterPrefix = "rr";
+                pos = 2;
+            }
+            else if (h.Length > 2 && h[0] == 'r' && h[1] >= '0' && h[1] <= '9')
+            {
+                clusterPrefix = "r";
+                pos = 1;
+            }
+            else
+            {
+                return false;
+            }
             int num = 0;
             int digits = 0;
             while (pos < h.Length && h[pos] >= '0' && h[pos] <= '9' && digits < 2)
@@ -2288,17 +2308,19 @@ namespace NetPulse.Bypass
         private static void TriggerGgcSiblingPreWarm(string cleanHost, long expectedEpoch)
         {
             int nodeIdx;
+            string clusterPrefix;
             string clusterSuffix;
-            if (!TryParseGgcSiblingCluster(cleanHost, out nodeIdx, out clusterSuffix))
+            if (!TryParseGgcSiblingCluster(cleanHost, out nodeIdx, out clusterPrefix, out clusterSuffix))
                 return;
 
+            string prewarmKey = clusterPrefix + clusterSuffix;
             long nowTicks = DateTime.UtcNow.Ticks;
             long prev;
-            if (PreWarmedGgcClusters.TryGetValue(clusterSuffix, out prev) && prev > nowTicks)
+            if (PreWarmedGgcClusters.TryGetValue(prewarmKey, out prev) && prev > nowTicks)
                 return;
             if (PreWarmedGgcClusters.Count >= MaxPreWarmedGgcClusters)
                 EvictHalfEntries(PreWarmedGgcClusters);
-            PreWarmedGgcClusters[clusterSuffix] = nowTicks + TimeSpan.FromSeconds(90).Ticks;
+            PreWarmedGgcClusters[prewarmKey] = nowTicks + TimeSpan.FromSeconds(90).Ticks;
 
             long epoch = expectedEpoch >= 0 ? expectedEpoch : Interlocked.Read(ref _networkEpoch);
             Task.Run(async () =>
@@ -2309,7 +2331,7 @@ namespace NetPulse.Bypass
                     {
                         if (n == nodeIdx) continue;
                         if (Interlocked.Read(ref _networkEpoch) != epoch) return;
-                        string sibling = "rr" + n + clusterSuffix;
+                        string sibling = clusterPrefix + n + clusterSuffix;
                         byte[] existing;
                         if (TryGetCachedDnsWire(sibling, 1, out existing)) continue;
                         byte[] q = BuildDnsQueryWire(sibling, 1);
