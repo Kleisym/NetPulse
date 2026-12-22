@@ -17,7 +17,7 @@ using System.Windows.Forms;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// NetPulse v2.4.0 — Matte Architectural 3D Block/DPI Cube Desktop UI for Kernel-First WinDivert (0ms) &amp;
+    /// NetPulse v2.5.0 — Matte Architectural 3D Block/DPI Cube Desktop UI for HyperDesync Dual-Layer WinDivert (0ms) &amp;
     /// Automatic Zero-Flap Anti-Cheat Wintun Fallback.
     /// Interactive pure GDI+ 3D matte carbon cube representing the DPI block (sealed when OFF; outer plates open outward
     /// revealing the bypassed wireframe core when ON), 6-pill face selector rail, tactile 2D Face Dock (Shield, Services,
@@ -81,6 +81,7 @@ namespace NetPulse.Bypass
         internal const int FastAntiCheatPollIntervalMs = 250;
 
         private const string KernelEngineTag = "Kernel WinDivert (0ms)";
+        private const string HyperKernelEngineTag = "HyperDesync v2.5 (0ms)";
         private const string WintunAcEngineTag = "Wintun (Античит)";
         private const string UnifiedEngineTag = KernelEngineTag;
 
@@ -113,6 +114,10 @@ namespace NetPulse.Bypass
         private int _cachedRouteCount;
         private int _cachedTcpFlows;
         private int _cachedUdpSessions;
+        private bool _cachedHyperDesyncActive;
+        private int _cachedHyperArmedIpv4Count;
+        private long _cachedHyperDesyncWinsCount;
+        private long _cachedHyperDesyncHedgeWinsCount;
 
         // Lightweight real game ping/jitter/loss telemetry (every 5s ONLY when visible & not minimized)
         private System.Windows.Forms.Timer _gamePingTimer;
@@ -354,9 +359,16 @@ namespace NetPulse.Bypass
             return IsWinDivertRunning() || IsWintunRunning();
         }
 
+        private string GetKernelEngineTag()
+        {
+            return (_winDivert != null && _winDivert.IsRunning && _winDivert.IsHyperDesyncActive)
+                ? HyperKernelEngineTag
+                : KernelEngineTag;
+        }
+
         private string GetActiveEngineBadgeTag()
         {
-            if (IsWinDivertRunning()) return KernelEngineTag;
+            if (IsWinDivertRunning()) return GetKernelEngineTag();
             if (IsWintunRunning())
             {
                 if (_inAntiCheatWintunFallback) return WintunAcEngineTag;
@@ -486,6 +498,10 @@ namespace NetPulse.Bypass
                     _cachedRouteCount = _wintun.DynamicForeignRouteCount;
                     _cachedTcpFlows = _wintun.ActiveTcpFlows;
                     _cachedUdpSessions = _wintun.ActiveUdpSessions;
+                    _cachedHyperDesyncActive = false;
+                    _cachedHyperArmedIpv4Count = 0;
+                    _cachedHyperDesyncWinsCount = 0;
+                    _cachedHyperDesyncHedgeWinsCount = 0;
                 }
                 else if (_winDivert != null && _winDivert.IsRunning)
                 {
@@ -495,11 +511,19 @@ namespace NetPulse.Bypass
                     if (shLocked > _cachedStrategyWins && shLocked <= int.MaxValue)
                         _cachedStrategyWins = (int)shLocked;
                     _cachedSelfHealCount = baseSelfHeal + _winDivert.SelfHealCount;
+                    _cachedHyperDesyncActive = _winDivert.IsHyperDesyncActive;
+                    _cachedHyperArmedIpv4Count = _winDivert.HyperArmedIpv4Count;
+                    _cachedHyperDesyncWinsCount = _winDivert.HyperDesyncWinsCount;
+                    _cachedHyperDesyncHedgeWinsCount = _winDivert.HyperDesyncHedgeWinsCount;
                 }
                 else
                 {
                     _cachedRouteCount = 0;
                     _cachedUdpSessions = 0;
+                    _cachedHyperDesyncActive = false;
+                    _cachedHyperArmedIpv4Count = 0;
+                    _cachedHyperDesyncWinsCount = 0;
+                    _cachedHyperDesyncHedgeWinsCount = 0;
                 }
             }
             catch { }
@@ -1214,9 +1238,10 @@ namespace NetPulse.Bypass
                 string pingTail = (_hasGameProbeResult && _lastGamePingRttMs > 0)
                     ? (" · " + FormatGamePingCompact())
                     : " · 0мс в играх";
+                string kTag = GetKernelEngineTag();
                 return _acceleratorEnabled
-                    ? ("Kernel WinDivert (0ms) и ускоритель активны" + pingTail)
-                    : ("Kernel WinDivert (0ms) активен" + pingTail);
+                    ? (kTag + " и ускоритель активны" + pingTail)
+                    : (kTag + " активен" + pingTail);
             }
             if (IsWintunRunning())
             {
@@ -1247,7 +1272,7 @@ namespace NetPulse.Bypass
         {
             if (!_bypassActive) return NetPulseBuild.DisplayName + " — Выключен";
             if (_vpnSyncActive) return NetPulseBuild.DisplayName + " — " + GetVpnSyncDisplayText();
-            if (IsWinDivertRunning()) return NetPulseBuild.DisplayName + " — " + KernelEngineTag;
+            if (IsWinDivertRunning()) return NetPulseBuild.DisplayName + " — " + GetKernelEngineTag();
             if (IsWintunRunning()) return NetPulseBuild.DisplayName + " — " + (_inAntiCheatWintunFallback ? WintunAcEngineTag : "Wintun");
             return NetPulseBuild.DisplayName + " — Резервный прокси";
         }
@@ -1336,7 +1361,7 @@ namespace NetPulse.Bypass
                 string dohPart = string.IsNullOrEmpty(doh) ? "DoH" : ("DoH (" + doh + ")");
                 model.EnginePillText = "ЯДРО";
                 model.MainTitle = "Обход активен";
-                model.SubLine = KernelEngineTag + " · " + dohPart;
+                model.SubLine = GetKernelEngineTag() + " · " + dohPart;
                 model.PowerButtonText = "Выключить";
                 return model;
             }
@@ -1474,7 +1499,10 @@ namespace NetPulse.Bypass
                 }
                 else if (_bypassActive && IsWinDivertRunning())
                 {
-                    _trayHeaderItem.Text = "● " + NetPulseBuild.DisplayName + " · WinDivert 0ms (" + wsMb + " МБ)";
+                    string wdLabel = (_winDivert != null && _winDivert.IsHyperDesyncActive)
+                        ? "HyperDesync 0ms"
+                        : "WinDivert 0ms";
+                    _trayHeaderItem.Text = "● " + NetPulseBuild.DisplayName + " · " + wdLabel + " (" + wsMb + " МБ)";
                 }
                 else if (_bypassActive && IsWintunRunning())
                 {
@@ -2366,6 +2394,10 @@ namespace NetPulse.Bypass
                     _cachedRouteCount = _wintun.DynamicForeignRouteCount;
                     _cachedTcpFlows = _wintun.ActiveTcpFlows;
                     _cachedUdpSessions = _wintun.ActiveUdpSessions;
+                    _cachedHyperDesyncActive = false;
+                    _cachedHyperArmedIpv4Count = 0;
+                    _cachedHyperDesyncWinsCount = 0;
+                    _cachedHyperDesyncHedgeWinsCount = 0;
                 }
                 else if (_winDivert != null && _winDivert.IsRunning)
                 {
@@ -2375,11 +2407,19 @@ namespace NetPulse.Bypass
                     if (shLocked > _cachedStrategyWins && shLocked <= int.MaxValue)
                         _cachedStrategyWins = (int)shLocked;
                     _cachedSelfHealCount = baseSelfHeal + _winDivert.SelfHealCount;
+                    _cachedHyperDesyncActive = _winDivert.IsHyperDesyncActive;
+                    _cachedHyperArmedIpv4Count = _winDivert.HyperArmedIpv4Count;
+                    _cachedHyperDesyncWinsCount = _winDivert.HyperDesyncWinsCount;
+                    _cachedHyperDesyncHedgeWinsCount = _winDivert.HyperDesyncHedgeWinsCount;
                 }
                 else
                 {
                     _cachedRouteCount = 0;
                     _cachedUdpSessions = 0;
+                    _cachedHyperDesyncActive = false;
+                    _cachedHyperArmedIpv4Count = 0;
+                    _cachedHyperDesyncWinsCount = 0;
+                    _cachedHyperDesyncHedgeWinsCount = 0;
                 }
             }
             catch { }
@@ -2457,12 +2497,15 @@ namespace NetPulse.Bypass
                 return "N|" + (_bypassActive ? 1 : 0) + "|" + (IsWinDivertRunning() ? 2 : (IsWintunRunning() ? 1 : 0)) + "|" +
                     _cachedWorkingSetMb + "|" + FormatUptimeShort(_cachedUptimeSeconds) + "|" +
                     (_cachedDohProvider ?? "") + "|" + _cachedStrategyWins + "|" + _cachedSelfHealCount + "|" +
-                    _cachedRouteCount + "|" + _cachedTcpFlows + "|" + _cachedUdpSessions;
+                    _cachedRouteCount + "|" + _cachedTcpFlows + "|" + _cachedUdpSessions + "|" +
+                    (_cachedHyperDesyncActive ? 1 : 0) + "|" + _cachedHyperArmedIpv4Count + "|" +
+                    _cachedHyperDesyncWinsCount + "|" + _cachedHyperDesyncHedgeWinsCount;
             }
             if (_activeFace == NetPulseCubeFace.Shield)
             {
                 return "H|" + (_bypassActive ? 1 : 0) + "|" + (_vpnSyncActive ? 1 : 0) + "|" +
-                    (IsWinDivertRunning() ? 2 : (IsWintunRunning() ? 1 : 0)) + "|" + (_inAntiCheatWintunFallback ? 1 : 0) + "|" + _cachedWorkingSetMb + "|" +
+                    (IsWinDivertRunning() ? 2 : (IsWintunRunning() ? 1 : 0)) + "|" + (_inAntiCheatWintunFallback ? 1 : 0) + "|" +
+                    (_cachedHyperDesyncActive ? 1 : 0) + "|" + _cachedWorkingSetMb + "|" +
                     (_cachedDohProvider ?? "") + "|" +
                     _tileYouTube.Health + "|" + _tileShorts.Health + "|" + _tileSoundCloud.Health + "|" +
                     _tileDiscord.Health + "|" + _tileTelegram.Health + "|" + _tileYouTube.LatencyMs;
@@ -2663,12 +2706,13 @@ namespace NetPulse.Bypass
                                         _wintunRecoveryBackoffSec = 0;
                                         Interlocked.Exchange(ref _nextWintunRecoveryTicks, 0);
                                         activeResult = true;
+                                        string kTag = GetKernelEngineTag();
                                         statusText = accelEnabled
-                                            ? "Kernel WinDivert (0ms) и ускоритель активны · 0мс в играх"
-                                            : "Kernel WinDivert (0ms) активен · 0мс в играх";
+                                            ? (kTag + " и ускоритель активны · 0мс в играх")
+                                            : (kTag + " активен · 0мс в играх");
                                         statusClr = NetPulse7Theme.Emerald;
-                                        trayText = NetPulseBuild.DisplayName + " — " + KernelEngineTag;
-                                        OnEngineLog(KernelEngineTag + " поднят (нативный tcpip.sys · 0мс в играх · авто-переход при античитах).");
+                                        trayText = NetPulseBuild.DisplayName + " — " + kTag;
+                                        OnEngineLog(kTag + " поднят (нативный tcpip.sys · 0мс в играх · авто-переход при античитах).");
                                     }
                                     else
                                     {
@@ -3613,7 +3657,7 @@ namespace NetPulse.Bypass
                 StringBuilder sb = new StringBuilder(1024);
                 sb.AppendLine("=== " + NetPulseBuild.DisplayName + " (v" + NetPulseBuild.Version + ") ===");
                 string activeEngineName = IsWinDivertRunning()
-                    ? KernelEngineTag
+                    ? GetKernelEngineTag()
                     : (IsWintunRunning() ? GetActiveEngineBadgeTag() : (_bypassActive ? "Fallback Proxy" : "Stopped"));
                 sb.AppendLine("Admin: " + WinDivertNative.IsAdministrator() + " | Active: " + _bypassActive +
                     " | Engine: " + activeEngineName + " | WinDivert: " + IsWinDivertRunning() + " | Wintun: " + IsWintunRunning() +
@@ -3640,6 +3684,13 @@ namespace NetPulse.Bypass
                         " | UdpSessions=" + _wintun.ActiveUdpSessions +
                         " | StrategyWins=" + _cachedStrategyWins +
                         " | Heals=" + _cachedSelfHealCount);
+                }
+                if (_winDivert != null)
+                {
+                    sb.AppendLine("HyperDesync: active=" + _winDivert.IsHyperDesyncActive +
+                        " armed=" + _winDivert.HyperArmedIpv4Count +
+                        " wins=" + _winDivert.HyperDesyncWinsCount +
+                        " hedgeWins=" + _winDivert.HyperDesyncHedgeWinsCount);
                 }
                 if (_hasGameProbeResult)
                 {
@@ -4399,7 +4450,7 @@ namespace NetPulse.Bypass
                 : (_vpnSyncActive
                     ? "VPN Sync"
                     : (IsWinDivertRunning()
-                        ? "WinDivert · 0мс"
+                        ? (_cachedHyperDesyncActive ? "HyperDesync · 0мс" : "WinDivert · 0мс")
                         : (IsWintunRunning()
                             ? (_inAntiCheatWintunFallback ? "Wintun · Античит" : "Wintun · прямой")
                             : "Прокси")));
@@ -4653,15 +4704,17 @@ namespace NetPulse.Bypass
                 "DoH ПРОВАЙДЕР", dohVal, _bypassActive ? NetPulse7Theme.Cyan : NetPulse7Theme.TextMuted, false);
 
             // Card 2: Active Strategy / Wins
-            string stratVal = _cachedStrategyWins > 0
-                ? ("Кэш " + _cachedStrategyWins + (_cachedSelfHealCount > 0 ? (" · H:" + _cachedSelfHealCount) : ""))
-                : (_bypassActive ? "Нативный" : "Ожидание");
+            string stratVal = (winDivertUp && _cachedHyperDesyncActive)
+                ? ("Hyper W:" + _cachedHyperDesyncWinsCount + (_cachedHyperDesyncHedgeWinsCount > 0 ? (" H:" + _cachedHyperDesyncHedgeWinsCount) : ""))
+                : (_cachedStrategyWins > 0
+                    ? ("Кэш " + _cachedStrategyWins + (_cachedSelfHealCount > 0 ? (" · H:" + _cachedSelfHealCount) : ""))
+                    : (_bypassActive ? "Нативный" : "Ожидание"));
             DrawSummaryChip(g, new Rectangle(d.X + pad + cellW + cellGap, row1Y, innerW - cellW - cellGap, cellH),
                 "СТРАТЕГИЯ / WINS", stratVal, _bypassActive ? NetPulse7Theme.Emerald : NetPulse7Theme.TextSecondary, false);
 
             // Card 3: Routes / Flows
             string flowVal = winDivertUp
-                ? "0 маршр · Ядро 0мс"
+                ? (_cachedHyperDesyncActive ? (_cachedHyperArmedIpv4Count + " arm · 0мс") : "0 маршр · Ядро 0мс")
                 : (wintunUp
                     ? (_cachedRouteCount + " маршр · " + _cachedTcpFlows + "T/" + _cachedUdpSessions + "U")
                     : (_cachedTcpFlows > 0 ? ("0 маршр · " + _cachedTcpFlows + "T") : "0 маршр · 0 потоков"));

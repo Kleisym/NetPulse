@@ -24,7 +24,7 @@ namespace NetPulse.Bypass
             {
 
             log.WriteLine("==================================================================");
-            log.WriteLine(" NetPulse 2.4.1 (Windows PC) — Automated Self-Test Suite v2.4.1");
+            log.WriteLine(" NetPulse 2.5.0 (Windows PC) — Automated Self-Test Suite v2.5.0");
             log.WriteLine("==================================================================");
 
             // 1. TLS ClientHello SNI Multi-Splitter Test (Zero-Sleep 2-Record SNI Midpoint Split + 3-Record Aggressive)
@@ -448,7 +448,7 @@ namespace NetPulse.Bypass
                 string expectedRoot = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "NetPulse", "drivers", WinDivertNative.DriverBinaryCacheDirName);
-                if (WinDivertNative.NativeCacheVersion != "v2.4.1" ||
+                if (WinDivertNative.NativeCacheVersion != "v2.5.0" ||
                     WinDivertNative.DriverBinaryCacheDirName != "windivert-2.2.2" ||
                     string.IsNullOrEmpty(activeDir) ||
                     !activeDir.StartsWith(expectedRoot, StringComparison.OrdinalIgnoreCase))
@@ -1367,6 +1367,18 @@ namespace NetPulse.Bypass
                 failed++;
             }
 
+            // 75. NetPulse v2.5.0 HyperDesync (Micro-TLS Transcript Integrity, Loopback ECMP Hedge & 512KB Splice, Handle 4 Safe NAT & Alert Escalation, Layer-1 Calibrator & OnGgcIpResolved)
+            try
+            {
+                RunTest75_NetPulseV250HyperDesyncDualLayerAndCalibrator(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 75. NetPulse v2.5.0 HyperDesync (Micro-TLS Transcript Integrity, Loopback ECMP Hedge & 512KB Splice, Handle 4 Safe NAT & Alert Escalation, Layer-1 Calibrator & OnGgcIpResolved): " + ex.Message);
+                failed++;
+            }
+
             log.WriteLine("==================================================================");
             log.WriteLine(" Summary: " + passed + " PASSED, " + failed + " FAILED");
             log.WriteLine("==================================================================");
@@ -1868,10 +1880,24 @@ namespace NetPulse.Bypass
             if (PacketDesyncCodec.ComputeAutoTtl(0) != 10)
                 throw new Exception("Expected fallback AutoTTL=10 for TTL=0");
 
-            // Tier 3 (StrictTspuMultiFooling) with 15 measured hops:
-            // Valid-checksum AutoTTL=13 fake (passes CGNATs & expires >=2 hops before origin),
-            // Valid-checksum BadSeq(-10000)+MD5Sig fake, and BadTcpChecksum AutoTTL=13 fake + Cloudflare-safe MultiDisorder
-            List<DesyncPacketAction> actions = PacketDesyncCodec.BuildDesyncTlsPackets(rawIpTcp, rawIpTcp.Length, parsed, autoTtl15, true);
+            // Tier 3 (StrictTspuMultiFooling) with 17+ verified forward hops:
+            // v2.5.0: Valid-checksum AutoTTL fake requires verified forward hops (fail-closed when VerifiedForwardMinHops==0);
+            // set VerifiedForwardMinHops=17 and pass measuredHops=17 (17-4=13) so AutoTTL=13 valid-sum + BadSeq+MD5Sig + AutoTTL+BadSum fakes are verified!
+            IspTopologyProfile savedProf10 = IspStrategyCore.ActiveProfile;
+            var tier3Pool10 = new ThreadBufferPool(32, 2048);
+            List<DesyncPacketAction> actions;
+            try
+            {
+                IspStrategyCore.SetVerifiedForwardMinHops(17);
+                PacketDesyncCodec.BuildDesyncTlsPacketsForTierInto(
+                    rawIpTcp, rawIpTcp.Length, parsed, autoTtl15, 17,
+                    PacketDesyncCodec.TlsDesyncTier.StrictTspuMultiFooling, false, null, null, tier3Pool10);
+                actions = new List<DesyncPacketAction>(tier3Pool10.ActionList);
+            }
+            finally
+            {
+                IspStrategyCore.SetVerifiedForwardMinHops(savedProf10 != null ? savedProf10.VerifiedForwardMinHops : 0);
+            }
             int fakeCount = 0;
             int realCount = 0;
             bool sawAutoTtlValidFake = false;
@@ -1934,8 +1960,21 @@ namespace NetPulse.Bypass
                     throw new Exception("Reassembled MultiDisorder payload mismatch at byte " + i);
             }
 
-            // Tier 1 (AutoTtlInOrderSplit, hops >= 6): 1 hop-expired AutoTTL=13 fake + clean in-order segments
-            List<DesyncPacketAction> balancedActions = PacketDesyncCodec.BuildDesyncTlsPackets(rawIpTcp, rawIpTcp.Length, parsed, autoTtl15, false);
+            // Tier 1 (AutoTtlInOrderSplit, verified forward hops=17 -> AutoTTL=13): 1 hop-expired AutoTTL=13 fake + clean in-order segments
+            var tier1Pool10 = new ThreadBufferPool(32, 2048);
+            List<DesyncPacketAction> balancedActions;
+            try
+            {
+                IspStrategyCore.SetVerifiedForwardMinHops(17);
+                PacketDesyncCodec.BuildDesyncTlsPacketsForTierInto(
+                    rawIpTcp, rawIpTcp.Length, parsed, autoTtl15, 17,
+                    PacketDesyncCodec.TlsDesyncTier.AutoTtlInOrderSplit, false, null, null, tier1Pool10);
+                balancedActions = new List<DesyncPacketAction>(tier1Pool10.ActionList);
+            }
+            finally
+            {
+                IspStrategyCore.SetVerifiedForwardMinHops(savedProf10 != null ? savedProf10.VerifiedForwardMinHops : 0);
+            }
             int balancedFakes = 0;
             bool balSawAutoTtl = false;
             int balancedReal = 0;
@@ -5772,7 +5811,7 @@ namespace NetPulse.Bypass
                     }
                 }
 
-                // 2D. Verify valid-checksum AutoTTL fake (ttl == hops-2 < hops) + split segments for prod.bhvrdbd.com
+                // 2D. Verify valid-checksum AutoTTL fake (v2.5.0: requires verified forward hops >= 14 for ttl=10) + split segments for prod.bhvrdbd.com
                 byte[] bhvrHello = BuildSampleTlsClientHello("prod.bhvrdbd.com");
                 byte[] rawBhvr = BuildSyntheticIpv4TcpPacket(
                     new byte[] { 192, 168, 1, 10 }, new byte[] { 52, 58, 10, 20 }, 29400, 443,
@@ -5781,9 +5820,18 @@ namespace NetPulse.Bypass
                 ParsedPacket pBhvr;
                 ParsedPacket.TryParse(rawBhvr, rawBhvr.Length, out pBhvr);
                 var gamePool = new ThreadBufferPool(16, 2048);
-                PacketDesyncCodec.BuildDesyncTlsPacketsForTierInto(
-                    rawBhvr, rawBhvr.Length, pBhvr, 10, 12,
-                    PacketDesyncCodec.TlsDesyncTier.AutoTtlCompactDisorder, false, null, "prod.bhvrdbd.com", gamePool);
+                IspTopologyProfile savedProf25 = IspStrategyCore.ActiveProfile;
+                try
+                {
+                    IspStrategyCore.SetVerifiedForwardMinHops(14);
+                    PacketDesyncCodec.BuildDesyncTlsPacketsForTierInto(
+                        rawBhvr, rawBhvr.Length, pBhvr, 10, 14,
+                        PacketDesyncCodec.TlsDesyncTier.AutoTtlCompactDisorder, false, null, "prod.bhvrdbd.com", gamePool);
+                }
+                finally
+                {
+                    IspStrategyCore.SetVerifiedForwardMinHops(savedProf25 != null ? savedProf25.VerifiedForwardMinHops : 0);
+                }
                 bool sawValidAutoTtlFake = false;
                 int realSegCount = 0;
                 foreach (var act in gamePool.ActionList)
@@ -5794,7 +5842,7 @@ namespace NetPulse.Bypass
                         throw new Exception("BuildDesyncTlsPacketsForTierInto produced invalid segment for prod.bhvrdbd.com");
                     if (act.IsFake)
                     {
-                        if (pa.Ttl == 10 && pa.Ttl < 12 && PacketDesyncCodec.HasValidTcpChecksum(act.PacketBytes, len))
+                        if (pa.Ttl == 10 && pa.Ttl < 14 && PacketDesyncCodec.HasValidTcpChecksum(act.PacketBytes, len))
                             sawValidAutoTtlFake = true;
                     }
                     else
@@ -6155,17 +6203,17 @@ namespace NetPulse.Bypass
             string manualPath = Path.Combine(projRoot, "dist", "HOW_TO_USE_RU.txt");
             if (buildPs1.Contains("Stop-Process"))
                 throw new Exception("build.ps1 still contains unsafe Stop-Process");
-            if (!programCs.Contains("[assembly: AssemblyVersion(\"2.4.1.0\")]") ||
-                (!mainFormCs.Contains("NetPulse 2.4.1") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
+            if (!programCs.Contains("[assembly: AssemblyVersion(\"2.5.0.0\")]") ||
+                (!mainFormCs.Contains("NetPulse 2.5.0") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
                 mainFormCs.Contains("ShowBalloonTip") ||
-                !buildPs1.Contains("NetPulse v2.4.1"))
+                !buildPs1.Contains("NetPulse v2.5.0"))
                 throw new Exception("AssemblyVersion / MainForm title / build.ps1 / zero-ShowBalloonTip check failed");
             bool runningUnderProjectTree = AppDomain.CurrentDomain.BaseDirectory.StartsWith(projRoot, StringComparison.OrdinalIgnoreCase);
             if (runningUnderProjectTree && File.Exists(manualPath))
             {
                 string manualText = File.ReadAllText(manualPath, Encoding.UTF8);
-                if (!manualText.Contains("v2.4.1") && !manualText.Contains("2.4.1"))
-                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v2.4.1 version notes");
+                if (!manualText.Contains("v2.5.0") && !manualText.Contains("2.5.0"))
+                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v2.5.0 version notes");
             }
 
             // 6. v6.4 LAN Router DNS capture + Fake-IP/VPN exclusion in DnsCaptureFilter, CompactFallbackFilter Discord voice,
@@ -6629,7 +6677,7 @@ namespace NetPulse.Bypass
                         int n;
                         while ((n = client.Receive(rx)) > 0) ms.Write(rx, 0, n);
                         string statusResp = Encoding.UTF8.GetString(ms.ToArray());
-                        if (!statusResp.Contains("\"version\":\"2.4.1.0\"") ||
+                        if (!statusResp.Contains("\"version\":\"2.5.0.0\"") ||
                             !statusResp.Contains("\"voiceDecoyTtls\":[") ||
                             !statusResp.Contains("\"strategySummary\":") ||
                             !statusResp.Contains("\"estimatedTspuHop\":"))
@@ -6642,9 +6690,9 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (Program.AppVersionString != "2.4.1.0" ||
+            if (Program.AppVersionString != "2.5.0.0" ||
                 string.IsNullOrEmpty(Program.ShutdownForUpgradeEventName))
-                throw new Exception("Program v2.4.1 upgrade constants missing");
+                throw new Exception("Program v2.5.0 upgrade constants missing");
 
             byte[] stunReq = LiveBenchmarkRunner.BuildStunBindingRequest(new byte[12]);
             if (stunReq.Length != 20 || !PacketDesyncCodec.IsStunPacket(stunReq, 0, stunReq.Length))
@@ -7004,13 +7052,13 @@ namespace NetPulse.Bypass
             }
 
             // 5. Version & Source Integrity Audit (Zero TTL=117, 3-Domain DNS Probe, >=32KB Throttle Probe, Build Manifest)
-            if (Program.AppVersionString != "2.4.1.0" ||
-                IspStrategyCore.CacheVersionString != "2.4.1" ||
-                WinDivertNative.NativeCacheVersion != "v2.4.1" ||
-                WintunNative.NativeCacheVersion != "v2.4.1" ||
-                NetPulseBuild.ShortVersion != "2.4.1" ||
-                NetPulseBuild.Version != "2.4.1.0")
-                throw new Exception("v2.4.1.0 version constant mismatch");
+            if (Program.AppVersionString != "2.5.0.0" ||
+                IspStrategyCore.CacheVersionString != "2.5.0" ||
+                WinDivertNative.NativeCacheVersion != "v2.5.0" ||
+                WintunNative.NativeCacheVersion != "v2.5.0" ||
+                NetPulseBuild.ShortVersion != "2.5.0" ||
+                NetPulseBuild.Version != "2.5.0.0")
+                throw new Exception("v2.5.0.0 version constant mismatch");
 
             string[] srcCandidates = new string[]
             {
@@ -8368,9 +8416,9 @@ namespace NetPulse.Bypass
                 try
                 {
                     EngineHealthSnapshot snap = healthProxy.GetHealthSnapshot();
-                    if (snap == null || snap.Version != "2.4.1.0" || snap.WorkingSetMb <= 0 ||
+                    if (snap == null || snap.Version != "2.5.0.0" || snap.WorkingSetMb <= 0 ||
                         !snap.YoutubeShortsReady || string.IsNullOrEmpty(snap.ActiveStrategySummary) ||
-                        !snap.ActiveStrategySummary.StartsWith("v2.4.1", StringComparison.Ordinal))
+                        !snap.ActiveStrategySummary.StartsWith("v2.5.0", StringComparison.Ordinal))
                         throw new Exception("EngineHealthSnapshot v7.0 invariant failed: ver=" +
                             (snap != null ? snap.Version : "null") + ", sum=" + (snap != null ? snap.ActiveStrategySummary : "null"));
 
@@ -8429,14 +8477,14 @@ namespace NetPulse.Bypass
         private static void RunV64ZeroDegradationAndUnifiedEngineTests(TextWriter log)
         {
             // 1. Version & Driver Cache Constants (v7.0.0)
-            if (NetPulseBuild.ShortVersion != "2.4.1" ||
-                NetPulseBuild.Version != "2.4.1.0" ||
-                NetPulseBuild.SemVer != "2.4.1" ||
-                IspStrategyCore.CacheVersionString != "2.4.1" ||
-                WinDivertNative.NativeCacheVersion != "v2.4.1" ||
-                WintunNative.NativeCacheVersion != "v2.4.1")
+            if (NetPulseBuild.ShortVersion != "2.5.0" ||
+                NetPulseBuild.Version != "2.5.0.0" ||
+                NetPulseBuild.SemVer != "2.5.0" ||
+                IspStrategyCore.CacheVersionString != "2.5.0" ||
+                WinDivertNative.NativeCacheVersion != "v2.5.0" ||
+                WintunNative.NativeCacheVersion != "v2.5.0")
             {
-                throw new Exception("NetPulse v2.4.1 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
+                throw new Exception("NetPulse v2.5.0 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
                     ", ver=" + NetPulseBuild.Version + ", wd=" + WinDivertNative.NativeCacheVersion + ", wt=" + WintunNative.NativeCacheVersion);
             }
 
@@ -8840,9 +8888,9 @@ namespace NetPulse.Bypass
 
         private static void RunV65FullParityAcceleratorVpnAndP0FixTests(TextWriter log)
         {
-            // 1. Version & Build Constants (strictly 2.4.1)
+            // 1. Version & Build Constants (strictly 2.5.0)
             string sv = NetPulseBuild.ShortVersion;
-            if (sv != "2.4.1" ||
+            if (sv != "2.5.0" ||
                 NetPulseBuild.SemVer != sv ||
                 NetPulseBuild.Version != sv + ".0" ||
                 IspStrategyCore.CacheVersionString != sv ||
@@ -9725,7 +9773,7 @@ namespace NetPulse.Bypass
                     if (IspStrategyCore.GetRotationCountForTest("discord.com") != 1)
                         throw new Exception("Delayed RST on already-rotated 4-tuple double-rotated IspStrategyCore!");
 
-                    // Brand-new socket (fresh 4-tuple, port 61202) MUST receive S2 (not S5!)
+                    // Brand-new socket (fresh 4-tuple, port 61202) MUST receive S2 ExactSeqBadSumDisorder (orthogonal ladder { S1, S2, S6, S4, S3, S5, S0 }: S1 -> S2 -> S6 -> S4!)
                     byte[] rawDcFresh = BuildSyntheticIpv4TcpPacket(cliIp, dcIp, 61202, 443,
                         0x72000000u, 0x82000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, dcCh);
                     ParsedPacket pDcFresh;
@@ -10305,9 +10353,9 @@ namespace NetPulse.Bypass
 
         private static void RunV67Tls13StackTest(TextWriter log)
         {
-            // Verify build version constants stay pinned to 2.4.1
+            // Verify build version constants stay pinned to 2.5.0
             string svTls = NetPulseBuild.ShortVersion;
-            if (svTls != "2.4.1" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
+            if (svTls != "2.5.0" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
                 throw new Exception("Version drift detected: " + NetPulseBuild.Version);
 
             // Verify TLS 1.3 helper: Win11/Server2022+ enables Tls13 (12288) | Tls12; Win10/Win7 safely falls back to Tls12
@@ -13650,51 +13698,54 @@ namespace NetPulse.Bypass
                 uint workingGgcIp = (95u << 24) | (181u << 16) | (16u << 8) | 14u;   // 95.181.16.14 (sn-xapbiu-ov1e)
                 uint deadStockholmIp = (173u << 24) | (194u << 16) | (164u << 8) | 213u; // 173.194.164.213 (sn-aj5goc-5j)
 
-                // Single transient timeout -> MUST NOT blackhole!
+                // Single transient timeout -> MUST NOT blackhole! (v2.5.0: Google/GGC IPs are host-keyed in IsSharedAnycastCdnIpv4)
                 IspStrategyCore.RecordBlackholedTcp443Ip(workingGgcIp, ggcOv1e);
-                if (IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp))
+                if (IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp, ggcOv1e))
                     throw new Exception("Single transient failure illegally blackholed working local GGC 95.181.16.14!");
 
                 // Another isolated failure after >45s strike window -> STILL MUST NOT blackhole!
                 bhNow += TimeSpan.FromSeconds(46).Ticks;
                 IspStrategyCore.RecordBlackholedTcp443Ip(workingGgcIp, ggcOv1e);
-                if (IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp))
+                if (IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp, ggcOv1e))
                     throw new Exception("Failure after >45s strike window illegally blackholed working GGC 95.181.16.14!");
 
-                // 2nd consecutive failure within 45s -> marks blackholed for exactly 600s!
+                // 2nd consecutive failure within 45s -> marks (ip, host) blackholed for exactly 600s without poisoning unrelated hosts!
                 bhNow += TimeSpan.FromSeconds(5).Ticks;
                 IspStrategyCore.RecordBlackholedTcp443Ip(workingGgcIp, ggcOv1e);
-                if (!IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp))
+                if (!IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp, ggcOv1e))
                     throw new Exception("2 consecutive failures within 45s did not mark IP blackholed!");
+                if (IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp, "rr9---sn-other.googlevideo.com"))
+                    throw new Exception("Shared Google/GGC blackhole leaked across unrelated host!");
 
                 bhNow += TimeSpan.FromSeconds(599).Ticks;
-                if (!IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp))
+                if (!IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp, ggcOv1e, false))
                     throw new Exception("Blackhole expired prematurely at 599s (< 600s TTL)!");
 
                 bhNow += TimeSpan.FromSeconds(2).Ticks; // 601s > 600s TTL
-                if (IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp))
+                if (IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp, ggcOv1e, false))
                     throw new Exception("Blackhole did not expire at 601s (> 600s TTL)!");
 
                 // Dead Stockholm IP: 2 consecutive misses -> blackholed -> immediate clear via ClearBlackholedTcp443Ip!
-                IspStrategyCore.RecordBlackholedTcp443Ip(deadStockholmIp, "rr5---sn-aj5goc-5j.googlevideo.com");
-                if (IspStrategyCore.IsBlackholedTcp443Ip(deadStockholmIp))
+                string stockholmHost = "rr5---sn-aj5goc-5j.googlevideo.com";
+                IspStrategyCore.RecordBlackholedTcp443Ip(deadStockholmIp, stockholmHost);
+                if (IspStrategyCore.IsBlackholedTcp443Ip(deadStockholmIp, stockholmHost))
                     throw new Exception("1st strike prematurely blackholed Stockholm IP");
                 bhNow += TimeSpan.FromSeconds(2).Ticks;
-                IspStrategyCore.RecordBlackholedTcp443Ip(deadStockholmIp, "rr5---sn-aj5goc-5j.googlevideo.com");
-                if (!IspStrategyCore.IsBlackholedTcp443Ip(deadStockholmIp))
+                IspStrategyCore.RecordBlackholedTcp443Ip(deadStockholmIp, stockholmHost);
+                if (!IspStrategyCore.IsBlackholedTcp443Ip(deadStockholmIp, stockholmHost))
                     throw new Exception("2nd consecutive strike failed to blackhole dead Stockholm IP");
                 IspStrategyCore.ClearBlackholedTcp443Ip(deadStockholmIp);
-                if (IspStrategyCore.IsBlackholedTcp443Ip(deadStockholmIp))
+                if (IspStrategyCore.IsBlackholedTcp443Ip(deadStockholmIp, stockholmHost))
                     throw new Exception("ClearBlackholedTcp443Ip did not immediately clear blackhole!");
 
                 // Confirmed strategy success (ServerHello) MUST also immediately clear blackhole!
                 IspStrategyCore.RecordBlackholedTcp443Ip(workingGgcIp, ggcOv1e);
                 bhNow += TimeSpan.FromSeconds(1).Ticks;
                 IspStrategyCore.RecordBlackholedTcp443Ip(workingGgcIp, ggcOv1e);
-                if (!IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp))
+                if (!IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp, ggcOv1e))
                     throw new Exception("Expected workingGgcIp blackholed after 2 consecutive strikes");
                 IspStrategyCore.RecordStrategySuccess(ggcOv1e, "95.181.16.14", KernelTlsStrategy.ExactSeqBadAckSplit);
-                if (IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp))
+                if (IspStrategyCore.IsBlackholedTcp443Ip(workingGgcIp, ggcOv1e))
                     throw new Exception("RecordStrategySuccess did not immediately clear TCP 443 blackhole!");
             }
             finally
@@ -14600,16 +14651,16 @@ namespace NetPulse.Bypass
 
         private static void RunTest64_NetPulseV2WarpSoundCloudAndUiRedesign(TextWriter log)
         {
-            // 1. Version & branding strictly NetPulse 2.4.1 (2.4.1 / 2.4.1.0 / v2.4.1)
-            if (NetPulseBuild.ShortVersion != "2.4.1" ||
-                NetPulseBuild.Version != "2.4.1.0" ||
-                NetPulseBuild.SemVer != "2.4.1" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.4.1" ||
-                WinDivertNative.NativeCacheVersion != "v2.4.1" ||
-                WintunNative.NativeCacheVersion != "v2.4.1" ||
-                WintunHybridEngine.GetEngineVersion() != "2.4.1")
+            // 1. Version & branding strictly NetPulse 2.5.0 (2.5.0 / 2.5.0.0 / v2.5.0)
+            if (NetPulseBuild.ShortVersion != "2.5.0" ||
+                NetPulseBuild.Version != "2.5.0.0" ||
+                NetPulseBuild.SemVer != "2.5.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.5.0" ||
+                WinDivertNative.NativeCacheVersion != "v2.5.0" ||
+                WintunNative.NativeCacheVersion != "v2.5.0" ||
+                WintunHybridEngine.GetEngineVersion() != "2.5.0")
             {
-                throw new Exception("NetPulse v2.4.1 branding/version constants mismatch: " + NetPulseBuild.DisplayName + " / " + NetPulseBuild.Version);
+                throw new Exception("NetPulse v2.5.0 branding/version constants mismatch: " + NetPulseBuild.DisplayName + " / " + NetPulseBuild.Version);
             }
 
             // 2. SoundCloud 5-domain end-to-end coverage (DoH, SVCB-strip, Desync, Wintun NRPT, Smart PAC)
@@ -15215,8 +15266,8 @@ namespace NetPulse.Bypass
 
         private static void RunTest68_NetPulseV213PureNativeUniversalBypassDohTcpWarpAndTelemetry(TextWriter log)
         {
-            // 1. v2.4.1 Pure-Native Engine (zero WARP/MASQUE runtime, version 2.4.1)
-            if (WintunHybridEngine.GetEngineVersion() != "2.4.1" ||
+            // 1. v2.5.0 Pure-Native Engine (zero WARP/MASQUE runtime, version 2.5.0)
+            if (WintunHybridEngine.GetEngineVersion() != "2.5.0" ||
                 WintunHybridEngine.WintunRingCapacity != 0x1000000)
             {
                 throw new Exception("v2.3.0 WintunHybridEngine native version or ring capacity mismatch");
@@ -15726,8 +15777,8 @@ namespace NetPulse.Bypass
         private static void RunTest69_NetPulseV214CertSafeUniversalYoutubeRescueAndZeroLagGames(TextWriter log)
         {
             // 1. Version bump & PlainIntact-first / SingleRecordOnly policy invariants (v2.3.0: 120ms bank/WAF, 0ms stagger, 80ms game stagger)
-            if (NetPulseBuild.ShortVersion != "2.4.1" || NetPulseBuild.Version != "2.4.1.0" ||
-                IspStrategyCore.CacheVersionString != "2.4.1")
+            if (NetPulseBuild.ShortVersion != "2.5.0" || NetPulseBuild.Version != "2.5.0.0" ||
+                IspStrategyCore.CacheVersionString != "2.5.0")
             {
                 throw new Exception("NetPulse v2.3.0 version constants mismatch: " +
                     NetPulseBuild.ShortVersion + " / " + NetPulseBuild.Version + " / " + IspStrategyCore.CacheVersionString);
@@ -16001,14 +16052,14 @@ namespace NetPulse.Bypass
 
         private static void RunTest70_NetPulseV220AuditFixesAndReleaseVerification(TextWriter log)
         {
-            // 1. Version bump pinned to 2.4.1 / 2.4.1.0 / v2.4.1
-            if (NetPulseBuild.ShortVersion != "2.4.1" ||
-                NetPulseBuild.Version != "2.4.1.0" ||
-                NetPulseBuild.SemVer != "2.4.1" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.4.1" ||
-                IspStrategyCore.CacheVersionString != "2.4.1" ||
-                WinDivertNative.NativeCacheVersion != "v2.4.1" ||
-                WintunNative.NativeCacheVersion != "v2.4.1")
+            // 1. Version bump pinned to 2.5.0 / 2.5.0.0 / v2.5.0
+            if (NetPulseBuild.ShortVersion != "2.5.0" ||
+                NetPulseBuild.Version != "2.5.0.0" ||
+                NetPulseBuild.SemVer != "2.5.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.5.0" ||
+                IspStrategyCore.CacheVersionString != "2.5.0" ||
+                WinDivertNative.NativeCacheVersion != "v2.5.0" ||
+                WintunNative.NativeCacheVersion != "v2.5.0")
             {
                 throw new Exception("NetPulse v2.3.0 version constant mismatch");
             }
@@ -16423,14 +16474,14 @@ namespace NetPulse.Bypass
 
         private static void RunTest71_NetPulseV221BackgroundStabilityAndZeroWindowFix(TextWriter log)
         {
-            // 1. Version bump strictly 2.4.1 / 2.4.1.0 / v2.4.1
-            if (NetPulseBuild.ShortVersion != "2.4.1" ||
-                NetPulseBuild.Version != "2.4.1.0" ||
-                NetPulseBuild.SemVer != "2.4.1" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.4.1" ||
-                IspStrategyCore.CacheVersionString != "2.4.1" ||
-                WinDivertNative.NativeCacheVersion != "v2.4.1" ||
-                WintunNative.NativeCacheVersion != "v2.4.1")
+            // 1. Version bump strictly 2.5.0 / 2.5.0.0 / v2.5.0
+            if (NetPulseBuild.ShortVersion != "2.5.0" ||
+                NetPulseBuild.Version != "2.5.0.0" ||
+                NetPulseBuild.SemVer != "2.5.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.5.0" ||
+                IspStrategyCore.CacheVersionString != "2.5.0" ||
+                WinDivertNative.NativeCacheVersion != "v2.5.0" ||
+                WintunNative.NativeCacheVersion != "v2.5.0")
             {
                 throw new Exception("NetPulse v2.3.0 version constant mismatch!");
             }
@@ -17105,17 +17156,17 @@ namespace NetPulse.Bypass
 
         private static void RunTest72_NetPulseV222YoutubeV7ParityAnd4CarrierWarp(TextWriter log)
         {
-            // 1. Version bump strictly 2.4.1 / 2.4.1.0 / v2.4.1
-            if (NetPulseBuild.ShortVersion != "2.4.1" ||
-                NetPulseBuild.Version != "2.4.1.0" ||
-                NetPulseBuild.SemVer != "2.4.1" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.4.1" ||
-                IspStrategyCore.CacheVersionString != "2.4.1" ||
-                WinDivertNative.NativeCacheVersion != "v2.4.1" ||
-                WintunNative.NativeCacheVersion != "v2.4.1" ||
-                WintunHybridEngine.GetEngineVersion() != "2.4.1")
+            // 1. Version bump strictly 2.5.0 / 2.5.0.0 / v2.5.0
+            if (NetPulseBuild.ShortVersion != "2.5.0" ||
+                NetPulseBuild.Version != "2.5.0.0" ||
+                NetPulseBuild.SemVer != "2.5.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.5.0" ||
+                IspStrategyCore.CacheVersionString != "2.5.0" ||
+                WinDivertNative.NativeCacheVersion != "v2.5.0" ||
+                WintunNative.NativeCacheVersion != "v2.5.0" ||
+                WintunHybridEngine.GetEngineVersion() != "2.5.0")
             {
-                throw new Exception("NetPulse v2.4.1 version constant mismatch!");
+                throw new Exception("NetPulse v2.5.0 version constant mismatch!");
             }
 
             // 2. DohResolver v2.3.0: Google ECS geo-steering + snappy YouTube/GGC hedge (30ms cluster-pinned, <=65ms YouTube)
@@ -18111,19 +18162,28 @@ namespace NetPulse.Bypass
                     }
                 }
 
-                // 2. TryComputeSafeAutoTtlForBurst +4 safety margin
+                // 2. TryComputeSafeAutoTtlForBurst +4 safety margin & VerifiedForwardMinHops fail-closed guard
                 int estTspu74 = IspStrategyCore.ActiveProfile != null ? IspStrategyCore.ActiveProfile.EstimatedTspuHop : 0;
                 if (estTspu74 != 6)
                     throw new Exception("Expected sanitized EstimatedTspuHop == 6, got " + estTspu74);
                 byte safeHopTtl74;
+                byte okHopsMin = (byte)(estTspu74 + 4);
+                byte okHopsWide = (byte)(estTspu74 + 8);
+                IspStrategyCore.SetVerifiedForwardMinHops(0);
+                if (PacketDesyncCodec.TryComputeSafeAutoTtlForBurst(6, okHopsMin, out safeHopTtl74))
+                    throw new Exception("TryComputeSafeAutoTtlForBurst must fail closed when VerifiedForwardMinHops == 0, got ttl=" + safeHopTtl74);
+                if (PacketDesyncCodec.TryComputeSafeAutoTtlForBurst(12, okHopsWide, out safeHopTtl74))
+                    throw new Exception("TryComputeSafeAutoTtlForBurst must fail closed at wide measuredHops when VerifiedForwardMinHops == 0, got ttl=" + safeHopTtl74);
+                IspStrategyCore.SetVerifiedForwardMinHops(estTspu74 + 3);
+                if (PacketDesyncCodec.TryComputeSafeAutoTtlForBurst(6, okHopsMin, out safeHopTtl74))
+                    throw new Exception("TryComputeSafeAutoTtlForBurst must fail closed when VerifiedForwardMinHops < estTspu+4, got ttl=" + safeHopTtl74);
+                IspStrategyCore.SetVerifiedForwardMinHops(estTspu74 + 4);
                 if (PacketDesyncCodec.TryComputeSafeAutoTtlForBurst(6, (byte)(estTspu74 + 2), out safeHopTtl74))
                     throw new Exception("TryComputeSafeAutoTtlForBurst must return false at measuredHops=estTspu+2, got ttl=" + safeHopTtl74);
                 if (PacketDesyncCodec.TryComputeSafeAutoTtlForBurst(6, (byte)(estTspu74 + 3), out safeHopTtl74))
                     throw new Exception("TryComputeSafeAutoTtlForBurst must return false at measuredHops=estTspu+3, got ttl=" + safeHopTtl74);
-                byte okHopsMin = (byte)(estTspu74 + 4);
                 if (!PacketDesyncCodec.TryComputeSafeAutoTtlForBurst(6, okHopsMin, out safeHopTtl74) || safeHopTtl74 > okHopsMin - 4)
                     throw new Exception("TryComputeSafeAutoTtlForBurst failed at measuredHops=estTspu+4! ttl=" + safeHopTtl74);
-                byte okHopsWide = (byte)(estTspu74 + 8);
                 if (!PacketDesyncCodec.TryComputeSafeAutoTtlForBurst(12, okHopsWide, out safeHopTtl74) || safeHopTtl74 > okHopsWide - 4)
                     throw new Exception("TryComputeSafeAutoTtlForBurst failed at measuredHops=estTspu+8! ttl=" + safeHopTtl74);
             }
@@ -18204,11 +18264,11 @@ namespace NetPulse.Bypass
                 if (aliveMap74 != null) aliveMap74.TryRemove(testIp74, out rm74);
             }
 
-            // 5. IspStrategyCore v2.4.1 CacheSchemaVersion == 7, schema-6->7 auto-heal & winSums dominant ranking
-            if (IspStrategyCore.CacheSchemaVersion != 7)
-                throw new Exception("Expected IspStrategyCore.CacheSchemaVersion == 7, got " + IspStrategyCore.CacheSchemaVersion);
+            // 5. IspStrategyCore v2.5.0 CacheSchemaVersion == 8, schema-6->8 auto-heal, VerifiedForwardMinHops reset & winSums dominant ranking
+            if (IspStrategyCore.CacheSchemaVersion != 8)
+                throw new Exception("Expected IspStrategyCore.CacheSchemaVersion == 8, got " + IspStrategyCore.CacheSchemaVersion);
 
-            string tmpV7Cache74 = Path.Combine(Path.GetTempPath(), "np_v241_schema6_" + Guid.NewGuid().ToString("N") + ".json");
+            string tmpV7Cache74 = Path.Combine(Path.GetTempPath(), "np_v250_schema6_" + Guid.NewGuid().ToString("N") + ".json");
             long now74 = DateTime.UtcNow.Ticks;
             long thrExp74 = now74 + TimeSpan.FromHours(1).Ticks;
             string schema6Json74 =
@@ -18220,6 +18280,7 @@ namespace NetPulse.Bypass
                 "        \"networkFingerprint\": \"v241-heal-net\",\n" +
                 "        \"ispCoreMaxHop\": 4,\n" +
                 "        \"estimatedTspuHop\": 6,\n" +
+                "        \"verifiedForwardMinHops\": 14,\n" +
                 "        \"activeMtu\": 1500,\n" +
                 "        \"directQuicBlocked\": true,\n" +
                 "        \"has16KbThrottle\": true,\n" +
@@ -18250,7 +18311,9 @@ namespace NetPulse.Bypass
                 IspStrategyCore.LoadCacheForNetwork("v241-heal-net");
 
                 if (IspStrategyCore.ActiveProfile == null || IspStrategyCore.ActiveProfile.Has16KbThrottle)
-                    throw new Exception("Schema-6->7 migration failed to clear Has16KbThrottle!");
+                    throw new Exception("Schema-6->8 migration failed to clear Has16KbThrottle!");
+                if (IspStrategyCore.ActiveProfile.VerifiedForwardMinHops != 0)
+                    throw new Exception("Schema-6->8 migration failed to reset VerifiedForwardMinHops to 0, got " + IspStrategyCore.ActiveProfile.VerifiedForwardMinHops);
 
                 System.Reflection.FieldInfo targetsFld74 = typeof(IspStrategyCore).GetField("_targets", bindStatic74);
                 System.Collections.IDictionary targetsDict74 = targetsFld74 != null ? targetsFld74.GetValue(null) as System.Collections.IDictionary : null;
@@ -18299,7 +18362,689 @@ namespace NetPulse.Bypass
                 throw new Exception("TelegramWssFront.IsDirectFastTlsTelegramEdge mismatch for .220/.50!");
             }
 
-            log.WriteLine("[PASS] 74. NetPulse v2.4.1 (Pure S2/S1/S3 Isolation, 180s/2-Attempt GGC SYN Confirm, 45s GGC Wire TTL, Schema-7 Auto-Heal & winSums Ranking, IPv6 ICMPv6 Fallback & Direct .220 TLS) verified");
+            log.WriteLine("[PASS] 74. NetPulse v2.4.1 (Pure S2/S1/S3 Isolation, 180s/2-Attempt GGC SYN Confirm, 45s GGC Wire TTL, Schema-8 Auto-Heal & winSums Ranking, IPv6 ICMPv6 Fallback & Direct .220 TLS) verified");
+        }
+
+        private static byte[] BuildPqMlKemClientHello75(string sniHost, int totalRecordLen, byte[] trailingBytes)
+        {
+            byte[] hostBytes = Encoding.ASCII.GetBytes(sniHost);
+            byte[] sniExt = new byte[9 + hostBytes.Length];
+            sniExt[0] = 0x00; sniExt[1] = 0x00;
+            int sniExtBody = 5 + hostBytes.Length;
+            sniExt[2] = (byte)((sniExtBody >> 8) & 0xFF);
+            sniExt[3] = (byte)(sniExtBody & 0xFF);
+            int sniListLen = 3 + hostBytes.Length;
+            sniExt[4] = (byte)((sniListLen >> 8) & 0xFF);
+            sniExt[5] = (byte)(sniListLen & 0xFF);
+            sniExt[6] = 0x00;
+            sniExt[7] = (byte)((hostBytes.Length >> 8) & 0xFF);
+            sniExt[8] = (byte)(hostBytes.Length & 0xFF);
+            Buffer.BlockCopy(hostBytes, 0, sniExt, 9, hostBytes.Length);
+
+            byte[] supVerExt = new byte[] { 0x00, 0x2B, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03 };
+            // supported_groups: X25519MLKEM768 (0x11EC) + X25519 (0x001D)
+            byte[] supGrpExt = new byte[] { 0x00, 0x0A, 0x00, 0x06, 0x00, 0x04, 0x11, 0xEC, 0x00, 0x1D };
+
+            int mlkemShareLen = 1216;
+            int ksEntryLen = 4 + mlkemShareLen;
+            int ksListLen = ksEntryLen;
+            int ksExtBodyLen = 2 + ksListLen;
+            byte[] ksExt = new byte[4 + ksExtBodyLen];
+            ksExt[0] = 0x00; ksExt[1] = 0x33;
+            ksExt[2] = (byte)((ksExtBodyLen >> 8) & 0xFF);
+            ksExt[3] = (byte)(ksExtBodyLen & 0xFF);
+            ksExt[4] = (byte)((ksListLen >> 8) & 0xFF);
+            ksExt[5] = (byte)(ksListLen & 0xFF);
+            ksExt[6] = 0x11; ksExt[7] = 0xEC;
+            ksExt[8] = (byte)((mlkemShareLen >> 8) & 0xFF);
+            ksExt[9] = (byte)(mlkemShareLen & 0xFF);
+            for (int i = 0; i < mlkemShareLen; i++)
+            {
+                ksExt[10 + i] = (byte)((i * 13 + 7) & 0xFF);
+            }
+
+            int fixedBytesBeforeExts = 5 + 4 + 2 + 32 + 33 + 10 + 2 + 2;
+            int extsWithoutPad = sniExt.Length + supVerExt.Length + supGrpExt.Length + ksExt.Length;
+            int padDataLen = totalRecordLen - fixedBytesBeforeExts - extsWithoutPad - 4;
+            if (padDataLen < 0)
+                throw new Exception("BuildPqMlKemClientHello75 target totalRecordLen too small: " + totalRecordLen);
+
+            int totalExtsLen = extsWithoutPad + 4 + padDataLen;
+            int hsBodyLen = 2 + 32 + 33 + 10 + 2 + 2 + totalExtsLen;
+            int recLen = 4 + hsBodyLen;
+            int trailLen = trailingBytes != null ? trailingBytes.Length : 0;
+            byte[] buf = new byte[5 + recLen + trailLen];
+
+            int p = 0;
+            buf[p++] = 0x16; buf[p++] = 0x03; buf[p++] = 0x01;
+            buf[p++] = (byte)((recLen >> 8) & 0xFF);
+            buf[p++] = (byte)(recLen & 0xFF);
+            buf[p++] = 0x01;
+            buf[p++] = (byte)((hsBodyLen >> 16) & 0xFF);
+            buf[p++] = (byte)((hsBodyLen >> 8) & 0xFF);
+            buf[p++] = (byte)(hsBodyLen & 0xFF);
+            buf[p++] = 0x03; buf[p++] = 0x03;
+            for (int i = 0; i < 32; i++) buf[p++] = (byte)((i * 7 + 3) & 0xFF);
+            buf[p++] = 0x20;
+            for (int i = 0; i < 32; i++) buf[p++] = (byte)((i * 5 + 11) & 0xFF);
+            buf[p++] = 0x00; buf[p++] = 0x08;
+            buf[p++] = 0x13; buf[p++] = 0x01;
+            buf[p++] = 0x13; buf[p++] = 0x02;
+            buf[p++] = 0x13; buf[p++] = 0x03;
+            buf[p++] = 0xC0; buf[p++] = 0x2F;
+            buf[p++] = 0x01; buf[p++] = 0x00;
+            buf[p++] = (byte)((totalExtsLen >> 8) & 0xFF);
+            buf[p++] = (byte)(totalExtsLen & 0xFF);
+            Buffer.BlockCopy(sniExt, 0, buf, p, sniExt.Length); p += sniExt.Length;
+            Buffer.BlockCopy(supVerExt, 0, buf, p, supVerExt.Length); p += supVerExt.Length;
+            Buffer.BlockCopy(supGrpExt, 0, buf, p, supGrpExt.Length); p += supGrpExt.Length;
+            Buffer.BlockCopy(ksExt, 0, buf, p, ksExt.Length); p += ksExt.Length;
+            buf[p++] = 0x00; buf[p++] = 0x15;
+            buf[p++] = (byte)((padDataLen >> 8) & 0xFF);
+            buf[p++] = (byte)(padDataLen & 0xFF);
+            for (int i = 0; i < padDataLen; i++) buf[p++] = (byte)((i * 3 + 1) & 0xFF);
+            if (trailLen > 0)
+            {
+                Buffer.BlockCopy(trailingBytes, 0, buf, p, trailLen);
+                p += trailLen;
+            }
+            if (p != buf.Length)
+                throw new Exception("BuildPqMlKemClientHello75 length mismatch: " + p + " != " + buf.Length);
+            return buf;
+        }
+
+        private static bool ReadExactBytes75(Socket sock, byte[] buf, int offset, int count)
+        {
+            int read = 0;
+            while (read < count)
+            {
+                int n = sock.Receive(buf, offset + read, count - read, SocketFlags.None);
+                if (n <= 0) return false;
+                read += n;
+            }
+            return true;
+        }
+
+        private static byte[] ReadMicroTlsHelloPayload75(Socket sock, int expectedPayloadLen, out int firstRecLen, out bool leakedFullDomain)
+        {
+            firstRecLen = -1;
+            leakedFullDomain = false;
+            byte[] hdr = new byte[5];
+            byte[] assembled = new byte[expectedPayloadLen];
+            int assembledLen = 0;
+            int recCount = 0;
+            while (assembledLen < expectedPayloadLen)
+            {
+                if (!ReadExactBytes75(sock, hdr, 0, 5))
+                    throw new Exception("Mock Server B EOF reading TLS record header at " + assembledLen + "/" + expectedPayloadLen);
+                if (hdr[0] != 0x16 || hdr[1] != 0x03 || hdr[2] != 0x01)
+                    throw new Exception("Mock Server B saw invalid TLS record header: " + hdr[0] + " " + hdr[1] + " " + hdr[2]);
+                int rLen = ((hdr[3] & 0xFF) << 8) | (hdr[4] & 0xFF);
+                if (rLen <= 0 || rLen > 512 || assembledLen + rLen > expectedPayloadLen)
+                    throw new Exception("Mock Server B saw invalid micro-TLS record length: " + rLen);
+                if (recCount == 0) firstRecLen = rLen;
+                recCount++;
+                byte[] chunk = new byte[rLen];
+                if (!ReadExactBytes75(sock, chunk, 0, rLen))
+                    throw new Exception("Mock Server B EOF reading TLS record payload len=" + rLen);
+                string ascii = Encoding.ASCII.GetString(chunk, 0, rLen);
+                if (ascii.IndexOf("googlevideo.com", StringComparison.OrdinalIgnoreCase) >= 0)
+                    leakedFullDomain = true;
+                Buffer.BlockCopy(chunk, 0, assembled, assembledLen, rLen);
+                assembledLen += rLen;
+            }
+            return assembled;
+        }
+
+        private static int FindFreeLoopbackPort75()
+        {
+            TcpListener probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            try
+            {
+                return ((IPEndPoint)probe.LocalEndpoint).Port;
+            }
+            finally
+            {
+                try { probe.Stop(); } catch { }
+            }
+        }
+
+        private static void RunHyperHedgeScenario75(
+            string label,
+            bool leg1FatalAlert,
+            byte[] pqHelloNoTrail,
+            byte[] expectedServerHello,
+            byte[] expectedPayload512k)
+        {
+            TcpListener mockListener = new TcpListener(IPAddress.Loopback, 0);
+            HyperDesyncReframer reframer = null;
+            ManualResetEventSlim stopEvent = new ManualResetEventSlim(false);
+            string serverErr = null;
+            int connCounter = 0;
+            int leg1Seen = 0;
+            int leg2Verified = 0;
+            int expectedHsPayloadLen = pqHelloNoTrail.Length - 5;
+
+            try
+            {
+                mockListener.Start(16);
+                int mockPort = ((IPEndPoint)mockListener.LocalEndpoint).Port;
+
+                Thread acceptThread = new Thread(delegate()
+                {
+                    while (!stopEvent.IsSet)
+                    {
+                        Socket s = null;
+                        try
+                        {
+                            s = mockListener.AcceptSocket();
+                        }
+                        catch
+                        {
+                            break;
+                        }
+                        int myIdx = Interlocked.Increment(ref connCounter);
+                        Socket sockRef = s;
+                        ThreadPool.QueueUserWorkItem(delegate(object unused)
+                        {
+                            try
+                            {
+                                sockRef.NoDelay = true;
+                                sockRef.ReceiveTimeout = 2000;
+                                sockRef.SendTimeout = 2000;
+                                if (myIdx == 1)
+                                {
+                                    Interlocked.Exchange(ref leg1Seen, 1);
+                                    byte[] drain = new byte[4096];
+                                    try { sockRef.Receive(drain); } catch { }
+                                    if (leg1FatalAlert)
+                                    {
+                                        byte[] alert = new byte[] { 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x32 };
+                                        try { sockRef.Send(alert); } catch { }
+                                        Thread.Sleep(40);
+                                    }
+                                    else
+                                    {
+                                        stopEvent.Wait(450);
+                                    }
+                                }
+                                else if (myIdx == 2)
+                                {
+                                    int firstRecLen;
+                                    bool leaked;
+                                    byte[] assembled = ReadMicroTlsHelloPayload75(sockRef, expectedHsPayloadLen, out firstRecLen, out leaked);
+                                    if (firstRecLen != 2)
+                                        throw new Exception("Mock Server B expected Record 1 len == 2, got " + firstRecLen);
+                                    if (leaked)
+                                        throw new Exception("Mock Server B saw full googlevideo.com inside one TLS record!");
+                                    for (int i = 0; i < expectedHsPayloadLen; i++)
+                                    {
+                                        if (assembled[i] != pqHelloNoTrail[5 + i])
+                                            throw new Exception("Mock Server B payload mismatch at byte " + i);
+                                    }
+                                    Interlocked.Exchange(ref leg2Verified, 1);
+
+                                    int sent = 0;
+                                    while (sent < expectedServerHello.Length)
+                                    {
+                                        int n = sockRef.Send(expectedServerHello, sent, expectedServerHello.Length - sent, SocketFlags.None);
+                                        if (n <= 0) throw new Exception("Mock Server B failed sending ServerHello");
+                                        sent += n;
+                                    }
+                                    sent = 0;
+                                    while (sent < expectedPayload512k.Length)
+                                    {
+                                        int n = sockRef.Send(expectedPayload512k, sent, expectedPayload512k.Length - sent, SocketFlags.None);
+                                        if (n <= 0) throw new Exception("Mock Server B failed sending 512KB payload");
+                                        sent += n;
+                                    }
+                                    try { sockRef.Shutdown(SocketShutdown.Send); } catch { }
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                Interlocked.CompareExchange(ref serverErr, ex.Message, null);
+                            }
+                            finally
+                            {
+                                try { sockRef.Close(); } catch { }
+                            }
+                        });
+                    }
+                });
+                acceptThread.IsBackground = true;
+                acceptThread.Start();
+
+                reframer = new HyperDesyncReframer(delegate(ushort clientPort) { return 0x7F000001u; });
+                reframer.AllowLoopbackTargetForTest = true;
+                reframer.TargetPortOverrideForTest = mockPort;
+                reframer.HedgeDelayMsOverrideForTest = 60;
+                reframer.RaceTimeoutMsOverrideForTest = 2000;
+
+                bool started = false;
+                for (int attempt = 0; attempt < 5 && !started; attempt++)
+                {
+                    int listenPort = FindFreeLoopbackPort75();
+                    started = reframer.Start(listenPort);
+                }
+                if (!started)
+                    throw new Exception("HyperDesyncReframer failed to start on loopback ephemeral port for " + label);
+
+                int totalExpected = expectedServerHello.Length + expectedPayload512k.Length;
+                byte[] rxTotal = new byte[totalExpected];
+                int rxPos = 0;
+                using (Socket client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                {
+                    client.NoDelay = true;
+                    client.ReceiveTimeout = 3000;
+                    client.SendTimeout = 2000;
+                    client.Connect(IPAddress.Loopback, reframer.Port);
+                    int txPos = 0;
+                    while (txPos < pqHelloNoTrail.Length)
+                    {
+                        int n = client.Send(pqHelloNoTrail, txPos, pqHelloNoTrail.Length - txPos, SocketFlags.None);
+                        if (n <= 0) throw new Exception("Client failed sending PQ ClientHello");
+                        txPos += n;
+                    }
+                    while (rxPos < totalExpected)
+                    {
+                        int n = client.Receive(rxTotal, rxPos, totalExpected - rxPos, SocketFlags.None);
+                        if (n <= 0) break;
+                        rxPos += n;
+                    }
+                }
+
+                string errSnapshot = Volatile.Read(ref serverErr);
+                if (!string.IsNullOrEmpty(errSnapshot))
+                    throw new Exception("[" + label + "] Mock server error: " + errSnapshot);
+                if (Volatile.Read(ref leg1Seen) != 1 || Volatile.Read(ref leg2Verified) != 1)
+                    throw new Exception("[" + label + "] Expected Leg 1 seen & Leg 2 verified, got leg1=" + leg1Seen + " leg2=" + leg2Verified);
+                if (rxPos != totalExpected)
+                    throw new Exception("[" + label + "] Expected " + totalExpected + "B from splice, got " + rxPos + "B");
+                for (int i = 0; i < expectedServerHello.Length; i++)
+                {
+                    if (rxTotal[i] != expectedServerHello[i])
+                        throw new Exception("[" + label + "] ServerHello byte mismatch at " + i);
+                }
+                for (int i = 0; i < expectedPayload512k.Length; i++)
+                {
+                    if (rxTotal[expectedServerHello.Length + i] != expectedPayload512k[i])
+                        throw new Exception("[" + label + "] 512KB splice payload mismatch at " + i);
+                }
+                if (reframer.TotalWinsCount < 1 || reframer.TotalHedgeWinsCount < 1)
+                    throw new Exception("[" + label + "] Expected TotalWinsCount>=1 && TotalHedgeWinsCount>=1, got wins=" +
+                        reframer.TotalWinsCount + " hedgeWins=" + reframer.TotalHedgeWinsCount);
+            }
+            finally
+            {
+                stopEvent.Set();
+                try { mockListener.Stop(); } catch { }
+                if (reframer != null)
+                {
+                    try { reframer.Stop(); } catch { }
+                    try { reframer.Dispose(); } catch { }
+                }
+                HyperDesyncReframer.ClearRegistryForTest();
+                stopEvent.Dispose();
+                try
+                {
+                    System.Reflection.BindingFlags bf = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+                    System.Reflection.FieldInfo aliveFld = typeof(DohResolver).GetField("GgcAliveSiblingsV4", bf);
+                    ConcurrentDictionary<uint, long> aliveMap = aliveFld != null ? aliveFld.GetValue(null) as ConcurrentDictionary<uint, long> : null;
+                    long rm;
+                    if (aliveMap != null) aliveMap.TryRemove(0x7F000001u, out rm);
+                }
+                catch { }
+            }
+        }
+
+        private static void RunTest75_NetPulseV250HyperDesyncDualLayerAndCalibrator(TextWriter log)
+        {
+            const string ggcHost75 = "rr2---sn-xapbiu-ov1e.googlevideo.com";
+
+            // 1. HyperDesyncReframer.BuildMicroTlsClientHelloRecords byte-exact transcript integrity on 1940B PQ ClientHello
+            byte[] trailing75 = new byte[] { 0x17, 0x03, 0x03, 0x00, 0x0A, 0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+            byte[] pqWithTrail75 = BuildPqMlKemClientHello75(ggcHost75, 1940, trailing75);
+            int recLen75 = ((pqWithTrail75[3] & 0xFF) << 8) | (pqWithTrail75[4] & 0xFF);
+            int recEnd75 = 5 + recLen75;
+            if (recEnd75 != 1940)
+                throw new Exception("Synthetic PQ ClientHello record length expected 1940, got " + recEnd75);
+
+            string sniOut75;
+            byte[] microOut75 = HyperDesyncReframer.BuildMicroTlsClientHelloRecords(pqWithTrail75, pqWithTrail75.Length, out sniOut75);
+            if (!string.Equals(sniOut75, ggcHost75, StringComparison.Ordinal))
+                throw new Exception("BuildMicroTlsClientHelloRecords sniHost expected " + ggcHost75 + ", got " + (sniOut75 ?? "null"));
+
+            int parsePos = 0;
+            int recIdx = 0;
+            int microPayloadLimit = microOut75.Length - trailing75.Length;
+            MemoryStream reconstructed = new MemoryStream(recLen75);
+            while (parsePos < microPayloadLimit)
+            {
+                if (parsePos + 5 > microPayloadLimit)
+                    throw new Exception("Truncated micro-TLS record header at " + parsePos);
+                if (microOut75[parsePos] != 0x16 || microOut75[parsePos + 1] != 0x03 || microOut75[parsePos + 2] != 0x01)
+                    throw new Exception("Unexpected micro-TLS record header at idx=" + recIdx + " pos=" + parsePos);
+                int rLen = ((microOut75[parsePos + 3] & 0xFF) << 8) | (microOut75[parsePos + 4] & 0xFF);
+                if (rLen <= 0 || rLen > 512)
+                    throw new Exception("Micro-TLS record len out of bounds (1..512): idx=" + recIdx + " len=" + rLen);
+                if (recIdx == 0 && rLen != 2)
+                    throw new Exception("Micro-TLS Record 1 len expected 2, got " + rLen);
+                if (parsePos + 5 + rLen > microPayloadLimit)
+                    throw new Exception("Micro-TLS record overflows boundary at idx=" + recIdx);
+                string recAscii = Encoding.ASCII.GetString(microOut75, parsePos + 5, rLen);
+                if (recAscii.IndexOf("googlevideo.com", StringComparison.OrdinalIgnoreCase) >= 0)
+                    throw new Exception("Micro-TLS record " + recIdx + " leaked full substring googlevideo.com!");
+                reconstructed.Write(microOut75, parsePos + 5, rLen);
+                parsePos += 5 + rLen;
+                recIdx++;
+            }
+            if (parsePos != microPayloadLimit)
+                throw new Exception("Micro-TLS parser did not align with trailing bytes offset!");
+            byte[] reconBytes = reconstructed.ToArray();
+            if (reconBytes.Length != recLen75)
+                throw new Exception("Reconstructed PQ ClientHello payload len mismatch: " + reconBytes.Length + " != " + recLen75);
+            for (int i = 0; i < recLen75; i++)
+            {
+                if (reconBytes[i] != pqWithTrail75[5 + i])
+                    throw new Exception("Transcript hash byte mismatch at payload index " + i);
+            }
+            for (int i = 0; i < trailing75.Length; i++)
+            {
+                if (microOut75[microPayloadLimit + i] != trailing75[i])
+                    throw new Exception("Trailing byte mismatch at index " + i);
+            }
+
+            // 2. Real loopback end-to-end HyperDesyncReframer silent ECMP hedge & 512KB splice (fatal alert + silent stall)
+            byte[] pqNoTrail75 = BuildPqMlKemClientHello75(ggcHost75, 1940, null);
+            byte[] serverHello75 = new byte[47];
+            serverHello75[0] = 0x16; serverHello75[1] = 0x03; serverHello75[2] = 0x03;
+            serverHello75[3] = 0x00; serverHello75[4] = 0x2A;
+            serverHello75[5] = 0x02; serverHello75[6] = 0x00; serverHello75[7] = 0x00; serverHello75[8] = 0x26;
+            for (int i = 9; i < serverHello75.Length; i++) serverHello75[i] = (byte)(i + 0x30);
+            byte[] payload512k75 = new byte[512 * 1024];
+            for (int i = 0; i < payload512k75.Length; i++) payload512k75[i] = (byte)((i * 31 + 17) & 0xFF);
+
+            RunHyperHedgeScenario75("FatalAlertLeg1", true, pqNoTrail75, serverHello75, payload512k75);
+            RunHyperHedgeScenario75("SilentStallLeg1", false, pqNoTrail75, serverHello75, payload512k75);
+
+            // 3. WinDivertEngine Handle 4 Safe NAT invariant, filter syntax, TLS fatal alert escalation, SYN-alive guard & LSOv2 batch fallback
+            string filterErr75;
+            if (!WinDivertEngine.ValidateFilterSyntax(out filterErr75))
+                throw new Exception("WinDivertEngine.ValidateFilterSyntax failed: " + filterErr75);
+            if (WinDivertEngine.HyperNatCaptureFilter.IndexOf("tcp.SrcPort == 10812", StringComparison.Ordinal) < 0 ||
+                WinDivertEngine.HyperNatCaptureFilter.IndexOf("tcp.DstPort == 443", StringComparison.Ordinal) < 0)
+                throw new Exception("HyperNatCaptureFilter missing tcp.SrcPort == 10812 or tcp.DstPort == 443");
+            if (WinDivertEngine.MainCaptureFilter.IndexOf("tcp.Payload[0] == 0x15", StringComparison.Ordinal) < 0)
+                throw new Exception("MainCaptureFilter missing inbound TLS fatal alert capture (tcp.Payload[0] == 0x15)");
+            IntPtr hErrPtr75;
+            uint hErrPos75;
+            if (!WinDivertNative.WinDivertHelperCompileFilter(
+                WinDivertEngine.HyperNatCaptureFilter, (int)WinDivertLayer.Network, IntPtr.Zero, 0, out hErrPtr75, out hErrPos75))
+                throw new Exception("WinDivertHelperCompileFilter failed on HyperNatCaptureFilter at pos=" + hErrPos75);
+
+            bool lsoLegacy1 = false;
+            if (WinDivertEngine.ShouldFallbackToSingleRecvOnBatchLen(1, 0, ref lsoLegacy1) || lsoLegacy1)
+                throw new Exception("ShouldFallbackToSingleRecvOnBatchLen(1, 0) must return false!");
+            bool lsoLegacy2 = false;
+            if (!WinDivertEngine.ShouldFallbackToSingleRecvOnBatchLen(2, 0, ref lsoLegacy2) || !lsoLegacy2)
+                throw new Exception("ShouldFallbackToSingleRecvOnBatchLen(2, 0) must return true and enable legacy recv!");
+            bool lsoLegacy3 = false;
+            if (WinDivertEngine.ShouldFallbackToSingleRecvOnBatchLen(2, 60, ref lsoLegacy3) || lsoLegacy3)
+                throw new Exception("ShouldFallbackToSingleRecvOnBatchLen(2, 60) must return false!");
+
+            IspStrategyCore.ResetForTest();
+            HyperDesyncReframer.ClearRegistryForTest();
+            try
+            {
+                using (WinDivertEngine wde75 = new WinDivertEngine())
+                {
+                    long fakeNow75 = DateTime.UtcNow.Ticks;
+                    wde75.ResetSyncStateForTest();
+                    wde75.UtcNowTicksOverrideForTest = delegate() { return fakeNow75; };
+
+                    byte[] cliIp75 = new byte[] { 192, 168, 1, 75 };
+                    byte[] armedIpBytes75 = new byte[] { 198, 51, 100, 75 };
+                    uint armedIp75 = ((uint)198 << 24) | ((uint)51 << 16) | ((uint)100 << 8) | 75u;
+                    byte[] unarmedIpBytes75 = new byte[] { 198, 51, 100, 76 };
+                    byte[] privIpBytes75 = new byte[] { 192, 168, 1, 10 };
+                    byte[] tgIpBytes75 = new byte[] { 149, 154, 167, 50 };
+                    byte[] dohIpBytes75 = new byte[] { 1, 1, 1, 1 };
+
+                    if (!wde75.ArmHyperDesyncIpv4(armedIp75, ggcHost75, false) || !wde75.IsHyperDesyncArmedIpv4(armedIp75))
+                        throw new Exception("ArmHyperDesyncIpv4 failed for test public GGC IP!");
+
+                    byte[] synArmed = BuildSyntheticIpv4TcpPacket(cliIp75, armedIpBytes75, 57501, 443, 0x1000u, 0u, PacketDesyncCodec.TcpFlagSyn, 64, new byte[0]);
+                    ParsedPacket pSynArmed;
+                    ParsedPacket.TryParse(synArmed, synArmed.Length, out pSynArmed);
+                    if (!wde75.EvaluateHyperNatSynDecisionForTest(synArmed, synArmed.Length, pSynArmed, fakeNow75))
+                        throw new Exception("EvaluateHyperNatSynDecisionForTest rejected armed public IP SYN!");
+
+                    byte[] synUnarmed = BuildSyntheticIpv4TcpPacket(cliIp75, unarmedIpBytes75, 57502, 443, 0x1000u, 0u, PacketDesyncCodec.TcpFlagSyn, 64, new byte[0]);
+                    ParsedPacket pSynUnarmed;
+                    ParsedPacket.TryParse(synUnarmed, synUnarmed.Length, out pSynUnarmed);
+                    if (wde75.EvaluateHyperNatSynDecisionForTest(synUnarmed, synUnarmed.Length, pSynUnarmed, fakeNow75))
+                        throw new Exception("EvaluateHyperNatSynDecisionForTest NATted non-armed public IP!");
+
+                    HyperDesyncReframer.RegisterOutboundPortForTest(57503, armedIp75, HyperOutboundRecipe.KernelBadSumDisorder);
+                    byte[] synOwn = BuildSyntheticIpv4TcpPacket(cliIp75, armedIpBytes75, 57503, 443, 0x1000u, 0u, PacketDesyncCodec.TcpFlagSyn, 64, new byte[0]);
+                    ParsedPacket pSynOwn;
+                    ParsedPacket.TryParse(synOwn, synOwn.Length, out pSynOwn);
+                    if (wde75.EvaluateHyperNatSynDecisionForTest(synOwn, synOwn.Length, pSynOwn, fakeNow75))
+                        throw new Exception("EvaluateHyperNatSynDecisionForTest NATted own outbound port (self-loop!)");
+
+                    byte[][] bypassIps = new byte[][] { privIpBytes75, tgIpBytes75, dohIpBytes75 };
+                    for (int i = 0; i < bypassIps.Length; i++)
+                    {
+                        uint bIp = ((uint)bypassIps[i][0] << 24) | ((uint)bypassIps[i][1] << 16) | ((uint)bypassIps[i][2] << 8) | bypassIps[i][3];
+                        wde75.ArmHyperDesyncIpv4(bIp, ggcHost75, false);
+                        byte[] synSkip = BuildSyntheticIpv4TcpPacket(cliIp75, bypassIps[i], (ushort)(57510 + i), 443, 0x1000u, 0u, PacketDesyncCodec.TcpFlagSyn, 64, new byte[0]);
+                        ParsedPacket pSynSkip;
+                        ParsedPacket.TryParse(synSkip, synSkip.Length, out pSynSkip);
+                        if (wde75.EvaluateHyperNatSynDecisionForTest(synSkip, synSkip.Length, pSynSkip, fakeNow75))
+                            throw new Exception("EvaluateHyperNatSynDecisionForTest illegally NATted excluded IP index " + i);
+                    }
+
+                    // MarkSynAliveForTest prevents false _blackholedGgcIps synthetic RST
+                    byte[] synAliveIpBytes = new byte[] { 198, 51, 100, 78 };
+                    uint synAliveIp = ((uint)198 << 24) | ((uint)51 << 16) | ((uint)100 << 8) | 78u;
+                    IspStrategyCore.RecordBlackholedTcp443Ip(synAliveIp, "rr5---sn-aj5goc-5j.googlevideo.com", true);
+                    wde75.MarkSynAliveForTest(synAliveIp, fakeNow75);
+                    byte[] helloSynAlive = BuildSampleTlsClientHello("rr5---sn-aj5goc-5j.googlevideo.com");
+                    byte[] pktSynAlive = BuildSyntheticIpv4TcpPacket(cliIp75, synAliveIpBytes, 57515, 443,
+                        0x75000000u, 0x85000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, helloSynAlive);
+                    ParsedPacket pSynAliveHello;
+                    ParsedPacket.TryParse(pktSynAlive, pktSynAlive.Length, out pSynAliveHello);
+                    wde75.InspectOutboundTcpActionsForTest(pktSynAlive, pktSynAlive.Length, pSynAliveHello);
+                    if (wde75.IsBlackholedGgcIpForTest(synAliveIp) ||
+                        wde75.BlackholedGgcFastFailsCount != 0 ||
+                        wde75.LastFastFailRstLenForTest != 0)
+                        throw new Exception("MarkSynAliveForTest failed to suppress synthetic RST on SYN-alive IP!");
+
+                    // ObserveInboundTlsFatalAlertForTest escalates IP into IsHyperDesyncArmedIpv4
+                    byte[] alertIpBytes = new byte[] { 198, 51, 100, 77 };
+                    uint alertIp = ((uint)198 << 24) | ((uint)51 << 16) | ((uint)100 << 8) | 77u;
+                    if (wde75.IsHyperDesyncArmedIpv4(alertIp))
+                        throw new Exception("Fresh IP unexpectedly pre-armed before TLS Fatal Alert!");
+                    byte[] alertHello = BuildSampleTlsClientHello(ggcHost75);
+                    byte[] pktAlertHello = BuildSyntheticIpv4TcpPacket(cliIp75, alertIpBytes, 57520, 443,
+                        0x76000000u, 0x86000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, alertHello);
+                    ParsedPacket pAlertHello;
+                    ParsedPacket.TryParse(pktAlertHello, pktAlertHello.Length, out pAlertHello);
+                    int af, aseg;
+                    wde75.InspectOutboundTcpStrategyForTest(pktAlertHello, pktAlertHello.Length, pAlertHello, out af, out aseg);
+
+                    byte[] fatalAlertPayload = new byte[] { 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x32 };
+                    byte[] pktFatalAlert = BuildSyntheticIpv4TcpPacket(alertIpBytes, cliIp75, 443, 57520,
+                        0x86000000u, 0x76000000u + (uint)alertHello.Length, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 55, fatalAlertPayload);
+                    ParsedPacket pFatalAlert;
+                    ParsedPacket.TryParse(pktFatalAlert, pktFatalAlert.Length, out pFatalAlert);
+                    wde75.ObserveInboundTlsFatalAlertForTest(pktFatalAlert, pktFatalAlert.Length, pFatalAlert, fakeNow75);
+                    if (!wde75.IsHyperDesyncArmedIpv4(alertIp) || wde75.TlsFatalAlertsObservedForTest < 1)
+                        throw new Exception("ObserveInboundTlsFatalAlertForTest failed to arm IP in HyperDesync!");
+                }
+            }
+            finally
+            {
+                HyperDesyncReframer.ClearRegistryForTest();
+                IspStrategyCore.ResetForTest();
+            }
+
+            // 4. Layer-1 calibrator, full-span fake1, shared-CDN guard, orthogonal ladder & DohResolver.OnGgcIpResolved
+            byte[] seg1Payload = new byte[1460];
+            Buffer.BlockCopy(pqNoTrail75, 0, seg1Payload, 0, 1460);
+            byte[] rawSeg1 = BuildSyntheticIpv4TcpPacket(new byte[] { 192, 168, 1, 75 }, new byte[] { 95, 181, 16, 12 },
+                57530, 443, 0x77000000u, 0x87000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, seg1Payload);
+            ParsedPacket pSeg1;
+            if (!ParsedPacket.TryParse(rawSeg1, rawSeg1.Length, out pSeg1))
+                throw new Exception("TryParse failed on synthetic 1460B PQ Seg-1!");
+            int maxAllowedSeg = PacketDesyncCodec.EffectiveMaxTcpPayload;
+            List<DesyncPacketAction> s2Seg1Acts = PacketDesyncCodec.BuildDesyncTlsPacketsForStrategy(
+                rawSeg1, rawSeg1.Length, pSeg1, 8, 12, KernelTlsStrategy.ExactSeqBadSumDisorder, false);
+            int firstFakePayloadLen = -1;
+            byte[] firstFakePayloadBytes = null;
+            for (int i = 0; i < s2Seg1Acts.Count; i++)
+            {
+                DesyncPacketAction act = s2Seg1Acts[i];
+                if (act.IsFake && act.PacketBytes != null && act.PacketLength > act.L4Offset + 20)
+                {
+                    int tcpHdrLen = ((act.PacketBytes[act.L4Offset + 12] >> 4) & 0x0F) * 4;
+                    firstFakePayloadLen = act.PacketLength - act.L4Offset - tcpHdrLen;
+                    firstFakePayloadBytes = new byte[firstFakePayloadLen];
+                    Buffer.BlockCopy(act.PacketBytes, act.L4Offset + tcpHdrLen, firstFakePayloadBytes, 0, firstFakePayloadLen);
+                    break;
+                }
+            }
+            int expectedFullSpan = Math.Min(1260, Math.Min(maxAllowedSeg, seg1Payload.Length));
+            if (firstFakePayloadLen <= 940 || firstFakePayloadLen > 1460 || firstFakePayloadLen != expectedFullSpan)
+                throw new Exception("PQ Seg-1 fake1 length expected full-span " + expectedFullSpan + " (941..1460), got " + firstFakePayloadLen);
+            // Verify zero duplicate 0x0015 padding extensions inside expanded fake1
+            if (firstFakePayloadBytes != null && firstFakePayloadBytes.Length > 43 && firstFakePayloadBytes[0] == 0x16)
+            {
+                int fPos = 5 + 4 + 2 + 32;
+                int fSid = firstFakePayloadBytes[fPos]; fPos += 1 + fSid;
+                int fCs = (firstFakePayloadBytes[fPos] << 8) | firstFakePayloadBytes[fPos + 1]; fPos += 2 + fCs;
+                int fCm = firstFakePayloadBytes[fPos]; fPos += 1 + fCm;
+                int fExtsLen = (firstFakePayloadBytes[fPos] << 8) | firstFakePayloadBytes[fPos + 1]; fPos += 2;
+                int fEnd = fPos + fExtsLen;
+                int padExtCount = 0;
+                while (fPos + 4 <= fEnd && fEnd <= firstFakePayloadBytes.Length)
+                {
+                    int eType = (firstFakePayloadBytes[fPos] << 8) | firstFakePayloadBytes[fPos + 1];
+                    int eLen = (firstFakePayloadBytes[fPos + 2] << 8) | firstFakePayloadBytes[fPos + 3];
+                    if (eType == 0x0015) padExtCount++;
+                    fPos += 4 + eLen;
+                }
+                if (padExtCount > 1 || fPos != fEnd)
+                    throw new Exception("Expanded full-span fake1 malformed or duplicate 0x0015 extension (padExtCount=" + padExtCount + ")!");
+            }
+
+            string[] sharedGoogleIps = new string[]
+            {
+                "95.181.16.12", "74.125.100.6", "173.194.182.230",
+                "209.85.226.148", "142.251.152.4", "172.217.131.135", "172.253.152.113", "192.178.10.1"
+            };
+            for (int i = 0; i < sharedGoogleIps.Length; i++)
+            {
+                byte[] ipb = IPAddress.Parse(sharedGoogleIps[i]).GetAddressBytes();
+                uint ipu = ((uint)ipb[0] << 24) | ((uint)ipb[1] << 16) | ((uint)ipb[2] << 8) | ipb[3];
+                if (!IspStrategyCore.IsSharedAnycastCdnIpv4(ipu))
+                    throw new Exception("IsSharedAnycastCdnIpv4 returned false for shared Google/GGC IP " + sharedGoogleIps[i]);
+            }
+            uint nonCdnIp = ((uint)198 << 24) | ((uint)51 << 16) | ((uint)100 << 8) | 42u;
+            if (IspStrategyCore.IsSharedAnycastCdnIpv4(nonCdnIp))
+                throw new Exception("IsSharedAnycastCdnIpv4 returned true for non-CDN IP 198.51.100.42");
+
+            KernelTlsStrategy orthoFromS2 = IspStrategyCore.GetOrthogonalNextStrategy(KernelTlsStrategy.ExactSeqBadSumDisorder, 0);
+            if (orthoFromS2 != KernelTlsStrategy.SeqOverlapAndMultiFooling)
+                throw new Exception("GetOrthogonalNextStrategy(S2, 0) expected S6 SeqOverlapAndMultiFooling, got " + orthoFromS2);
+            KernelTlsStrategy orthoAllMasked = IspStrategyCore.GetOrthogonalNextStrategy(KernelTlsStrategy.ExactSeqBadSumDisorder, 0x7F);
+            if (orthoAllMasked != KernelTlsStrategy.SeqOverlapAndMultiFooling)
+                throw new Exception("GetOrthogonalNextStrategy(S2, 0x7F) failed closed/safe fallback, got " + orthoAllMasked);
+
+            if (IspFingerprinter.ComputeVerifiedForwardMinHops(6, null, 0, null, 0, null, 0) != 0)
+                throw new Exception("ComputeVerifiedForwardMinHops must return 0 on empty inputs!");
+            IPAddress[] shortTransit = new IPAddress[10];
+            shortTransit[6] = IPAddress.Parse("203.0.113.6");
+            if (IspFingerprinter.ComputeVerifiedForwardMinHops(6, shortTransit, 0, null, 0, null, 0) != 0)
+                throw new Exception("ComputeVerifiedForwardMinHops must return 0 on insufficient transit hops!");
+            if (IspFingerprinter.ComputeVerifiedForwardMinHops(6, null, 12, null, 10, null, 15) != 10)
+                throw new Exception("ComputeVerifiedForwardMinHops failed to pick exact min success hop (10)!");
+            IPAddress[] deepTransit = new IPAddress[12];
+            deepTransit[9] = IPAddress.Parse("203.0.113.9");
+            if (IspFingerprinter.ComputeVerifiedForwardMinHops(6, deepTransit, 0, null, 0, null, 0) != 10)
+                throw new Exception("ComputeVerifiedForwardMinHops transit fallback expected 10 (maxTransit+1)!");
+
+            // DohResolver.OnGgcIpResolved fires for live public GGC IPv4 and skips dead/private IPs
+            string evHost75 = "rr3---sn-xapbiu-ov1e.googlevideo.com";
+            uint validGgcU32 = ((uint)198 << 24) | ((uint)51 << 16) | ((uint)100 << 8) | 201u;
+            uint deadGgcU32 = ((uint)198 << 24) | ((uint)51 << 16) | ((uint)100 << 8) | 202u;
+            object evLock75 = new object();
+            List<KeyValuePair<uint, string>> evFired75 = new List<KeyValuePair<uint, string>>();
+            Action<uint, string> ggcHandler75 = delegate(uint ip, string h)
+            {
+                lock (evLock75)
+                {
+                    evFired75.Add(new KeyValuePair<uint, string>(ip, h));
+                }
+            };
+            System.Reflection.BindingFlags bfStaticNonPub = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+            System.Reflection.MethodInfo storeInCache75 = typeof(DohResolver).GetMethod("StoreInCache", bfStaticNonPub);
+            if (storeInCache75 == null)
+                throw new Exception("DohResolver.StoreInCache not found via reflection!");
+
+            DohResolver.MarkGgcSiblingDead(deadGgcU32, 45);
+            DohResolver.OnGgcIpResolved += ggcHandler75;
+            try
+            {
+                storeInCache75.Invoke(null, new object[]
+                {
+                    evHost75,
+                    new IPAddress[]
+                    {
+                        IPAddress.Parse("198.51.100.201"),
+                        IPAddress.Parse("198.51.100.202"),
+                        IPAddress.Parse("10.0.0.5"),
+                        IPAddress.Parse("192.168.1.5"),
+                        IPAddress.Parse("127.0.0.1")
+                    },
+                    "Test",
+                    1,
+                    120,
+                    -1L
+                });
+                lock (evLock75)
+                {
+                    if (evFired75.Count != 1 || evFired75[0].Key != validGgcU32 ||
+                        !string.Equals(evFired75[0].Value, evHost75, StringComparison.Ordinal))
+                    {
+                        throw new Exception("OnGgcIpResolved expected exactly 1 valid public GGC IP (198.51.100.201), got count=" + evFired75.Count);
+                    }
+                }
+            }
+            finally
+            {
+                DohResolver.OnGgcIpResolved -= ggcHandler75;
+                DohResolver.MarkGgcSiblingAlive(deadGgcU32);
+                try
+                {
+                    System.Reflection.FieldInfo deadFld75 = typeof(DohResolver).GetField("GgcDeadSiblingsV4", bfStaticNonPub);
+                    System.Reflection.FieldInfo aliveFld75 = typeof(DohResolver).GetField("GgcAliveSiblingsV4", bfStaticNonPub);
+                    ConcurrentDictionary<uint, long> deadMap75 = deadFld75 != null ? deadFld75.GetValue(null) as ConcurrentDictionary<uint, long> : null;
+                    ConcurrentDictionary<uint, long> aliveMap75 = aliveFld75 != null ? aliveFld75.GetValue(null) as ConcurrentDictionary<uint, long> : null;
+                    long rm75;
+                    if (deadMap75 != null) deadMap75.TryRemove(deadGgcU32, out rm75);
+                    if (aliveMap75 != null) aliveMap75.TryRemove(deadGgcU32, out rm75);
+                    System.Reflection.FieldInfo addrFld75 = typeof(DohResolver).GetField("AddressCache", bfStaticNonPub);
+                    ConcurrentDictionary<string, IPAddress[]> addrMap75 = addrFld75 != null ? addrFld75.GetValue(null) as ConcurrentDictionary<string, IPAddress[]> : null;
+                    IPAddress[] rmAddr;
+                    if (addrMap75 != null) addrMap75.TryRemove(evHost75, out rmAddr);
+                }
+                catch { }
+            }
+
+            log.WriteLine("[PASS] 75. NetPulse v2.5.0 HyperDesync (Micro-TLS Transcript Integrity, Loopback ECMP Hedge & 512KB Splice, Handle 4 Safe NAT & Alert Escalation, Layer-1 Calibrator & OnGgcIpResolved) verified");
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)

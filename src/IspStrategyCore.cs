@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "2.4.1";
-        public const string Version = "2.4.1.0";
-        public const string SemVer = "2.4.1";
+        public const string ShortVersion = "2.5.0";
+        public const string Version = "2.5.0.0";
+        public const string SemVer = "2.5.0";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -47,6 +47,7 @@ namespace NetPulse.Bypass
         public string NetworkFingerprint { get; set; }
         public int IspCoreMaxHop { get; set; }
         public int EstimatedTspuHop { get; set; }
+        public int VerifiedForwardMinHops { get; set; }
         public int ActiveMtu { get; set; }
         public bool DirectQuicBlocked { get; set; }
         public bool Has16KbThrottle { get; set; }
@@ -70,6 +71,7 @@ namespace NetPulse.Bypass
                 NetworkFingerprint = this.NetworkFingerprint ?? "default",
                 IspCoreMaxHop = this.IspCoreMaxHop,
                 EstimatedTspuHop = this.EstimatedTspuHop,
+                VerifiedForwardMinHops = this.VerifiedForwardMinHops,
                 ActiveMtu = this.ActiveMtu > 0 ? this.ActiveMtu : 1500,
                 DirectQuicBlocked = this.DirectQuicBlocked,
                 Has16KbThrottle = this.Has16KbThrottle,
@@ -86,8 +88,8 @@ namespace NetPulse.Bypass
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "2.4.1";
-        internal const int CacheSchemaVersion = 7;
+        public const string CacheVersionString = "2.5.0";
+        internal const int CacheSchemaVersion = 8;
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
 
@@ -345,6 +347,16 @@ namespace NetPulse.Bypass
                 (b0 == 99u && (b1 == 84u || b1 == 85u)) ||
                 (b0 == 143u && b1 == 204u))
                 return true;
+            // Google / GGC shared anycast & edge clusters (prevent single-host failures from poisoning bare shared IPs)
+            if ((b0 == 95u && b1 == 181u && b2 == 16u) ||
+                (b0 == 74u && b1 == 125u) ||
+                (b0 == 173u && b1 == 194u) ||
+                (b0 == 209u && b1 == 85u && b2 >= 128u) ||
+                (b0 == 142u && (b1 == 250u || b1 == 251u)) ||
+                (b0 == 172u && b1 == 217u) ||
+                (b0 == 172u && b1 == 253u) ||
+                (b0 == 192u && (b1 == 178u || b1 == 179u)))
+                return true;
             return false;
         }
         private static long _totalRotations;
@@ -363,6 +375,7 @@ namespace NetPulse.Bypass
                 NetworkFingerprint = string.IsNullOrWhiteSpace(fingerprint) ? "default" : fingerprint.Trim(),
                 IspCoreMaxHop = 0,
                 EstimatedTspuHop = 0,
+                VerifiedForwardMinHops = 0,
                 ActiveMtu = 1500,
                 DirectQuicBlocked = true,
                 Has16KbThrottle = false,
@@ -397,6 +410,7 @@ namespace NetPulse.Bypass
                 tspuHop = ClampInt(coreMax + 1, 3, 14);
             }
 
+            int verifiedFwd = (src != null && src.VerifiedForwardMinHops > 0) ? ClampInt(src.VerifiedForwardMinHops, 1, 64) : 0;
             int mtu = (src != null && src.ActiveMtu >= 576) ? Math.Min(src.ActiveMtu, 1500) : 1500;
             int prefStrategy = (src != null && src.PreferredIspStrategy >= 0 && src.PreferredIspStrategy < StrategyCount)
                 ? src.PreferredIspStrategy
@@ -408,6 +422,7 @@ namespace NetPulse.Bypass
                 NetworkFingerprint = fp,
                 IspCoreMaxHop = coreMax,
                 EstimatedTspuHop = tspuHop,
+                VerifiedForwardMinHops = verifiedFwd,
                 ActiveMtu = mtu,
                 DirectQuicBlocked = src != null ? src.DirectQuicBlocked : true,
                 Has16KbThrottle = src != null && src.Has16KbThrottle,
@@ -526,6 +541,24 @@ namespace NetPulse.Bypass
             if (saveToDisk)
             {
                 SaveCacheQuietly();
+            }
+        }
+
+        public static void SetVerifiedForwardMinHops(int minHops)
+        {
+            int clamped = minHops > 0 ? ClampInt(minHops, 1, 64) : 0;
+            lock (SyncLock)
+            {
+                IspTopologyProfile current = _activeProfile;
+                if (current == null)
+                {
+                    current = CreateDefaultProfile("default");
+                }
+                if (current.VerifiedForwardMinHops == clamped) return;
+                IspTopologyProfile updated = current.Clone();
+                updated.VerifiedForwardMinHops = clamped;
+                updated.UpdatedAtUtcTicks = NowUtcTicks();
+                _activeProfile = updated;
             }
         }
 
@@ -1642,17 +1675,37 @@ namespace NetPulse.Bypass
             return SelectDominantStrategy(lockCounts, winSums);
         }
 
-        private static KernelTlsStrategy PickNextUntriedStrategy(int curIdx, int combinedThrottledMask)
+        private static readonly int[] OrthogonalStrategyOrder = new int[] { 1, 2, 6, 4, 3, 5, 0 };
+
+        public static KernelTlsStrategy GetOrthogonalNextStrategy(KernelTlsStrategy current, int throttledMask)
         {
-            for (int step = 1; step < StrategyCount; step++)
+            int curIdx = ((int)current >= 0 && (int)current < StrategyCount) ? (int)current : 0;
+            int startPos = 0;
+            for (int i = 0; i < OrthogonalStrategyOrder.Length; i++)
             {
-                int cand = (curIdx + step) % StrategyCount;
-                if ((combinedThrottledMask & (1 << cand)) == 0)
+                if (OrthogonalStrategyOrder[i] == curIdx)
+                {
+                    startPos = i;
+                    break;
+                }
+            }
+            for (int step = 1; step < OrthogonalStrategyOrder.Length; step++)
+            {
+                int cand = OrthogonalStrategyOrder[(startPos + step) % OrthogonalStrategyOrder.Length];
+                if ((throttledMask & (1 << cand)) == 0)
                 {
                     return (KernelTlsStrategy)cand;
                 }
             }
-            return (KernelTlsStrategy)((curIdx + 1) % StrategyCount);
+            return (KernelTlsStrategy)OrthogonalStrategyOrder[(startPos + 1) % OrthogonalStrategyOrder.Length];
+        }
+
+        private static KernelTlsStrategy PickNextUntriedStrategy(int curIdx, int combinedThrottledMask)
+        {
+            KernelTlsStrategy cur = (curIdx >= 0 && curIdx < StrategyCount)
+                ? (KernelTlsStrategy)curIdx
+                : KernelTlsStrategy.FakeLessCompactDisorder;
+            return GetOrthogonalNextStrategy(cur, combinedThrottledMask);
         }
 
         public static KernelTlsStrategy RecordMidStreamThrottle(string hostKey, string ipKey, KernelTlsStrategy throttledStrategy)
@@ -1966,6 +2019,16 @@ namespace NetPulse.Bypass
                 _totalRotations++;
                 return next;
             }
+        }
+
+        /// <summary>
+        /// Counts a silent ClientHello timeout as a real failure strike using the same 2-strike / 15s hysteresis
+        /// for proven locked entries (so 1 blip never flaps, while 2 TMOs within 15s rotate off stale wins).
+        /// </summary>
+        public static void RecordClientHelloTimeout(string host, string ipKey, KernelTlsStrategy strat)
+        {
+            if ((int)strat < 0 || (int)strat >= StrategyCount) return;
+            RotateStrategyOnFailure(host, ipKey, strat);
         }
 
         public static string GetActiveStrategySummary()
@@ -2395,6 +2458,7 @@ namespace NetPulse.Bypass
                 AppendJsonEscaped(sb, p.NetworkFingerprint ?? netKv.Key);
                 sb.Append("\", \"ispCoreMaxHop\": ").Append(p.IspCoreMaxHop.ToString(CultureInfo.InvariantCulture));
                 sb.Append(", \"estimatedTspuHop\": ").Append(p.EstimatedTspuHop.ToString(CultureInfo.InvariantCulture));
+                sb.Append(", \"verifiedForwardMinHops\": ").Append(p.VerifiedForwardMinHops.ToString(CultureInfo.InvariantCulture));
                 sb.Append(", \"activeMtu\": ").Append(p.ActiveMtu.ToString(CultureInfo.InvariantCulture));
                 sb.Append(", \"directQuicBlocked\": ").Append(p.DirectQuicBlocked ? "true" : "false");
                 sb.Append(", \"has16KbThrottle\": ").Append(p.Has16KbThrottle ? "true" : "false");
@@ -2484,7 +2548,8 @@ namespace NetPulse.Bypass
             if (root == null) return null;
 
             int fileSchemaVersion = (int)GetJsonLong(root, "version", 0);
-            bool migratePreV7 = fileSchemaVersion < CacheSchemaVersion;
+            bool migratePreV7 = fileSchemaVersion < 7;
+            bool migratePreV8 = fileSchemaVersion < CacheSchemaVersion;
             int s2ThrottleBit = 1 << (int)KernelTlsStrategy.ExactSeqBadSumDisorder;
 
             object networksObj;
@@ -2506,6 +2571,7 @@ namespace NetPulse.Bypass
                     p.NetworkFingerprint = GetJsonString(pDict, "networkFingerprint", netKv.Key);
                     p.IspCoreMaxHop = (int)GetJsonLong(pDict, "ispCoreMaxHop", 0);
                     p.EstimatedTspuHop = (int)GetJsonLong(pDict, "estimatedTspuHop", 0);
+                    p.VerifiedForwardMinHops = migratePreV8 ? 0 : (int)GetJsonLong(pDict, "verifiedForwardMinHops", 0);
                     p.ActiveMtu = (int)GetJsonLong(pDict, "activeMtu", 1500);
                     p.DirectQuicBlocked = GetJsonBool(pDict, "directQuicBlocked", true);
                     p.Has16KbThrottle = migratePreV7 ? false : GetJsonBool(pDict, "has16KbThrottle", false);

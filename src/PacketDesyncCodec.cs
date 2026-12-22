@@ -1635,11 +1635,109 @@ namespace NetPulse.Bypass
             return expanded;
         }
 
+        private static byte[] ExpandTlsClientHelloWithPadding(byte[] baseFake, int targetLen)
+        {
+            if (baseFake == null || baseFake.Length < 44 || targetLen <= baseFake.Length)
+                return baseFake;
+            if (baseFake[0] != 0x16 || baseFake[1] != 0x03 || baseFake[5] != 0x01)
+                return baseFake;
+
+            int recLen = ((baseFake[3] & 0xFF) << 8) | (baseFake[4] & 0xFF);
+            if (5 + recLen != baseFake.Length)
+                return baseFake;
+            int hsBodyLen = ((baseFake[6] & 0xFF) << 16) | ((baseFake[7] & 0xFF) << 8) | (baseFake[8] & 0xFF);
+            if (4 + hsBodyLen != recLen)
+                return baseFake;
+
+            int pos = 43;
+            int sidLen = baseFake[pos] & 0xFF;
+            pos += 1 + sidLen;
+            if (pos + 2 > baseFake.Length) return baseFake;
+            int suitesLen = ((baseFake[pos] & 0xFF) << 8) | (baseFake[pos + 1] & 0xFF);
+            pos += 2 + suitesLen;
+            if (pos + 1 > baseFake.Length) return baseFake;
+            int compLen = baseFake[pos] & 0xFF;
+            pos += 1 + compLen;
+            if (pos + 2 > baseFake.Length) return baseFake;
+            int extsLenOff = pos;
+            int extsLen = ((baseFake[extsLenOff] & 0xFF) << 8) | (baseFake[extsLenOff + 1] & 0xFF);
+            int extsEnd = extsLenOff + 2 + extsLen;
+            if (extsEnd != baseFake.Length)
+                return baseFake;
+
+            // Walk existing extensions so we extend an existing RFC 7685 0x0015 padding extension
+            // instead of emitting a duplicate extension type (RFC 8446 §4.2 / RFC 7685 §3).
+            int padExtOff = -1;
+            int padDataLen = 0;
+            int extPos = extsLenOff + 2;
+            while (extPos + 4 <= extsEnd)
+            {
+                int extType = ((baseFake[extPos] & 0xFF) << 8) | (baseFake[extPos + 1] & 0xFF);
+                int extLen = ((baseFake[extPos + 2] & 0xFF) << 8) | (baseFake[extPos + 3] & 0xFF);
+                if (extPos + 4 + extLen > extsEnd)
+                    return baseFake;
+                if (extType == 0x0015)
+                {
+                    padExtOff = extPos;
+                    padDataLen = extLen;
+                    break;
+                }
+                extPos += 4 + extLen;
+            }
+            if (extPos != extsEnd && padExtOff < 0)
+                return baseFake;
+
+            int extra = targetLen - baseFake.Length;
+            if (padExtOff < 0 && extra < 4)
+                return baseFake;
+
+            int newRecLen = recLen + extra;
+            int newHsBodyLen = hsBodyLen + extra;
+            int newExtsLen = extsLen + extra;
+            if (newRecLen > 65535 || newHsBodyLen > 0xFFFFFF || newExtsLen > 65535)
+                return baseFake;
+
+            byte[] expanded = new byte[targetLen];
+            if (padExtOff >= 0)
+            {
+                int padDataEnd = padExtOff + 4 + padDataLen;
+                int tailLen = baseFake.Length - padDataEnd;
+                Buffer.BlockCopy(baseFake, 0, expanded, 0, padDataEnd);
+                if (tailLen > 0)
+                {
+                    Buffer.BlockCopy(baseFake, padDataEnd, expanded, padDataEnd + extra, tailLen);
+                }
+                WriteUInt16Be(expanded, padExtOff + 2, (ushort)(padDataLen + extra));
+            }
+            else
+            {
+                Buffer.BlockCopy(baseFake, 0, expanded, 0, baseFake.Length);
+                WriteUInt16Be(expanded, baseFake.Length, 0x0015); // RFC 7685 TLS padding extension
+                WriteUInt16Be(expanded, baseFake.Length + 2, (ushort)(extra - 4));
+            }
+
+            WriteUInt16Be(expanded, 3, (ushort)newRecLen);
+            expanded[6] = (byte)((newHsBodyLen >> 16) & 0xFF);
+            expanded[7] = (byte)((newHsBodyLen >> 8) & 0xFF);
+            expanded[8] = (byte)(newHsBodyLen & 0xFF);
+            WriteUInt16Be(expanded, extsLenOff, (ushort)newExtsLen);
+            return expanded;
+        }
+
         private static byte[] BuildPolymorphicFakeForSegment(int maxSegPayload, bool isContinuation, int payloadLen)
         {
             if (isContinuation)
                 return BuildPolymorphicFakeContinuation(maxSegPayload, payloadLen);
-            return BuildPolymorphicFakeTls(maxSegPayload, false);
+            byte[] fake = BuildPolymorphicFakeTls(maxSegPayload, false);
+            if (payloadLen > 940 && maxSegPayload > fake.Length)
+            {
+                int targetLen = Math.Min(maxSegPayload, payloadLen);
+                if (targetLen > fake.Length)
+                {
+                    return ExpandTlsClientHelloWithPadding(fake, targetLen);
+                }
+            }
+            return fake;
         }
 
         private static byte[] BuildPolymorphicFakeTls(int maxSegPayload, bool isContinuation)
@@ -1733,22 +1831,30 @@ namespace NetPulse.Bypass
                 return false;
             }
             IspTopologyProfile prof = IspStrategyCore.ActiveProfile;
-            int estTspu = prof != null ? prof.EstimatedTspuHop : 0;
+            // Hard forward-hop invariant: NEVER trust reverse-path SYN+ACK measuredHops alone
+            // for valid-Seq+valid-Ack+valid-Checksum TTL fakes (prevents asymmetric-peering alert 0x02 0x32).
+            if (prof == null || prof.VerifiedForwardMinHops <= 0)
+            {
+                return false;
+            }
+            int fwdMinHops = prof.VerifiedForwardMinHops;
+            int estTspu = prof.EstimatedTspuHop;
             if (estTspu > 0)
             {
-                // Reverse-path measuredHops can exceed forward-path hops; require >= 4 hop margin so TTL fakes never reach origin.
-                if (measuredHops < estTspu + 4)
+                if (fwdMinHops < estTspu + 4 || measuredHops < estTspu + 4)
                 {
                     return false;
                 }
-                int bounded = Math.Min(estTspu, measuredHops - 4);
+                int safeCeiling = Math.Min(fwdMinHops, (int)measuredHops) - 4;
+                int bounded = Math.Min(estTspu, safeCeiling);
                 if (bounded < 2) return false;
                 safeHopTtl = (byte)Math.Min(18, bounded);
                 return true;
             }
-            if (measuredHops >= 8 && autoTtl >= 3 && autoTtl <= 18)
+            if (fwdMinHops >= 8 && measuredHops >= 8 && autoTtl >= 3 && autoTtl <= 18)
             {
-                int bounded = Math.Min((int)autoTtl, measuredHops - 4);
+                int safeCeiling = Math.Min(fwdMinHops, (int)measuredHops) - 4;
+                int bounded = Math.Min((int)autoTtl, safeCeiling);
                 if (bounded < 3) return false;
                 safeHopTtl = (byte)Math.Min(18, bounded);
                 return true;
@@ -1769,18 +1875,20 @@ namespace NetPulse.Bypass
         internal static void BuildDesyncTlsPacketsForStrategyInto(
             byte[] origBuf, int origLen, in ParsedPacket pkt, byte autoTtl, byte measuredHops,
             KernelTlsStrategy strategy, bool isContinuation,
-            int[] preScannedSniAbs, string preScannedSniHost, ThreadBufferPool pool)
+            int[] preScannedSniAbs, string preScannedSniHost, ThreadBufferPool pool,
+            int overrideTotalHelloLen = 0)
         {
             pool.Reset();
             BuildDesyncTlsPacketsForStrategyCore(origBuf, origLen, pkt, autoTtl, measuredHops, strategy, isContinuation,
-                preScannedSniAbs, preScannedSniHost, pool.ActionList, pool);
+                preScannedSniAbs, preScannedSniHost, pool.ActionList, pool, overrideTotalHelloLen);
         }
 
         private static void BuildDesyncTlsPacketsForStrategyCore(
             byte[] origBuf, int origLen, in ParsedPacket pkt, byte autoTtl, byte measuredHops,
             KernelTlsStrategy strategy, bool isContinuation,
             int[] preScannedSniAbs, string preScannedSniHost,
-            List<DesyncPacketAction> actions, ThreadBufferPool pool)
+            List<DesyncPacketAction> actions, ThreadBufferPool pool,
+            int overrideTotalHelloLen = 0)
         {
             int payloadOff = pkt.PayloadOffset;
             int payloadLen = pkt.PayloadLength;
@@ -1835,6 +1943,7 @@ namespace NetPulse.Bypass
             // v6.7 PQ ML-KEM + TLS 1.3 PSK ClientHello multi-segment continuation detection:
             // When Packet 1 announces a 2-segment (1750..2920B) or 3-segment (2921..4400B) TLS ClientHello,
             // emit preemptive continuation decoys for Seg 2 (S0 + L1) AND Seg 3 (S0 + L1 + maxSegPayload) when present!
+            // Also honors overrideTotalHelloLen for micro-TLS-reframed ClientHellos where Record 1 is only 2B.
             bool isMultiSegPqHello = false;
             int expectedContLen = 0;
             int expectedCont2Len = 0;
@@ -1843,7 +1952,11 @@ namespace NetPulse.Bypass
             {
                 int announcedRecLen = ((origBuf[payloadOff + 3] & 0xFF) << 8) | (origBuf[payloadOff + 4] & 0xFF);
                 int totalAnnounced = 5 + announcedRecLen;
-                if (totalAnnounced > payloadLen && announcedRecLen <= 16384)
+                if (overrideTotalHelloLen > totalAnnounced && overrideTotalHelloLen <= 16384 + 4096)
+                {
+                    totalAnnounced = overrideTotalHelloLen;
+                }
+                if (totalAnnounced > payloadLen && (announcedRecLen <= 16384 || overrideTotalHelloLen > payloadLen))
                 {
                     isMultiSegPqHello = true;
                     int remAfterSeg1 = totalAnnounced - payloadLen;
@@ -2279,18 +2392,9 @@ namespace NetPulse.Bypass
                 }
             }
 
-            bool hasMeasuredSafeAutoTtl = measuredHops >= 6;
             byte safeTtl;
-            if (hasMeasuredSafeAutoTtl)
-            {
-                int computed = measuredHops - 2;
-                if (autoTtl >= 3 && autoTtl <= 18 && autoTtl < computed)
-                    computed = autoTtl;
-                if (computed < 3) computed = 3;
-                if (computed > 18) computed = 18;
-                safeTtl = (byte)computed;
-            }
-            else
+            bool hasMeasuredSafeAutoTtl = TryComputeSafeAutoTtlForBurst(autoTtl, measuredHops, out safeTtl);
+            if (!hasMeasuredSafeAutoTtl)
             {
                 safeTtl = (autoTtl >= 3 && autoTtl <= 18) ? autoTtl : (byte)10;
             }
@@ -3195,19 +3299,30 @@ namespace NetPulse.Bypass
 
         internal static int DetermineBatchPacketLength(byte[] buf, int offset, int remaining, bool isLastInBatch)
         {
-            if (buf == null || remaining < 20 || offset + remaining > buf.Length) return 0;
+            if (buf == null || offset < 0 || remaining < 20 || offset > buf.Length - remaining) return 0;
             int version = (buf[offset] >> 4) & 0x0F;
             if (version == 4)
             {
+                int ihl = (buf[offset] & 0x0F) * 4;
+                if (ihl < 20 || ihl > remaining) return 0;
                 int totalLen = ParsedPacket.ReadUInt16Be(buf, offset + 2);
-                if (totalLen == 0 && isLastInBatch) return remaining;
-                return (totalLen >= 20 && totalLen <= remaining) ? totalLen : 0;
+                if (totalLen == 0)
+                {
+                    // Mid-batch LSOv2/zero TotalLength cannot be framed safely; signal caller to drop back to single-packet recv.
+                    return isLastInBatch ? remaining : 0;
+                }
+                return (totalLen >= ihl && totalLen <= remaining) ? totalLen : 0;
             }
             if (version == 6)
             {
                 if (remaining < 40) return 0;
                 int payloadLen = ParsedPacket.ReadUInt16Be(buf, offset + 4);
-                int totalLen = (payloadLen == 0 && isLastInBatch) ? remaining : (40 + payloadLen);
+                if (payloadLen == 0)
+                {
+                    // Mid-batch IPv6 jumbogram/LSOv2 zero PayloadLength cannot be framed safely; signal single-packet fallback.
+                    return isLastInBatch ? remaining : 0;
+                }
+                int totalLen = 40 + payloadLen;
                 return (totalLen >= 40 && totalLen <= remaining) ? totalLen : 0;
             }
             return 0;

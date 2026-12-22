@@ -603,6 +603,7 @@ namespace NetPulse.Bypass
         public static event Action<string, IPAddress[]> OnDiscordAddressesResolved;
         public static event Action<string, IPAddress[]> OnBlockedGameAddressesResolved;
         public static event Action<string, IPAddress[]> OnForeignIpsResolved;
+        public static event Action<uint, string> OnGgcIpResolved;
         internal static long BackgroundRefreshCountForTest => Interlocked.Read(ref _backgroundRefreshCount);
         internal static long TlsPoolHitsForTest => Interlocked.Read(ref _tlsPoolHits);
 
@@ -4323,7 +4324,7 @@ namespace NetPulse.Bypass
                 _lastActiveProvider = provider;
             }
 
-            long nowTicks = DateTime.UtcNow.Ticks;
+            long nowTicks = NowUtcTicks();
             if (Cache.Count > MaxAddressCacheEntries || AddressCache.Count > MaxAddressCacheEntries)
                 PruneAddressCaches(nowTicks);
 
@@ -4351,6 +4352,158 @@ namespace NetPulse.Bypass
             {
                 try { OnBlockedGameAddressesResolved?.Invoke(cleanHost, addresses); } catch { }
             }
+            if (OnGgcIpResolved != null && addresses != null && addresses.Length > 0 && IsGgcEventHost(cleanHost))
+            {
+                string normGgcHost = FastNormalizeHost(cleanHost);
+                for (int i = 0; i < addresses.Length; i++)
+                {
+                    IPAddress addr = addresses[i];
+                    if (addr == null || addr.AddressFamily != AddressFamily.InterNetwork) continue;
+                    if (!IsValidPublicUnicastIp(addr)) continue;
+                    byte[] b = addr.GetAddressBytes();
+                    if (b.Length != 4) continue;
+                    NotifyGgcIpv4Resolved(normGgcHost, BytesToIpv4HostOrder(b[0], b[1], b[2], b[3]));
+                }
+            }
+        }
+
+        private static bool IsGgcEventHost(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            string h = FastNormalizeHost(host);
+            return h.EndsWith(".googlevideo.com", StringComparison.Ordinal) ||
+                   h.EndsWith(".c.youtube.com", StringComparison.Ordinal);
+        }
+
+        private static uint BytesToIpv4HostOrder(byte b0, byte b1, byte b2, byte b3)
+        {
+            return ((uint)b0 << 24) | ((uint)b1 << 16) | ((uint)b2 << 8) | (uint)b3;
+        }
+
+        private static bool IsValidPublicUnicastIpv4HostOrder(uint ipHostOrder)
+        {
+            if (ipHostOrder == 0u) return false;
+            uint b0 = (ipHostOrder >> 24) & 0xFFu;
+            uint b1 = (ipHostOrder >> 16) & 0xFFu;
+            if (b0 == 0u || b0 == 10u || b0 == 127u) return false;
+            if (b0 == 100u && b1 >= 64u && b1 <= 127u) return false;
+            if (b0 == 169u && b1 == 254u) return false;
+            if (b0 == 172u && b1 >= 16u && b1 <= 31u) return false;
+            if (b0 == 192u && b1 == 168u) return false;
+            if (b0 == 198u && (b1 == 18u || b1 == 19u)) return false;
+            if (b0 == 25u || b0 == 26u) return false;
+            if (b0 >= 224u) return false;
+            if (PacketDesyncCodec.IsKnownIspBlockpageIpv4(ipHostOrder)) return false;
+            return true;
+        }
+
+        private static void NotifyGgcIpv4Resolved(string cleanHost, uint ipHostOrder)
+        {
+            Action<uint, string> handler = OnGgcIpResolved;
+            if (handler == null || ipHostOrder == 0u) return;
+            if (IsGgcSiblingKnownDead(ipHostOrder)) return;
+            try
+            {
+                handler(ipHostOrder, cleanHost);
+            }
+            catch { }
+        }
+
+        private static List<uint> ExtractPublicIpv4sFromDnsWire(byte[] dnsWireReply)
+        {
+            if (dnsWireReply == null || dnsWireReply.Length < 28) return null;
+            if ((dnsWireReply[2] & 0x80) == 0) return null;
+            if ((dnsWireReply[3] & 0x0F) != 0) return null;
+            int qdCount = ((dnsWireReply[4] & 0xFF) << 8) | (dnsWireReply[5] & 0xFF);
+            int anCount = ((dnsWireReply[6] & 0xFF) << 8) | (dnsWireReply[7] & 0xFF);
+            if (qdCount < 1 || anCount < 1 || anCount > 64) return null;
+
+            int pos = 12;
+            for (int q = 0; q < qdCount; q++)
+            {
+                pos = SkipDnsNameForRanker(dnsWireReply, pos);
+                if (pos < 0 || pos + 4 > dnsWireReply.Length) return null;
+                pos += 4;
+            }
+
+            List<uint> ips = null;
+            for (int a = 0; a < anCount; a++)
+            {
+                pos = SkipDnsNameForRanker(dnsWireReply, pos);
+                if (pos < 0 || pos + 10 > dnsWireReply.Length) break;
+                int rrType = ((dnsWireReply[pos] & 0xFF) << 8) | (dnsWireReply[pos + 1] & 0xFF);
+                int rrClass = ((dnsWireReply[pos + 2] & 0xFF) << 8) | (dnsWireReply[pos + 3] & 0xFF);
+                int rdLen = ((dnsWireReply[pos + 8] & 0xFF) << 8) | (dnsWireReply[pos + 9] & 0xFF);
+                pos += 10;
+                if (pos + rdLen > dnsWireReply.Length) break;
+                if (rrType == 1 && rrClass == 1 && rdLen == 4)
+                {
+                    uint ipV4 = BytesToIpv4HostOrder(
+                        dnsWireReply[pos], dnsWireReply[pos + 1], dnsWireReply[pos + 2], dnsWireReply[pos + 3]);
+                    if (IsValidPublicUnicastIpv4HostOrder(ipV4))
+                    {
+                        if (ips == null) ips = new List<uint>(Math.Min(anCount, 8));
+                        ips.Add(ipV4);
+                    }
+                }
+                pos += rdLen;
+            }
+            return ips;
+        }
+
+        public static List<KeyValuePair<uint, string>> GetCachedGgcIpv4Snapshot()
+        {
+            var result = new List<KeyValuePair<uint, string>>();
+            var seen = new HashSet<uint>();
+            long nowTicks = NowUtcTicks();
+
+            foreach (var kv in Cache)
+            {
+                string host = kv.Key;
+                CacheEntry entry = kv.Value;
+                if (entry == null || entry.IsNegative || entry.ExpiresAtTicks <= nowTicks || entry.Addresses == null)
+                    continue;
+                if (!IsGgcEventHost(host)) continue;
+                string normHost = FastNormalizeHost(host);
+                for (int i = 0; i < entry.Addresses.Length; i++)
+                {
+                    IPAddress addr = entry.Addresses[i];
+                    if (addr == null || addr.AddressFamily != AddressFamily.InterNetwork) continue;
+                    if (!IsValidPublicUnicastIp(addr)) continue;
+                    byte[] b = addr.GetAddressBytes();
+                    if (b.Length != 4) continue;
+                    uint ipHostOrder = BytesToIpv4HostOrder(b[0], b[1], b[2], b[3]);
+                    if (IsGgcSiblingKnownDead(ipHostOrder)) continue;
+                    if (seen.Add(ipHostOrder))
+                    {
+                        result.Add(new KeyValuePair<uint, string>(ipHostOrder, normHost));
+                    }
+                }
+            }
+
+            foreach (var kv in WireCache)
+            {
+                string key = kv.Key;
+                WireCacheEntry entry = kv.Value;
+                if (string.IsNullOrEmpty(key) || entry == null || entry.ExpiresAtTicks <= nowTicks || entry.WireResponse == null)
+                    continue;
+                if (!key.EndsWith("|1", StringComparison.Ordinal)) continue;
+                string host = key.Substring(0, key.Length - 2);
+                if (!IsGgcEventHost(host)) continue;
+                List<uint> ips = ExtractPublicIpv4sFromDnsWire(entry.WireResponse);
+                if (ips == null) continue;
+                for (int i = 0; i < ips.Count; i++)
+                {
+                    uint ipHostOrder = ips[i];
+                    if (IsGgcSiblingKnownDead(ipHostOrder)) continue;
+                    if (seen.Add(ipHostOrder))
+                    {
+                        result.Add(new KeyValuePair<uint, string>(ipHostOrder, host));
+                    }
+                }
+            }
+
+            return result;
         }
 
         private static bool IsMetaDomain(string clean)
@@ -5832,6 +5985,17 @@ namespace NetPulse.Bypass
             if (rcode == 0 && qtype == 1 && !isNodata)
             {
                 TriggerGgcSiblingPreWarm(clean, expectedEpoch);
+                if (OnGgcIpResolved != null && IsGgcEventHost(clean))
+                {
+                    List<uint> ggcIps = ExtractPublicIpv4sFromDnsWire(wireResponse);
+                    if (ggcIps != null)
+                    {
+                        for (int i = 0; i < ggcIps.Count; i++)
+                        {
+                            NotifyGgcIpv4Resolved(clean, ggcIps[i]);
+                        }
+                    }
+                }
             }
         }
 
