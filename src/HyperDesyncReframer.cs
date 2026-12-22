@@ -13,7 +13,9 @@ namespace NetPulse.Bypass
         None = 0,
         KernelBadSumDisorder = 1,
         KernelBadAckMd5Disorder = 2,
-        UserspaceOobMicro = 3
+        UserspaceOobMicro = 3,
+        UserspaceCompact4Tcp16 = 4,
+        UserspaceOobRaw = 5
     }
 
     public struct HyperReframedHint
@@ -25,7 +27,7 @@ namespace NetPulse.Bypass
     }
 
     /// <summary>
-    /// NetPulse v2.5.0 Proprietary Dual-Layer HyperDesync Engine:
+    /// NetPulse v2.5.1 Proprietary Dual-Layer HyperDesync Engine:
     /// Selective Shadow-NAT TLS Record Re-Framer x Kernel L4 Desync + Silent ECMP Multi-Recipe Hedge
     /// + Healthy GGC Sibling Failover + Zero-Parse 128KB Pooled IOCP Splice.
     /// Zero Wintun, zero NRPT, zero WARP, zero MITM/CA (100% TLS 1.3 / X25519MLKEM768 transcript-exact).
@@ -35,14 +37,15 @@ namespace NetPulse.Bypass
         public const int DefaultPort = 10812;
         public const int MaxFallbackPort = 10830;
         public const int PortReleaseGraceMs = 1200;
-        public const int MaxConcurrentHedgeLegs = 64;
+        public const int MaxConcurrentHedgeLegs = 128;
         public const int ClientHelloReadTimeoutMs = 800;
         public const int MaxClientHelloBufferBytes = 20480;
-        public const int MinHedgeDelayMs = 220;
+        public const int MinHedgeDelayMs = 200;
         public const int MaxHedgeDelayMs = 1200;
         public const int LegConnectTimeoutMs = 1800;
         public const int LegFirstByteTimeoutMs = 2500;
-        public const int RaceOverallTimeoutMs = 4200;
+        public const int RaceOverallTimeoutMs = 4500;
+        public const int HalfCloseWatchdogMs = 15000;
         public const int RecipeCacheTtlMinutes = 15;
         public const int MaxRecipeCacheEntries = 1024;
         public const int SocketBufferSize = 262144;
@@ -89,6 +92,7 @@ namespace NetPulse.Bypass
         {
             public HyperOutboundRecipe Recipe;
             public long ExpiresAtTicks;
+            public int ConsecutiveFailures;
         }
 
         private sealed class OutboundPortEntry
@@ -449,22 +453,24 @@ namespace NetPulse.Bypass
             List<int> sliceStarts = new List<int>(32);
             List<int> sliceLens = new List<int>(32);
             int pos = 5;
+            int outPos = 0;
 
             // Record 1: strictly 2 bytes (erases 0x16 0x03 0x01 <1940B> 0x01 TSPU signature while keeping 0x16 0x03 .. 0x01 for Handle 1!)
             int firstTake = Math.Min(2, recEnd - pos);
             sliceStarts.Add(pos);
             sliceLens.Add(firstTake);
+            outPos += 5 + firstTake;
             pos += firstTake;
 
+            int sniRecordCount = 0;
             if (sniStart > pos && sniEnd > sniStart)
             {
                 // Pre-SNI span [pos .. sniStart) in <= 512B chunks
                 while (pos < sniStart)
                 {
                     int take = Math.Min(MaxChunkPayloadBytes, sniStart - pos);
-                    sliceStarts.Add(pos);
-                    sliceLens.Add(take);
-                    pos += take;
+                    AppendSliceAvoidingMss(sliceStarts, sliceLens, ref outPos, pos, take, sniStart);
+                    pos += sliceLens[sliceLens.Count - 1];
                 }
 
                 // Micro-records across SNI [sniStart .. sniEnd): repeating 2B / 2B / 4B pattern
@@ -484,7 +490,9 @@ namespace NetPulse.Bypass
                     }
                     sliceStarts.Add(pos);
                     sliceLens.Add(take);
+                    outPos += 5 + take;
                     pos += take;
+                    sniRecordCount++;
                 }
             }
             else if (pos + 2 <= recEnd)
@@ -492,6 +500,7 @@ namespace NetPulse.Bypass
                 // No SNI present: break the 4B handshake header cleanly across Record 1 + Record 2
                 sliceStarts.Add(pos);
                 sliceLens.Add(2);
+                outPos += 7;
                 pos += 2;
             }
 
@@ -499,9 +508,8 @@ namespace NetPulse.Bypass
             while (pos < recEnd)
             {
                 int take = Math.Min(MaxChunkPayloadBytes, recEnd - pos);
-                sliceStarts.Add(pos);
-                sliceLens.Add(take);
-                pos += take;
+                AppendSliceAvoidingMss(sliceStarts, sliceLens, ref outPos, pos, take, recEnd);
+                pos += sliceLens[sliceLens.Count - 1];
             }
 
             int trailingLen = rawLen - recEnd;
@@ -534,13 +542,41 @@ namespace NetPulse.Bypass
                 Buffer.BlockCopy(rawHello, recEnd, output, writePos, trailingLen);
             }
 
-            if (reframedSniStart < 0 || reframedSniEnd <= reframedSniStart || reframedSniEnd > totalOutLen)
+            if (sniRecordCount > 1 || reframedSniStart < 0 || reframedSniEnd <= reframedSniStart || reframedSniEnd > totalOutLen)
             {
                 reframedSniStart = -1;
                 reframedSniEnd = -1;
             }
 
             return output;
+        }
+
+        private static void AppendSliceAvoidingMss(
+            List<int> sliceStarts, List<int> sliceLens, ref int outPos, int start, int take, int spanEnd)
+        {
+            // Keep micro-TLS record headers off TCP MSS ~1460 so Seg 2 does not start with 0x16 0x03
+            // and bypass WinDivert Handle 1's MainCaptureFilter. Never let either the trimmed cut
+            // OR the residual slice before spanEnd place a header inside [1450..1465].
+            int nextHeaderPos = outPos + 5 + take;
+            if (outPos <= 1443 && nextHeaderPos >= 1450 && nextHeaderPos <= 1465 && take >= 4)
+            {
+                int trimmed = 1449 - (outPos + 5);
+                int remainingAfterTrim = spanEnd - (start + trimmed);
+                if (trimmed >= 1 && remainingAfterTrim >= 0 &&
+                    (remainingAfterTrim == 0 || (1449 + 5 + remainingAfterTrim) >= 1466))
+                {
+                    take = trimmed;
+                }
+                else
+                {
+                    int splitCap = Math.Max(1, 1443 - (outPos + 5));
+                    take = Math.Min(take / 2, splitCap);
+                    if (take < 1) take = 1;
+                }
+            }
+            sliceStarts.Add(start);
+            sliceLens.Add(take);
+            outPos += 5 + take;
         }
 
         // =========================================================================
@@ -1009,30 +1045,29 @@ namespace NetPulse.Bypass
         private HyperOutboundRecipe[] BuildOrderedRecipes(string sniHost, uint origDstIp)
         {
             HyperOutboundRecipe remembered = LookupRememberedWinner(sniHost, origDstIp);
-            if (remembered == HyperOutboundRecipe.KernelBadAckMd5Disorder)
-            {
-                return new HyperOutboundRecipe[]
-                {
-                    HyperOutboundRecipe.KernelBadAckMd5Disorder,
-                    HyperOutboundRecipe.KernelBadSumDisorder,
-                    HyperOutboundRecipe.UserspaceOobMicro
-                };
-            }
-            if (remembered == HyperOutboundRecipe.UserspaceOobMicro)
-            {
-                return new HyperOutboundRecipe[]
-                {
-                    HyperOutboundRecipe.UserspaceOobMicro,
-                    HyperOutboundRecipe.KernelBadSumDisorder,
-                    HyperOutboundRecipe.KernelBadAckMd5Disorder
-                };
-            }
-            return new HyperOutboundRecipe[]
+            HyperOutboundRecipe[] defaults = new HyperOutboundRecipe[]
             {
                 HyperOutboundRecipe.KernelBadSumDisorder,
                 HyperOutboundRecipe.KernelBadAckMd5Disorder,
-                HyperOutboundRecipe.UserspaceOobMicro
+                HyperOutboundRecipe.UserspaceCompact4Tcp16,
+                HyperOutboundRecipe.UserspaceOobRaw
             };
+            if (remembered == HyperOutboundRecipe.None || remembered == defaults[0])
+            {
+                return defaults;
+            }
+
+            HyperOutboundRecipe[] ordered = new HyperOutboundRecipe[4];
+            ordered[0] = remembered;
+            int idx = 1;
+            for (int i = 0; i < defaults.Length && idx < 4; i++)
+            {
+                if (defaults[i] != remembered)
+                {
+                    ordered[idx++] = defaults[i];
+                }
+            }
+            return ordered;
         }
 
         private HyperOutboundRecipe LookupRememberedWinner(string sniHost, uint origDstIp)
@@ -1081,6 +1116,7 @@ namespace NetPulse.Bypass
             long now = DateTime.UtcNow.Ticks;
             if (_winningRecipes.Count >= MaxRecipeCacheEntries)
             {
+                List<KeyValuePair<string, long>> liveEntries = new List<KeyValuePair<string, long>>(_winningRecipes.Count);
                 foreach (KeyValuePair<string, RecipeCacheEntry> kv in _winningRecipes)
                 {
                     if (kv.Value == null || kv.Value.ExpiresAtTicks <= now)
@@ -1088,34 +1124,88 @@ namespace NetPulse.Bypass
                         RecipeCacheEntry rem;
                         _winningRecipes.TryRemove(kv.Key, out rem);
                     }
-                }
-                if (_winningRecipes.Count >= MaxRecipeCacheEntries)
-                {
-                    int toEvict = _winningRecipes.Count / 2;
-                    foreach (KeyValuePair<string, RecipeCacheEntry> kv in _winningRecipes)
+                    else
                     {
-                        if (toEvict-- <= 0) break;
+                        liveEntries.Add(new KeyValuePair<string, long>(kv.Key, kv.Value.ExpiresAtTicks));
+                    }
+                }
+                if (_winningRecipes.Count >= MaxRecipeCacheEntries && liveEntries.Count > 0)
+                {
+                    liveEntries.Sort(delegate(KeyValuePair<string, long> a, KeyValuePair<string, long> b)
+                    {
+                        return a.Value.CompareTo(b.Value);
+                    });
+                    int toEvict = Math.Max(1, _winningRecipes.Count - (MaxRecipeCacheEntries / 2));
+                    for (int i = 0; i < liveEntries.Count && toEvict > 0; i++)
+                    {
                         RecipeCacheEntry rem;
-                        _winningRecipes.TryRemove(kv.Key, out rem);
+                        if (_winningRecipes.TryRemove(liveEntries[i].Key, out rem))
+                        {
+                            toEvict--;
+                        }
                     }
                 }
             }
 
             long exp = now + TimeSpan.FromMinutes(RecipeCacheTtlMinutes).Ticks;
-            RecipeCacheEntry val = new RecipeCacheEntry { Recipe = recipe, ExpiresAtTicks = exp };
             if (!string.IsNullOrEmpty(sniHost))
             {
                 string norm = sniHost.Trim().ToLowerInvariant();
-                _winningRecipes["h:" + norm] = val;
+                _winningRecipes["h:" + norm] = new RecipeCacheEntry { Recipe = recipe, ExpiresAtTicks = exp, ConsecutiveFailures = 0 };
                 string clusterKey = ExtractClusterCacheKey(norm);
                 if (!string.IsNullOrEmpty(clusterKey))
                 {
-                    _winningRecipes[clusterKey] = val;
+                    _winningRecipes[clusterKey] = new RecipeCacheEntry { Recipe = recipe, ExpiresAtTicks = exp, ConsecutiveFailures = 0 };
                 }
             }
             if (wonIp != 0u)
             {
-                _winningRecipes["i:" + wonIp.ToString("X8")] = val;
+                _winningRecipes["i:" + wonIp.ToString("X8")] = new RecipeCacheEntry { Recipe = recipe, ExpiresAtTicks = exp, ConsecutiveFailures = 0 };
+            }
+        }
+
+        private void DemoteRecipeOnFailure(string sniHost, uint origDstIp, HyperOutboundRecipe failedRecipe)
+        {
+            if (failedRecipe == HyperOutboundRecipe.None || _winningRecipes.IsEmpty) return;
+
+            if (!string.IsNullOrEmpty(sniHost))
+            {
+                string norm = sniHost.Trim().ToLowerInvariant();
+                DemoteRecipeKeyOnFailure("h:" + norm, failedRecipe);
+                string clusterKey = ExtractClusterCacheKey(norm);
+                if (!string.IsNullOrEmpty(clusterKey))
+                {
+                    DemoteRecipeKeyOnFailure(clusterKey, failedRecipe);
+                }
+            }
+            if (origDstIp != 0u)
+            {
+                DemoteRecipeKeyOnFailure("i:" + origDstIp.ToString("X8"), failedRecipe);
+            }
+        }
+
+        private void DemoteRecipeKeyOnFailure(string key, HyperOutboundRecipe failedRecipe)
+        {
+            RecipeCacheEntry cur;
+            if (!_winningRecipes.TryGetValue(key, out cur) || cur == null || cur.Recipe != failedRecipe)
+            {
+                return;
+            }
+            int nextFailures = cur.ConsecutiveFailures + 1;
+            if (nextFailures >= 2)
+            {
+                ICollection<KeyValuePair<string, RecipeCacheEntry>> coll = _winningRecipes;
+                coll.Remove(new KeyValuePair<string, RecipeCacheEntry>(key, cur));
+            }
+            else
+            {
+                RecipeCacheEntry updated = new RecipeCacheEntry
+                {
+                    Recipe = cur.Recipe,
+                    ExpiresAtTicks = cur.ExpiresAtTicks,
+                    ConsecutiveFailures = nextFailures
+                };
+                _winningRecipes.TryUpdate(key, updated, cur);
             }
         }
 
@@ -1141,11 +1231,15 @@ namespace NetPulse.Bypass
 
             public Timer Leg2Timer;
             public Timer Leg3Timer;
+            public Timer Leg5Timer;
             public Timer DeadlineTimer;
 
             public int Leg2Started;
             public int Leg3Started;
+            public int Leg5Started;
             public int InFlightLegs;
+            public int OrigDstConfirmedFailures;
+            public int OrigDstConnectFailed;
             public int ResourceRefs = 1;
             public int Finalized;
             public bool WinnerClaimed;
@@ -1210,7 +1304,8 @@ namespace NetPulse.Bypass
 
             // Construct all timers with Timeout.Infinite first, then arm cleanly (zero startup race!)
             race.Leg2Timer = new Timer(delegate { TryLaunchLeg2(race); }, null, Timeout.Infinite, Timeout.Infinite);
-            race.Leg3Timer = new Timer(delegate { TryLaunchLeg3AndSibling(race); }, null, Timeout.Infinite, Timeout.Infinite);
+            race.Leg3Timer = new Timer(delegate { TryLaunchLeg3And4(race); }, null, Timeout.Infinite, Timeout.Infinite);
+            race.Leg5Timer = new Timer(delegate { TryLaunchLeg5Sibling(race); }, null, Timeout.Infinite, Timeout.Infinite);
             race.DeadlineTimer = new Timer(delegate { FinishRaceWithoutWinner(race); }, null, Timeout.Infinite, Timeout.Infinite);
 
             try { race.Leg2Timer.Change(baseDelayMs, Timeout.Infinite); } catch { }
@@ -1234,7 +1329,7 @@ namespace NetPulse.Bypass
                 return;
             }
 
-            int targetDelayMs = Math.Max(MinHedgeDelayMs, Math.Min(MaxHedgeDelayMs, synRttMs * 3));
+            int targetDelayMs = Math.Max(MinHedgeDelayMs, Math.Min(420, synRttMs * 2));
             int elapsedMs = (int)race.RaceClock.ElapsedMilliseconds;
             int remainingMs = targetDelayMs - elapsedMs;
             if (remainingMs > 15)
@@ -1254,58 +1349,141 @@ namespace NetPulse.Bypass
         private void TryLaunchLeg2(HedgeRaceState race)
         {
             if (race == null || Volatile.Read(ref race.Finalized) != 0 || !_running) return;
-            if (Interlocked.CompareExchange(ref race.Leg2Started, 1, 0) != 0) return;
 
-            int leg3DelayMs = HedgeDelayMsOverrideForTest > 0 ? HedgeDelayMsOverrideForTest : MinHedgeDelayMs;
-            lock (race.SyncLock)
-            {
-                if (Volatile.Read(ref race.Finalized) == 0 && race.Leg3Timer != null)
-                {
-                    try { race.Leg3Timer.Change(leg3DelayMs, Timeout.Infinite); } catch { }
-                }
-            }
-
-            LaunchHedgeLeg(race, 2, race.OrigDstIp, race.Recipes[1], false);
-        }
-
-        private void TryLaunchLeg3AndSibling(HedgeRaceState race)
-        {
-            if (race == null || Volatile.Read(ref race.Finalized) != 0 || !_running) return;
-            if (Interlocked.CompareExchange(ref race.Leg3Started, 1, 0) != 0) return;
-
-            bool launchedSibling = false;
-            uint siblingIp = 0u;
-            if (!string.IsNullOrEmpty(race.SniHost) &&
-                DohResolver.TryPickHealthyGgcSiblingIp(race.SniHost, race.OrigDstIp, out siblingIp) &&
-                siblingIp != 0u &&
-                siblingIp != race.OrigDstIp &&
-                (AllowLoopbackTargetForTest || !IsPrivateOrLoopbackIpv4(siblingIp)))
-            {
-                launchedSibling = true;
-            }
-
-            // Sentinel guard prevents a fast-failing Leg 3 from cancelling the race before Leg 4 launches.
+            // Sentinel guard BEFORE Leg2Started CAS so fast-fail cannot see Leg2Started != 0 && InFlightLegs == 0.
             Interlocked.Increment(ref race.InFlightLegs);
+            bool started = false;
             try
             {
-                // Launch Leg 3 (UserspaceOobMicro) AND, if healthy sibling exists, Leg 4 (siblingIp:443 with winning recipe) simultaneously
-                LaunchHedgeLeg(race, 3, race.OrigDstIp, race.Recipes[2], false);
-                if (launchedSibling)
+                if (Volatile.Read(ref race.Finalized) != 0 || !_running) return;
+                if (Interlocked.CompareExchange(ref race.Leg2Started, 1, 0) != 0) return;
+                started = true;
+
+                int leg3DelayMs = HedgeDelayMsOverrideForTest > 0 ? HedgeDelayMsOverrideForTest : 180;
+                int leg5DelayMs = HedgeDelayMsOverrideForTest > 0 ? (HedgeDelayMsOverrideForTest + 60) : 240;
+                lock (race.SyncLock)
                 {
-                    LaunchHedgeLeg(race, 4, siblingIp, race.Recipes[0], true);
+                    if (Volatile.Read(ref race.Finalized) == 0)
+                    {
+                        if (race.Leg3Timer != null)
+                        {
+                            try { race.Leg3Timer.Change(leg3DelayMs, Timeout.Infinite); } catch { }
+                        }
+                        if (race.Leg5Timer != null)
+                        {
+                            try { race.Leg5Timer.Change(leg5DelayMs, Timeout.Infinite); } catch { }
+                        }
+                    }
+                }
+
+                LaunchHedgeLeg(race, 2, race.OrigDstIp, race.Recipes[1], false);
+            }
+            finally
+            {
+                int remaining = Interlocked.Decrement(ref race.InFlightLegs);
+                if (started)
+                {
+                    bool hasWinner;
+                    lock (race.SyncLock)
+                    {
+                        hasWinner = race.WinnerClaimed;
+                    }
+                    if (remaining <= 0 && !hasWinner && Volatile.Read(ref race.Finalized) == 0)
+                    {
+                        TryLaunchLeg3And4(race);
+                    }
+                }
+            }
+        }
+
+        private void TryLaunchLeg3And4(HedgeRaceState race)
+        {
+            if (race == null || Volatile.Read(ref race.Finalized) != 0 || !_running) return;
+
+            // Sentinel guard BEFORE Leg3Started CAS prevents fast-failing Legs 3/4 from ending race before Leg 5 launches.
+            Interlocked.Increment(ref race.InFlightLegs);
+            bool started = false;
+            try
+            {
+                if (Volatile.Read(ref race.Finalized) != 0 || !_running) return;
+                if (Interlocked.CompareExchange(ref race.Leg3Started, 1, 0) != 0) return;
+                started = true;
+
+                // Launch Leg 3 (UserspaceCompact4Tcp16) AND Leg 4 (UserspaceOobRaw) simultaneously — both bypass Handle 1!
+                LaunchHedgeLeg(race, 3, race.OrigDstIp, race.Recipes[2], false);
+                LaunchHedgeLeg(race, 4, race.OrigDstIp, race.Recipes[3], false);
+            }
+            finally
+            {
+                int remaining = Interlocked.Decrement(ref race.InFlightLegs);
+                if (started)
+                {
+                    bool hasWinner;
+                    lock (race.SyncLock)
+                    {
+                        hasWinner = race.WinnerClaimed;
+                    }
+                    if (remaining <= 0 && !hasWinner && Volatile.Read(ref race.Finalized) == 0)
+                    {
+                        if (Volatile.Read(ref race.Leg5Started) == 0)
+                        {
+                            TryLaunchLeg5Sibling(race);
+                        }
+                        else
+                        {
+                            FinishRaceWithoutWinner(race);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void TryLaunchLeg5Sibling(HedgeRaceState race)
+        {
+            if (race == null || Volatile.Read(ref race.Finalized) != 0 || !_running) return;
+
+            // Sentinel guard BEFORE Leg5Started CAS so DohResolver lookup cannot race with fast-fail completion.
+            Interlocked.Increment(ref race.InFlightLegs);
+            bool started = false;
+            try
+            {
+                if (Volatile.Read(ref race.Finalized) != 0 || !_running) return;
+                if (Interlocked.CompareExchange(ref race.Leg5Started, 1, 0) != 0) return;
+                started = true;
+
+                uint siblingIp = 0u;
+                bool hasSibling = !string.IsNullOrEmpty(race.SniHost) &&
+                    DohResolver.TryPickHealthyGgcSiblingIp(race.SniHost, race.OrigDstIp, out siblingIp) &&
+                    siblingIp != 0u &&
+                    siblingIp != race.OrigDstIp &&
+                    (AllowLoopbackTargetForTest || !IsPrivateOrLoopbackIpv4(siblingIp));
+
+                if (hasSibling)
+                {
+                    LaunchHedgeLeg(race, 5, siblingIp, race.Recipes[0], true);
                 }
             }
             finally
             {
                 int remaining = Interlocked.Decrement(ref race.InFlightLegs);
-                bool hasWinner;
-                lock (race.SyncLock)
+                if (started)
                 {
-                    hasWinner = race.WinnerClaimed;
-                }
-                if (remaining <= 0 && !hasWinner && Volatile.Read(ref race.Finalized) == 0)
-                {
-                    FinishRaceWithoutWinner(race);
+                    bool hasWinner;
+                    lock (race.SyncLock)
+                    {
+                        hasWinner = race.WinnerClaimed;
+                    }
+                    if (remaining <= 0 && !hasWinner && Volatile.Read(ref race.Finalized) == 0)
+                    {
+                        if (Volatile.Read(ref race.Leg3Started) == 0)
+                        {
+                            TryLaunchLeg3And4(race);
+                        }
+                        else
+                        {
+                            FinishRaceWithoutWinner(race);
+                        }
+                    }
                 }
             }
         }
@@ -1329,14 +1507,21 @@ namespace NetPulse.Bypass
                 return false;
             }
 
-            if (Volatile.Read(ref race.Finalized) != 0 || !_running)
+            bool reserved = false;
+            lock (race.SyncLock)
+            {
+                if (race.Finalized == 0 && _running)
+                {
+                    Interlocked.Increment(ref race.InFlightLegs);
+                    Interlocked.Increment(ref race.ResourceRefs);
+                    reserved = true;
+                }
+            }
+            if (!reserved)
             {
                 try { _hedgeLegGate.Release(); } catch { }
                 return false;
             }
-
-            Interlocked.Increment(ref race.InFlightLegs);
-            Interlocked.Increment(ref race.ResourceRefs);
 
             bool queued = false;
             try
@@ -1369,11 +1554,15 @@ namespace NetPulse.Bypass
             ushort localPort = 0;
             bool registered = false;
             bool becameWinner = false;
+            bool confirmedFailure = false;
+            bool inConnect = false;
+            bool helloSent = false;
+            CancellationToken ct = CancellationToken.None;
             CancellationTokenRegistration cancelReg = default(CancellationTokenRegistration);
 
             try
             {
-                CancellationToken ct = race.Cts.Token;
+                ct = race.Cts.Token;
                 if (ct.IsCancellationRequested || Volatile.Read(ref race.Finalized) != 0 || !_running)
                 {
                     return;
@@ -1403,10 +1592,19 @@ namespace NetPulse.Bypass
                 try { PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, dstAddr); } catch { }
 
                 Stopwatch synSw = Stopwatch.StartNew();
-                if (!ConnectSocketWithTimeout(sock, dstAddr, race.TargetPort, LegConnectTimeoutMs, ct) ||
-                    ct.IsCancellationRequested ||
-                    Volatile.Read(ref race.Finalized) != 0)
+                inConnect = true;
+                bool connected = ConnectSocketWithTimeout(sock, dstAddr, race.TargetPort, LegConnectTimeoutMs, ct);
+                inConnect = false;
+                if (!connected || ct.IsCancellationRequested || Volatile.Read(ref race.Finalized) != 0)
                 {
+                    if (!connected && !ct.IsCancellationRequested && Volatile.Read(ref race.Finalized) == 0)
+                    {
+                        confirmedFailure = true;
+                        if (!isSibling)
+                        {
+                            Interlocked.Increment(ref race.OrigDstConnectFailed);
+                        }
+                    }
                     try { sock.Close(); } catch { }
                     return;
                 }
@@ -1423,9 +1621,18 @@ namespace NetPulse.Bypass
                 }
 
                 sock.SendTimeout = 1500;
+                helloSent = true;
                 if (recipe == HyperOutboundRecipe.UserspaceOobMicro)
                 {
                     SendUserspaceOobMicroHello(sock, race.ReframedHello, race.SniHost);
+                }
+                else if (recipe == HyperOutboundRecipe.UserspaceCompact4Tcp16)
+                {
+                    TlsDpiSplitter.SendCompact4Tcp16(sock, race.RawHello, race.RawHello.Length);
+                }
+                else if (recipe == HyperOutboundRecipe.UserspaceOobRaw)
+                {
+                    SendUserspaceOobRawHello(sock, race.RawHello, race.SniHost);
                 }
                 else
                 {
@@ -1438,22 +1645,26 @@ namespace NetPulse.Bypass
                     return;
                 }
 
-                // Wait for valid TLS ServerHello (0x16 0x03 ...), rejecting 0x15 fatal alert or 0B EOF
+                // Wait for valid TLS ServerHello (0x16 0x03 ... 0x02), rejecting 0x15 fatal alert or truncated EOF
                 byte[] respBuf = new byte[16384];
                 int respTotal = ReadStrictServerHelloResponse(sock, respBuf, ct);
-                if (respTotal < 5)
+                if (respTotal < 6 ||
+                    respBuf[0] != 0x16 ||
+                    respBuf[1] != 0x03 ||
+                    respBuf[5] != 0x02 ||
+                    ContainsFatalTlsAlert(respBuf, respTotal))
                 {
-                    return;
-                }
-                if (respBuf[0] != 0x16 || respBuf[1] != 0x03 || ContainsFatalTlsAlert(respBuf, respTotal))
-                {
+                    if (!ct.IsCancellationRequested && Volatile.Read(ref race.Finalized) == 0)
+                    {
+                        confirmedFailure = true;
+                    }
                     return;
                 }
 
                 // Attempt atomic first-winner claim
                 lock (race.SyncLock)
                 {
-                    if (!race.WinnerClaimed && Volatile.Read(ref race.Finalized) == 0)
+                    if (!race.WinnerClaimed && race.Finalized == 0)
                     {
                         race.WinnerClaimed = true;
                         becameWinner = true;
@@ -1478,12 +1689,31 @@ namespace NetPulse.Bypass
             }
             catch
             {
+                if (!ct.IsCancellationRequested && Volatile.Read(ref race.Finalized) == 0)
+                {
+                    confirmedFailure = true;
+                    if (inConnect && !isSibling)
+                    {
+                        Interlocked.Increment(ref race.OrigDstConnectFailed);
+                    }
+                }
             }
             finally
             {
                 try { cancelReg.Dispose(); } catch { }
                 if (!becameWinner)
                 {
+                    if (confirmedFailure)
+                    {
+                        if (!isSibling)
+                        {
+                            Interlocked.Increment(ref race.OrigDstConfirmedFailures);
+                        }
+                        if (legIndex == 1 && helloSent)
+                        {
+                            DemoteRecipeOnFailure(race.SniHost, race.OrigDstIp, recipe);
+                        }
+                    }
                     if (sock != null)
                     {
                         try { sock.LingerState = new LingerOption(true, 0); } catch { }
@@ -1498,16 +1728,22 @@ namespace NetPulse.Bypass
                 int remainingInFlight = Interlocked.Decrement(ref race.InFlightLegs);
                 if (!becameWinner && Volatile.Read(ref race.Finalized) == 0)
                 {
-                    // Fast failover: if active leg(s) failed early (e.g. RST / TLS alert 0x15), fire next leg immediately!
+                    // Fast failover: if active leg(s) failed early (e.g. RST / TLS alert 0x15), fire next wave immediately!
                     if (legIndex == 1 && Volatile.Read(ref race.Leg2Started) == 0)
                     {
                         TryLaunchLeg2(race);
                     }
                     else if (remainingInFlight <= 0 && Volatile.Read(ref race.Leg3Started) == 0)
                     {
-                        TryLaunchLeg3AndSibling(race);
+                        TryLaunchLeg3And4(race);
                     }
-                    else if (remainingInFlight <= 0 && Volatile.Read(ref race.Leg3Started) != 0)
+                    else if (remainingInFlight <= 0 && Volatile.Read(ref race.Leg5Started) == 0)
+                    {
+                        TryLaunchLeg5Sibling(race);
+                    }
+                    else if (remainingInFlight <= 0 &&
+                             Volatile.Read(ref race.Leg3Started) != 0 &&
+                             Volatile.Read(ref race.Leg5Started) != 0)
                     {
                         FinishRaceWithoutWinner(race);
                     }
@@ -1522,7 +1758,7 @@ namespace NetPulse.Bypass
         {
             int total = 0;
             Stopwatch sw = Stopwatch.StartNew();
-            while (total < 5)
+            while (total < 6)
             {
                 if (ct.IsCancellationRequested) return 0;
                 int remMs = LegFirstByteTimeoutMs - (int)sw.ElapsedMilliseconds;
@@ -1542,7 +1778,25 @@ namespace NetPulse.Bypass
                 {
                     return 0;
                 }
+                if (total >= 6 && respBuf[5] != 0x02)
+                {
+                    return 0;
+                }
             }
+
+            // Pull any already-queued bytes (0ms wait) so back-to-back fatal alerts are inspected before accepting winner
+            try
+            {
+                while (!ct.IsCancellationRequested && total < respBuf.Length && sock.Available > 0)
+                {
+                    sock.ReceiveTimeout = 50;
+                    int extra = sock.Receive(respBuf, total, respBuf.Length - total, SocketFlags.None);
+                    if (extra <= 0) break;
+                    total += extra;
+                }
+            }
+            catch { }
+
             return total;
         }
 
@@ -1614,6 +1868,110 @@ namespace NetPulse.Bypass
             }
         }
 
+        private static void SendUserspaceOobRawHello(Socket sock, byte[] rawHello, string sniHost)
+        {
+            if (sock == null || rawHello == null || rawHello.Length == 0) return;
+
+            int recEnd = TlsDpiSplitter.ExpectedClientHelloLength(rawHello, rawHello.Length);
+            if (recEnd < 45 || recEnd > rawHello.Length)
+            {
+                TlsDpiSplitter.SendCompact4Tcp16(sock, rawHello, rawHello.Length);
+                return;
+            }
+
+            int[] sni = TlsDpiSplitter.FindTlsSniSpan(rawHello, 0, recEnd);
+            if (sni == null || sni.Length < 2 || sni[1] - sni[0] < 2)
+            {
+                TlsDpiSplitter.SendCompact4Tcp16(sock, rawHello, rawHello.Length);
+                return;
+            }
+
+            int sniStart = sni[0];
+            int sniEnd = sni[1];
+            int sniLen = sniEnd - sniStart;
+            int sldMid = TlsDpiSplitter.FindSldMidpoint(rawHello, sniStart, sniEnd);
+            int cut1 = (sldMid > sniStart + 2)
+                ? (sniStart + 1)
+                : (sniStart + Math.Min(3, Math.Max(1, sniLen / 2)));
+            if (cut1 <= 6 || cut1 >= recEnd - 1)
+            {
+                TlsDpiSplitter.SendCompact4Tcp16(sock, rawHello, rawHello.Length);
+                return;
+            }
+
+            string detectedSni = TlsDpiSplitter.ExtractSniHostname(rawHello, recEnd);
+            string effectiveHost = !string.IsNullOrEmpty(detectedSni) ? detectedSni : sniHost;
+            bool oobHostile = !string.IsNullOrEmpty(effectiveHost) &&
+                (PacketDesyncCodec.IsOobHostileOrCloudFrontHost(effectiveHost) ||
+                 PacketDesyncCodec.IsPureDomesticDomain(effectiveHost) ||
+                 PacketDesyncCodec.IsAntiCheatDomain(effectiveHost));
+
+            if (!oobHostile)
+            {
+                try
+                {
+                    byte preOob = PolymorphicStealthCodec.NextNonZeroOobByte();
+                    sock.Send(new byte[] { preOob }, 0, 1, SocketFlags.OutOfBand);
+                    TlsDpiSplitter.WaitMicroFlush(120);
+                }
+                catch { }
+            }
+
+            byte recType = rawHello[0];
+            byte verMaj = rawHello[1];
+            byte verMin = rawHello[2];
+            int trailingLen = rawHello.Length - recEnd;
+            const int hdrCut = 7;
+
+            if (cut1 > hdrCut)
+            {
+                EmitChunkedTlsRecordsRaw(sock, rawHello, recType, verMaj, verMin, 5, hdrCut, 0, 0);
+                TlsDpiSplitter.WaitMicroFlush(80);
+                EmitChunkedTlsRecordsRaw(sock, rawHello, recType, verMaj, verMin, hdrCut, cut1, 0, 0);
+            }
+            else
+            {
+                EmitChunkedTlsRecordsRaw(sock, rawHello, recType, verMaj, verMin, 5, cut1, 0, 0);
+            }
+            TlsDpiSplitter.WaitMicroFlush(80);
+            if (sldMid > cut1 + 1 && sldMid < recEnd - 1)
+            {
+                EmitChunkedTlsRecordsRaw(sock, rawHello, recType, verMaj, verMin, cut1, sldMid, 0, 0);
+                TlsDpiSplitter.WaitMicroFlush(80);
+                EmitChunkedTlsRecordsRaw(sock, rawHello, recType, verMaj, verMin, sldMid, recEnd, recEnd, trailingLen);
+            }
+            else
+            {
+                EmitChunkedTlsRecordsRaw(sock, rawHello, recType, verMaj, verMin, cut1, recEnd, recEnd, trailingLen);
+            }
+        }
+
+        private static void EmitChunkedTlsRecordsRaw(
+            Socket sock, byte[] src, byte recType, byte verMaj, byte verMin,
+            int startOff, int endOff, int trailingOff, int trailingLen)
+        {
+            int pos = startOff;
+            while (pos < endOff)
+            {
+                int chunkLen = Math.Min(MaxChunkPayloadBytes, endOff - pos);
+                bool isLast = (pos + chunkLen >= endOff);
+                int extraTail = (isLast && trailingLen > 0) ? trailingLen : 0;
+                byte[] rec = new byte[5 + chunkLen + extraTail];
+                rec[0] = recType;
+                rec[1] = verMaj;
+                rec[2] = verMin;
+                rec[3] = (byte)((chunkLen >> 8) & 0xFF);
+                rec[4] = (byte)(chunkLen & 0xFF);
+                Buffer.BlockCopy(src, pos, rec, 5, chunkLen);
+                if (extraTail > 0)
+                {
+                    Buffer.BlockCopy(src, trailingOff, rec, 5 + chunkLen, extraTail);
+                }
+                SendAllSocket(sock, rec, 0, rec.Length);
+                pos += chunkLen;
+            }
+        }
+
         private static void DisposeRaceTimersLocked(HedgeRaceState race)
         {
             if (race.Leg2Timer != null)
@@ -1625,6 +1983,11 @@ namespace NetPulse.Bypass
             {
                 try { race.Leg3Timer.Dispose(); } catch { }
                 race.Leg3Timer = null;
+            }
+            if (race.Leg5Timer != null)
+            {
+                try { race.Leg5Timer.Dispose(); } catch { }
+                race.Leg5Timer = null;
             }
             if (race.DeadlineTimer != null)
             {
@@ -1643,13 +2006,13 @@ namespace NetPulse.Bypass
 
         private void CompleteRaceWithWinner(HedgeRaceState race)
         {
-            if (Interlocked.Exchange(ref race.Finalized, 1) != 0)
-            {
-                return;
-            }
-
             lock (race.SyncLock)
             {
+                if (race.Finalized != 0)
+                {
+                    return;
+                }
+                Volatile.Write(ref race.Finalized, 1);
                 DisposeRaceTimersLocked(race);
             }
 
@@ -1671,7 +2034,12 @@ namespace NetPulse.Bypass
                 try { DohResolver.MarkGgcSiblingAlive(winnerIp); } catch { }
                 if (isSibling && race.OrigDstIp != 0u && race.OrigDstIp != winnerIp)
                 {
-                    try { DohResolver.MarkGgcSiblingDead(race.OrigDstIp, 30); } catch { }
+                    int origFailures = Volatile.Read(ref race.OrigDstConfirmedFailures);
+                    int origConnectFailed = Volatile.Read(ref race.OrigDstConnectFailed);
+                    if (origFailures >= 2 || origConnectFailed >= 1)
+                    {
+                        try { DohResolver.MarkGgcSiblingDead(race.OrigDstIp, 30); } catch { }
+                    }
                 }
             }
 
@@ -1715,13 +2083,13 @@ namespace NetPulse.Bypass
 
         private void FinishRaceWithoutWinner(HedgeRaceState race)
         {
-            if (Interlocked.Exchange(ref race.Finalized, 1) != 0)
-            {
-                return;
-            }
-
             lock (race.SyncLock)
             {
+                if (race.WinnerClaimed || race.Finalized != 0)
+                {
+                    return;
+                }
+                Volatile.Write(ref race.Finalized, 1);
                 DisposeRaceTimersLocked(race);
             }
 
@@ -1857,6 +2225,7 @@ namespace NetPulse.Bypass
 
         private sealed class AsyncSpliceSession
         {
+            private readonly object _timerLock = new object();
             private readonly Socket _client;
             private readonly Socket _remote;
             private readonly ushort _remoteLocalPort;
@@ -1864,6 +2233,7 @@ namespace NetPulse.Bypass
             private readonly Action _releaseSessionCount;
             private readonly DirectionPump _clientToRemote;
             private readonly DirectionPump _remoteToClient;
+            private Timer _halfCloseWatchdog;
             private int _closed;
             private int _halfClosedDirections;
 
@@ -1891,9 +2261,22 @@ namespace NetPulse.Bypass
 
             public void OnDirectionCleanEof()
             {
-                if (Interlocked.Increment(ref _halfClosedDirections) >= 2)
+                int halfClosed = Interlocked.Increment(ref _halfClosedDirections);
+                if (halfClosed >= 2)
                 {
                     CloseBoth();
+                }
+                else if (halfClosed == 1)
+                {
+                    lock (_timerLock)
+                    {
+                        if (Volatile.Read(ref _closed) == 0 && _halfCloseWatchdog == null)
+                        {
+                            Timer t = new Timer(delegate { CloseBoth(); }, null, Timeout.Infinite, Timeout.Infinite);
+                            _halfCloseWatchdog = t;
+                            try { t.Change(HalfCloseWatchdogMs, Timeout.Infinite); } catch { }
+                        }
+                    }
                 }
             }
 
@@ -1902,6 +2285,16 @@ namespace NetPulse.Bypass
                 if (Interlocked.Exchange(ref _closed, 1) != 0)
                 {
                     return;
+                }
+                Timer watchdog;
+                lock (_timerLock)
+                {
+                    watchdog = _halfCloseWatchdog;
+                    _halfCloseWatchdog = null;
+                }
+                if (watchdog != null)
+                {
+                    try { watchdog.Dispose(); } catch { }
                 }
                 try { _client.Close(); } catch { }
                 try { _remote.Close(); } catch { }

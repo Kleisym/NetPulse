@@ -5765,7 +5765,9 @@ namespace NetPulse.Bypass
                         pkt.SrcPort, pkt.IPv4DstAddr, out hyperRecipe,
                         out reframedTotalLen, out relSniStart, out relSniEnd, out hyperSniHost))
                     {
-                        if (hyperRecipe == HyperOutboundRecipe.UserspaceOobMicro)
+                        if (hyperRecipe == HyperOutboundRecipe.UserspaceOobMicro ||
+                            hyperRecipe == HyperOutboundRecipe.UserspaceCompact4Tcp16 ||
+                            hyperRecipe == HyperOutboundRecipe.UserspaceOobRaw)
                         {
                             return false; // Zero kernel desync!
                         }
