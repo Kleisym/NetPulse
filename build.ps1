@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $OutExe = Join-Path $DistDir "NetPulse.exe"
-$OutZip = Join-Path $DistDir "NetPulse-v2.3.1-Portable.zip"
+$OutZip = Join-Path $DistDir "NetPulse-v2.3.2-Portable.zip"
 $GuideTxt = Join-Path $DistDir "HOW_TO_USE_RU.txt"
 $Manifest = Join-Path $SrcDir "app.manifest"
 $AppIcon = Join-Path $SrcDir "netpulse.ico"
@@ -203,7 +203,7 @@ function Invoke-NetPulseCompile {
 $StageExe = Join-Path $DistDir "NetPulse.stage.exe"
 if (Test-Path $StageExe) { Remove-Item -Force $StageExe -ErrorAction SilentlyContinue }
 
-Write-Host "Compiling clean standalone single-file NetPulse.exe v2.3.1.0 (requireAdministrator, zero UPX/obfuscation)..."
+Write-Host "Compiling clean standalone single-file NetPulse.exe v2.3.2.0 (requireAdministrator, zero UPX/obfuscation)..."
 Invoke-NetPulseCompile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe" -Files $SrcFiles
 
 if (Test-Path $OutExe) {
@@ -237,19 +237,19 @@ $FileInfo = Get-Item $OutExe
 $Sha256 = Get-Sha256Hex $OutExe
 Write-Host "Successfully built: $($FileInfo.FullName) ($($FileInfo.Length) bytes, SHA256=$Sha256)"
 
-# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v2.3.1
+# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v2.3.2
 $GuideLines = @(
     "======================================================================",
-    "  NetPulse v2.3.1 — Нативный обход без задержек, YouTube и Игры",
-    "  (1 файл .exe · <=50 МБ RAM · YouTube · Shorts · SoundCloud · Discord · TG · Игры)",
+    "  NetPulse v2.3.2 — Нативный обход без задержек, YouTube и Игры",
+    "  (1 файл .exe · YouTube · Shorts · SoundCloud · Discord · TG · Игры)",
     "======================================================================",
     "",
-    "NetPulse 2.3.1 (NetPulse.exe) — ультралёгкая утилита в одном файле для",
+    "NetPulse 2.3.2 (NetPulse.exe) — ультралёгкая утилита в одном файле для",
     "Windows с интерактивным вращающимся 3D-кубом, 100% нативным cert-safe",
     "обходом зарубежных сайтов, мгновенным YouTube и Shorts, SoundCloud,",
     "голосом Discord, Telegram, GearUp-ускорением игр и VPN-симбиозом.",
     "",
-    "Главное в NetPulse 2.3.1:",
+    "Главное в NetPulse 2.3.2:",
     "  • 100% нативный обход без туннелей и без ошибок SSL:",
     "    - Прямой нативный конвейер с параллельной гонкой стратегий, нулевым",
     "      оверхедом и полным сохранением подлинных сертификатов сайтов;",
@@ -292,7 +292,7 @@ $GuideLines = @(
 [System.IO.File]::WriteAllText($GuideTxt, ($GuideLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Successfully generated guide: $GuideTxt"
 
-# Package NetPulse-v2.3.1-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
+# Package NetPulse-v2.3.2-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
 if (Test-Path $OutZip) {
     Remove-Item -Force $OutZip
 }

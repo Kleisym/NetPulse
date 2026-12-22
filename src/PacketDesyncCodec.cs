@@ -406,16 +406,19 @@ namespace NetPulse.Bypass
                    (port >= 3478 && port <= 3479) ||
                    port == 3659 ||
                    port == 4380 ||
-                   (port >= 5000 && port <= 5500) ||
+                   (port >= 4950 && port <= 4955) ||   // Warframe
+                   (port >= 5000 && port <= 5500) ||   // Riot/LoL + Photon (5055-5058)
                    port == 6672 ||
-                   (port >= 7000 && port <= 8500) ||
-                   (port >= 9000 && port <= 9100) ||
-                   (port >= 19132 && port <= 19133) ||
-                   port == 25565 ||
-                   (port >= 27000 && port <= 27200) ||
-                   (port >= 28015 && port <= 28016) ||
-                   (port >= 30000 && port <= 30009) ||
-                   (port >= 37000 && port <= 40000);
+                   (port >= 7000 && port <= 8500) ||   // Valorant/DBD/Unreal
+                   (port >= 9000 && port <= 9100) ||   // Fortnite/Epic
+                   (port >= 14000 && port <= 14100) || // PUBG / BattlEye match
+                   (port >= 19132 && port <= 19133) || // Minecraft Bedrock
+                   (port >= 22101 && port <= 22102) || // HoYoverse / Genshin
+                   port == 25565 ||                    // Minecraft Java
+                   (port >= 27000 && port <= 27200) || // Steam SDR / CS2 / Dota 2
+                   (port >= 28015 && port <= 28016) || // Rust
+                   (port >= 30000 && port <= 30009) || // Palworld / EFT
+                   (port >= 37000 && port <= 40000);   // Apex / EA
         }
 
         /// <summary>

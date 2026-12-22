@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "2.3.1";
-        public const string Version = "2.3.1.0";
-        public const string SemVer = "2.3.1";
+        public const string ShortVersion = "2.3.2";
+        public const string Version = "2.3.2.0";
+        public const string SemVer = "2.3.2";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -83,7 +83,7 @@ namespace NetPulse.Bypass
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "2.3.1";
+        public const string CacheVersionString = "2.3.2";
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
 
@@ -94,6 +94,7 @@ namespace NetPulse.Bypass
         private const int MaxSavedNetworks = 16;
         private const int MaxCachedServerHops = 64;
         public const int PersistedDead443GlobalGgcTtlHours = 2;
+        public const int CurrentDead443SchemaVersion = 2;
         public const int BlackholedTcp443StrikeThreshold = 2;
         public const int BlackholedTcp443TtlSeconds = 600;
         public const int BlackholedTcp443StrikeWindowSeconds = 45;
@@ -232,6 +233,7 @@ namespace NetPulse.Bypass
             public IspTopologyProfile Profile;
             public Dictionary<string, TargetStrategyEntry> Targets;
             public Dictionary<uint, long> Dead443GlobalGgcIps;
+            public int Dead443SchemaVersion;
             public long SavedAtUtcTicks;
         }
 
@@ -1888,14 +1890,15 @@ namespace NetPulse.Bypass
                             SyncHotSnapshotLocked(kv.Key, kv.Value);
                         }
                     }
-                    if (match.Dead443GlobalGgcIps != null)
+                    if (match.Dead443SchemaVersion >= CurrentDead443SchemaVersion && match.Dead443GlobalGgcIps != null)
                     {
+                        long maxExp = now + PersistedDead443GlobalGgcTtlTicks;
                         foreach (var dkv in match.Dead443GlobalGgcIps)
                         {
                             if (_persistedDead443GlobalGgcIps.Count >= MaxPersistedDead443GlobalGgcPerNetwork) break;
                             if (IsGlobalGoogleGgcIpv4ForPersist(dkv.Key) && dkv.Value > now)
                             {
-                                _persistedDead443GlobalGgcIps[dkv.Key] = dkv.Value;
+                                _persistedDead443GlobalGgcIps[dkv.Key] = dkv.Value > maxExp ? maxExp : dkv.Value;
                             }
                         }
                     }
@@ -2013,6 +2016,7 @@ namespace NetPulse.Bypass
                         Profile = snapProfile,
                         Targets = snapTargets,
                         Dead443GlobalGgcIps = snapDeadGgcs,
+                        Dead443SchemaVersion = CurrentDead443SchemaVersion,
                         SavedAtUtcTicks = saveNow
                     };
 
@@ -2197,7 +2201,9 @@ namespace NetPulse.Bypass
                         sb.Append("}");
                     }
                 }
-                sb.Append("\n      ],\n      \"dead443GlobalGgcIps\": [");
+                sb.Append("\n      ],\n      \"dead443Schema\": ");
+                sb.Append(CurrentDead443SchemaVersion.ToString(CultureInfo.InvariantCulture));
+                sb.Append(",\n      \"dead443GlobalGgcIps\": [");
                 if (netKv.Value.Dead443GlobalGgcIps != null && netKv.Value.Dead443GlobalGgcIps.Count > 0)
                 {
                     bool firstDead = true;
@@ -2316,11 +2322,14 @@ namespace NetPulse.Bypass
                     }
                 }
 
+                int dead443Schema = (int)GetJsonLong(recDict, "dead443Schema", 0);
                 var deadGgcs = new Dictionary<uint, long>();
                 object deadObj;
-                if (recDict.TryGetValue("dead443GlobalGgcIps", out deadObj) && deadObj is List<object>)
+                if (dead443Schema >= CurrentDead443SchemaVersion &&
+                    recDict.TryGetValue("dead443GlobalGgcIps", out deadObj) && deadObj is List<object>)
                 {
                     long deadLoadNow = NowUtcTicks();
+                    long deadMaxExp = deadLoadNow + PersistedDead443GlobalGgcTtlTicks;
                     var dlist = (List<object>)deadObj;
                     for (int i = 0; i < dlist.Count && deadGgcs.Count < MaxPersistedDead443GlobalGgcPerNetwork; i++)
                     {
@@ -2333,7 +2342,7 @@ namespace NetPulse.Bypass
                             IsGlobalGoogleGgcIpv4ForPersist(parsedIp) &&
                             expTicks > deadLoadNow)
                         {
-                            deadGgcs[parsedIp] = expTicks;
+                            deadGgcs[parsedIp] = expTicks > deadMaxExp ? deadMaxExp : expTicks;
                         }
                     }
                 }
@@ -2343,6 +2352,7 @@ namespace NetPulse.Bypass
                     Profile = p,
                     Targets = targets,
                     Dead443GlobalGgcIps = deadGgcs,
+                    Dead443SchemaVersion = dead443Schema,
                     SavedAtUtcTicks = GetJsonLong(recDict, "savedAtUtcTicks", 0)
                 };
             }

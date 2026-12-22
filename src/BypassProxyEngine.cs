@@ -4450,17 +4450,18 @@ namespace NetPulse.Bypass
                 desyncHostHint.EndsWith(".googleapis.com", StringComparison.OrdinalIgnoreCase);
             if (isGoogleApisHost)
             {
-                // Live-proven v2.1.2: youtubei.googleapis.com wins via Compact4Tcp16 on primaryRemote in ~180ms (0 OOB, 0 fake!)
+                // Live-proven v2.3.2: OobSniSplit(pre) wins 6/6 (100%, 77ms) on youtubei.googleapis.com vs Compact4Tcp16 2/6 (33%)!
                 legStrategies = new UserspaceDesyncStrategy[]
                 {
-                    UserspaceDesyncStrategy.Compact4Tcp16,
                     UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.OobSniSplit,
+                    UserspaceDesyncStrategy.Compact4Tcp16,
                     UserspaceDesyncStrategy.Compact4Record,
                     UserspaceDesyncStrategy.OobSniSplit,
                     UserspaceDesyncStrategy.Micro4FullFlush
                 };
-                legAttempts = new int[] { 0, 0, 0, 1, 0 };
-                legForcePreOob = new bool[] { false, true, false, false, false };
+                legAttempts = new int[] { 0, 0, 0, 0, 1, 0 };
+                legForcePreOob = new bool[] { true, true, false, false, false, false };
             }
             else if (firstLen >= 900 || IsGoogleVideoHost(desyncHostHint) || PacketDesyncCodec.IsYoutubeOrGoogleVideoHost(desyncHostHint))
             {

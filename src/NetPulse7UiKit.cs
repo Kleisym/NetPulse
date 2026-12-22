@@ -1100,7 +1100,7 @@ namespace NetPulse.Bypass
 
             // Brand wordmark + crisp monospace version tag
             string title = string.IsNullOrEmpty(productName) ? "NetPulse" : productName;
-            string rawVer = string.IsNullOrEmpty(shortVersion) ? "2.3.1" : shortVersion;
+            string rawVer = string.IsNullOrEmpty(shortVersion) ? NetPulseBuild.ShortVersion : shortVersion;
             string ver = rawVer.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? rawVer : ("v" + rawVer);
 
             int textX = logoRect.Right + res.S(9);
