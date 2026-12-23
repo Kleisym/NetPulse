@@ -470,10 +470,18 @@ namespace NetPulse.Bypass
         /// empty-A NODATA (e.g. tr.rbxcdn.com), or times out (>800ms).
         /// </summary>
         /// <summary>
-        /// v3.0 Unified Pure-L4 default: Handle 4 Shadow-NAT (:10812) is OFF by default to eliminate
-        /// 133 Mbps bulk C# checksum capping, rebuild storms, 1500+ handle amplification, and domain-list split-brain.
+        /// v3.3.0 Universal Dual-Plane Default: Handle 4 Shadow-NAT (:10812) is ENABLED strictly in
+        /// failure-driven lazy mode (EnableHyperDnsPreArm = false): Handle 4 stays CLOSED at startup (0% overhead)
+        /// and healthy sites stay on 0ms Pure-L4 Handle 1. ONLY non-domestic IPv4 :443 hosts that actually fail
+        /// Pure-L4 (silent ClientHello timeout, TLS Fatal Alert 0x32, or confirmed DPI RST) auto-arm into
+        /// HyperDesyncReframer (:10812) for universal TLS record re-framing + 65-140ms multi-recipe hedging.
         /// </summary>
-        public static volatile bool EnableHyperNatPlane = false;
+        public static volatile bool EnableHyperNatPlane = true;
+        /// <summary>
+        /// Eager DNS pre-arming into Handle 4 (disabled by default in v3.3.0 to eliminate Handle 4 rebuild storms
+        /// and avoid routing healthy fast nodes through userspace NAT).
+        /// </summary>
+        public static volatile bool EnableHyperDnsPreArm = false;
         /// <summary>
         /// v3.0 Unified Pure-L4 Universal Protocol: Fake-URG/OOB markers (BadAck valid-sum + BadSum valid-ack,
         /// 0B Seq/Ack shift) + [0..1][1..5][5..sni+1][sni+1..sldMid][bulk@450B] in-order split on first attempt
@@ -1424,8 +1432,11 @@ namespace NetPulse.Bypass
                     Name = "NetPulse-HyperNAT-Rebuilder"
                 };
                 _hyperRebuildThread.Start();
-                SubscribeGgcPreArmEvent();
-                SeedHyperArmedGgcIpsFromDohCache();
+                if (EnableHyperDnsPreArm)
+                {
+                    SubscribeGgcPreArmEvent();
+                    SeedHyperArmedGgcIpsFromDohCache();
+                }
             }
             else
             {
@@ -1460,7 +1471,7 @@ namespace NetPulse.Bypass
             }
 
             Log("WinDivert64 v" + NetPulseBuild.ShortVersion + " активен (" +
-                (hyperOk ? ("HyperDesync :" + activeHyperPort) : (UseUniversalUrgOobProtocol ? "Unified Pure-L4 0ms · Fake-URG/OOB" : "Pure-L4 0ms")) +
+                (hyperOk ? ("Unified L4 0ms + On-Demand HyperDesync :" + activeHyperPort) : (UseUniversalUrgOobProtocol ? "Unified Pure-L4 0ms · Fake-URG/OOB" : "Pure-L4 0ms")) +
                 " · Авто-DPI · PQ-Safe · QUIC-VN · " +
                 (UseProactiveDoh ? "DoH" : "DNS=Системный") + " · TG WSS :" +
                 (tgBridgeOk ? activeTgPort.ToString() : "off") + ")");
@@ -4481,6 +4492,7 @@ namespace NetPulse.Bypass
         internal bool ArmHyperDesyncIpv4(uint ipv4HostOrder, string host, bool fromDnsPreArm)
         {
             if (!EnableHyperNatPlane) return false;
+            if (fromDnsPreArm && !EnableHyperDnsPreArm) return false;
             if (ipv4HostOrder == 0u) return false;
             if (IsPrivateOrReservedIpv4(ipv4HostOrder)) return false;
             if (PacketDesyncCodec.IsTelegramDcIPv4(ipv4HostOrder)) return false;
@@ -5803,14 +5815,20 @@ namespace NetPulse.Bypass
             }
             Interlocked.Increment(ref _strategyRotationsCount);
 
+            if (pending.UsedUrgOob)
+            {
+                MarkUrgOobBypassed(pending.Host, pending.DstIp, nowTicks);
+            }
+
+            bool armedHyper = false;
             if (!pkt.IsIPv6 && pkt.IPv4SrcAddr != 0u)
             {
-                ArmHyperDesyncIpv4(pkt.IPv4SrcAddr, pending.Host, false);
+                armedHyper = ArmHyperDesyncIpv4(pkt.IPv4SrcAddr, pending.Host, false);
             }
 
             Log("Авто-DPI: TLS Fatal Alert (0x" + alertDesc.ToString("X2") + ") от " +
                 (string.IsNullOrEmpty(pending.Host) ? ipStr : pending.Host) +
-                " — переход на " + nextStrat + " + HyperDesync.");
+                " — переход на " + nextStrat + (armedHyper ? " + HyperDesync." : "."));
         }
 
         private void ObserveInboundServerHello(in ParsedPacket pkt, long nowTicks)
@@ -7228,7 +7246,9 @@ namespace NetPulse.Bypass
                 KernelTlsStrategy savedContStrat = isContinuation ? strategy : (hasPrevPending ? prevPending.ContStrategyUsed : KernelTlsStrategy.FakeLessCompactDisorder);
 
                 bool useUrgOobNow = !(isSniLessMultiSeg && !knownTarget) &&
-                    UseUniversalUrgOobProtocol && !EnableHyperNatPlane && !isRetransmit && !rotatedOnce &&
+                    UseUniversalUrgOobProtocol && !EnableHyperDnsPreArm &&
+                    (pkt.IsIPv6 || !IsHyperDesyncArmedIpv4(pkt.IPv4DstAddr, nowTicks)) &&
+                    !isRetransmit && !rotatedOnce &&
                     tierVal >= 1 && (!hasPrevPending || !prevPending.RotatedOnce) &&
                     !IsUrgOobBypassed(effectiveSni, dstIpKey, nowTicks);
 

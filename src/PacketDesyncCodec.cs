@@ -2066,12 +2066,13 @@ namespace NetPulse.Bypass
                 case KernelTlsStrategy.ExactSeqTspuTtlSplit:
                 {
                     // S3: Hard invariant — NEVER send valid-Seq+valid-Ack+valid-Sum unless TSPU hop & server hops have >= 4 hop margin!
+                    byte safeHopTtl;
+                    bool usedSafeTtl = TryComputeSafeAutoTtlForBurst(0, measuredHops, out safeHopTtl);
                     if (emitFakes)
                     {
                         byte[] fake1 = BuildPolymorphicFakeForSegment(maxSegPayload, isContinuation, payloadLen);
                         int f1Len = isContinuation ? Math.Min(payloadLen, fake1.Length) : fake1.Length;
-                        byte safeHopTtl;
-                        if (TryComputeSafeAutoTtlForBurst(0, measuredHops, out safeHopTtl))
+                        if (usedSafeTtl)
                         {
                             actions.Add(BuildTcpSegmentAction(origBuf, pkt, fake1, 0, f1Len,
                                 pkt.TcpSeq, pkt.TcpAck, ackPshFlags, safeHopTtl, false, 1, false, true, pool));
@@ -2096,8 +2097,16 @@ namespace NetPulse.Bypass
                             }
                         }
                     }
-                    EmitInOrderSldSplitSegments(origBuf, pkt, payloadOff, payloadLen,
-                        sniMid, sldMid, maxSegPayload, 10, actions, pool, isContinuation);
+                    if (usedSafeTtl)
+                    {
+                        EmitInOrderSldSplitSegments(origBuf, pkt, payloadOff, payloadLen,
+                            sniMid, sldMid, maxSegPayload, 10, actions, pool, isContinuation);
+                    }
+                    else
+                    {
+                        EmitCompactDisorderSegments(origBuf, pkt, payloadOff, payloadLen,
+                            relStart, sniMid, sldMid, relEnd, maxSegPayload, 10, actions, pool, isContinuation);
+                    }
                     break;
                 }
 
