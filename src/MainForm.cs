@@ -85,7 +85,7 @@ namespace NetPulse.Bypass
         private string _lastLoggedBrowserSecureDnsHint;
 
         private const string KernelEngineTag = "Kernel WinDivert (0ms)";
-        private const string HyperKernelEngineTag = "HyperDesync v2.5 (0ms)";
+        private const string HyperKernelEngineTag = "Unified L4 v3.0 (0ms)";
         private const string WintunAcEngineTag = "Wintun (Античит)";
         private const string UnifiedEngineTag = KernelEngineTag;
 
@@ -365,7 +365,8 @@ namespace NetPulse.Bypass
 
         private string GetKernelEngineTag()
         {
-            return (_winDivert != null && _winDivert.IsRunning && _winDivert.IsHyperDesyncActive)
+            return (_winDivert != null && _winDivert.IsRunning &&
+                    (_winDivert.IsHyperDesyncActive || WinDivertEngine.UseUniversalUrgOobProtocol))
                 ? HyperKernelEngineTag
                 : KernelEngineTag;
         }
@@ -1508,7 +1509,7 @@ namespace NetPulse.Bypass
                 {
                     string wdLabel = (_winDivert != null && _winDivert.IsHyperDesyncActive)
                         ? "HyperDesync 0ms"
-                        : "WinDivert 0ms";
+                        : ((_winDivert != null && WinDivertEngine.UseUniversalUrgOobProtocol) ? "Unified L4 0ms" : "WinDivert 0ms");
                     _trayHeaderItem.Text = "● " + NetPulseBuild.DisplayName + " · " + wdLabel + " (" + wsMb + " МБ)";
                 }
                 else if (_bypassActive && IsWintunRunning())

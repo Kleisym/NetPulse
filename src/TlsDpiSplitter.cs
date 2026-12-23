@@ -111,25 +111,29 @@ namespace NetPulse.Bypass
         public static void WaitMicroFlush(int microseconds)
         {
             if (microseconds <= 0) return;
-            // v2.5.3: Skip busy-spin under concurrent handshake bursts (>=4 callers) and bound iterations
-            // with cooperative Thread.Yield() so parallel Shorts legs never peg CPU cores.
+            // v3.0: Raise burst collapse threshold (4 -> 16) so parallel Shorts/multi-app handshakes
+            // still separate TCP segments cleanly instead of coalescing on Thread.Yield().
             int conc = Interlocked.Increment(ref _activeMicroFlushes);
             try
             {
-                if (conc >= 4)
+                if (conc >= 16)
                 {
                     Thread.Yield();
                     return;
                 }
                 int clampedUs = microseconds > 250 ? 250 : microseconds;
-                if (conc >= 2 && clampedUs > 100)
+                if (conc >= 4 && clampedUs > 80)
+                {
+                    clampedUs = 80;
+                }
+                else if (conc >= 2 && clampedUs > 100)
                 {
                     clampedUs = 100;
                 }
                 long waitTicks = (StopwatchTicksPerSecond * clampedUs) / 1000000L;
                 if (waitTicks <= 0) waitTicks = 1;
                 long start = System.Diagnostics.Stopwatch.GetTimestamp();
-                int maxIters = conc >= 2 ? 128 : 2048;
+                int maxIters = conc >= 4 ? 128 : (conc >= 2 ? 256 : 2048);
                 int iters = 0;
                 while ((System.Diagnostics.Stopwatch.GetTimestamp() - start) < waitTicks && iters < maxIters)
                 {

@@ -469,6 +469,17 @@ namespace NetPulse.Bypass
         /// and passive rescue only fires if the ISP DNS actually returns NXDOMAIN/SERVFAIL/REFUSED, a sinkhole/bogon,
         /// empty-A NODATA (e.g. tr.rbxcdn.com), or times out (>800ms).
         /// </summary>
+        /// <summary>
+        /// v3.0 Unified Pure-L4 default: Handle 4 Shadow-NAT (:10812) is OFF by default to eliminate
+        /// 133 Mbps bulk C# checksum capping, rebuild storms, 1500+ handle amplification, and domain-list split-brain.
+        /// </summary>
+        public static volatile bool EnableHyperNatPlane = false;
+        /// <summary>
+        /// v3.0 Unified Pure-L4 Universal Protocol: Fake-URG/OOB markers (BadAck valid-sum + BadSum valid-ack,
+        /// 0B Seq/Ack shift) + [0..1][1..5][5..sni+1][sni+1..sldMid][bulk@450B] in-order split on first attempt
+        /// for all non-domestic, non-anti-cheat, non-game TLS ClientHellos (IPv4 + IPv6).
+        /// </summary>
+        public static volatile bool UseUniversalUrgOobProtocol = true;
         public static volatile bool UseProactiveDoh = false;
         internal const int HyperEscalateRetransmitThreshold = 2;
         internal const int HyperEscalateMinElapsedMs = 1200;
@@ -790,7 +801,7 @@ namespace NetPulse.Bypass
             _voiceFlowStates[99001] = new VoiceFlowState { LastSeenTicks = staleTicks };
             _gameUdpHandshakeStates[99002] = new GameUdpFlowState { LastSeenTicks = staleTicks };
             _multiSegHelloEnds[99003] = new MultiSegHelloState { ExpiresAtTicks = staleTicks };
-            _pendingGameDnsQueries[59001] = new PendingGameDnsQuery { SentTicks = staleTicks };
+            _pendingGameDnsQueries[59001UL] = new PendingGameDnsQuery { SentTicks = staleTicks };
             _recentUnknownHellos[99004] = new PendingUnknownHello { SentTicks = staleTicks };
 
             _lastClientHelloSeqByFlow.Clear();
@@ -935,7 +946,12 @@ namespace NetPulse.Bypass
         private readonly ConcurrentDictionary<ulong, MultiSegHelloState> _multiSegHelloEnds = new ConcurrentDictionary<ulong, MultiSegHelloState>();
         private readonly ConcurrentDictionary<ulong, VoiceFlowState> _voiceFlowStates = new ConcurrentDictionary<ulong, VoiceFlowState>();
         private readonly ConcurrentDictionary<ulong, GameUdpFlowState> _gameUdpHandshakeStates = new ConcurrentDictionary<ulong, GameUdpFlowState>();
-        private readonly ConcurrentDictionary<ushort, PendingGameDnsQuery> _pendingGameDnsQueries = new ConcurrentDictionary<ushort, PendingGameDnsQuery>();
+        private readonly ConcurrentDictionary<ulong, PendingGameDnsQuery> _pendingGameDnsQueries = new ConcurrentDictionary<ulong, PendingGameDnsQuery>();
+
+        internal static ulong BuildPendingDnsKey(ushort txId, ushort clientPort, bool isIPv6)
+        {
+            return ((ulong)(isIPv6 ? 1u : 0u) << 32) | ((ulong)clientPort << 16) | txId;
+        }
         private readonly ConcurrentDictionary<string, long> _rescuedGameDnsHosts = new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<IpAddrKey, BlackholedGgcEntry> _blackholedGgcIps = new ConcurrentDictionary<IpAddrKey, BlackholedGgcEntry>();
         internal const int BlackholedGgcRetransmitThreshold = 3;
@@ -1339,11 +1355,16 @@ namespace NetPulse.Bypass
                 EnsureTelegramBridgeFirewallRule(activeTgPort);
             }
 
-            bool hyperOk = _hyperReframer.Start(HyperDesyncReframer.DefaultPort);
-            int activeHyperPort = _hyperReframer.Port;
-            if (hyperOk)
+            bool hyperOk = false;
+            int activeHyperPort = 0;
+            if (EnableHyperNatPlane)
             {
-                EnsureHyperDesyncFirewallRule(activeHyperPort);
+                hyperOk = _hyperReframer.Start(HyperDesyncReframer.DefaultPort);
+                activeHyperPort = _hyperReframer.Port;
+                if (hyperOk)
+                {
+                    EnsureHyperDesyncFirewallRule(activeHyperPort);
+                }
             }
 
             // Open Handle 4 lazily inside ArmHyperDesyncIpv4 so Clean ISP / non-armed :443 traffic pays zero capture overhead.
@@ -1389,15 +1410,22 @@ namespace NetPulse.Bypass
             _lastStableIpv4GatewayKey = BuildStableIpv4GatewayKey();
             GameBypassAutoTriggered = IspGameThrottlingDetected;
             _running = true;
-            _hyperRebuildThread = new Thread(HyperNatRebuildLoop)
+            if (EnableHyperNatPlane)
             {
-                IsBackground = true,
-                Priority = ThreadPriority.BelowNormal,
-                Name = "NetPulse-HyperNAT-Rebuilder"
-            };
-            _hyperRebuildThread.Start();
-            SubscribeGgcPreArmEvent();
-            SeedHyperArmedGgcIpsFromDohCache();
+                _hyperRebuildThread = new Thread(HyperNatRebuildLoop)
+                {
+                    IsBackground = true,
+                    Priority = ThreadPriority.BelowNormal,
+                    Name = "NetPulse-HyperNAT-Rebuilder"
+                };
+                _hyperRebuildThread.Start();
+                SubscribeGgcPreArmEvent();
+                SeedHyperArmedGgcIpsFromDohCache();
+            }
+            else
+            {
+                _hyperRebuildThread = null;
+            }
             if (Interlocked.CompareExchange(ref _instanceCountedRunning, 1, 0) == 0)
             {
                 Interlocked.Increment(ref _activeInstanceCount);
@@ -1426,8 +1454,9 @@ namespace NetPulse.Bypass
                 ThreadPool.QueueUserWorkItem(_ => DohResolver.FlushWindowsDnsCache());
             }
 
-            Log("WinDivert64 v" + NetPulseBuild.ShortVersion + " активен (HyperDesync :" +
-                (hyperOk ? activeHyperPort.ToString() : "off") + " · Авто-DPI · Polymorphic/PQ-Safe · QUIC-VN · " +
+            Log("WinDivert64 v" + NetPulseBuild.ShortVersion + " активен (" +
+                (hyperOk ? ("HyperDesync :" + activeHyperPort) : (UseUniversalUrgOobProtocol ? "Unified Pure-L4 0ms · Fake-URG/OOB" : "Pure-L4 0ms")) +
+                " · Авто-DPI · PQ-Safe · QUIC-VN · " +
                 (UseProactiveDoh ? "DoH" : "DNS=Системный") + " · TG WSS :" +
                 (tgBridgeOk ? activeTgPort.ToString() : "off") + ")");
             return true;
@@ -2991,9 +3020,12 @@ namespace NetPulse.Bypass
                                 }
 
                                 PendingGameDnsQuery pendingQ;
+                                ulong pendingKey = BuildPendingDnsKey(respTxId, pkt.DstPort, pkt.IsIPv6);
                                 if (!_pendingGameDnsQueries.IsEmpty &&
-                                    _pendingGameDnsQueries.TryRemove(respTxId, out pendingQ) &&
-                                    string.Equals(pendingQ.Qname, respQname, StringComparison.OrdinalIgnoreCase))
+                                    _pendingGameDnsQueries.TryGetValue(pendingKey, out pendingQ) &&
+                                    pendingQ != null &&
+                                    string.Equals(pendingQ.Qname, respQname, StringComparison.OrdinalIgnoreCase) &&
+                                    _pendingGameDnsQueries.TryRemove(pendingKey, out pendingQ))
                                 {
                                     bool isGameHost = DohResolver.ShouldRescueGameDns(respQname);
                                     bool isBlockedRcode = respRcode == 3 || respRcode == 2 || respRcode == 5; // NXDOMAIN / SERVFAIL / REFUSED
@@ -4437,6 +4469,7 @@ namespace NetPulse.Bypass
 
         internal bool ArmHyperDesyncIpv4(uint ipv4HostOrder, string host, bool fromDnsPreArm)
         {
+            if (!EnableHyperNatPlane) return false;
             if (ipv4HostOrder == 0u) return false;
             if (IsPrivateOrReservedIpv4(ipv4HostOrder)) return false;
             if (PacketDesyncCodec.IsTelegramDcIPv4(ipv4HostOrder)) return false;
@@ -5074,7 +5107,8 @@ namespace NetPulse.Bypass
             Buffer.BlockCopy(buf, 0, pktCopy, 0, singleLen);
             byte[] querySlice = new byte[pkt.PayloadLength];
             Buffer.BlockCopy(buf, pkt.PayloadOffset, querySlice, 0, pkt.PayloadLength);
-            _pendingGameDnsQueries[txId] = new PendingGameDnsQuery
+            ulong dnsKey = BuildPendingDnsKey(txId, pkt.SrcPort, pkt.IsIPv6);
+            _pendingGameDnsQueries[dnsKey] = new PendingGameDnsQuery
             {
                 OrigQueryPacket = pktCopy,
                 QuerySlice = querySlice,
@@ -5159,7 +5193,7 @@ namespace NetPulse.Bypass
                     continue;
                 }
 
-                ushort reqTxId = kv.Key;
+                ushort reqTxId = (ushort)(kv.Key & 0xFFFFu);
                 string reqQname = removed.Qname;
                 ushort reqQtype = removed.Qtype;
                 byte[] querySlice = removed.QuerySlice;
@@ -6610,13 +6644,6 @@ namespace NetPulse.Bypass
                     _discordVoiceIps.Put(dcKey, nowTicks + TimeSpan.FromMinutes(VoiceFlowIdleEvictionMinutes).Ticks, nowTicks);
                 }
 
-                if (!string.IsNullOrEmpty(sni) && !pkt.IsIPv6 && pkt.IPv4DstAddr != 0u && IsGgcHyperPreArmHost(sni))
-                {
-                    // Pre-arm cached-DNS YouTube/Shorts/SoundCloud/Discord IPv4s (e.g. www.youtube.com, m.youtube.com, rr*)
-                    // on their very first ClientHello instead of waiting for 2 RTOs (1200ms) or mid-stream RST/16KB!
-                    ArmHyperDesyncIpv4(pkt.IPv4DstAddr, sni, false);
-                }
-
                 bool isAntiCheat = !string.IsNullOrEmpty(sni) && PacketDesyncCodec.IsAntiCheatDomain(sni);
                 bool isPureDomestic = !isAntiCheat && !string.IsNullOrEmpty(sni) && PacketDesyncCodec.IsPureDomesticDomain(sni);
                 if (isPureDomestic)
@@ -7196,9 +7223,21 @@ namespace NetPulse.Bypass
                     Volatile.Write(ref _lastEvaluatedStrategy, (int)strategy);
                     byte autoTtl, measuredHops;
                     LookupAutoTtlAndHops(pkt, out autoTtl, out measuredHops);
-                    PacketDesyncCodec.BuildDesyncTlsPacketsForStrategyInto(
-                        buf, recvLen, pkt, autoTtl, measuredHops, strategy, isContinuation, sniAbs, sni,
-                        _mainPool, 0, suppressLayer1ContFakes);
+                    // v3.0 Unified Pure-L4 Universal Protocol: Fake-URG/OOB + [0..1][1..5][5..sni+1][sni+1..sldMid][bulk@450B]
+                    // on first attempt for ALL non-domestic, non-anti-cheat, non-game flows (IPv4 + IPv6, 0B Seq/Ack delta).
+                    // Automatically falls back to S2->S6->S4->S1->S3 on retransmit/rotation.
+                    if (UseUniversalUrgOobProtocol && !EnableHyperNatPlane && !isRetransmit && !rotatedOnce &&
+                        tierVal >= 2 && (!hasPrevPending || !prevPending.RotatedOnce))
+                    {
+                        PacketDesyncCodec.BuildUniversalUrgOobSplitInto(
+                            buf, recvLen, pkt, isContinuation, sniAbs, sni, _mainPool, suppressLayer1ContFakes);
+                    }
+                    else
+                    {
+                        PacketDesyncCodec.BuildDesyncTlsPacketsForStrategyInto(
+                            buf, recvLen, pkt, autoTtl, measuredHops, strategy, isContinuation, sniAbs, sni,
+                            _mainPool, 0, suppressLayer1ContFakes);
+                    }
                 }
 
                 if (_mainPool.ActionList.Count > 0)

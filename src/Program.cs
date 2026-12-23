@@ -12,16 +12,16 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("NetPulse")]
-[assembly: AssemblyDescription("NetPulse 2.5.8 — HyperDesync Turbo Multi-Browser DPI Bypass, System-DNS-First, Full-Speed RWIN & Game Accelerator")]
+[assembly: AssemblyDescription("NetPulse 3.0.0 — HyperDesync Turbo Multi-Browser DPI Bypass, System-DNS-First, Full-Speed RWIN & Game Accelerator")]
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("NetPulse")]
 [assembly: AssemblyProduct("NetPulse")]
 [assembly: AssemblyCopyright("Copyright © 2026 NetPulse")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
-[assembly: AssemblyVersion("2.5.8.0")]
-[assembly: AssemblyFileVersion("2.5.8.0")]
-[assembly: AssemblyInformationalVersion("2.5.8")]
+[assembly: AssemblyVersion("3.0.0.0")]
+[assembly: AssemblyFileVersion("3.0.0.0")]
+[assembly: AssemblyInformationalVersion("3.0.0")]
 
 namespace NetPulse.Bypass
 {
