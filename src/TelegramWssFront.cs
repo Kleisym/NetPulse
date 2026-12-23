@@ -2890,6 +2890,14 @@ namespace NetPulse.Bypass
                         ClearDcWssDead(dcId);
                         return ssl;
                     }
+                    if (fastFailDc && (httpStatus == 302 || httpStatus == 301 || httpStatus == 404))
+                    {
+                        // Telegram EU/non-EU frontend explicitly rejected /apiws on this DC with 302/301/404:
+                        // suppress repeated 1.1s WSS retry storms for 120s (cleared immediately on network change/refresh).
+                        _dcWssDeadUntil[dcId] = DateTime.UtcNow.AddSeconds(120).Ticks;
+                        PrewarmedWsPool.PurgeOnDemandDc(dcId);
+                        return null;
+                    }
                     DemoteBrokenPreferredEdge(dcId, ip);
                 }
                 if (RemainingDeadlineMs(deadlineTicks) < 250) break;
@@ -4648,7 +4656,8 @@ namespace NetPulse.Bypass
                         {
                             Socket directSock;
                             ushort directPort;
-                            if (TryDialDirectMtprotoFallback(origDstIp, origDstPort, effectiveDc, 650, out directSock, out directPort))
+                            int directPortNum = (origDstPort == 80) ? 443 : origDstPort;
+                            if (TryDialDirectMtprotoFallback(origDstIp, directPortNum, effectiveDc, 650, out directSock, out directPort))
                             {
                                 try
                                 {
@@ -4988,7 +4997,7 @@ namespace NetPulse.Bypass
 
         internal static bool IsDcDirectDeadForTest(int dcId) => IsDcDirectDead(dcId);
 
-        private static bool TryDialDirectMtprotoFallback(string origDstIp, int origDstPort, int dcId, int timeoutMs,
+        internal static bool TryDialDirectMtprotoFallback(string origDstIp, int origDstPort, int dcId, int timeoutMs,
             out Socket sock, out ushort trackedPort)
         {
             sock = null;

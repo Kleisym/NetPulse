@@ -3995,7 +3995,39 @@ namespace NetPulse.Bypass
                             effectiveDc, isMedia, _profile, fromPool, copyInit, firstLen, null);
                         return;
                     }
-                    if (TelegramWssFront.IsDcWssDead(effectiveDc) && !IsLoopbackTargetHost(targetHost))
+                    if (rawDc != 0 && !IsLoopbackTargetHost(targetHost))
+                    {
+                        // Never fall through to EstablishOutboundSocket(targetHost, 80) — Telegram port 80 is TSPU-blackholed
+                        // and spawns dead SYN_SENT storms (DC1/DC5). Race port 443 cleanly (320ms cap), else fail-fast (<1ms).
+                        Socket directMtSock;
+                        ushort directMtPort;
+                        int directPort = (targetPort == 80) ? 443 : targetPort;
+                        if (TelegramWssFront.TryDialDirectMtprotoFallback(targetHost, directPort, effectiveDc, 320, out directMtSock, out directMtPort))
+                        {
+                            if (preConnectedRemote != null) SafeCloseOutboundSocket(preConnectedRemote);
+                            if (pooledFirstPacket != null)
+                            {
+                                ReturnPumpBuffer(pooledFirstPacket);
+                                pooledFirstPacket = null;
+                            }
+                            try
+                            {
+                                using (directMtSock)
+                                {
+                                    TelegramWssFront.ConfigureWssSocket(directMtSock);
+                                    TlsDpiSplitter.SendAllSocket(directMtSock, copyInit, 0, firstLen);
+                                    TelegramWssFront.PumpStreamToSocketBidirectional(clientStream, directMtSock, null, clientSocket);
+                                    return;
+                                }
+                            }
+                            catch { }
+                            finally
+                            {
+                                if (directMtPort != 0) TelegramWssFront.ReleaseTrackedLocalPort(directMtPort);
+                            }
+                        }
+                    }
+                    if (!IsLoopbackTargetHost(targetHost) && (targetPort == 80 || TelegramWssFront.IsDcWssDead(effectiveDc)))
                     {
                         if (preConnectedRemote != null)
                         {

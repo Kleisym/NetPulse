@@ -12,16 +12,16 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("NetPulse")]
-[assembly: AssemblyDescription("NetPulse 3.1.0 — Dual-Marker Pure-L4 Universal Bypass (Fake-URG/OOB + Benign-TLS), Packet-1 Protection & Fast Telegram")]
+[assembly: AssemblyDescription("NetPulse 3.2.0 — Triple-Vector Pure-L4 Bypass (Fake-URG + Benign-TLS + BadSeq/MD5 + AutoTTL) & Fast Zero-Lag Telegram")]
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("NetPulse")]
 [assembly: AssemblyProduct("NetPulse")]
 [assembly: AssemblyCopyright("Copyright © 2026 NetPulse")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
-[assembly: AssemblyVersion("3.1.0.0")]
-[assembly: AssemblyFileVersion("3.1.0.0")]
-[assembly: AssemblyInformationalVersion("3.1.0")]
+[assembly: AssemblyVersion("3.2.0.0")]
+[assembly: AssemblyFileVersion("3.2.0.0")]
+[assembly: AssemblyInformationalVersion("3.2.0")]
 
 namespace NetPulse.Bypass
 {

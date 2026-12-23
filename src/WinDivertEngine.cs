@@ -7305,7 +7305,8 @@ namespace NetPulse.Bypass
                     if (useUrgOobNow)
                     {
                         PacketDesyncCodec.BuildUniversalUrgOobSplitInto(
-                            buf, recvLen, pkt, isContinuation, sniAbs, sni, _mainPool, suppressLayer1ContFakes);
+                            buf, recvLen, pkt, isContinuation, sniAbs, sni, _mainPool, suppressLayer1ContFakes,
+                            autoTtl, measuredHops);
                     }
                     else
                     {
