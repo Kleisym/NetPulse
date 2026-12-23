@@ -7229,7 +7229,7 @@ namespace NetPulse.Bypass
 
                 bool useUrgOobNow = !(isSniLessMultiSeg && !knownTarget) &&
                     UseUniversalUrgOobProtocol && !EnableHyperNatPlane && !isRetransmit && !rotatedOnce &&
-                    tierVal >= 2 && (!hasPrevPending || !prevPending.RotatedOnce) &&
+                    tierVal >= 1 && (!hasPrevPending || !prevPending.RotatedOnce) &&
                     !IsUrgOobBypassed(effectiveSni, dstIpKey, nowTicks);
 
                 TrackLastClientHelloSeq(flowKey, preservedHelloSeq, nowTicks);
@@ -7299,9 +7299,9 @@ namespace NetPulse.Bypass
                     Volatile.Write(ref _lastEvaluatedStrategy, (int)strategy);
                     byte autoTtl, measuredHops;
                     LookupAutoTtlAndHops(pkt, out autoTtl, out measuredHops);
-                    // v3.0.1 Unified Pure-L4 Universal Protocol: Fake-URG/OOB + [0..1][1..5][5..sni+1][sni+1..sldMid][bulk@450B]
-                    // on first attempt for ALL non-domestic, non-anti-cheat, non-game flows (IPv4 + IPv6, 0B Seq/Ack delta).
-                    // Automatically falls back to S2->S6->S4->S1->S3 on retransmit/rotation, and bypasses Fake-URG for 15m per host on confirmed DPI RST/timeout.
+                    // v3.1.0 Dual-Marker Unified Pure-L4 Universal Protocol: Fake-URG/OOB + Benign-TLS (BadAck+BadSum) + 3-way SNI split
+                    // on Packet #1 (tierVal >= 1, even in Standard mode!) for ALL non-domestic, non-anti-cheat, non-game flows (IPv4 + IPv6, 0B Seq/Ack delta).
+                    // Automatically falls back to S6->S4->S1->S2->S3 on retransmit/rotation, and bypasses Fake-URG for 15m per host on confirmed DPI RST/timeout.
                     if (useUrgOobNow)
                     {
                         PacketDesyncCodec.BuildUniversalUrgOobSplitInto(

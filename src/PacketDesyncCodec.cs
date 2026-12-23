@@ -3575,11 +3575,12 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// NetPulse v3.0 Unified Pure-L4 Universal Protocol (0B Seq/Ack delta, 0% bulk capture, 0ms game ping):
-        /// Emits two 1-byte TCP URG/OOB marker fakes (RFC-5961 BadAck with valid sum + BadSum with valid Ack,
-        /// dropped cleanly by origin servers while desyncing both checksum-checking and checksum-ignoring TSPU),
-        /// plus matching continuation markers for multi-segment PQ ML-KEM ClientHellos, followed by the live-proven
-        /// in-order split [0..1][1..5][5..sni+1][sni+1..sldMid][bulk@450B] with zero TLS record header rewriting.
+        /// NetPulse v3.1 Dual-Marker Unified Pure-L4 Universal Protocol (0B Seq/Ack delta, 0% bulk capture, 0ms game ping):
+        /// Emits BOTH 1-byte TCP URG/OOB marker fakes (RFC-5961 BadAck valid-sum + BadSum valid-ack) AND two distinct
+        /// polymorphic benign TLS ClientHello fakes (BadAck valid-sum + BadSum valid-ack) at exact Seq+0, plus matching
+        /// BadAck+BadSum continuation fakes for multi-segment PQ ML-KEM ClientHellos (Seg 2 / Seg 3).
+        /// Real payload follows in-order with 3-way SNI isolation [0..1][1..5][5..sni+1][sni+1..sldMid][sldMid..sniEnd][bulk@450B],
+        /// URG=0, UrgPtr=0, valid checksums, and zero TLS record header rewriting.
         /// </summary>
         internal static void BuildUniversalUrgOobSplitInto(
             byte[] origBuf, int origLen, in ParsedPacket pkt,
@@ -3619,7 +3620,17 @@ namespace NetPulse.Bypass
                 // 2) Valid Ack + bad TCP checksum (passes checksum-ignoring TSPU, dropped by origin)
                 actions.Add(BuildUrgOobFakeAction(origBuf, pkt, oobByte, pkt.TcpSeq, pkt.TcpAck, ackPshFlags, pkt.Ttl, 2, true, pool));
 
-                // Matching markers for multi-segment PQ ML-KEM ClientHello continuations (Seg 2 / Seg 3)
+                // 3-4) Distinct polymorphic benign TLS ClientHello fakes at Seq+0 (fools stateful DPIs checking full TLS headers/SNI)
+                byte[] fakeTls1 = BuildPolymorphicFakeForSegment(maxSegPayload, isContinuation, payloadLen);
+                byte[] fakeTls2 = BuildPolymorphicFakeForSegment(maxSegPayload, isContinuation, payloadLen);
+                int ft1Len = isContinuation ? Math.Min(payloadLen, fakeTls1.Length) : fakeTls1.Length;
+                int ft2Len = isContinuation ? Math.Min(payloadLen, fakeTls2.Length) : fakeTls2.Length;
+                actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeTls1, 0, ft1Len,
+                    pkt.TcpSeq, badAck, ackPshFlags, pkt.Ttl, false, 3, false, true, pool));
+                actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeTls2, 0, ft2Len,
+                    pkt.TcpSeq, pkt.TcpAck, ackPshFlags, pkt.Ttl, false, 4, true, true, pool));
+
+                // Matching BadAck + BadSum continuation markers for multi-segment PQ ML-KEM ClientHello continuations (Seg 2 / Seg 3)
                 if (!isContinuation && payloadLen >= 11 &&
                     origBuf[payloadOff] == 0x16 && origBuf[payloadOff + 1] == 0x03 && origBuf[payloadOff + 5] == 0x01)
                 {
@@ -3633,7 +3644,9 @@ namespace NetPulse.Bypass
                         byte[] fakeCont = BuildPolymorphicFakeContinuation(maxSegPayload, contLen);
                         int fcLen = Math.Min(contLen, fakeCont.Length);
                         actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont, 0, fcLen,
-                            contSeq, badAck, ackPshFlags, pkt.Ttl, false, 3, false, true, pool));
+                            contSeq, badAck, ackPshFlags, pkt.Ttl, false, 5, false, true, pool));
+                        actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont, 0, fcLen,
+                            contSeq, pkt.TcpAck, ackPshFlags, pkt.Ttl, false, 6, true, true, pool));
                         int remAfter2 = remAfter1 - payloadLen;
                         if (remAfter2 > 0)
                         {
@@ -3642,13 +3655,15 @@ namespace NetPulse.Bypass
                             byte[] fakeCont2 = BuildPolymorphicFakeContinuation(maxSegPayload, cont2Len);
                             int fc2Len = Math.Min(cont2Len, fakeCont2.Length);
                             actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont2, 0, fc2Len,
-                                cont2Seq, badAck, ackPshFlags, pkt.Ttl, false, 4, false, true, pool));
+                                cont2Seq, badAck, ackPshFlags, pkt.Ttl, false, 7, false, true, pool));
+                            actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont2, 0, fc2Len,
+                                cont2Seq, pkt.TcpAck, ackPshFlags, pkt.Ttl, false, 8, true, true, pool));
                         }
                     }
                 }
             }
 
-            // Build live-proven in-order cuts (0B added, TCP URG cleared, UrgPtr=0 on real payload)
+            // Build live-proven in-order cuts with 3-way SNI isolation (0B added, TCP URG cleared, UrgPtr=0 on real payload)
             List<int> cuts = pool.CutsScratch;
             cuts.Clear();
             if (!isContinuation)
@@ -3659,6 +3674,7 @@ namespace NetPulse.Bypass
 
             int s0 = -1;
             int sldMid = -1;
+            int sniEnd = -1;
             if (sni != null && sni[1] > sni[0])
             {
                 int rs = sni[0] - payloadOff;
@@ -3668,10 +3684,12 @@ namespace NetPulse.Bypass
                     s0 = rs + 1;
                     int sm = TlsDpiSplitter.FindSldMidpoint(origBuf, sni[0], sni[1]) - payloadOff;
                     sldMid = (sm > s0 && sm < payloadLen) ? sm : (rs + Math.Max(1, (re - rs) / 2));
+                    sniEnd = re;
                 }
             }
             if (s0 > 0 && s0 < payloadLen) cuts.Add(s0);
             if (sldMid > 0 && sldMid < payloadLen) cuts.Add(sldMid);
+            if (sniEnd > sldMid + 1 && sniEnd < payloadLen) cuts.Add(sniEnd);
 
             int bulkStart = cuts.Count > 0 ? cuts[cuts.Count - 1] : 0;
             for (int k = bulkStart + 450; k < payloadLen; k += 450)
