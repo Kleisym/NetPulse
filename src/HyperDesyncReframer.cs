@@ -2040,11 +2040,13 @@ namespace NetPulse.Bypass
                 try { race.Leg5Timer.Change(15, Timeout.Infinite); } catch { }
             }
 
-            // On foreign GGCs (e.g. rr4---sn-u15hn5-50 where single-send went 10/10 vs 500B-split 7/10),
-            // lead with raw untouched ClientHello once learned, or hedge it directly on Leg 2 (even in LeanHedgeOnly!).
-            bool leg1RawPlain = IsForeignGgc(isLocalGgc, sniHost) && ShouldUseForeignGgcRawFirst(sniHost);
-            race.Leg1UsedRawPlain = leg1RawPlain;
-            HyperOutboundRecipe leg1Recipe = leg1RawPlain ? HyperOutboundRecipe.None : recipes[0];
+            // Revert v2.5.4 regression: keep exact v2.5.3 LeanHedgeOnly & foreign-GGC strategy
+            // because live probes showed raw-plain ClientHello wins on EU GGCs hang under TSPU DPI
+            // and 209.85.226.148 was NOT even armed when HyperNAT ran Handle 1 directly (tcp=94..169ms!).
+            // Note: leave WaitMicroFlush/IOCP untouched here.
+            bool leg1RawPlain = false;
+            race.Leg1UsedRawPlain = false;
+            HyperOutboundRecipe leg1Recipe = recipes[0];
 
             // Also ensure hostSemToRelease is released if race reservation failed!
             if (!LaunchHedgeLeg(race, 1, origDstIp, leg1Recipe, false, leg1RawPlain))
@@ -2129,22 +2131,9 @@ namespace NetPulse.Bypass
                     }
                 }
 
-                bool isForeignGgc = IsForeignGgc(race.IsLocalGgc, race.SniHost);
-                if (isForeignGgc)
-                {
-                    if (race.Leg1UsedRawPlain)
-                    {
-                        LaunchHedgeLeg(race, 2, race.OrigDstIp, race.Recipes[0], false, false);
-                    }
-                    else
-                    {
-                        LaunchHedgeLeg(race, 2, race.OrigDstIp, HyperOutboundRecipe.None, false, true);
-                    }
-                }
-                else
-                {
-                    LaunchHedgeLeg(race, 2, race.OrigDstIp, race.Recipes[1], false);
-                }
+                // Keep EU/foreign GGC Leg 2 on a real desync recipe (race.Recipes[1]), never raw-plain!
+                // Raw untouched ClientHello already runs in Wave 3 Leg 6 (after Legs 1-5) so TSPU hangs cannot starve Leg 2.
+                LaunchHedgeLeg(race, 2, race.OrigDstIp, race.Recipes[1], false);
             }
             finally
             {

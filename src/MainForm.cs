@@ -1240,7 +1240,7 @@ namespace NetPulse.Bypass
             if (IsWinDivertRunning())
             {
                 string pingTail = (_hasGameProbeResult && _lastGamePingRttMs > 0)
-                    ? (" · " + FormatGamePingCompact())
+                    ? (" · сеть " + FormatGamePingCompact())
                     : " · 0мс в играх";
                 string kTag = GetKernelEngineTag();
                 return _acceleratorEnabled
@@ -1250,7 +1250,7 @@ namespace NetPulse.Bypass
             if (IsWintunRunning())
             {
                 string pingTail = (_hasGameProbeResult && _lastGamePingRttMs > 0)
-                    ? (" · " + FormatGamePingCompact())
+                    ? (" · сеть " + FormatGamePingCompact())
                     : " · прямой UDP";
                 if (WinDivertNative.IsWindowsArm64())
                 {
@@ -3810,6 +3810,11 @@ namespace NetPulse.Bypass
                 if (!string.IsNullOrEmpty(browserDohHint))
                 {
                     sb.AppendLine("BrowserSecureDnsWarning: " + browserDohHint);
+                }
+                NetworkAccelerator.CoexistenceSnapshot coex = NetworkAccelerator.GetCoexistenceSnapshot();
+                if (coex.HasAnything)
+                {
+                    sb.AppendLine("Coexistence: " + coex.ToSummary());
                 }
                 if (_logListBox != null && !_logListBox.IsDisposed && _logListBox.Items.Count > 0)
                 {

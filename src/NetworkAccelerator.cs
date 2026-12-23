@@ -1464,6 +1464,471 @@ namespace NetPulse.Bypass
             return "full:" + name;
         }
 
+        // ---------------------------------------------------------------------------------------------
+        // Read-only coexistence telemetry (zero system mutation, never on a packet hot path).
+        // Surfaces split-tunnel VPNs, local VPN/DNS daemons and enabled browser proxy/VPN extensions in
+        // /status + diagnostics WITHOUT touching FullTunnelVpnActive / canonical fingerprint (vpn=none stays
+        // stable so learned ISP strategies are never wiped by harmless split-tunnel/overlay software).
+        // ---------------------------------------------------------------------------------------------
+
+        public sealed class CoexistenceSnapshot
+        {
+            public static readonly CoexistenceSnapshot Empty =
+                new CoexistenceSnapshot("", new string[0], new string[0], "", false);
+
+            public readonly string SplitVpn;
+            public readonly string[] Hints;
+            public readonly string[] BrowserVpnExtensions;
+            public readonly string ExternalDpiTool;
+            public readonly bool Ready;
+
+            public CoexistenceSnapshot(string splitVpn, string[] hints, string[] browserVpnExtensions, string externalDpiTool, bool ready)
+            {
+                SplitVpn = splitVpn ?? "";
+                Hints = hints ?? new string[0];
+                BrowserVpnExtensions = browserVpnExtensions ?? new string[0];
+                ExternalDpiTool = externalDpiTool ?? "";
+                Ready = ready;
+            }
+
+            public bool HasAnything
+            {
+                get
+                {
+                    return SplitVpn.Length > 0 || Hints.Length > 0 || BrowserVpnExtensions.Length > 0 || ExternalDpiTool.Length > 0;
+                }
+            }
+
+            public string ToSummary()
+            {
+                var parts = new List<string>(4);
+                if (SplitVpn.Length > 0) parts.Add("split-VPN: " + SplitVpn);
+                if (Hints.Length > 0) parts.Add("локальные VPN/DNS: " + string.Join(", ", Hints));
+                if (ExternalDpiTool.Length > 0) parts.Add("внешний DPI-обход: " + ExternalDpiTool);
+                if (BrowserVpnExtensions.Length > 0) parts.Add("прокси/VPN-расширения браузера: " + string.Join("; ", BrowserVpnExtensions));
+                return string.Join(" | ", parts.ToArray());
+            }
+        }
+
+        internal const int CoexistenceRefreshIntervalMs = 30000;
+        private static CoexistenceSnapshot _coexistenceSnapshot = CoexistenceSnapshot.Empty;
+        private static long _coexistenceRefreshedTicks;
+        private static int _coexistenceRefreshInFlight;
+
+        // lower-case process image name (without .exe) -> label
+        private static readonly string[][] CoexistenceProcessLabels = new string[][]
+        {
+            new[] { "ag_dns", "ag_dns" },
+            new[] { "amneziavpn-service", "AmneziaVPN" },
+            new[] { "amneziavpn", "AmneziaVPN" },
+            new[] { "notvpnservice", "NotVPN" },
+            new[] { "vpnus-service", "VPNUS" },
+            new[] { "happd", "Happ" },
+            new[] { "warp-svc", "Cloudflare WARP (service)" },
+            new[] { "rvcontrolsvc", "Radmin VPN" },
+            new[] { "tailscaled", "Tailscale" },
+            new[] { "zerotier-one_x64", "ZeroTier" },
+            new[] { "openvpnserv", "OpenVPN" },
+            new[] { "wireguard", "WireGuard" },
+            new[] { "nekoray", "NekoRay" },
+            new[] { "sing-box", "sing-box" },
+            new[] { "xray", "Xray" },
+            new[] { "v2ray", "V2Ray" },
+            new[] { "clash", "Clash" },
+            new[] { "mihomo", "Mihomo" }
+        };
+
+        private static readonly string[][] CoexistenceDriverServices = new string[][]
+        {
+            new[] { "AmneziaVPNSplitTunnel", "AmneziaVPNSplitTunnel" },
+            new[] { "RvNetMP60", "Radmin VPN (driver)" },
+            new[] { "tap0901", "TAP-Windows" },
+            new[] { "wintun", "Wintun" }
+        };
+
+        public static CoexistenceSnapshot GetCoexistenceSnapshot()
+        {
+            long last = Interlocked.Read(ref _coexistenceRefreshedTicks);
+            long now = Stopwatch.GetTimestamp();
+            bool stale = last == 0 || (now - last) < 0 ||
+                         (now - last) > (long)CoexistenceRefreshIntervalMs * Stopwatch.Frequency / 1000L;
+            if (stale && Interlocked.CompareExchange(ref _coexistenceRefreshInFlight, 1, 0) == 0)
+            {
+                Task.Run(() =>
+                {
+                    try { RefreshCoexistenceSnapshotCore(); }
+                    catch { }
+                    finally { Interlocked.Exchange(ref _coexistenceRefreshInFlight, 0); }
+                });
+            }
+            return Volatile.Read(ref _coexistenceSnapshot) ?? CoexistenceSnapshot.Empty;
+        }
+
+        public static CoexistenceSnapshot RefreshCoexistenceSnapshotNow()
+        {
+            while (Interlocked.CompareExchange(ref _coexistenceRefreshInFlight, 1, 0) != 0)
+            {
+                Thread.Sleep(10);
+            }
+            try { return RefreshCoexistenceSnapshotCore(); }
+            finally { Interlocked.Exchange(ref _coexistenceRefreshInFlight, 0); }
+        }
+
+        private static CoexistenceSnapshot RefreshCoexistenceSnapshotCore()
+        {
+            string splitVpn = "";
+            try
+            {
+                VpnSymbiosisSnapshot vs = GetVpnSymbiosisSnapshot();
+                if (vs != null && !vs.FullTunnelVpnActive && vs.HasAnyThirdPartyVpn)
+                    splitVpn = vs.ActiveVpnName ?? "";
+            }
+            catch { }
+
+            var runningNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                Process[] all = Process.GetProcesses();
+                for (int i = 0; i < all.Length; i++)
+                {
+                    try { runningNames.Add(all[i].ProcessName); } catch { }
+                    try { all[i].Dispose(); } catch { }
+                }
+            }
+            catch { }
+
+            var hints = new List<string>(8);
+            for (int i = 0; i < CoexistenceProcessLabels.Length; i++)
+            {
+                if (runningNames.Contains(CoexistenceProcessLabels[i][0]) && !hints.Contains(CoexistenceProcessLabels[i][1]))
+                    hints.Add(CoexistenceProcessLabels[i][1]);
+            }
+            for (int i = 0; i < CoexistenceDriverServices.Length; i++)
+            {
+                try
+                {
+                    using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + CoexistenceDriverServices[i][0], false))
+                    {
+                        if (k == null) continue;
+                        object start = k.GetValue("Start");
+                        // Auto/System/Boot/Demand drivers that can be loaded (4 = Disabled).
+                        if (start is int && (int)start >= 0 && (int)start <= 3 && !hints.Contains(CoexistenceDriverServices[i][1]))
+                            hints.Add(CoexistenceDriverServices[i][1]);
+                    }
+                }
+                catch { }
+            }
+
+            string dpiTool = "";
+            try { dpiTool = DetectRunningExternalDpiTool(); } catch { }
+
+            var extensions = new List<string>(4);
+            try { CollectBrowserProxyExtensions(extensions, runningNames); } catch { }
+
+            var snap = new CoexistenceSnapshot(splitVpn, hints.ToArray(), extensions.ToArray(), dpiTool, true);
+            Volatile.Write(ref _coexistenceSnapshot, snap);
+            Interlocked.Exchange(ref _coexistenceRefreshedTicks, Stopwatch.GetTimestamp());
+            return snap;
+        }
+
+        private static void CollectBrowserProxyExtensions(List<string> result, HashSet<string> runningNames)
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrEmpty(localAppData)) return;
+
+            string[][] browsers = new string[][]
+            {
+                new[] { "Chrome", @"Google\Chrome\User Data", "chrome" },
+                new[] { "Yandex", @"Yandex\YandexBrowser\User Data", "browser" },
+                new[] { "Edge", @"Microsoft\Edge\User Data", "msedge" },
+                new[] { "Brave", @"BraveSoftware\Brave-Browser\User Data", "brave" }
+            };
+
+            for (int b = 0; b < browsers.Length; b++)
+            {
+                // Browser VPN/proxy extensions only matter while that browser is actually running.
+                if (!runningNames.Contains(browsers[b][2])) continue;
+                string userData = Path.Combine(localAppData, browsers[b][1]);
+                if (!Directory.Exists(userData)) continue;
+
+                var profiles = new List<string>(2);
+                profiles.Add("Default");
+                string lastUsed = TryReadChromiumLastUsedProfile(Path.Combine(userData, "Local State"));
+                if (!string.IsNullOrEmpty(lastUsed) && !profiles.Contains(lastUsed)) profiles.Add(lastUsed);
+
+                for (int p = 0; p < profiles.Count; p++)
+                {
+                    string secPrefs = Path.Combine(userData, profiles[p], "Secure Preferences");
+                    string text = TryReadSmallSharedTextFile(secPrefs, 16 * 1024 * 1024);
+                    if (text == null) continue;
+                    List<string> names = ParseEnabledBrowserProxyExtensions(text);
+                    for (int n = 0; n < names.Count; n++)
+                    {
+                        string label = browsers[b][0] + "/" + profiles[p] + ": " + names[n];
+                        if (!result.Contains(label)) result.Add(label);
+                    }
+                }
+            }
+        }
+
+        private static string TryReadSmallSharedTextFile(string path, long maxBytes)
+        {
+            try
+            {
+                if (!File.Exists(path)) return null;
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    if (fs.Length <= 0 || fs.Length > maxBytes) return null;
+                    using (var sr = new StreamReader(fs, System.Text.Encoding.UTF8, true))
+                        return sr.ReadToEnd();
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string TryReadChromiumLastUsedProfile(string localStatePath)
+        {
+            string text = TryReadSmallSharedTextFile(localStatePath, 8 * 1024 * 1024);
+            if (string.IsNullOrEmpty(text)) return null;
+            const string token = "\"last_used\"";
+            int idx = text.IndexOf(token, StringComparison.Ordinal);
+            if (idx < 0) return null;
+            int q1 = text.IndexOf('"', idx + token.Length);
+            if (q1 < 0) return null;
+            int q2 = text.IndexOf('"', q1 + 1);
+            if (q2 <= q1 + 1 || q2 - q1 > 64) return null;
+            string name = text.Substring(q1 + 1, q2 - q1 - 1);
+            if (name.IndexOfAny(new[] { '\\', '/', ':', '.' }) >= 0) return null;
+            return name;
+        }
+
+        private struct JsonMemberSpan
+        {
+            public string Key;
+            public int ValStart;
+            public int ValEnd; // exclusive
+        }
+
+        private static int JsonStringEndIndex(string s, int quoteIdx)
+        {
+            for (int i = quoteIdx + 1; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\\') { i++; continue; }
+                if (c == '"') return i;
+            }
+            return -1;
+        }
+
+        // Returns index just after the JSON value starting at i (after optional whitespace), or -1 if malformed.
+        private static int JsonSkipValueEnd(string s, int i, int limit)
+        {
+            while (i < limit && char.IsWhiteSpace(s[i])) i++;
+            if (i >= limit) return -1;
+            char c = s[i];
+            if (c == '"')
+            {
+                int e = JsonStringEndIndex(s, i);
+                return e < 0 ? -1 : e + 1;
+            }
+            if (c == '{' || c == '[')
+            {
+                int depth = 0;
+                for (; i < limit; i++)
+                {
+                    char ch = s[i];
+                    if (ch == '"')
+                    {
+                        i = JsonStringEndIndex(s, i);
+                        if (i < 0) return -1;
+                        continue;
+                    }
+                    if (ch == '{' || ch == '[') depth++;
+                    else if (ch == '}' || ch == ']')
+                    {
+                        depth--;
+                        if (depth == 0) return i + 1;
+                    }
+                }
+                return -1;
+            }
+            while (i < limit && s[i] != ',' && s[i] != '}' && s[i] != ']') i++;
+            return i;
+        }
+
+        // Enumerates top-level members of the object at s[objStart] == '{' whose closing brace index is objClose.
+        private static List<JsonMemberSpan> JsonEnumerateMembers(string s, int objStart, int objClose)
+        {
+            var list = new List<JsonMemberSpan>();
+            int i = objStart + 1;
+            while (i < objClose)
+            {
+                while (i < objClose && (char.IsWhiteSpace(s[i]) || s[i] == ',')) i++;
+                if (i >= objClose || s[i] != '"') break;
+                int ke = JsonStringEndIndex(s, i);
+                if (ke < 0) break;
+                string key = s.Substring(i + 1, ke - i - 1);
+                i = ke + 1;
+                while (i < objClose && char.IsWhiteSpace(s[i])) i++;
+                if (i >= objClose || s[i] != ':') break;
+                i++;
+                while (i < objClose && char.IsWhiteSpace(s[i])) i++;
+                int vs = i;
+                int ve = JsonSkipValueEnd(s, i, objClose);
+                if (ve < 0) break;
+                list.Add(new JsonMemberSpan { Key = key, ValStart = vs, ValEnd = ve });
+                i = ve;
+            }
+            return list;
+        }
+
+        private static bool JsonTryGetObjectMember(string s, int objStart, int objClose, string key, out JsonMemberSpan member)
+        {
+            member = default(JsonMemberSpan);
+            if (objStart < 0 || objClose <= objStart || s[objStart] != '{') return false;
+            List<JsonMemberSpan> members = JsonEnumerateMembers(s, objStart, objClose);
+            for (int i = 0; i < members.Count; i++)
+            {
+                if (string.Equals(members[i].Key, key, StringComparison.Ordinal))
+                {
+                    member = members[i];
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static string JsonUnescapeString(string s, int quoteIdx, int endExclusive)
+        {
+            var sb = new System.Text.StringBuilder(Math.Max(8, endExclusive - quoteIdx));
+            for (int i = quoteIdx + 1; i < endExclusive - 1; i++)
+            {
+                char c = s[i];
+                if (c != '\\' || i + 1 >= endExclusive - 1) { sb.Append(c); continue; }
+                char esc = s[++i];
+                switch (esc)
+                {
+                    case 'n': sb.Append('\n'); break;
+                    case 'r': sb.Append('\r'); break;
+                    case 't': sb.Append('\t'); break;
+                    case 'b': sb.Append('\b'); break;
+                    case 'f': sb.Append('\f'); break;
+                    case 'u':
+                        int code;
+                        if (i + 4 < endExclusive &&
+                            int.TryParse(s.Substring(i + 1, 4), System.Globalization.NumberStyles.HexNumber,
+                                System.Globalization.CultureInfo.InvariantCulture, out code))
+                        {
+                            sb.Append((char)code);
+                            i += 4;
+                        }
+                        break;
+                    default: sb.Append(esc); break;
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static bool JsonArrayContainsString(string s, int arrStart, int arrEndExclusive, string value)
+        {
+            if (arrStart < 0 || arrStart >= s.Length || s[arrStart] != '[') return false;
+            int i = arrStart + 1;
+            while (i < arrEndExclusive - 1)
+            {
+                while (i < arrEndExclusive - 1 && (char.IsWhiteSpace(s[i]) || s[i] == ',')) i++;
+                if (i >= arrEndExclusive - 1) break;
+                int ve = JsonSkipValueEnd(s, i, arrEndExclusive - 1);
+                if (ve < 0) break;
+                if (s[i] == '"' && string.Equals(JsonUnescapeString(s, i, ve), value, StringComparison.Ordinal))
+                    return true;
+                i = ve;
+            }
+            return false;
+        }
+
+        private static bool IsChromiumExtensionEntryDisabled(string s, int entryStart, int entryClose)
+        {
+            JsonMemberSpan m;
+            if (JsonTryGetObjectMember(s, entryStart, entryClose, "state", out m))
+            {
+                string raw = s.Substring(m.ValStart, m.ValEnd - m.ValStart).Trim();
+                if (raw == "0") return true;
+            }
+            if (JsonTryGetObjectMember(s, entryStart, entryClose, "disable_reasons", out m))
+            {
+                string raw = s.Substring(m.ValStart, m.ValEnd - m.ValStart).Trim();
+                if (raw.Length > 0 && raw[0] == '[')
+                {
+                    for (int i = 1; i < raw.Length; i++)
+                    {
+                        if (char.IsWhiteSpace(raw[i])) continue;
+                        return raw[i] != ']';
+                    }
+                    return false;
+                }
+                long reasons;
+                if (long.TryParse(raw, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out reasons))
+                    return reasons != 0;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Lightweight, allocation-bounded scan of a Chromium "Secure Preferences" JSON document that returns the
+        /// display names of ENABLED extensions holding the "proxy" permission (browser VPN / proxy extensions).
+        /// Tolerates duplicate / case-colliding keys that crash strict JSON parsers (Yandex Browser).
+        /// </summary>
+        internal static List<string> ParseEnabledBrowserProxyExtensions(string json)
+        {
+            var result = new List<string>(4);
+            if (string.IsNullOrEmpty(json)) return result;
+            try
+            {
+                int rootStart = json.IndexOf('{');
+                int rootClose = json.LastIndexOf('}');
+                JsonMemberSpan ext, settings;
+                if (rootStart < 0 || rootClose <= rootStart ||
+                    !JsonTryGetObjectMember(json, rootStart, rootClose, "extensions", out ext) ||
+                    !JsonTryGetObjectMember(json, ext.ValStart, ext.ValEnd - 1, "settings", out settings) ||
+                    json[settings.ValStart] != '{')
+                    return result;
+
+                List<JsonMemberSpan> entries = JsonEnumerateMembers(json, settings.ValStart, settings.ValEnd - 1);
+                for (int e = 0; e < entries.Count; e++)
+                {
+                    int es = entries[e].ValStart;
+                    int ec = entries[e].ValEnd - 1;
+                    if (es >= json.Length || json[es] != '{' || ec <= es) continue;
+                    if (IsChromiumExtensionEntryDisabled(json, es, ec)) continue;
+
+                    JsonMemberSpan manifest;
+                    if (!JsonTryGetObjectMember(json, es, ec, "manifest", out manifest) || json[manifest.ValStart] != '{')
+                        continue;
+                    int ms = manifest.ValStart;
+                    int mc = manifest.ValEnd - 1;
+
+                    JsonMemberSpan perms;
+                    if (!JsonTryGetObjectMember(json, ms, mc, "permissions", out perms) ||
+                        !JsonArrayContainsString(json, perms.ValStart, perms.ValEnd, "proxy"))
+                        continue;
+
+                    string name = "";
+                    JsonMemberSpan nameSpan;
+                    if (JsonTryGetObjectMember(json, ms, mc, "name", out nameSpan) && json[nameSpan.ValStart] == '"')
+                        name = JsonUnescapeString(json, nameSpan.ValStart, nameSpan.ValEnd).Trim();
+                    if (name.Length == 0 || name.StartsWith("__MSG_", StringComparison.Ordinal))
+                        name = entries[e].Key;
+                    if (name.Length > 60) name = name.Substring(0, 59) + "…";
+                    if (!result.Contains(name)) result.Add(name);
+                }
+            }
+            catch { }
+            return result;
+        }
+
         private static readonly object _canonicalFpCacheLock = new object();
         private static string _cachedCanonicalNicBaseFp;
         private static long _cachedCanonicalNicBaseTicks;

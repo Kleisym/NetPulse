@@ -3763,6 +3763,9 @@ namespace NetPulse.Bypass
             string summary = snap.ActiveStrategySummary ?? "";
             string stealth = snap.StealthStats ?? "";
             long totalMidThrottles = snap.MidStreamThrottles;
+            NetworkAccelerator.CoexistenceSnapshot coex = NetworkAccelerator.GetCoexistenceSnapshot();
+            string hintsJson = BuildJsonStringArray(coex.Hints);
+            string extJson = BuildJsonStringArray(coex.BrowserVpnExtensions);
             string json =
                 "{\"running\":true,\"version\":\"" + NetPulseBuild.Version + "\",\"socksPort\":" + SocksPort +
                 ",\"httpPort\":" + HttpPort +
@@ -3776,6 +3779,10 @@ namespace NetPulse.Bypass
                 ",\"voiceDecoyTtls\":" + voiceTtlJson +
                 ",\"strategySummary\":\"" + EscapeJsonString(summary) + "\"" +
                 ",\"dohProvider\":\"" + EscapeJsonString(provider) + "\"" +
+                ",\"splitVpn\":\"" + EscapeJsonString(coex.SplitVpn) + "\"" +
+                ",\"coexistenceHints\":" + hintsJson +
+                ",\"browserVpnExtensions\":" + extJson +
+                ",\"externalDpiTool\":\"" + EscapeJsonString(coex.ExternalDpiTool) + "\"" +
                 ",\"hostStrategyCacheCount\":" + _hostStrategyCache.Count +
                 ",\"userspaceStrategyCacheCount\":" + _hostUserspaceStrategyCache.Count +
                 ",\"midStreamThrottles\":" + totalMidThrottles +
@@ -3799,6 +3806,20 @@ namespace NetPulse.Bypass
             clientStream.Write(hdrBytes, 0, hdrBytes.Length);
             clientStream.Write(body, 0, body.Length);
             clientStream.Flush();
+        }
+
+        private static string BuildJsonStringArray(string[] items)
+        {
+            if (items == null || items.Length == 0) return "[]";
+            var sb = new StringBuilder(64);
+            sb.Append('[');
+            for (int i = 0; i < items.Length; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append('"').Append(EscapeJsonString(items[i] ?? "")).Append('"');
+            }
+            sb.Append(']');
+            return sb.ToString();
         }
 
         private static string EscapeJsonString(string s)

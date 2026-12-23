@@ -201,10 +201,10 @@ namespace NetPulse.Bypass
         internal static readonly string[] FallbackDohUrls = new string[]
         {
             "https://1.0.0.1/dns-query",
+            "https://1.1.1.1/dns-query",
             "https://9.9.9.9/dns-query",
             "https://149.112.112.112/dns-query",
-            "https://94.140.14.140/dns-query",
-            "https://1.1.1.1/dns-query"
+            "https://94.140.14.140/dns-query"
         };
 
         // Domains where Russian ISPs commonly return NXDOMAIN or fake sinkhole IPs in plain UDP DNS
@@ -517,6 +517,7 @@ namespace NetPulse.Bypass
         public const int KeepWarmTopDomainLimit = 30;
         public const int NxDomainNegativeCacheTtlSeconds = 15;
         public const int AuthenticatedNegativeCacheTtlSeconds = 60;
+        public const int EmptyANodataCacheTtlSeconds = 10;
         public const int TransientNegativeCacheTtlSeconds = 2;
 
         static DohResolver()
@@ -3253,7 +3254,9 @@ namespace NetPulse.Bypass
             DisposeCtsWhenDone(cts, new Task[] { tPrimary, tSecondary });
             var tasks = new List<Task>(2) { tPrimary, tSecondary };
             byte[] nonEcsFallback = null;
+            byte[] deferredEmptyA = null;
             Task ecsGrace = null;
+            ushort queryQtype = ExtractQueryQtypeFromWire(normalizedQuery);
 
             while (tasks.Count > 0)
             {
@@ -3272,6 +3275,19 @@ namespace NetPulse.Bypass
                     byte[] res = await ((Task<byte[]>)done).ConfigureAwait(false);
                     if (res != null && res.Length >= 12)
                     {
+                        bool isEmptyA = IsEmptyAReplyWire(res, queryQtype);
+                        if (isEmptyA)
+                        {
+                            if (deferredEmptyA == null) deferredEmptyA = res;
+                            if (nonEcsFallback != null)
+                            {
+                                try { cts.Cancel(); } catch { }
+                                return nonEcsFallback;
+                            }
+                            if (tasks.Count > 0) continue;
+                            try { cts.Cancel(); } catch { }
+                            return deferredEmptyA;
+                        }
                         if (!preferGoogleEcs || done == tPrimary || !tasks.Contains(tPrimary))
                         {
                             try { cts.Cancel(); } catch { }
@@ -3291,7 +3307,15 @@ namespace NetPulse.Bypass
                 }
                 catch { }
             }
-            return nonEcsFallback;
+            return nonEcsFallback ?? deferredEmptyA;
+        }
+
+        private static ushort ExtractQueryQtypeFromWire(byte[] queryWire)
+        {
+            if (queryWire == null || queryWire.Length < 17) return 0;
+            int pos = SkipDnsName(queryWire, 12);
+            if (pos < 0 || pos + 4 > queryWire.Length) return 0;
+            return (ushort)(((queryWire[pos] & 0xFF) << 8) | (queryWire[pos + 1] & 0xFF));
         }
 
         private static async Task<DohResolveOutcome> ResolveHostUncachedAsync(string clean, int timeoutMs, bool allowFastUdp)
@@ -6107,7 +6131,7 @@ namespace NetPulse.Bypass
             }
             else if (isNodata)
             {
-                ttlSec = AuthenticatedNegativeCacheTtlSeconds;
+                ttlSec = EmptyANodataCacheTtlSeconds;
             }
             else if (rcode != 0)
             {
@@ -6373,7 +6397,8 @@ namespace NetPulse.Bypass
                 if (poolTask.IsCompleted && !poolTask.IsFaulted && !poolTask.IsCanceled)
                 {
                     byte[] pr = poolTask.Result.Wire;
-                    if (IsAcceptableDnsWireReply(pr, qname, qtype, true) && (pr[3] & 0x0F) == 0)
+                    if (IsAcceptableDnsWireReply(pr, qname, qtype, true) && (pr[3] & 0x0F) == 0 &&
+                        !IsEmptyAReplyWire(pr, qtype))
                     {
                         return default(WireQueryResult);
                     }
@@ -6401,6 +6426,7 @@ namespace NetPulse.Bypass
             var tasks = new List<Task<WireQueryResult>>(3) { poolTask, wave1Task, publicUdpTask };
             DisposeCtsWhenDone(raceCts, tasks.ToArray());
             WireQueryResult deferredEncryptedWireNx = default(WireQueryResult);
+            WireQueryResult deferredEmptyWireA = default(WireQueryResult);
             while (tasks.Count > 0)
             {
                 Task<WireQueryResult> done = await Task.WhenAny(tasks).ConfigureAwait(false);
@@ -6414,6 +6440,7 @@ namespace NetPulse.Bypass
 
                     int candRcode = candidate[3] & 0x0F;
                     bool encryptedStillPending = tasks.Contains(poolTask) || tasks.Contains(wave1Task);
+                    bool candEmptyA = (candRcode == 0 && IsEmptyAReplyWire(candidate, qtype));
                     if (done == publicUdpTask)
                     {
                         if (candRcode == 3)
@@ -6422,15 +6449,32 @@ namespace NetPulse.Bypass
                             deferredPlaintextWireNx = res;
                             continue;
                         }
+                        if (candEmptyA)
+                        {
+                            if (deferredEmptyWireA.Wire == null) deferredEmptyWireA = res;
+                            if (tasks.Count > 0) continue;
+                            // All primary tasks finished with only empty-A -> fall through to non-ECS backup rescue!
+                            break;
+                        }
                         if (encryptedStillPending && isWirePoisonProne)
                         {
                             deferredPlaintextWireOk = res;
                             continue;
                         }
                     }
-                    else if ((candRcode == 3 || IsEmptyACnameOnlyReply(candidate, qtype)) && encryptedStillPending)
+                    else if (candEmptyA)
                     {
-                        // Defer NXDOMAIN and CNAME-only empty A replies behind clean unfiltered DoH answers still in flight
+                        // Defer empty-A (CNAME-only or AN=0 NODATA) behind ALL remaining tasks (encrypted + 1.1.1.1 UDP)
+                        // AND retain for non-ECS backup rescue instead of returning immediately!
+                        if (deferredEmptyWireA.Wire == null || isAuthTask)
+                            deferredEmptyWireA = res;
+                        if (tasks.Count > 0) continue;
+                        // All primary tasks finished with only empty-A -> fall through to non-ECS backup rescue!
+                        break;
+                    }
+                    else if (candRcode == 3 && encryptedStillPending)
+                    {
+                        // Defer NXDOMAIN behind clean unfiltered DoH answers still in flight
                         deferredEncryptedWireNx = res;
                         continue;
                     }
@@ -6448,24 +6492,52 @@ namespace NetPulse.Bypass
             if (rawReply == null || rawReply.Length < 12)
             {
                 int remMs = Math.Max(450, timeoutMs - (int)sw.ElapsedMilliseconds);
-                Endpoint[] waveSet = ecsSensitive
-                    ? new Endpoint[] { Endpoints[1], Endpoints[6], Endpoints[4], Endpoints[0], Endpoints[5] }
-                    : new Endpoint[] { Endpoints[0], Endpoints[5], Endpoints[4], Endpoints[1], Endpoints[6] };
-                // Filter healthy fresh backups first (excluding cooled-down 94.140.14.140 / 9.9.9.9) and always mix in >=1 healthy live waveSet fallback!
-                Endpoint[] freshBackups = new Endpoint[] { Endpoints[8], Endpoints[2], Endpoints[3], Endpoints[7] };
-                Endpoint[] backupTop = SelectHealthyBackupEndpoints(freshBackups, waveSet, 3, Volatile.Read(ref wave1Tried));
+                Endpoint[] backupTop;
+                if (deferredEmptyWireA.Wire != null && qtype == 1)
+                {
+                    // Primary race returned only empty-A (e.g. Google ECS for tr.rbxcdn.com / trns1.rbxcdn.com):
+                    // guarantee non-ECS Cloudflare endpoints (1.1.1.1 / 1.0.0.1) are explicitly probed in backup!
+                    Endpoint[] nonEcsRescue = new Endpoint[] { Endpoints[0], Endpoints[5], Endpoints[4] };
+                    backupTop = SelectRankedEndpoints(nonEcsRescue, nonEcsRescue.Length);
+                    remMs = Math.Max(remMs, 950);
+                }
+                else
+                {
+                    Endpoint[] waveSet = ecsSensitive
+                        ? new Endpoint[] { Endpoints[1], Endpoints[6], Endpoints[4], Endpoints[0], Endpoints[5] }
+                        : new Endpoint[] { Endpoints[0], Endpoints[5], Endpoints[4], Endpoints[1], Endpoints[6] };
+                    // Filter healthy fresh backups first (excluding cooled-down 94.140.14.140 / 9.9.9.9) and always mix in >=1 healthy live waveSet fallback!
+                    Endpoint[] freshBackups = new Endpoint[] { Endpoints[8], Endpoints[2], Endpoints[3], Endpoints[7] };
+                    backupTop = SelectHealthyBackupEndpoints(freshBackups, waveSet, 3, Volatile.Read(ref wave1Tried));
+                }
                 WireQueryResult backupRes = await RaceEncryptedWireEndpointsAsync(normalizedQuery, qname, qtype,
                     backupTop, remMs, CancellationToken.None).ConfigureAwait(false);
-                rawReply = backupRes.Wire;
-                winningProvider = backupRes.Provider;
-                replyIsAuthenticated = (backupRes.Wire != null && IsPrimaryUnfilteredDohUrl(backupRes.Provider));
+                if (backupRes.Wire != null && backupRes.Wire.Length >= 12 && !IsEmptyAReplyWire(backupRes.Wire, qtype))
+                {
+                    rawReply = backupRes.Wire;
+                    winningProvider = backupRes.Provider;
+                    replyIsAuthenticated = IsPrimaryUnfilteredDohUrl(backupRes.Provider);
+                }
+                else if (backupRes.Wire != null && backupRes.Wire.Length >= 12 && deferredEmptyWireA.Wire == null)
+                {
+                    rawReply = backupRes.Wire;
+                    winningProvider = backupRes.Provider;
+                    replyIsAuthenticated = IsPrimaryUnfilteredDohUrl(backupRes.Provider);
+                }
             }
 
-            if ((rawReply == null || rawReply.Length < 12) && deferredPlaintextWireOk.Wire != null)
+            if ((rawReply == null || rawReply.Length < 12) && deferredPlaintextWireOk.Wire != null &&
+                !IsEmptyAReplyWire(deferredPlaintextWireOk.Wire, qtype))
             {
                 rawReply = deferredPlaintextWireOk.Wire;
                 winningProvider = deferredPlaintextWireOk.Provider;
                 replyIsAuthenticated = false;
+            }
+            else if ((rawReply == null || rawReply.Length < 12) && deferredEmptyWireA.Wire != null)
+            {
+                rawReply = deferredEmptyWireA.Wire;
+                winningProvider = deferredEmptyWireA.Provider;
+                replyIsAuthenticated = IsPrimaryUnfilteredDohUrl(deferredEmptyWireA.Provider);
             }
             else if ((rawReply == null || rawReply.Length < 12) && deferredEncryptedWireNx.Wire != null)
             {
@@ -6514,9 +6586,9 @@ namespace NetPulse.Bypass
                     {
                         if (replyIsAuthenticated && wireIps.Length == 0)
                         {
-                            int negTtl = AuthenticatedNegativeCacheTtlSeconds;
-                            rawReply = ClampDnsWireResponseTtls(rawReply, WireReplyMinTtlSeconds, negTtl);
-                            StoreWireCacheWithAuth(qname, qtype, rawReply, negTtl, reqEpoch, true);
+                            int emptyTtl = EmptyANodataCacheTtlSeconds;
+                            rawReply = ClampDnsWireResponseTtls(rawReply, emptyTtl, emptyTtl);
+                            StoreWireCacheWithAuth(qname, qtype, rawReply, emptyTtl, reqEpoch, true);
                             return rawReply;
                         }
                         return null;
@@ -6604,14 +6676,26 @@ namespace NetPulse.Bypass
                     url.IndexOf("1.0.0.1", StringComparison.Ordinal) >= 0);
         }
 
-        private static bool IsEmptyACnameOnlyReply(byte[] wire, ushort qtype)
+        private static bool IsNonEcsCloudflareDohUrl(string url)
+        {
+            return !string.IsNullOrEmpty(url) &&
+                   (url.IndexOf("1.1.1.1", StringComparison.Ordinal) >= 0 ||
+                    url.IndexOf("1.0.0.1", StringComparison.Ordinal) >= 0);
+        }
+
+        internal static bool IsEmptyAReplyWire(byte[] wire, ushort qtype)
         {
             if (qtype != 1 || wire == null || wire.Length < 12) return false;
             if ((wire[3] & 0x0F) != 0) return false;
             int anCount = ((wire[6] & 0xFF) << 8) | (wire[7] & 0xFF);
-            if (anCount <= 0) return false;
+            if (anCount <= 0) return true;
             List<uint> ips = ExtractPublicIpv4sFromDnsWire(wire);
             return ips == null || ips.Count == 0;
+        }
+
+        private static bool IsEmptyACnameOnlyReply(byte[] wire, ushort qtype)
+        {
+            return IsEmptyAReplyWire(wire, qtype);
         }
 
         private static bool AreAllWireIpv4sDeadOrBlackholed(byte[] wire, string qname)
@@ -6725,20 +6809,31 @@ namespace NetPulse.Bypass
                                 bool emptyCnameA = (bRcode == 0 && IsEmptyACnameOnlyReply(res.Wire, qtype));
                                 if (emptyCnameA)
                                 {
-                                    // Geo-DNS empty CNAME-only A reply (e.g. tr.rbxcdn.com from Google ECS 8.8.8.8):
-                                    // defer it and immediately hedge onto non-ECS fallback (1.1.1.1/1.0.0.1/9.9.9.9)!
+                                    // Geo-DNS empty A reply (CNAME-only or AN=0 NODATA, e.g. tr.rbxcdn.com / trns1.rbxcdn.com from Google ECS):
+                                    // defer it and immediately launch non-ECS Cloudflare fallback(s) in parallel!
                                     if (deferredNx.Wire == null) deferredNx = res;
                                     if (!hedgeLaunched)
                                     {
                                         hedgeLaunched = true;
                                         hedgeDeadline = null;
-                                        if (fallbackUrl != null)
+                                        var launchedUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                        if (fallbackUrl != null && launchedUrls.Add(fallbackUrl))
                                         {
                                             Task<WireQueryResult> fCname = QuerySingleDohRawWireAsync(fallbackUrl, normalizedQuery, timerCts.Token, qname, qtype);
                                             pending.Add(fCname);
                                             allSpawned.Add(fCname);
                                         }
-                                        if (hedgedGoogle != null)
+                                        for (int fi = 0; fi < fRanked.Length; fi++)
+                                        {
+                                            string cfUrl = fRanked[fi];
+                                            if (IsNonEcsCloudflareDohUrl(cfUrl) && launchedUrls.Add(cfUrl))
+                                            {
+                                                Task<WireQueryResult> fCf = QuerySingleDohRawWireAsync(cfUrl, normalizedQuery, timerCts.Token, qname, qtype);
+                                                pending.Add(fCf);
+                                                allSpawned.Add(fCf);
+                                            }
+                                        }
+                                        if (hedgedGoogle != null && launchedUrls.Add(hedgedGoogle))
                                         {
                                             Task<WireQueryResult> gCname = QuerySingleDohRawWireAsync(hedgedGoogle, normalizedQuery, timerCts.Token, qname, qtype);
                                             googleTasks.Add(gCname);
@@ -6746,7 +6841,7 @@ namespace NetPulse.Bypass
                                             allSpawned.Add(gCname);
                                         }
                                     }
-                                    if (fallbackReply.Wire != null && !IsEmptyACnameOnlyReply(fallbackReply.Wire, qtype))
+                                    if (fallbackReply.Wire != null && !IsEmptyAReplyWire(fallbackReply.Wire, qtype))
                                     {
                                         try { timerCts.Cancel(); } catch { }
                                         return fallbackReply;
@@ -6755,6 +6850,7 @@ namespace NetPulse.Bypass
                                     {
                                         continue;
                                     }
+                                    break;
                                 }
                                 if (bRcode == 3 && !isGoogle && (googleTasks.Count > 0 || !hedgeLaunched))
                                 {
@@ -6825,12 +6921,14 @@ namespace NetPulse.Bypass
                         return fallbackReply.Wire != null ? fallbackReply : deferredNx;
                     }
 
-                    // Single-primary + adaptive hedged backup across live HTTP/1.1 keep-alive endpoints (1.1.1.1/1.0.0.1/8.8.8.8/8.8.4.4)
-                    string[] ranked = SelectRankedUrls(KnownDohUrls, 3);
+                    // Single-primary + adaptive hedged backup across ALL live HTTP/1.1 keep-alive endpoints (1.1.1.1/1.0.0.1/8.8.8.8/8.8.4.4)
+                    string[] ranked = SelectRankedUrls(KnownDohUrls, KnownDohUrls.Length);
                     if (ranked.Length == 0) return default(WireQueryResult);
-                    var tasks = new List<Task>(3);
-                    var urlByTask = new Dictionary<Task, string>(3);
+                    var tasks = new List<Task>(4);
+                    var urlByTask = new Dictionary<Task, string>(4);
+                    var launchedPoolUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     string primaryInFlightUrl = ranked[0];
+                    launchedPoolUrls.Add(ranked[0]);
                     Task<WireQueryResult> t0 = QuerySingleDohRawWireAsync(ranked[0], normalizedQuery, timerCts.Token, qname, qtype);
                     tasks.Add(t0);
                     allSpawned.Add(t0);
@@ -6855,6 +6953,10 @@ namespace NetPulse.Bypass
                         if (backupHedge != null && done == backupHedge)
                         {
                             backupHedge = null;
+                            while (nextIdx < ranked.Length && !launchedPoolUrls.Add(ranked[nextIdx]))
+                            {
+                                nextIdx++;
+                            }
                             if (nextIdx < ranked.Length)
                             {
                                 string hedgeUrl = ranked[nextIdx++];
@@ -6878,22 +6980,45 @@ namespace NetPulse.Bypass
                             if (IsAcceptableDnsWireReply(res.Wire, qname, qtype, true))
                             {
                                 int bRcode = res.Wire[3] & 0x0F;
-                                if (bRcode == 0 && IsEmptyACnameOnlyReply(res.Wire, qtype))
+                                if (bRcode == 0 && IsEmptyAReplyWire(res.Wire, qtype))
                                 {
                                     if (deferredPoolNx.Wire == null) deferredPoolNx = res;
-                                    if (nextIdx < ranked.Length)
+                                    // Immediately fan out ALL unlaunched non-ECS Cloudflare URLs (1.1.1.1 / 1.0.0.1) in parallel
+                                    // so an empty ECS answer from 8.8.8.8 never chains sequentially into 8.8.4.4 and burns raceBudgetMs!
+                                    backupHedge = null;
+                                    bool launchedAnyNonEcs = false;
+                                    for (int ri = 0; ri < ranked.Length; ri++)
                                     {
-                                        string nextUrlEmpty = ranked[nextIdx++];
-                                        primaryInFlightUrl = nextUrlEmpty;
-                                        Task<WireQueryResult> te = QuerySingleDohRawWireAsync(nextUrlEmpty, normalizedQuery, timerCts.Token, qname, qtype);
-                                        tasks.Add(te);
-                                        allSpawned.Add(te);
-                                        urlByTask[te] = nextUrlEmpty;
+                                        string candUrl = ranked[ri];
+                                        if (IsNonEcsCloudflareDohUrl(candUrl) && launchedPoolUrls.Add(candUrl))
+                                        {
+                                            Task<WireQueryResult> te = QuerySingleDohRawWireAsync(candUrl, normalizedQuery, timerCts.Token, qname, qtype);
+                                            tasks.Add(te);
+                                            allSpawned.Add(te);
+                                            urlByTask[te] = candUrl;
+                                            launchedAnyNonEcs = true;
+                                        }
+                                    }
+                                    if (!launchedAnyNonEcs)
+                                    {
+                                        while (nextIdx < ranked.Length && !launchedPoolUrls.Add(ranked[nextIdx]))
+                                        {
+                                            nextIdx++;
+                                        }
+                                        if (nextIdx < ranked.Length)
+                                        {
+                                            string nextUrlEmpty = ranked[nextIdx++];
+                                            Task<WireQueryResult> te = QuerySingleDohRawWireAsync(nextUrlEmpty, normalizedQuery, timerCts.Token, qname, qtype);
+                                            tasks.Add(te);
+                                            allSpawned.Add(te);
+                                            urlByTask[te] = nextUrlEmpty;
+                                        }
                                     }
                                     if (tasks.Count > 0)
                                     {
                                         continue;
                                     }
+                                    break;
                                 }
                                 if (bRcode == 3 && !IsPrimaryUnfilteredDohUrl(doneUrl) && tasks.Count > 0)
                                 {
@@ -6906,18 +7031,25 @@ namespace NetPulse.Bypass
                         }
                         catch { }
 
-                        if (tasks.Count == 0 && nextIdx < ranked.Length)
+                        if (tasks.Count == 0)
                         {
                             backupHedge = null;
-                            string nextUrl = ranked[nextIdx++];
-                            primaryInFlightUrl = nextUrl;
-                            Task<WireQueryResult> tn = QuerySingleDohRawWireAsync(nextUrl, normalizedQuery, timerCts.Token, qname, qtype);
-                            tasks.Add(tn);
-                            allSpawned.Add(tn);
-                            urlByTask[tn] = nextUrl;
+                            while (nextIdx < ranked.Length && !launchedPoolUrls.Add(ranked[nextIdx]))
+                            {
+                                nextIdx++;
+                            }
                             if (nextIdx < ranked.Length)
                             {
-                                backupHedge = Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryInFlightUrl, qname), timerCts.Token);
+                                string nextUrl = ranked[nextIdx++];
+                                primaryInFlightUrl = nextUrl;
+                                Task<WireQueryResult> tn = QuerySingleDohRawWireAsync(nextUrl, normalizedQuery, timerCts.Token, qname, qtype);
+                                tasks.Add(tn);
+                                allSpawned.Add(tn);
+                                urlByTask[tn] = nextUrl;
+                                if (nextIdx < ranked.Length)
+                                {
+                                    backupHedge = Task.Delay(ComputeAdaptiveDohHedgeDelayMs(primaryInFlightUrl, qname), timerCts.Token);
+                                }
                             }
                         }
                     }
@@ -6991,8 +7123,14 @@ namespace NetPulse.Bypass
                         }
                         if (ReferenceEquals(client, _sharedDohHttpClient))
                         {
-                            RecordEndpointSuccess(url, (int)sw.ElapsedMilliseconds);
+                            // HTTP transport succeeded (keep pool-health healthy), but NEVER reward empty-A replies
+                            // (e.g. Google ECS CNAME+SOA / AN=0 NODATA for tr.rbxcdn.com) with RecordEndpointSuccess
+                            // or fast empty ECS replies will outrank Cloudflare in SelectRankedUrls!
                             RecordHttpPoolSuccess();
+                            if (!IsEmptyAReplyWire(body, qtype))
+                            {
+                                RecordEndpointSuccess(url, (int)sw.ElapsedMilliseconds);
+                            }
                         }
                         string label = GetDohPoolLabel(url);
                         _lastActiveProvider = label;
@@ -7164,7 +7302,12 @@ namespace NetPulse.Bypass
                         IPAddress[] parsed = FilterPublicUnicastIps(rawIps);
                         if (parsed.Length == 0)
                         {
-                            RecordEndpointFailure(url);
+                            // HTTP transport succeeded (keep pool-health healthy), do not reward empty-A replies
+                            // and return null so QueryPersistentDohPoolDetailedAsync hedges to non-ECS Cloudflare.
+                            if (ReferenceEquals(client, _sharedDohHttpClient))
+                            {
+                                RecordHttpPoolSuccess();
+                            }
                             return null;
                         }
                         if (ReferenceEquals(client, _sharedDohHttpClient))
@@ -7453,6 +7596,12 @@ namespace NetPulse.Bypass
                     {
                         string epLabel = pair.Item1.Name + " (" + pair.Item1.Ip + ")";
                         int rcode = pair.Item2[3] & 0x0F;
+                        if (rcode == 0 && IsEmptyAReplyWire(pair.Item2, qtype) && tasks.Count > 0)
+                        {
+                            if (deferredNx.Wire == null || IsPrimaryUnfilteredDohUrl(pair.Item1.Ip))
+                                deferredNx = new WireQueryResult { Wire = pair.Item2, Provider = epLabel };
+                            continue;
+                        }
                         if (rcode == 3 && tasks.Count > 0 &&
                             pair.Item1.Ip != "1.1.1.1" && pair.Item1.Ip != "8.8.8.8" &&
                             pair.Item1.Ip != "1.0.0.1" && pair.Item1.Ip != "8.8.4.4")

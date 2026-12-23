@@ -24,7 +24,7 @@ namespace NetPulse.Bypass
             {
 
             log.WriteLine("==================================================================");
-            log.WriteLine(" NetPulse 2.5.4 (Windows PC) — Automated Self-Test Suite v2.5.4");
+            log.WriteLine(" NetPulse 2.5.5 (Windows PC) — Automated Self-Test Suite v2.5.5");
             log.WriteLine("==================================================================");
 
             // 1. TLS ClientHello SNI Multi-Splitter Test (Zero-Sleep 2-Record SNI Midpoint Split + 3-Record Aggressive)
@@ -448,7 +448,7 @@ namespace NetPulse.Bypass
                 string expectedRoot = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "NetPulse", "drivers", WinDivertNative.DriverBinaryCacheDirName);
-                if (WinDivertNative.NativeCacheVersion != "v2.5.4" ||
+                if (WinDivertNative.NativeCacheVersion != "v2.5.5" ||
                     WinDivertNative.DriverBinaryCacheDirName != "windivert-2.2.2" ||
                     string.IsNullOrEmpty(activeDir) ||
                     !activeDir.StartsWith(expectedRoot, StringComparison.OrdinalIgnoreCase))
@@ -6205,17 +6205,17 @@ namespace NetPulse.Bypass
             string manualPath = Path.Combine(projRoot, "dist", "HOW_TO_USE_RU.txt");
             if (buildPs1.Contains("Stop-Process"))
                 throw new Exception("build.ps1 still contains unsafe Stop-Process");
-            if (!programCs.Contains("[assembly: AssemblyVersion(\"2.5.4.0\")]") ||
-                (!mainFormCs.Contains("NetPulse 2.5.4") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
+            if (!programCs.Contains("[assembly: AssemblyVersion(\"2.5.5.0\")]") ||
+                (!mainFormCs.Contains("NetPulse 2.5.5") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
                 mainFormCs.Contains("ShowBalloonTip") ||
-                !buildPs1.Contains("NetPulse v2.5.4"))
+                !buildPs1.Contains("NetPulse v2.5.5"))
                 throw new Exception("AssemblyVersion / MainForm title / build.ps1 / zero-ShowBalloonTip check failed");
             bool runningUnderProjectTree = AppDomain.CurrentDomain.BaseDirectory.StartsWith(projRoot, StringComparison.OrdinalIgnoreCase);
             if (runningUnderProjectTree && File.Exists(manualPath))
             {
                 string manualText = File.ReadAllText(manualPath, Encoding.UTF8);
-                if (!manualText.Contains("v2.5.4") && !manualText.Contains("2.5.4"))
-                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v2.5.4 version notes");
+                if (!manualText.Contains("v2.5.5") && !manualText.Contains("2.5.5"))
+                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v2.5.5 version notes");
             }
 
             // 6. v6.4 LAN Router DNS capture + Fake-IP/VPN exclusion in DnsCaptureFilter, CompactFallbackFilter Discord voice,
@@ -6679,7 +6679,7 @@ namespace NetPulse.Bypass
                         int n;
                         while ((n = client.Receive(rx)) > 0) ms.Write(rx, 0, n);
                         string statusResp = Encoding.UTF8.GetString(ms.ToArray());
-                        if (!statusResp.Contains("\"version\":\"2.5.4.0\"") ||
+                        if (!statusResp.Contains("\"version\":\"2.5.5.0\"") ||
                             !statusResp.Contains("\"voiceDecoyTtls\":[") ||
                             !statusResp.Contains("\"strategySummary\":") ||
                             !statusResp.Contains("\"estimatedTspuHop\":"))
@@ -6692,7 +6692,7 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (Program.AppVersionString != "2.5.4.0" ||
+            if (Program.AppVersionString != "2.5.5.0" ||
                 string.IsNullOrEmpty(Program.ShutdownForUpgradeEventName))
                 throw new Exception("Program v2.5.0 upgrade constants missing");
 
@@ -7054,12 +7054,12 @@ namespace NetPulse.Bypass
             }
 
             // 5. Version & Source Integrity Audit (Zero TTL=117, 3-Domain DNS Probe, >=32KB Throttle Probe, Build Manifest)
-            if (Program.AppVersionString != "2.5.4.0" ||
-                IspStrategyCore.CacheVersionString != "2.5.4" ||
-                WinDivertNative.NativeCacheVersion != "v2.5.4" ||
-                WintunNative.NativeCacheVersion != "v2.5.4" ||
-                NetPulseBuild.ShortVersion != "2.5.4" ||
-                NetPulseBuild.Version != "2.5.4.0")
+            if (Program.AppVersionString != "2.5.5.0" ||
+                IspStrategyCore.CacheVersionString != "2.5.5" ||
+                WinDivertNative.NativeCacheVersion != "v2.5.5" ||
+                WintunNative.NativeCacheVersion != "v2.5.5" ||
+                NetPulseBuild.ShortVersion != "2.5.5" ||
+                NetPulseBuild.Version != "2.5.5.0")
                 throw new Exception("v2.5.0.0 version constant mismatch");
 
             string[] srcCandidates = new string[]
@@ -8426,9 +8426,9 @@ namespace NetPulse.Bypass
                 try
                 {
                     EngineHealthSnapshot snap = healthProxy.GetHealthSnapshot();
-                    if (snap == null || snap.Version != "2.5.4.0" || snap.WorkingSetMb <= 0 ||
+                    if (snap == null || snap.Version != "2.5.5.0" || snap.WorkingSetMb <= 0 ||
                         !snap.YoutubeShortsReady || string.IsNullOrEmpty(snap.ActiveStrategySummary) ||
-                        !snap.ActiveStrategySummary.StartsWith("v2.5.4", StringComparison.Ordinal))
+                        !snap.ActiveStrategySummary.StartsWith("v2.5.5", StringComparison.Ordinal))
                         throw new Exception("EngineHealthSnapshot v7.0 invariant failed: ver=" +
                             (snap != null ? snap.Version : "null") + ", sum=" + (snap != null ? snap.ActiveStrategySummary : "null"));
 
@@ -8487,12 +8487,12 @@ namespace NetPulse.Bypass
         private static void RunV64ZeroDegradationAndUnifiedEngineTests(TextWriter log)
         {
             // 1. Version & Driver Cache Constants (v7.0.0)
-            if (NetPulseBuild.ShortVersion != "2.5.4" ||
-                NetPulseBuild.Version != "2.5.4.0" ||
-                NetPulseBuild.SemVer != "2.5.4" ||
-                IspStrategyCore.CacheVersionString != "2.5.4" ||
-                WinDivertNative.NativeCacheVersion != "v2.5.4" ||
-                WintunNative.NativeCacheVersion != "v2.5.4")
+            if (NetPulseBuild.ShortVersion != "2.5.5" ||
+                NetPulseBuild.Version != "2.5.5.0" ||
+                NetPulseBuild.SemVer != "2.5.5" ||
+                IspStrategyCore.CacheVersionString != "2.5.5" ||
+                WinDivertNative.NativeCacheVersion != "v2.5.5" ||
+                WintunNative.NativeCacheVersion != "v2.5.5")
             {
                 throw new Exception("NetPulse v2.5.0 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
                     ", ver=" + NetPulseBuild.Version + ", wd=" + WinDivertNative.NativeCacheVersion + ", wt=" + WintunNative.NativeCacheVersion);
@@ -8910,7 +8910,7 @@ namespace NetPulse.Bypass
         {
             // 1. Version & Build Constants (strictly 2.5.0)
             string sv = NetPulseBuild.ShortVersion;
-            if (sv != "2.5.4" ||
+            if (sv != "2.5.5" ||
                 NetPulseBuild.SemVer != sv ||
                 NetPulseBuild.Version != sv + ".0" ||
                 IspStrategyCore.CacheVersionString != sv ||
@@ -10092,7 +10092,7 @@ namespace NetPulse.Bypass
                         if (!File.Exists(wc)) continue;
                         string wdeSrc = File.ReadAllText(wc, Encoding.UTF8);
                         if (!wdeSrc.Contains("ThreadPriority.AboveNormal") || !wdeSrc.Contains("ProcessPriorityClass.AboveNormal"))
-                            throw new Exception("v2.5.4 WinDivertEngine missing AboveNormal thread / AboveNormal process priority");
+                            throw new Exception("v2.5.5 WinDivertEngine missing AboveNormal thread / AboveNormal process priority");
                         if (!wdeSrc.Contains("InjectInboundPairBatch"))
                             throw new Exception("v6.6 WinDivertEngine missing batched single-syscall QUIC VN+ICMP injection");
 
@@ -10375,7 +10375,7 @@ namespace NetPulse.Bypass
         {
             // Verify build version constants stay pinned to 2.5.0
             string svTls = NetPulseBuild.ShortVersion;
-            if (svTls != "2.5.4" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
+            if (svTls != "2.5.5" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
                 throw new Exception("Version drift detected: " + NetPulseBuild.Version);
 
             // Verify TLS 1.3 helper: Win11/Server2022+ enables Tls13 (12288) | Tls12; Win10/Win7 safely falls back to Tls12
@@ -14672,13 +14672,13 @@ namespace NetPulse.Bypass
         private static void RunTest64_NetPulseV2WarpSoundCloudAndUiRedesign(TextWriter log)
         {
             // 1. Version & branding strictly NetPulse 2.5.0 (2.5.0 / 2.5.0.0 / v2.5.0)
-            if (NetPulseBuild.ShortVersion != "2.5.4" ||
-                NetPulseBuild.Version != "2.5.4.0" ||
-                NetPulseBuild.SemVer != "2.5.4" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.5.4" ||
-                WinDivertNative.NativeCacheVersion != "v2.5.4" ||
-                WintunNative.NativeCacheVersion != "v2.5.4" ||
-                WintunHybridEngine.GetEngineVersion() != "2.5.4")
+            if (NetPulseBuild.ShortVersion != "2.5.5" ||
+                NetPulseBuild.Version != "2.5.5.0" ||
+                NetPulseBuild.SemVer != "2.5.5" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.5.5" ||
+                WinDivertNative.NativeCacheVersion != "v2.5.5" ||
+                WintunNative.NativeCacheVersion != "v2.5.5" ||
+                WintunHybridEngine.GetEngineVersion() != "2.5.5")
             {
                 throw new Exception("NetPulse v2.5.0 branding/version constants mismatch: " + NetPulseBuild.DisplayName + " / " + NetPulseBuild.Version);
             }
@@ -15287,7 +15287,7 @@ namespace NetPulse.Bypass
         private static void RunTest68_NetPulseV213PureNativeUniversalBypassDohTcpWarpAndTelemetry(TextWriter log)
         {
             // 1. v2.5.0 Pure-Native Engine (zero WARP/MASQUE runtime, version 2.5.0)
-            if (WintunHybridEngine.GetEngineVersion() != "2.5.4" ||
+            if (WintunHybridEngine.GetEngineVersion() != "2.5.5" ||
                 WintunHybridEngine.WintunRingCapacity != 0x1000000)
             {
                 throw new Exception("v2.3.0 WintunHybridEngine native version or ring capacity mismatch");
@@ -15797,8 +15797,8 @@ namespace NetPulse.Bypass
         private static void RunTest69_NetPulseV214CertSafeUniversalYoutubeRescueAndZeroLagGames(TextWriter log)
         {
             // 1. Version bump & PlainIntact-first / SingleRecordOnly policy invariants (v2.3.0: 120ms bank/WAF, 0ms stagger, 80ms game stagger)
-            if (NetPulseBuild.ShortVersion != "2.5.4" || NetPulseBuild.Version != "2.5.4.0" ||
-                IspStrategyCore.CacheVersionString != "2.5.4")
+            if (NetPulseBuild.ShortVersion != "2.5.5" || NetPulseBuild.Version != "2.5.5.0" ||
+                IspStrategyCore.CacheVersionString != "2.5.5")
             {
                 throw new Exception("NetPulse v2.3.0 version constants mismatch: " +
                     NetPulseBuild.ShortVersion + " / " + NetPulseBuild.Version + " / " + IspStrategyCore.CacheVersionString);
@@ -16073,13 +16073,13 @@ namespace NetPulse.Bypass
         private static void RunTest70_NetPulseV220AuditFixesAndReleaseVerification(TextWriter log)
         {
             // 1. Version bump pinned to 2.5.0 / 2.5.0.0 / v2.5.0
-            if (NetPulseBuild.ShortVersion != "2.5.4" ||
-                NetPulseBuild.Version != "2.5.4.0" ||
-                NetPulseBuild.SemVer != "2.5.4" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.5.4" ||
-                IspStrategyCore.CacheVersionString != "2.5.4" ||
-                WinDivertNative.NativeCacheVersion != "v2.5.4" ||
-                WintunNative.NativeCacheVersion != "v2.5.4")
+            if (NetPulseBuild.ShortVersion != "2.5.5" ||
+                NetPulseBuild.Version != "2.5.5.0" ||
+                NetPulseBuild.SemVer != "2.5.5" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.5.5" ||
+                IspStrategyCore.CacheVersionString != "2.5.5" ||
+                WinDivertNative.NativeCacheVersion != "v2.5.5" ||
+                WintunNative.NativeCacheVersion != "v2.5.5")
             {
                 throw new Exception("NetPulse v2.3.0 version constant mismatch");
             }
@@ -16495,13 +16495,13 @@ namespace NetPulse.Bypass
         private static void RunTest71_NetPulseV221BackgroundStabilityAndZeroWindowFix(TextWriter log)
         {
             // 1. Version bump strictly 2.5.0 / 2.5.0.0 / v2.5.0
-            if (NetPulseBuild.ShortVersion != "2.5.4" ||
-                NetPulseBuild.Version != "2.5.4.0" ||
-                NetPulseBuild.SemVer != "2.5.4" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.5.4" ||
-                IspStrategyCore.CacheVersionString != "2.5.4" ||
-                WinDivertNative.NativeCacheVersion != "v2.5.4" ||
-                WintunNative.NativeCacheVersion != "v2.5.4")
+            if (NetPulseBuild.ShortVersion != "2.5.5" ||
+                NetPulseBuild.Version != "2.5.5.0" ||
+                NetPulseBuild.SemVer != "2.5.5" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.5.5" ||
+                IspStrategyCore.CacheVersionString != "2.5.5" ||
+                WinDivertNative.NativeCacheVersion != "v2.5.5" ||
+                WintunNative.NativeCacheVersion != "v2.5.5")
             {
                 throw new Exception("NetPulse v2.3.0 version constant mismatch!");
             }
@@ -17177,14 +17177,14 @@ namespace NetPulse.Bypass
         private static void RunTest72_NetPulseV222YoutubeV7ParityAnd4CarrierWarp(TextWriter log)
         {
             // 1. Version bump strictly 2.5.0 / 2.5.0.0 / v2.5.0
-            if (NetPulseBuild.ShortVersion != "2.5.4" ||
-                NetPulseBuild.Version != "2.5.4.0" ||
-                NetPulseBuild.SemVer != "2.5.4" ||
-                NetPulseBuild.DisplayName != "NetPulse 2.5.4" ||
-                IspStrategyCore.CacheVersionString != "2.5.4" ||
-                WinDivertNative.NativeCacheVersion != "v2.5.4" ||
-                WintunNative.NativeCacheVersion != "v2.5.4" ||
-                WintunHybridEngine.GetEngineVersion() != "2.5.4")
+            if (NetPulseBuild.ShortVersion != "2.5.5" ||
+                NetPulseBuild.Version != "2.5.5.0" ||
+                NetPulseBuild.SemVer != "2.5.5" ||
+                NetPulseBuild.DisplayName != "NetPulse 2.5.5" ||
+                IspStrategyCore.CacheVersionString != "2.5.5" ||
+                WinDivertNative.NativeCacheVersion != "v2.5.5" ||
+                WintunNative.NativeCacheVersion != "v2.5.5" ||
+                WintunHybridEngine.GetEngineVersion() != "2.5.5")
             {
                 throw new Exception("NetPulse v2.5.0 version constant mismatch!");
             }
@@ -17209,7 +17209,7 @@ namespace NetPulse.Bypass
                     throw new Exception("DohResolver.IsTrueEcsDivergentHost returned false for YouTube/Google host: " + h);
             }
             if (!DohResolver.IsTrueEcsDivergentHost("rr1---sn-xapbiu-ov1e.googlevideo.com"))
-                throw new Exception("Cluster-pinned rr1---sn-* MUST be enabled for ECS divergence check in v2.5.4!");
+                throw new Exception("Cluster-pinned rr1---sn-* MUST be enabled for ECS divergence check in v2.5.5!");
             int pinnedHedge = DohResolver.ComputeAdaptiveDohHedgeDelayMs("https://1.1.1.1/dns-query", "rr1---sn-xapbiu-ov1e.googlevideo.com");
             int ytHedge = DohResolver.ComputeAdaptiveDohHedgeDelayMs("https://1.1.1.1/dns-query", "www.youtube.com");
             if (pinnedHedge != 30 || ytHedge < 30 || ytHedge > 65)
@@ -18723,7 +18723,7 @@ namespace NetPulse.Bypass
         {
             const string ggcHost75 = "rr2---sn-xapbiu-ov1e.googlevideo.com";
 
-            // 1. HyperDesyncReframer v2.5.4 Turbo constants, OOB-hostile ordering, r.com truncation guard & BuildMicroTlsClientHelloRecords transcript integrity
+            // 1. HyperDesyncReframer v2.5.5 Turbo constants, OOB-hostile ordering, r.com truncation guard & BuildMicroTlsClientHelloRecords transcript integrity
             if (HyperDesyncReframer.MaxConcurrentHedgeLegs != 160 ||
                 HyperDesyncReframer.MinHedgeDelayMs != 65 ||
                 HyperDesyncReframer.MaxHedgeDelayMs != 140 ||
@@ -18733,7 +18733,7 @@ namespace NetPulse.Bypass
                 HyperDesyncReframer.HalfCloseWatchdogMs != 15000 ||
                 (int)HyperOutboundRecipe.UserspaceCompact4Tcp16 != 4 ||
                 (int)HyperOutboundRecipe.UserspaceOobRaw != 5)
-                throw new Exception("HyperDesyncReframer v2.5.4 constants/recipes mismatch!");
+                throw new Exception("HyperDesyncReframer v2.5.5 constants/recipes mismatch!");
             if ((int)HyperOutboundRecipe.KernelNoAckFlagDisorder != 6 ||
                 (int)HyperOutboundRecipe.KernelBadAckSplit != 7 ||
                 HyperDesyncReframer.ProbeCoalesceWaitMs != 45 ||
@@ -18741,7 +18741,7 @@ namespace NetPulse.Bypass
                 !WinDivertEngine.MainCaptureFilter.Contains("94.140.14.140") ||
                 !WinDivertEngine.MainCaptureFilter.Contains("94.140.15.141") ||
                 !WinDivertEngine.DnsCaptureFilter.Contains("tcp.DstPort == 53"))
-                throw new Exception("NetPulse v2.5.4 S4/S1 / HyperNAT scoped filter / DoH exclusion / TCP:53 check failed!");
+                throw new Exception("NetPulse v2.5.5 S4/S1 / HyperNAT scoped filter / DoH exclusion / TCP:53 check failed!");
 
             HyperOutboundRecipe[] cfRecipes = HyperDesyncReframer.BuildOrderedRecipesForTest("a-v2.sndcdn.com", HyperOutboundRecipe.UserspaceOobRaw);
             if (cfRecipes == null || cfRecipes.Length != 4 || cfRecipes[0] != HyperOutboundRecipe.UserspaceCompact4Tcp16)
@@ -19097,6 +19097,63 @@ namespace NetPulse.Bypass
             }
 
             log.WriteLine("[PASS] 75. NetPulse v2.5.0 HyperDesync (Micro-TLS Transcript Integrity, Loopback ECMP Hedge & 512KB Splice, Handle 4 Safe NAT & Alert Escalation, Layer-1 Calibrator & OnGgcIpResolved) verified");
+
+            // 76. NetPulse v2.5.5 Empty-A DNS Rescue (tr.rbxcdn.com / trns1.rbxcdn.com), Coexistence Parser & Non-ECS Priority
+            {
+                byte[] cnameQ = DohResolver.BuildDnsQueryWire("tr.rbxcdn.com", 1);
+                byte[] cnameOnly = new byte[cnameQ.Length + 16];
+                Buffer.BlockCopy(cnameQ, 0, cnameOnly, 0, cnameQ.Length);
+                cnameOnly[2] = (byte)(cnameOnly[2] | 0x80);
+                cnameOnly[3] = 0x80; // NOERROR
+                cnameOnly[6] = 0; cnameOnly[7] = 1; // AN=1 (CNAME only, 0 A)
+                int co = cnameQ.Length;
+                cnameOnly[co] = 0xC0; cnameOnly[co + 1] = 0x0C; // name ptr
+                cnameOnly[co + 2] = 0; cnameOnly[co + 3] = 5;   // CNAME
+                cnameOnly[co + 4] = 0; cnameOnly[co + 5] = 1;   // IN
+                cnameOnly[co + 6] = 0; cnameOnly[co + 7] = 0; cnameOnly[co + 8] = 0; cnameOnly[co + 9] = 60;
+                cnameOnly[co + 10] = 0; cnameOnly[co + 11] = 2; // RDLENGTH=2
+                cnameOnly[co + 12] = 0xC0; cnameOnly[co + 13] = 0x0C;
+
+                byte[] anZero = (byte[])cnameQ.Clone();
+                anZero[2] = (byte)(anZero[2] | 0x80);
+                anZero[3] = 0x80; // NOERROR, AN=0 (NODATA)
+
+                if (!DohResolver.IsEmptyAReplyWire(cnameOnly, 1) ||
+                    !DohResolver.IsEmptyAReplyWire(anZero, 1) ||
+                    DohResolver.IsEmptyAReplyWire(anZero, 28) ||
+                    DohResolver.IsEmptyAReplyWire(anZero, 65))
+                {
+                    throw new Exception("DohResolver.IsEmptyAReplyWire mismatch on CNAME-only / AN=0 / AAAA / HTTPS");
+                }
+                if (DohResolver.FallbackDohUrls[0] != "https://1.0.0.1/dns-query" ||
+                    DohResolver.FallbackDohUrls[1] != "https://1.1.1.1/dns-query")
+                {
+                    throw new Exception("DohResolver.FallbackDohUrls must prioritize Cloudflare non-ECS endpoints");
+                }
+                if (DohResolver.EmptyANodataCacheTtlSeconds > 15 || DohResolver.AuthenticatedNegativeCacheTtlSeconds != 60)
+                {
+                    throw new Exception("DohResolver Empty-A NODATA TTL clamp mismatch");
+                }
+                if (!WinDivertEngine.ShouldRescueEmptyAGameDnsReplyForTest("tr.rbxcdn.com", 1, 0, 0, false) ||
+                    WinDivertEngine.ShouldRescueEmptyAGameDnsReplyForTest("tr.rbxcdn.com", 1, 0, 2, false) ||
+                    WinDivertEngine.ShouldRescueEmptyAGameDnsReplyForTest("tr.rbxcdn.com", 28, 0, 0, false) ||
+                    WinDivertEngine.ShouldRescueEmptyAGameDnsReplyForTest("tr.rbxcdn.com", 1, 0, 0, true))
+                {
+                    throw new Exception("WinDivertEngine.ShouldRescueEmptyAGameDnsReplyForTest mismatch");
+                }
+                string samplePrefs = "{\"dup\":1,\"Dup\":2,\"extensions\":{\"settings\":{"
+                    + "\"ext_on\":{\"state\":1,\"manifest\":{\"name\":\"Bunny VPN\",\"permissions\":[\"proxy\",\"tabs\"]}},"
+                    + "\"ext_off\":{\"state\":0,\"manifest\":{\"name\":\"Off VPN\",\"permissions\":[\"proxy\"]}},"
+                    + "\"ext_dis\":{\"disable_reasons\":[1],\"manifest\":{\"name\":\"Disabled VPN\",\"permissions\":[\"proxy\"]}},"
+                    + "\"ext_nop\":{\"state\":1,\"manifest\":{\"name\":\"Normal\",\"permissions\":[\"tabs\"]}}"
+                    + "}}}";
+                var parsedExts = NetworkAccelerator.ParseEnabledBrowserProxyExtensions(samplePrefs);
+                if (parsedExts.Count != 1 || parsedExts[0] != "Bunny VPN")
+                {
+                    throw new Exception("ParseEnabledBrowserProxyExtensions failed: count=" + parsedExts.Count);
+                }
+                log.WriteLine("[PASS] 76. NetPulse v2.5.5 Empty-A DNS Rescue (CNAME-only/AN=0 NODATA, non-ECS priority, game rescue, duplicate-key Secure Preferences VPN parser) verified");
+            }
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)

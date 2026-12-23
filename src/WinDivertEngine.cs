@@ -2986,10 +2986,12 @@ namespace NetPulse.Bypass
                                         (ShouldRescueGameDnsReplyForTest(respQname, respRcode) ||
                                          respRcode == 5 ||
                                          (respRcode == 0 && hasSinkhole));
+                                    bool needEmptyAGameRescue = ShouldRescueEmptyAGameDnsReplyForTest(
+                                        respQname, respQtype, respRcode, v4Count, pendingQ.IsDohFallback);
                                     bool needUniversalRescue = isNonDomesticForeign &&
                                         (isBlockedRcode || (respRcode == 0 && hasSinkhole));
 
-                                    if (needGameRescue || needUniversalRescue)
+                                    if (needGameRescue || needEmptyAGameRescue || needUniversalRescue)
                                     {
                                         if (hasSinkhole && isNonDomesticForeign)
                                         {
@@ -3019,7 +3021,8 @@ namespace NetPulse.Bypass
                                             ushort origTxId = respTxId;
                                             bool isDiscordRescue = PacketDesyncCodec.IsDiscordHost(respQname);
                                             bool wasSinkhole = hasSinkhole;
-                                            bool markIfDohSucceeds = isNonDomesticForeign;
+                                            bool wasEmptyAGameRescue = needEmptyAGameRescue && !needGameRescue && !needUniversalRescue;
+                                            bool markIfDohSucceeds = isNonDomesticForeign && !wasEmptyAGameRescue;
                                             byte[] origReplyCopy = wasSinkhole ? null : new byte[singleLen];
                                             if (origReplyCopy != null) Buffer.BlockCopy(buf, 0, origReplyCopy, 0, singleLen);
                                             WinDivertAddress origReplyAddr = addr;
@@ -3029,9 +3032,14 @@ namespace NetPulse.Bypass
                                                 try
                                                 {
                                                     byte[] wireResp = await DohResolver.ResolveDnsPacketWireAsync(querySlice, respQname, respQtype, 3000).ConfigureAwait(false);
-                                                    if (wireResp != null && wireResp.Length >= 12)
+                                                    if (wireResp != null && wireResp.Length >= 12 &&
+                                                        (!wasEmptyAGameRescue || !DohResolver.IsEmptyAReplyWire(wireResp, respQtype)))
                                                     {
                                                         int dohRcode = wireResp[3] & 0x0F;
+                                                        if (wasEmptyAGameRescue && dohRcode == 0)
+                                                        {
+                                                            MarkRescuedGameDnsHost(respQname, DateTime.UtcNow.Ticks);
+                                                        }
                                                         if (markIfDohSucceeds && (wasSinkhole || dohRcode == 0))
                                                         {
                                                             DohResolver.MarkDynamicPoisonedDomain(respQname);
@@ -5006,6 +5014,13 @@ namespace NetPulse.Bypass
         internal static bool ShouldRescueGameDnsReplyForTest(string qname, int routerRcode)
         {
             return (routerRcode == 3 || routerRcode == 2) && DohResolver.ShouldRescueGameDns(qname);
+        }
+
+        internal static bool ShouldRescueEmptyAGameDnsReplyForTest(
+            string qname, ushort qtype, int routerRcode, int v4Count, bool isDohFallback)
+        {
+            return !isDohFallback && qtype == 1 && routerRcode == 0 && v4Count == 0 &&
+                DohResolver.ShouldRescueGameDns(qname);
         }
 
         private void TrackPendingGameDnsQuery(ushort txId, byte[] buf, int singleLen, in ParsedPacket pkt, in WinDivertAddress addr,
