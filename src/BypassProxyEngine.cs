@@ -288,7 +288,7 @@ namespace NetPulse.Bypass
             {
                 int curW, curIo;
                 ThreadPool.GetMinThreads(out curW, out curIo);
-                int minWorkers = UserspaceTcpStack.TargetMinThreads;
+                int minWorkers = Math.Max(64, UserspaceTcpStack.TargetMinThreads);
                 ThreadPool.SetMinThreads(Math.Max(curW, minWorkers), Math.Max(curIo, minWorkers));
             }
             catch { }
@@ -4859,7 +4859,7 @@ namespace NetPulse.Bypass
             var budgetSw = Stopwatch.StartNew();
             IPAddress[] addresses = ResolveAddressesForTarget(targetHost, Math.Min(timeoutMs, 1500), isDomestic);
             if (addresses == null || addresses.Length == 0 || outerCt.IsCancellationRequested) return null;
-            int remainingTimeoutMs = Math.Max(400, timeoutMs - (int)budgetSw.ElapsedMilliseconds);
+            int remainingTimeoutMs = Math.Max(1200, timeoutMs - (int)budgetSw.ElapsedMilliseconds);
 
             // Prioritize healthy IPv4s first for reliable sub-25ms direct carrier routing;
             // deprioritize known blackholed TCP:443 IPv4s (with hostHint so shared Google/CDN entries match!)

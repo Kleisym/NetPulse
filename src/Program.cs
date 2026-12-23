@@ -437,7 +437,7 @@ namespace NetPulse.Bypass
             {
                 int curW, curIo;
                 ThreadPool.GetMinThreads(out curW, out curIo);
-                int minWorkers = UserspaceTcpStack.TargetMinThreads;
+                int minWorkers = Math.Max(64, UserspaceTcpStack.TargetMinThreads);
                 ThreadPool.SetMinThreads(Math.Max(curW, minWorkers), Math.Max(curIo, minWorkers));
             }
             catch { }
