@@ -65,7 +65,9 @@ namespace NetPulse.Bypass
         public const int SuspectedClusterTtlSeconds = 30;
         public const int ProbeCoalesceWaitMs = 45;
         public const int MaxRecipeCacheEntries = 1024;
-        public const int SocketBufferSize = 524288;
+        public const int SocketBufferSize = 4194304;     // 4 MB kernel R/S buffers (matches BypassProxyEngine; fixes 512KB RWIN 58 Mbps cap on 70ms RTT!)
+        public const int BulkSocketBufferSize = 8388608; // 8 MB bulk kernel recv/send buffers (upsized at >= 256KB RX)
+        public const int BulkUpsizeThresholdBytes = 262144;
         public const int SpliceBufferSize = 131072;
         public const int MaxPooledSpliceBuffers = 32;
         public const int MaxPooledHelloBuffers = 32;
@@ -1274,6 +1276,12 @@ namespace NetPulse.Bypass
             return BuildOrderedRecipesCore(sniHost, remembered, HyperOutboundRecipe.None, HyperOutboundRecipe.None);
         }
 
+        internal static HyperOutboundRecipe[] BuildOrderedRecipesCoreForTest(
+            string sniHost, HyperOutboundRecipe remembered, HyperOutboundRecipe ispSeed, HyperOutboundRecipe suspectedBad)
+        {
+            return BuildOrderedRecipesCore(sniHost, remembered, ispSeed, suspectedBad);
+        }
+
         private HyperOutboundRecipe[] BuildOrderedRecipes(
             string sniHost, uint origDstIp, out bool hadRemembered, out bool hadVerified)
         {
@@ -1322,7 +1330,8 @@ namespace NetPulse.Bypass
         {
             bool oobHostile = IsOobHostileHost(sniHost);
 
-            // Preserve 4-slot contract for Wave 1/2 while keeping S4, S1, S2, S6, Compact4Tcp16 & OOB across Waves 1/2/3.
+            // Userspace-first clean recipe ladder (matches BypassProxyEngine's live winners: 25ms vs 100ms on rr1-xapbiu,
+            // 142ms vs 181ms on i1.sndcdn, ZERO BadSum/NoAck fakes on Leg 1/2!).
             HyperOutboundRecipe[] defaults = oobHostile
                 ? new HyperOutboundRecipe[]
                 {
@@ -1333,10 +1342,10 @@ namespace NetPulse.Bypass
                 }
                 : new HyperOutboundRecipe[]
                 {
-                    HyperOutboundRecipe.KernelNoAckFlagDisorder,
+                    HyperOutboundRecipe.UserspaceOobRaw,
                     HyperOutboundRecipe.UserspaceCompact4Tcp16,
-                    HyperOutboundRecipe.KernelBadSumDisorder,
-                    HyperOutboundRecipe.KernelBadAckSplit
+                    HyperOutboundRecipe.KernelNoAckFlagDisorder,
+                    HyperOutboundRecipe.KernelBadSumDisorder
                 };
 
             if (oobHostile)
@@ -1372,6 +1381,12 @@ namespace NetPulse.Bypass
             if (suspectedBad != HyperOutboundRecipe.None)
             {
                 addUnique(PickOrthogonalRecipe(suspectedBad, oobHostile));
+            }
+            // Keep clean userspace defaults[0] on Leg 1 when no Hyper winner is remembered yet;
+            // place unverified IspStrategyCore seed (often vbw=0 BadSum/NoAck) in slot 2 as a fast hedge!
+            if (defaults.Length > 0 && defaults[0] != suspectedBad)
+            {
+                addUnique(defaults[0]);
             }
             if (ispSeed != HyperOutboundRecipe.None && ispSeed != suspectedBad)
             {
@@ -2069,12 +2084,18 @@ namespace NetPulse.Bypass
                 return;
             }
 
-            // On foreign/EU GGCs (synRtt >= 25ms), fire Leg 2 quickly (<= 15ms) whenever the recipe is NOT yet
-            // byte-verified (HasVerifiedRecipe==false) so Shorts scrolling never eats +136ms waiting on a flaky Provisional leg.
+            // Whenever recipe is NOT yet byte-verified (HasVerifiedRecipe==false), fire Leg 2 quickly (<= 15ms)
+            // on ALL hosts (including local Russian GGCs where synRtt=4ms) instead of stalling 65ms on a failing leg!
             int remainingMs;
-            if (!race.HasVerifiedRecipe && synRttMs >= 25)
+            if (!race.HasVerifiedRecipe)
             {
                 remainingMs = 15;
+            }
+            else if (race.IsLocalGgc && synRttMs < 25)
+            {
+                int targetDelayMs = Math.Max(20, Math.Min(MinHedgeDelayMs, synRttMs * 4));
+                int elapsedMs = (int)race.RaceClock.ElapsedMilliseconds;
+                remainingMs = targetDelayMs - elapsedMs;
             }
             else
             {
@@ -3393,6 +3414,7 @@ namespace NetPulse.Bypass
             private int _isp64KbVerified;
             private int _clientInitiatedClose;
             private int _outcomeReported;
+            private int _bulkUpsized;
 
             public AsyncSpliceSession(
                 HyperDesyncReframer owner,
@@ -3441,6 +3463,14 @@ namespace NetPulse.Bypass
                 }
 
                 long total = Interlocked.Add(ref _remoteRxBytes, count);
+                if (Volatile.Read(ref _bulkUpsized) == 0 && total >= BulkUpsizeThresholdBytes &&
+                    Interlocked.CompareExchange(ref _bulkUpsized, 1, 0) == 0)
+                {
+                    try { _remote.ReceiveBufferSize = BulkSocketBufferSize; } catch { }
+                    try { _remote.SendBufferSize = BulkSocketBufferSize; } catch { }
+                    try { _client.ReceiveBufferSize = BulkSocketBufferSize; } catch { }
+                    try { _client.SendBufferSize = BulkSocketBufferSize; } catch { }
+                }
                 int elapsedMs = (int)_clock.ElapsedMilliseconds;
                 if (Volatile.Read(ref _verifiedPromoted) == 0 &&
                     (total >= VerifiedMinRxBytes || (elapsedMs >= VerifiedMinElapsedMs && total >= VerifiedMinRxBytes / 2)))

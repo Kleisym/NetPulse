@@ -903,7 +903,10 @@ namespace NetPulse.Bypass
                 ForeColor = NetPulse7Theme.TextMuted,
                 Font = _uiRes.MonoSmallFont,
                 AutoEllipsis = true,
-                Text = NetPulseBuild.DisplayName + " · DoH: " + (DohResolver.LastActiveProvider ?? "Авто") + " · 0 МБ · 0с"
+                Text = NetPulseBuild.DisplayName + " · " +
+                    (WinDivertEngine.UseProactiveDoh
+                        ? ("DoH: " + (DohResolver.LastActiveProvider ?? "Авто"))
+                        : "DNS: Системный (авто-резерв)") + " · 0 МБ · 0с"
             };
             _advancedPanel.Controls.Add(_telemetryLabel);
 
@@ -2559,8 +2562,10 @@ namespace NetPulse.Bypass
                 }
                 else
                 {
-                    _telemetryLabel.Text = string.Format("{0} · DoH: {1} · {2} МБ · {3}{4}",
-                        NetPulseBuild.DisplayName, doh, wsMb, upStr, healSuffix);
+                    _telemetryLabel.Text = string.Format("{0} · {1} · {2} МБ · {3}{4}",
+                        NetPulseBuild.DisplayName,
+                        WinDivertEngine.UseProactiveDoh ? ("DoH: " + doh) : "DNS: Системный",
+                        wsMb, upStr, healSuffix);
                 }
 
                 if (_toolTip != null)
@@ -3779,7 +3784,7 @@ namespace NetPulse.Bypass
                     ", Games=" + _tileGames.StatusText);
                 if (snap != null)
                 {
-                    sb.AppendLine("DoH: " + (snap.DohProvider ?? "Auto") +
+                    sb.AppendLine("DNS: " + (WinDivertEngine.UseProactiveDoh ? ("DoH (" + (snap.DohProvider ?? "Auto") + ")") : "Системный (авто-резерв при подмене/NXDOMAIN)") +
                         " | RAM: " + snap.WorkingSetMb + " MB | Uptime: " + snap.UptimeSeconds + "s | TG Pool: " + snap.TgPoolReadyCount);
                     if (!string.IsNullOrEmpty(snap.ActiveStrategySummary))
                     {
@@ -4943,7 +4948,8 @@ namespace NetPulse.Bypass
             string line1 = string.Format("{0} · RAM: {1} МБ · Аптайм: {2}", NetPulseBuild.DisplayName, wsMb, upStr);
             string line2 = !string.IsNullOrEmpty(_detectedBrowserSecureDnsHint)
                 ? ("Вкл. Secure DNS: " + _detectedBrowserSecureDnsHint + " (лучше выкл.)")
-                : (GetActiveEngineBadgeTag() + " · DoH: " + (_cachedDohProvider ?? "Авто") + " · 0% idle UI");
+                : (GetActiveEngineBadgeTag() + " · " +
+                    (WinDivertEngine.UseProactiveDoh ? ("DoH: " + (_cachedDohProvider ?? "Авто")) : "DNS: Системный") + " · 0% idle UI");
 
             g.DrawString(line1, _uiRes.MonoSmallFont, _uiRes.TextPrimaryBrush,
                 new RectangleF(footRect.X + S(10), footRect.Y + S(5), footRect.Width - S(20), S(16)), _uiRes.LeftMidTrimFormat);

@@ -461,8 +461,15 @@ namespace NetPulse.Bypass
         public const int HyperNatIdleEvictionMinutes = 45;
         public const int HyperNatFinGraceSeconds = 15;
         public const int MaxHyperArmedIpv4Entries = 512;
-        public const int MaxHyperFilterIpv4Terms = 64;
+        public const int MaxHyperFilterIpv4Terms = 192; // Live-verified WinDivertHelperCompileFilter compiles <=224 cleanly (256 fails)
         public const int HyperArmedIpv4TtlMinutes = 30;
+        /// <summary>
+        /// System-DNS-First mode (default false): all A/AAAA DNS lookups go straight to the user's own OS/router DNS
+        /// with zero proactive third-party DoH. Local empty HTTPS/SVCB stripping still blocks forced QUIC/ECH stalls,
+        /// and passive rescue only fires if the ISP DNS actually returns NXDOMAIN/SERVFAIL/REFUSED, a sinkhole/bogon,
+        /// empty-A NODATA (e.g. tr.rbxcdn.com), or times out (>800ms).
+        /// </summary>
+        public static volatile bool UseProactiveDoh = false;
         internal const int HyperEscalateRetransmitThreshold = 2;
         internal const int HyperEscalateMinElapsedMs = 1200;
         private const int MaxInboundNatTcpPayload = 1440;     // MTU-safe LSOv2 segmentation bound for inbound NAT injection
@@ -720,7 +727,10 @@ namespace NetPulse.Bypass
                 ThreadPool.QueueUserWorkItem(_ =>
                 {
                     try { DohResolver.SeedIpv6ConnectivityFast(); } catch { }
-                    try { DohResolver.StartBackgroundPreWarm(); } catch { }
+                    if (UseProactiveDoh)
+                    {
+                        try { DohResolver.StartBackgroundPreWarm(); } catch { }
+                    }
                     try { NetworkAccelerator.RefreshActiveMtu(); } catch { }
                     try { TelegramWssFront.OnNetworkChanged(); } catch { }
                 });
@@ -1317,7 +1327,10 @@ namespace NetPulse.Bypass
             TryRepairStaleWinDivertService(activeDir);
             bool runningAfterRepair = IsServiceRunning("WinDivert");
             DohResolver.SeedIpv6ConnectivityFast();
-            DohResolver.StartBackgroundPreWarm();
+            if (UseProactiveDoh)
+            {
+                try { DohResolver.StartBackgroundPreWarm(); } catch { }
+            }
 
             bool tgBridgeOk = _tgBridge.Start(TelegramTransparentBridge.DefaultTransparentPort);
             int activeTgPort = _tgBridge.Port;
@@ -1414,7 +1427,8 @@ namespace NetPulse.Bypass
             }
 
             Log("WinDivert64 v" + NetPulseBuild.ShortVersion + " активен (HyperDesync :" +
-                (hyperOk ? activeHyperPort.ToString() : "off") + " · Авто-DPI · Polymorphic/PQ-Safe · QUIC-VN · DoH · TG WSS :" +
+                (hyperOk ? activeHyperPort.ToString() : "off") + " · Авто-DPI · Polymorphic/PQ-Safe · QUIC-VN · " +
+                (UseProactiveDoh ? "DoH" : "DNS=Системный") + " · TG WSS :" +
                 (tgBridgeOk ? activeTgPort.ToString() : "off") + ")");
             return true;
         }
@@ -1605,7 +1619,8 @@ namespace NetPulse.Bypass
             if ((_hyperThread == null || !_hyperThread.IsAlive) &&
                 _hyperNatHandle != IntPtr.Zero && _hyperNatHandle != WinDivertNative.InvalidHandleValue)
             {
-                _hyperThread = new Thread(HyperNatCaptureLoop);
+                IntPtr curH = _hyperNatHandle;
+                _hyperThread = new Thread(delegate() { HyperNatCaptureLoop(curH); });
                 _hyperThread.IsBackground = true;
                 _hyperThread.Priority = ThreadPriority.AboveNormal;
                 _hyperThread.Name = "NetPulse-WinDivert-HyperNAT";
@@ -1825,21 +1840,24 @@ namespace NetPulse.Bypass
                     _activeHyperFilterKey = compiledKey;
                     _activeHyperFilterIps = new HashSet<uint>(compiledIps);
 
+                    // Start the new capture worker IMMEDIATELY so packets arriving on newH (Priority 9) never sit stalled
+                    // waiting for oldThread.Join(1500) to finish tearing down oldH!
+                    if (_running)
+                    {
+                        Thread newThread = new Thread(delegate() { HyperNatCaptureLoop(newH); });
+                        newThread.IsBackground = true;
+                        newThread.Priority = ThreadPriority.AboveNormal;
+                        newThread.Name = "NetPulse-WinDivert-HyperNAT";
+                        _hyperThread = newThread;
+                        newThread.Start();
+                    }
+
                     if (oldH != IntPtr.Zero && oldH != WinDivertNative.InvalidHandleValue)
                     {
                         ShutdownHandle(oldH);
                         if (oldThread != null && oldThread.IsAlive) { try { oldThread.Join(1500); } catch { } }
                         if (oldThread == null || !oldThread.IsAlive) CloseHandle(oldH);
                         else _orphanedHyperHandles.Enqueue(oldH);
-                    }
-
-                    if (_running)
-                    {
-                        _hyperThread = new Thread(HyperNatCaptureLoop);
-                        _hyperThread.IsBackground = true;
-                        _hyperThread.Priority = ThreadPriority.AboveNormal;
-                        _hyperThread.Name = "NetPulse-WinDivert-HyperNAT";
-                        _hyperThread.Start();
                     }
                 }
                 finally
@@ -2153,7 +2171,8 @@ namespace NetPulse.Bypass
                         _hyperNatHandle != IntPtr.Zero && _hyperNatHandle != WinDivertNative.InvalidHandleValue)
                     {
                         Log("WinDivert HyperNAT worker stopped unexpectedly, restarting thread...");
-                        _hyperThread = new Thread(HyperNatCaptureLoop);
+                        IntPtr curH = _hyperNatHandle;
+                        _hyperThread = new Thread(delegate() { HyperNatCaptureLoop(curH); });
                         _hyperThread.IsBackground = true;
                         _hyperThread.Priority = ThreadPriority.AboveNormal;
                         _hyperThread.Name = "NetPulse-WinDivert-HyperNAT";
@@ -3321,7 +3340,7 @@ namespace NetPulse.Bypass
                 return DnsQueryAction.StripEmptyNoError;
             }
 
-            if (forceDoh)
+            if (forceDoh && UseProactiveDoh)
             {
                 return DnsQueryAction.ResolveViaDoh;
             }
@@ -4341,11 +4360,12 @@ namespace NetPulse.Bypass
                    normalizedHost.EndsWith(domain, StringComparison.Ordinal);
         }
 
-        private static bool IsGgcHyperPreArmHost(string host)
+        internal static bool IsGgcHyperPreArmHost(string host)
         {
             if (string.IsNullOrEmpty(host)) return false;
             string h = host.Trim().TrimEnd('.').ToLowerInvariant();
             return MatchesHyperPreArmSuffix(h, "googlevideo.com") ||
+                   MatchesHyperPreArmSuffix(h, "youtube.com") ||
                    MatchesHyperPreArmSuffix(h, "c.youtube.com") ||
                    MatchesHyperPreArmSuffix(h, "youtubei.googleapis.com") ||
                    MatchesHyperPreArmSuffix(h, "jnn-pa.googleapis.com") ||
@@ -4353,6 +4373,7 @@ namespace NetPulse.Bypass
                    MatchesHyperPreArmSuffix(h, "i.ytimg.com") ||
                    MatchesHyperPreArmSuffix(h, "discord.com") ||
                    MatchesHyperPreArmSuffix(h, "soundcloud.com") ||
+                   MatchesHyperPreArmSuffix(h, "soundcloud.cloud") ||
                    MatchesHyperPreArmSuffix(h, "sndcdn.com");
         }
 
@@ -4531,7 +4552,7 @@ namespace NetPulse.Bypass
         /// Strict Safe NAT Invariant: ONLY intercepts armed IPv4 :443 new SYNs and already-NATted flows;
         /// orphaned replies from :10812 destined to non-private IPs are dropped instead of leaked.
         /// </summary>
-        private void HyperNatCaptureLoop()
+        private void HyperNatCaptureLoop(IntPtr expectedHandle)
         {
             int antiThrottleEpoch = -1;
             NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
@@ -4552,15 +4573,15 @@ namespace NetPulse.Bypass
             {
                 try
                 {
-                    IntPtr h = _hyperNatHandle;
-                    if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue) break;
+                    IntPtr h = expectedHandle;
+                    if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue || _hyperNatHandle != h) break;
 
                     uint recvLen;
                     int pktCount;
                     int recvErr;
                     if (!ReceiveBatchWithFallback(h, recvBuf, recvAddrs, ref useLegacyRecv, out recvLen, out pktCount, out recvErr))
                     {
-                        if (!_running || _hyperNatHandle != h || Volatile.Read(ref _hyperHandleRebuilding) != 0)
+                        if (!_running || _hyperNatHandle != h)
                             break;
                         if (IsFatalWinDivertError(recvErr))
                         {
@@ -4584,7 +4605,10 @@ namespace NetPulse.Bypass
                     }
                     errStreak = 0;
                     insBufStreak = 0;
-                    Interlocked.Exchange(ref _hyperProcStartTicks, DateTime.UtcNow.Ticks);
+                    if (_hyperNatHandle == h)
+                    {
+                        Interlocked.Exchange(ref _hyperProcStartTicks, DateTime.UtcNow.Ticks);
+                    }
                     try
                     {
                         NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
@@ -4692,14 +4716,20 @@ namespace NetPulse.Bypass
                     }
                     finally
                     {
-                        long hyperDone = DateTime.UtcNow.Ticks;
-                        Interlocked.Exchange(ref _hyperProcStartTicks, 0);
-                        Interlocked.Exchange(ref _hyperHeartbeatTicks, hyperDone);
+                        if (_hyperNatHandle == h)
+                        {
+                            long hyperDone = DateTime.UtcNow.Ticks;
+                            Interlocked.Exchange(ref _hyperProcStartTicks, 0);
+                            Interlocked.Exchange(ref _hyperHeartbeatTicks, hyperDone);
+                        }
                     }
                 }
                 catch
                 {
-                    Interlocked.Exchange(ref _hyperProcStartTicks, 0);
+                    if (_hyperNatHandle == expectedHandle)
+                    {
+                        Interlocked.Exchange(ref _hyperProcStartTicks, 0);
+                    }
                     if (!_running) break;
                     try { Thread.Sleep(1); } catch { }
                 }
