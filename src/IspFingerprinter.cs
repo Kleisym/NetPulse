@@ -804,6 +804,16 @@ namespace NetPulse.Bypass
             return confirmedTargets < 2 || validHandshakeCount < 2;
         }
 
+        private static IPAddress[] ResolveLocalOrDoh(string host, int timeoutMs)
+        {
+            if (!WinDivertEngine.UseProactiveDoh && !WinDivertEngine.AllowThirdPartyDnsFallback)
+            {
+                try { return Dns.GetHostAddresses(host); }
+                catch { return Array.Empty<IPAddress>(); }
+            }
+            return DohResolver.ResolveForProxy(host, timeoutMs);
+        }
+
         internal static bool ProbeDirectQuicBlocked(int timeoutMs, out bool networkConfirmed)
         {
             networkConfirmed = false;
@@ -824,7 +834,7 @@ namespace NetPulse.Bypass
                     ushort trackedPort = 0;
                     try
                     {
-                        IPAddress[] targets = DohResolver.ResolveForProxy(host, 1000);
+                        IPAddress[] targets = ResolveLocalOrDoh(host, 1000);
                         IPAddress targetIp = null;
                         if (targets != null)
                         {
@@ -909,6 +919,9 @@ namespace NetPulse.Bypass
         {
             networkConfirmed = false;
             IPAddress dnsServer = FindActiveSystemDnsV4() ?? GoogleProbeIp;
+            if (!WinDivertEngine.UseProactiveDoh && !WinDivertEngine.AllowThirdPartyDnsFallback)
+                return false;
+
             int confirmedCount = 0;
             int poisonedCount = 0;
 
@@ -1153,7 +1166,7 @@ namespace NetPulse.Bypass
         private static HttpsThrottleProbeOutcome ProbeHttpsThrottleQuick(
             string host, string path, int timeoutMs, int minExpectedBodyBytes, bool useCompact4Tcp16)
         {
-            IPAddress[] ips = DohResolver.ResolveForProxy(host, 1200);
+            IPAddress[] ips = ResolveLocalOrDoh(host, 1200);
             IPAddress targetIp = null;
             if (ips != null)
             {

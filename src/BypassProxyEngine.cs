@@ -3735,7 +3735,9 @@ namespace NetPulse.Bypass
             {
                 Version = NetPulseBuild.Version,
                 ActiveStrategySummary = IspStrategyCore.GetActiveStrategySummary() ?? "",
-                DohProvider = DohResolver.LastActiveProvider ?? "",
+                DohProvider = (WinDivertEngine.UseProactiveDoh || WinDivertEngine.AllowThirdPartyDnsFallback)
+                    ? (DohResolver.LastActiveProvider ?? "")
+                    : "Локальный (системный DNS)",
                 WorkingSetMb = GetCachedWorkingSetMb(),
                 UptimeSeconds = uptimeSec,
                 SelfHealCount = WinDivertEngine.GlobalSelfHealCount,

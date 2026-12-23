@@ -489,8 +489,13 @@ namespace NetPulse.Bypass
         /// </summary>
         public static volatile bool UseUniversalUrgOobProtocol = true;
         public static volatile bool UseProactiveDoh = false;
-        internal const int HyperEscalateRetransmitThreshold = 2;
-        internal const int HyperEscalateMinElapsedMs = 1200;
+        /// <summary>
+        /// v3.4.0 100% Local DNS Invariant: disables ALL third-party DNS/DoH servers (8.8.8.8, 8.8.4.4, 1.1.1.1, 9.9.9.9)
+        /// by default — both proactive and passive fallback — so every DNS lookup stays strictly on the user's own OS/router DNS.
+        /// </summary>
+        public static volatile bool AllowThirdPartyDnsFallback = false;
+        internal const int HyperEscalateRetransmitThreshold = 1;
+        internal const int HyperEscalateMinElapsedMs = 650;
         private const int MaxInboundNatTcpPayload = 1440;     // MTU-safe LSOv2 segmentation bound for inbound NAT injection
         internal const ulong KernelQueueLength = 16384;       // WinDivert 2.2.2 WINDIVERT_PARAM_QUEUE_LENGTH_MAX = 16384
         internal const ulong KernelQueueTimeMs = 250;
@@ -3064,7 +3069,8 @@ namespace NetPulse.Bypass
                                     bool needUniversalRescue = isNonDomesticForeign &&
                                         (isBlockedRcode || (respRcode == 0 && hasSinkhole));
 
-                                    if (needGameRescue || needEmptyAGameRescue || needUniversalRescue)
+                                    if ((UseProactiveDoh || AllowThirdPartyDnsFallback) &&
+                                        (needGameRescue || needEmptyAGameRescue || needUniversalRescue))
                                     {
                                         if (hasSinkhole && isNonDomesticForeign)
                                         {
@@ -3543,7 +3549,7 @@ namespace NetPulse.Bypass
                     return true;
                 }
 
-                if (Interlocked.Increment(ref _pendingDnsTasks) <= 96)
+                if ((UseProactiveDoh || AllowThirdPartyDnsFallback) && Interlocked.Increment(ref _pendingDnsTasks) <= 96)
                 {
                     byte[] pktCopy = AcquireDnsBuffer();
                     int copyLen = singleLen;
@@ -5211,6 +5217,7 @@ namespace NetPulse.Bypass
                 PendingGameDnsQuery removed;
                 if (!_pendingGameDnsQueries.TryRemove(kv.Key, out removed) || removed == null) continue;
                 if (age > maxAge) continue;
+                if (!UseProactiveDoh && !AllowThirdPartyDnsFallback) continue;
                 if (string.IsNullOrEmpty(removed.Qname) || removed.QuerySlice == null || removed.OrigQueryPacket == null) continue;
                 if (Interlocked.Increment(ref _pendingDnsTasks) > 96)
                 {
