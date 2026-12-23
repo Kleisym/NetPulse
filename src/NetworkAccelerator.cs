@@ -120,6 +120,8 @@ namespace NetPulse.Bypass
         private static int _timerRefCount;
         private static int _processExitHooked;
         private static bool _applyOwnsTimer;
+        private static bool _timerBoostAllowedByPolicy;
+        internal static Func<bool> ActiveGameOrVoiceOverrideForTest;
         private static bool _kernelTweaksApplied;
         private static bool _ecoQosDisabled;
         private static bool _memoryPriorityLocked;
@@ -364,9 +366,15 @@ namespace NetPulse.Bypass
                 using (var proc = Process.GetCurrentProcess())
                 {
                     ProcessPriorityClass cur = proc.PriorityClass;
-                    if (cur != ProcessPriorityClass.High && cur != ProcessPriorityClass.RealTime)
+                    if (cur != ProcessPriorityClass.AboveNormal &&
+                        cur != ProcessPriorityClass.High &&
+                        cur != ProcessPriorityClass.RealTime)
                     {
-                        proc.PriorityClass = ProcessPriorityClass.High;
+                        proc.PriorityClass = ProcessPriorityClass.AboveNormal;
+                    }
+                    else if (cur == ProcessPriorityClass.High)
+                    {
+                        proc.PriorityClass = ProcessPriorityClass.AboveNormal;
                     }
                 }
             }
@@ -452,6 +460,7 @@ namespace NetPulse.Bypass
                 {
                     EnsureHighProcessPrioritySafe();
                 }
+                SyncTimerResolutionForActiveGameOrVoice();
                 TryScheduleGentleIdleLohCompaction();
             }
             catch { }
@@ -1661,6 +1670,7 @@ namespace NetPulse.Bypass
 
                 if (!enableSystemTweaks)
                 {
+                    _timerBoostAllowedByPolicy = false;
                     if (_applyOwnsTimer)
                     {
                         _applyOwnsTimer = false;
@@ -1680,10 +1690,18 @@ namespace NetPulse.Bypass
                     return _lastSummary;
                 }
 
-                if (!_applyOwnsTimer)
+                // Gate global timeBeginPeriod(1) strictly on active game or dedicated voice app (ref-counted, OS-friendly idle).
+                _timerBoostAllowedByPolicy = true;
+                bool activeForTimer = IsGameOrVoiceActiveForTimerBoost();
+                if (activeForTimer && !_applyOwnsTimer)
                 {
                     _applyOwnsTimer = true;
                     AcquireTimerResolution();
+                }
+                else if (!activeForTimer && _applyOwnsTimer)
+                {
+                    _applyOwnsTimer = false;
+                    ReleaseTimerResolution();
                 }
 
                 DisableProcessEcoQoSLocked();
@@ -1706,11 +1724,11 @@ namespace NetPulse.Bypass
 
                 if (_kernelTweaksApplied)
                 {
-                    _lastSummary = "1ms · AFD 64KB · MMCSS · NoDelay (" + Math.Max(1, tunedNics) + " NIC) · MTU " + mtu;
+                    _lastSummary = (activeForTimer ? "1ms · " : "") + "AFD 64KB · MMCSS · NoDelay (" + Math.Max(1, tunedNics) + " NIC) · MTU " + mtu;
                 }
                 else
                 {
-                    _lastSummary = "1ms таймер · MTU " + mtu;
+                    _lastSummary = (activeForTimer ? "1ms таймер · " : "") + "MTU " + mtu;
                 }
                 return _lastSummary;
             }
@@ -1720,6 +1738,7 @@ namespace NetPulse.Bypass
         {
             lock (SyncLock)
             {
+                _timerBoostAllowedByPolicy = false;
                 _applyOwnsTimer = false;
                 ReleaseAllTimerResolution();
                 DisposeTrayReassertTimersLocked();
@@ -1793,6 +1812,7 @@ namespace NetPulse.Bypass
         {
             lock (SyncLock)
             {
+                _timerBoostAllowedByPolicy = false;
                 _applyOwnsTimer = false;
                 ReleaseAllTimerResolution();
                 DisposeTrayReassertTimersLocked();
@@ -2666,6 +2686,53 @@ namespace NetPulse.Bypass
                 { "leagueclient", "League of Legends" }
             };
 
+        private static readonly HashSet<string> KnownDedicatedVoiceExes =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "ts3client_win64",
+                "ts3client_win32",
+                "ts5client",
+                "mumble",
+                "ventrilo"
+            };
+
+        private static bool IsGameOrVoiceActiveForTimerBoost()
+        {
+            Func<bool> testHook = ActiveGameOrVoiceOverrideForTest;
+            if (testHook != null) return testHook();
+
+            string found = DetectRunningGameOrVoiceProcess();
+            return !string.IsNullOrEmpty(found);
+        }
+
+        public static void SyncTimerResolutionForActiveGameOrVoice()
+        {
+            bool shouldHold;
+            lock (SyncLock)
+            {
+                if (!_timerBoostAllowedByPolicy)
+                {
+                    if (_applyOwnsTimer)
+                    {
+                        _applyOwnsTimer = false;
+                        ReleaseTimerResolution();
+                    }
+                    return;
+                }
+                shouldHold = IsGameOrVoiceActiveForTimerBoost();
+                if (shouldHold && !_applyOwnsTimer)
+                {
+                    _applyOwnsTimer = true;
+                    AcquireTimerResolution();
+                }
+                else if (!shouldHold && _applyOwnsTimer)
+                {
+                    _applyOwnsTimer = false;
+                    ReleaseTimerResolution();
+                }
+            }
+        }
+
         internal static bool TryMatchGameProcessName(string exeFile, out string displayName)
         {
             displayName = null;
@@ -2674,6 +2741,45 @@ namespace NetPulse.Bypass
                 ? exeFile.Substring(0, exeFile.Length - 4)
                 : exeFile;
             return KnownGameExes.TryGetValue(stem, out displayName);
+        }
+
+        private static string DetectRunningGameOrVoiceProcess()
+        {
+            string game = DetectRunningGameProcess();
+            if (!string.IsNullOrEmpty(game)) return game;
+
+            IntPtr hSnap = IntPtr.Zero;
+            try
+            {
+                hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if (hSnap != IntPtr.Zero && hSnap != InvalidSnapshotHandle)
+                {
+                    var pe = new PROCESSENTRY32W();
+                    pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+                    if (Process32FirstW(hSnap, ref pe))
+                    {
+                        do
+                        {
+                            string exe = pe.szExeFile;
+                            if (string.IsNullOrEmpty(exe)) continue;
+                            string stem = exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                                ? exe.Substring(0, exe.Length - 4)
+                                : exe;
+                            if (KnownDedicatedVoiceExes.Contains(stem))
+                                return stem;
+                        } while (Process32NextW(hSnap, ref pe));
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (hSnap != IntPtr.Zero && hSnap != InvalidSnapshotHandle)
+                {
+                    try { CloseHandle(hSnap); } catch { }
+                }
+            }
+            return null;
         }
 
         /// <summary>

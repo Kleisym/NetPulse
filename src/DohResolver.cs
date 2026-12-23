@@ -200,10 +200,11 @@ namespace NetPulse.Bypass
 
         internal static readonly string[] FallbackDohUrls = new string[]
         {
-            "https://1.1.1.1/dns-query",
             "https://1.0.0.1/dns-query",
-            "https://8.8.8.8/dns-query",
-            "https://8.8.4.4/dns-query"
+            "https://9.9.9.9/dns-query",
+            "https://149.112.112.112/dns-query",
+            "https://94.140.14.140/dns-query",
+            "https://1.1.1.1/dns-query"
         };
 
         // Domains where Russian ISPs commonly return NXDOMAIN or fake sinkhole IPs in plain UDP DNS
@@ -349,12 +350,15 @@ namespace NetPulse.Bypass
         public const int KeepWarmMaxConcurrency = 2;
         internal const int RawTlsFallbackDelayMs = 80;
         internal const int RawTlsEcsFallbackDelayMs = 95;
-        internal const int GgcSiblingPreWarmMaxNode = 8;
+        internal const int GgcSiblingPreWarmMaxNode = 16;
+        internal const int GgcSiblingPreWarmBudgetMs = 1200;
+        internal const int GgcSiblingPreWarmMaxConcurrency = 8;
         internal const int GgcSynProbeTimeoutMs = 800;
         internal const int GgcSynProbeMaxAttempts = 2;
         internal const int GgcSynProbeRetryDelayMs = 100;
         internal const int GgcSynProbeMaxConcurrency = 8;
         public const int GgcSiblingDeadTtlSeconds = 120;
+        public const int GgcSiblingMaxDeadTtlSeconds = 180;
         public const int GgcSiblingAliveTtlSeconds = 300;
         internal const int GgcSynTimeoutStrikeWindowSeconds = 180;
         private const int MaxGgcLivenessEntries = 1024;
@@ -848,6 +852,10 @@ namespace NetPulse.Bypass
                 for (int i = 0; i < GoogleEcsDohUrls.Length; i++)
                 {
                     ConfigureDohServicePoint(GoogleEcsDohUrls[i], true);
+                }
+                for (int i = 0; i < FallbackDohUrls.Length; i++)
+                {
+                    ConfigureDohServicePoint(FallbackDohUrls[i], true);
                 }
             }
             catch { }
@@ -2363,7 +2371,7 @@ namespace NetPulse.Bypass
         public static void MarkGgcSiblingDead(uint ipv4HostOrder, int ttlSeconds)
         {
             if (ipv4HostOrder == 0u) return;
-            int clampedTtl = Math.Max(15, Math.Min(300, ttlSeconds));
+            int clampedTtl = Math.Max(15, Math.Min(GgcSiblingMaxDeadTtlSeconds, ttlSeconds));
             long now = NowUtcTicks();
             long ignoredAlive;
             GgcAliveSiblingsV4.TryRemove(ipv4HostOrder, out ignoredAlive);
@@ -2523,6 +2531,8 @@ namespace NetPulse.Bypass
             int bestTier = int.MaxValue;
             int bestRank = int.MaxValue;
             var candidateIps = new List<uint>(4);
+            var allClusterIps = new List<uint>(GgcSiblingPreWarmMaxNode);
+            int deadCount = 0;
 
             for (int n = 1; n <= GgcSiblingPreWarmMaxNode; n++)
             {
@@ -2532,8 +2542,14 @@ namespace NetPulse.Bypass
                 for (int i = 0; i < candidateIps.Count; i++)
                 {
                     uint cand = candidateIps[i];
-                    if (cand == 0u || cand == deadIpHostOrder) continue;
-                    if (IsGgcSiblingKnownDead(cand)) continue;
+                    if (cand == 0u) continue;
+                    if (!allClusterIps.Contains(cand)) allClusterIps.Add(cand);
+                    if (IsGgcSiblingKnownDead(cand))
+                    {
+                        deadCount++;
+                        continue;
+                    }
+                    if (cand == deadIpHostOrder) continue;
                     if (IspStrategyCore.IsBlackholedTcp443Ip(cand, sibling, false)) continue;
 
                     int rank = GetCachedReachabilityRankV4(cand, sibling);
@@ -2554,6 +2570,42 @@ namespace NetPulse.Bypass
             {
                 healthyIpHostOrder = bestIp;
                 return true;
+            }
+
+            // Never blackhole 100% of a GGC cluster: if every known cached sibling IP is marked dead, clear them all.
+            if (allClusterIps.Count > 0 && deadCount > 0)
+            {
+                bool allDead = true;
+                for (int i = 0; i < allClusterIps.Count; i++)
+                {
+                    if (!IsGgcSiblingKnownDead(allClusterIps[i]))
+                    {
+                        allDead = false;
+                        break;
+                    }
+                }
+                if (allDead)
+                {
+                    long ignoredDead;
+                    for (int i = 0; i < allClusterIps.Count; i++)
+                    {
+                        GgcDeadSiblingsV4.TryRemove(allClusterIps[i], out ignoredDead);
+                    }
+                    uint bestAfterClear = 0u;
+                    for (int i = 0; i < allClusterIps.Count; i++)
+                    {
+                        uint cand = allClusterIps[i];
+                        if (cand == 0u || cand == deadIpHostOrder) continue;
+                        if (IspStrategyCore.IsBlackholedTcp443Ip(cand, host, false)) continue;
+                        bestAfterClear = cand;
+                        break;
+                    }
+                    if (bestAfterClear != 0u)
+                    {
+                        healthyIpHostOrder = bestAfterClear;
+                        return true;
+                    }
+                }
             }
             return false;
         }
@@ -2844,26 +2896,71 @@ namespace NetPulse.Bypass
             {
                 try
                 {
-                    var ipsToProbe = new List<uint>(GgcSiblingPreWarmMaxNode);
-                    CollectCachedIpv4sForHost(cleanHost, ipsToProbe);
-
+                    var missingSiblings = new List<string>(GgcSiblingPreWarmMaxNode);
                     for (int n = 1; n <= GgcSiblingPreWarmMaxNode; n++)
                     {
                         if (Interlocked.Read(ref _networkEpoch) != epoch) return;
+                        if (n == nodeIdx) continue;
                         string sibling = clusterPrefix + n + clusterSuffix;
-                        if (n != nodeIdx)
+                        byte[] existing;
+                        if (!TryGetCachedDnsWire(sibling, 1, out existing))
                         {
-                            byte[] existing;
-                            if (!TryGetCachedDnsWire(sibling, 1, out existing))
-                            {
-                                byte[] q = BuildDnsQueryWire(sibling, 1);
-                                await ResolveWireUncachedCoalescedAsync(q, sibling, 1, 900, epoch).ConfigureAwait(false);
-                            }
+                            missingSiblings.Add(sibling);
                         }
-                        CollectCachedIpv4sForHost(sibling, ipsToProbe);
+                    }
+
+                    if (missingSiblings.Count > 0)
+                    {
+                        var sw = Stopwatch.StartNew();
+                        var budgetCts = new CancellationTokenSource(GgcSiblingPreWarmBudgetMs);
+                        var gate = new SemaphoreSlim(GgcSiblingPreWarmMaxConcurrency, GgcSiblingPreWarmMaxConcurrency);
+                        var tasks = new Task[missingSiblings.Count];
+                        for (int i = 0; i < missingSiblings.Count; i++)
+                        {
+                            string siblingHost = missingSiblings[i];
+                            tasks[i] = Task.Run(async () =>
+                            {
+                                bool acquired = false;
+                                try
+                                {
+                                    await gate.WaitAsync(budgetCts.Token).ConfigureAwait(false);
+                                    acquired = true;
+                                    if (budgetCts.IsCancellationRequested || Interlocked.Read(ref _networkEpoch) != epoch)
+                                        return;
+                                    int remMs = Math.Max(150, GgcSiblingPreWarmBudgetMs - (int)sw.ElapsedMilliseconds);
+                                    byte[] q = BuildDnsQueryWire(siblingHost, 1);
+                                    await ResolveWireUncachedCoalescedAsync(q, siblingHost, 1, remMs, epoch).ConfigureAwait(false);
+                                }
+                                catch { }
+                                finally
+                                {
+                                    if (acquired)
+                                    {
+                                        try { gate.Release(); } catch { }
+                                    }
+                                }
+                            });
+                        }
+                        Task allTask = Task.WhenAll(tasks);
+                        allTask.ContinueWith(_ =>
+                        {
+                            try { budgetCts.Dispose(); } catch { }
+                            try { gate.Dispose(); } catch { }
+                        }, TaskScheduler.Default);
+                        Task timeoutTask = Task.Delay(GgcSiblingPreWarmBudgetMs, budgetCts.Token);
+                        await Task.WhenAny(allTask, timeoutTask).ConfigureAwait(false);
+                        try { budgetCts.Cancel(); } catch { }
                     }
 
                     if (Interlocked.Read(ref _networkEpoch) != epoch) return;
+                    var ipsToProbe = new List<uint>(GgcSiblingPreWarmMaxNode);
+                    CollectCachedIpv4sForHost(cleanHost, ipsToProbe);
+                    for (int n = 1; n <= GgcSiblingPreWarmMaxNode; n++)
+                    {
+                        string sibling = clusterPrefix + n + clusterSuffix;
+                        CollectCachedIpv4sForHost(sibling, ipsToProbe);
+                    }
+
                     for (int i = 0; i < ipsToProbe.Count; i++)
                     {
                         StartGgcSiblingSynProbe(ipsToProbe[i], epoch);
@@ -3256,7 +3353,7 @@ namespace NetPulse.Bypass
             CancellationToken ct = raceTimeout.Token;
             Task<DohResolveOutcome> dohPoolTask = QueryPersistentDohPoolDetailedAsync(clean, raceBudgetMs, ct);
 
-            bool preferEcsHost = ShouldPreferGoogleEcs(clean) && !IsClusterPinnedGgcHost(clean);
+            bool preferEcsHost = ShouldPreferGoogleEcs(clean);
             int rawTlsDelayMs = ComputeRawTlsFallbackDelayMs(preferEcsHost);
             Task<DohResolveOutcome> wave1Task = Task.Run(async () =>
             {
@@ -3570,17 +3667,14 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// True strictly for GeoDNS-critical steering hosts: Google/YouTube frontends &amp; APIs
-        /// (www.youtube.com, m.youtube.com, youtubei.googleapis.com, i.ytimg.com, ggpht.com, youtu.be,
-        /// manifest/redirector.googlevideo.com) plus discord.media voice servers.
-        /// Cluster-pinned rr*---sn-* GGCs and game/CDN domains stay excluded so they avoid ECS grace stalls.
+        /// True for GeoDNS-critical steering hosts: Google/YouTube frontends, APIs &amp; rr*---sn-* GGCs
+        /// (so Google ECS 8.8.8.8 can race independent no-ECS fallback resolvers and avoid dead/foreign nodes)
+        /// plus discord.media voice servers.
         /// </summary>
         internal static bool IsTrueEcsDivergentHost(string host)
         {
             if (string.IsNullOrWhiteSpace(host)) return false;
             if (PacketDesyncCodec.IsPureDomesticDomain(host) || PacketDesyncCodec.IsAntiCheatDomain(host))
-                return false;
-            if (IsClusterPinnedGgcHost(host))
                 return false;
 
             string h = FastNormalizeHost(host);
@@ -4372,7 +4466,17 @@ namespace NetPulse.Bypass
             if (string.IsNullOrEmpty(host)) return false;
             string h = FastNormalizeHost(host);
             return h.EndsWith(".googlevideo.com", StringComparison.Ordinal) ||
-                   h.EndsWith(".c.youtube.com", StringComparison.Ordinal);
+                   h.EndsWith(".c.youtube.com", StringComparison.Ordinal) ||
+                   h == "youtubei.googleapis.com" ||
+                   h == "jnn-pa.googleapis.com" ||
+                   h == "yt3.ggpht.com" ||
+                   h == "i.ytimg.com" ||
+                   h == "discord.com" ||
+                   h.EndsWith(".discord.com", StringComparison.Ordinal) ||
+                   h == "soundcloud.com" ||
+                   h.EndsWith(".soundcloud.com", StringComparison.Ordinal) ||
+                   h == "sndcdn.com" ||
+                   h.EndsWith(".sndcdn.com", StringComparison.Ordinal);
         }
 
         private static uint BytesToIpv4HostOrder(byte b0, byte b1, byte b2, byte b3)
@@ -4819,17 +4923,52 @@ namespace NetPulse.Bypass
             if (TcpReachableRttV4.Count >= MaxTcpReachableEntries) EvictHalfEntries(TcpReachableRttV4);
             if (failedOrSlow || rttMs <= 0)
             {
-                int pen = PopPenaltyCounts.AddOrUpdate(ipv4HostOrder, 1, (_, prev) => Math.Min(5, prev + 1));
+                int pen = PopPenaltyCounts.AddOrUpdate(ipv4HostOrder, 1, (_, prev) => Math.Min(10, prev + 1));
                 TcpReachableRttV4[ipv4HostOrder] = new RttCacheEntry
                 {
                     RttMs = -pen,
                     ExpiresAtUtcTicks = now + TcpReachableNegativeTtlTicks
                 };
+                // Severely degraded edge IP (e.g. 3/25 raw OK) gets quarantined cleanly so cluster selection routes around it.
+                if (pen >= 3)
+                {
+                    int deadTtl = Math.Min(GgcSiblingMaxDeadTtlSeconds, 60 + (pen - 3) * 30);
+                    MarkGgcSiblingDead(ipv4HostOrder, deadTtl);
+                }
                 return;
             }
 
-            int ignoredPen;
-            PopPenaltyCounts.TryRemove(ipv4HostOrder, out ignoredPen);
+            // Decay penalty by 1 instead of wiping on a single lucky connect (prevents 3/25 flaky IPs jumping to healthy rank!).
+            int remainingPen = 0;
+            while (true)
+            {
+                int curPen;
+                if (!PopPenaltyCounts.TryGetValue(ipv4HostOrder, out curPen))
+                    break;
+                if (curPen <= 1)
+                {
+                    int removed;
+                    if (PopPenaltyCounts.TryRemove(ipv4HostOrder, out removed))
+                        break;
+                    continue;
+                }
+                int nextPen = curPen - 1;
+                if (PopPenaltyCounts.TryUpdate(ipv4HostOrder, nextPen, curPen))
+                {
+                    remainingPen = nextPen;
+                    break;
+                }
+            }
+            if (remainingPen > 0)
+            {
+                TcpReachableRttV4[ipv4HostOrder] = new RttCacheEntry
+                {
+                    RttMs = -remainingPen,
+                    ExpiresAtUtcTicks = now + TcpReachableNegativeTtlTicks
+                };
+                return;
+            }
+
             int clampedRtt = Math.Max(1, Math.Min(10000, rttMs));
             RttCacheEntry existing;
             int emaRtt = (TcpReachableRttV4.TryGetValue(ipv4HostOrder, out existing) && existing != null && existing.RttMs > 0 && existing.ExpiresAtUtcTicks > now)
@@ -4896,7 +5035,11 @@ namespace NetPulse.Bypass
 
         private static int GetCachedReachabilityRankV4(uint v4, string hostHint = null)
         {
-            // Deprioritize TSPU TCP:443-blackholed CDN/edge IPs strictly behind healthy & penalized sibling A-records!
+            // Deprioritize dead GGC siblings and TSPU TCP:443-blackholed CDN/edge IPs strictly behind healthy & penalized sibling A-records!
+            if (IsGgcSiblingKnownDead(v4))
+            {
+                return 600000;
+            }
             if (IspStrategyCore.IsBlackholedTcp443Ip(v4, hostHint, false))
             {
                 return 500000;
@@ -5232,6 +5375,7 @@ namespace NetPulse.Bypass
             if (u.Contains("8.8.4.4")) return "Google DoH ECS (8.8.4.4)";
             if (u.Contains("8.8.8.8")) return "Google DoH ECS (8.8.8.8)";
             if (u.Contains("1.0.0.1")) return "Cloudflare DoH Pool (1.0.0.1)";
+            if (u.Contains("149.112.112.112")) return "Quad9 DoH Pool (149.112.112.112)";
             if (u.Contains("94.140.14.140")) return "AdGuard DoH Pool (94.140.14.140)";
             if (u.Contains("94.140.14.14")) return "AdGuard DoH Pool (94.140.14.14)";
             if (u.Contains("9.9.9.9")) return "Quad9 DoH Pool (9.9.9.9)";
@@ -6460,6 +6604,20 @@ namespace NetPulse.Bypass
                     url.IndexOf("1.0.0.1", StringComparison.Ordinal) >= 0);
         }
 
+        private static bool AreAllWireIpv4sDeadOrBlackholed(byte[] wire, string qname)
+        {
+            if (wire == null || wire.Length < 12) return false;
+            List<uint> ips = ExtractPublicIpv4sFromDnsWire(wire);
+            if (ips == null || ips.Count == 0) return false;
+            for (int i = 0; i < ips.Count; i++)
+            {
+                uint v4 = ips[i];
+                if (!IsGgcSiblingKnownDead(v4) && !IspStrategyCore.IsBlackholedTcp443Ip(v4, qname, false))
+                    return false;
+            }
+            return true;
+        }
+
         private static async Task<WireQueryResult> QueryRawWireDohPoolAsync(byte[] normalizedQuery, string qname, ushort qtype, bool preferGoogleEcs, bool clusterPinnedGgc, int timeoutMs, CancellationToken outerCt)
         {
             try
@@ -6470,7 +6628,7 @@ namespace NetPulse.Bypass
                 try
                 {
                     Task deadlineTask = Task.Delay(timeoutMs, timerCts.Token);
-                    bool trueEcsHost = preferGoogleEcs && !clusterPinnedGgc && IsTrueEcsDivergentHost(qname);
+                    bool trueEcsHost = preferGoogleEcs && IsTrueEcsDivergentHost(qname);
                     if (trueEcsHost)
                     {
                         string[] gRanked = SelectRankedUrls(GoogleEcsDohUrls, 2);
@@ -6565,6 +6723,25 @@ namespace NetPulse.Bypass
                                     {
                                         deferredNx = res;
                                         continue;
+                                    }
+                                    // For cluster-pinned rr*---sn-* GGCs, if Google ECS returned only dead/blackholed IPs,
+                                    // prefer a healthy no-ECS fallback reply (or wait for in-flight fallback) instead of locking onto a dead node.
+                                    if (clusterPinnedGgc && bRcode == 0 && qtype == 1 &&
+                                        AreAllWireIpv4sDeadOrBlackholed(res.Wire, qname))
+                                    {
+                                        if (fallbackReply.Wire != null && !AreAllWireIpv4sDeadOrBlackholed(fallbackReply.Wire, qname))
+                                        {
+                                            try { timerCts.Cancel(); } catch { }
+                                            return fallbackReply;
+                                        }
+                                        if (fallbackReply.Wire == null)
+                                        {
+                                            fallbackReply = res;
+                                        }
+                                        if (pending.Count > 0 || !hedgeLaunched)
+                                        {
+                                            continue;
+                                        }
                                     }
                                     try { timerCts.Cancel(); } catch { }
                                     return res;

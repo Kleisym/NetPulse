@@ -56,7 +56,6 @@ namespace NetPulse.Bypass
         private readonly object _lifecycleLock = new object();
         private System.Threading.Timer _wintunWatchdogTimer;
         private System.Threading.Timer _acMonitorTimer;
-        private int _acMonitorTickCount;
         private int _acMonitorTickInFlight;
         private volatile bool _inAntiCheatWintunFallback;
         private volatile string _activeAntiCheatName = "";
@@ -77,8 +76,13 @@ namespace NetPulse.Bypass
         private Color _statusColor = NetPulse7Theme.TextSecondary;
         private Color _lastDwmBorderAccent = Color.Empty;
 
-        // Pre-emptive fast anti-cheat watcher interval (250ms SCM + 500ms zero-GC launcher scan while WinDivert is active)
+        // Pre-emptive fast anti-cheat watcher interval kept for legacy reference;
+        // WinDivertEngine already polls anti-cheat internally and fires OnAntiCheatHandoffRequired,
+        // so MainForm uses a deduplicated 5000ms safety-net interval to eliminate duplicate 250/500ms SCM/Toolhelp32 churn.
         internal const int FastAntiCheatPollIntervalMs = 250;
+        internal const int DeduplicatedAntiCheatPollIntervalMs = 5000;
+        private volatile string _detectedBrowserSecureDnsHint;
+        private string _lastLoggedBrowserSecureDnsHint;
 
         private const string KernelEngineTag = "Kernel WinDivert (0ms)";
         private const string HyperKernelEngineTag = "HyperDesync v2.5 (0ms)";
@@ -1638,6 +1642,107 @@ namespace NetPulse.Bypass
             }
 
             IspFingerprinter.StartBackgroundDiscovery(OnEngineLog);
+            CheckBrowserSecureDnsAsync();
+        }
+
+        private void CheckBrowserSecureDnsAsync()
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    string detected = DetectBrowserBuiltInDoh();
+                    _detectedBrowserSecureDnsHint = detected;
+                    if (!string.IsNullOrEmpty(detected))
+                    {
+                        string prev = Interlocked.Exchange(ref _lastLoggedBrowserSecureDnsHint, detected);
+                        if (!string.Equals(prev, detected, StringComparison.Ordinal))
+                        {
+                            OnEngineLog("Подсказка: в " + detected + " включён Secure DNS (DoH) — при сбоях YouTube/Wintun отключите встроенный DoH в настройках браузера.");
+                            SafeInvalidate(_healthCardBounds);
+                        }
+                    }
+                }
+                catch { }
+            });
+        }
+
+        private static string DetectBrowserBuiltInDoh()
+        {
+            var found = new List<string>(3);
+            try
+            {
+                // Policy-based Secure DNS (HKCU/HKLM)
+                string[] policyKeys = new string[]
+                {
+                    @"SOFTWARE\Policies\Google\Chrome",
+                    @"SOFTWARE\Policies\Microsoft\Edge",
+                    @"SOFTWARE\Policies\Yandex\YandexBrowser",
+                    @"SOFTWARE\Policies\BraveSoftware\Brave"
+                };
+                string[] policyNames = new string[] { "Chrome", "Edge", "Яндекс Браузер", "Brave" };
+                for (int i = 0; i < policyKeys.Length; i++)
+                {
+                    bool hit = false;
+                    foreach (var hive in new[] { Microsoft.Win32.Registry.CurrentUser, Microsoft.Win32.Registry.LocalMachine })
+                    {
+                        try
+                        {
+                            using (var k = hive.OpenSubKey(policyKeys[i], false))
+                            {
+                                if (k == null) continue;
+                                string mode = k.GetValue("DnsOverHttpsMode") as string;
+                                if (string.Equals(mode, "secure", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    hit = true;
+                                    break;
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                    if (hit && !found.Contains(policyNames[i])) found.Add(policyNames[i]);
+                }
+
+                // Chromium Local State JSON check (lightweight targeted string scan, zero full JSON DOM allocation)
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrEmpty(localAppData))
+                {
+                    var browsers = new KeyValuePair<string, string>[]
+                    {
+                        new KeyValuePair<string, string>("Chrome", Path.Combine(localAppData, @"Google\Chrome\User Data\Local State")),
+                        new KeyValuePair<string, string>("Яндекс Браузер", Path.Combine(localAppData, @"Yandex\YandexBrowser\User Data\Local State")),
+                        new KeyValuePair<string, string>("Edge", Path.Combine(localAppData, @"Microsoft\Edge\User Data\Local State")),
+                        new KeyValuePair<string, string>("Brave", Path.Combine(localAppData, @"BraveSoftware\Brave-Browser\User Data\Local State"))
+                    };
+                    for (int i = 0; i < browsers.Length; i++)
+                    {
+                        string name = browsers[i].Key;
+                        if (found.Contains(name)) continue;
+                        string path = browsers[i].Value;
+                        if (!File.Exists(path)) continue;
+                        try
+                        {
+                            var fi = new FileInfo(path);
+                            if (fi.Length <= 0 || fi.Length > 8 * 1024 * 1024) continue;
+                            string text = File.ReadAllText(path, Encoding.UTF8);
+                            int dohIdx = text.IndexOf("\"dns_over_https\"", StringComparison.Ordinal);
+                            if (dohIdx < 0) continue;
+                            int endIdx = text.IndexOf('}', dohIdx);
+                            if (endIdx <= dohIdx) endIdx = Math.Min(text.Length, dohIdx + 256);
+                            string slice = text.Substring(dohIdx, endIdx - dohIdx);
+                            if (slice.IndexOf("\"mode\":\"secure\"", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                slice.IndexOf("\"mode\": \"secure\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                found.Add(name);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            return found.Count > 0 ? string.Join(", ", found.ToArray()) : null;
         }
 
         private void OnFormShown(object sender, EventArgs e)
@@ -2057,7 +2162,9 @@ namespace NetPulse.Bypass
                 }
                 if (IsWinDivertRunning())
                 {
-                    t.Change(FastAntiCheatPollIntervalMs, FastAntiCheatPollIntervalMs);
+                    // Primary detection runs inside WinDivertEngine (OnAntiCheatHandoffRequired);
+                    // keep only a lightweight 5s safety-net tick here (zero duplicate 250ms SCM / 500ms Toolhelp32 polling).
+                    t.Change(DeduplicatedAntiCheatPollIntervalMs, DeduplicatedAntiCheatPollIntervalMs);
                 }
                 else if (IsWintunRunning())
                 {
@@ -2066,7 +2173,7 @@ namespace NetPulse.Bypass
                         t.Change(Timeout.Infinite, Timeout.Infinite);
                         return;
                     }
-                    int interval = WinDivertEngine.IsBootTimeKernelAntiCheatActive() ? 30000 : 2000;
+                    int interval = WinDivertEngine.IsBootTimeKernelAntiCheatActive() ? 30000 : DeduplicatedAntiCheatPollIntervalMs;
                     t.Change(interval, interval);
                 }
                 else
@@ -2098,12 +2205,8 @@ namespace NetPulse.Bypass
 
                 if (IsWinDivertRunning())
                 {
-                    int tick = Interlocked.Increment(ref _acMonitorTickCount);
+                    // Reuse WinDivertEngine's single lightweight probe when active; fall back to a 5s safety check only.
                     string detectedAc = WinDivertEngine.DetectBlockingAntiCheatServicesFast();
-                    if (string.IsNullOrEmpty(detectedAc) && (tick % 2) == 0)
-                    {
-                        detectedAc = WinDivertEngine.DetectBlockingAntiCheatProcessesFast();
-                    }
                     if (!string.IsNullOrEmpty(detectedAc))
                     {
                         TriggerAntiCheatHandoffToWintun(detectedAc);
@@ -2465,6 +2568,11 @@ namespace NetPulse.Bypass
                     string tip = (snap != null && !string.IsNullOrEmpty(snap.ActiveStrategySummary)
                         ? snap.ActiveStrategySummary
                         : NetPulseBuild.DisplayName);
+                    string secDnsHint = _detectedBrowserSecureDnsHint;
+                    if (!string.IsNullOrEmpty(secDnsHint))
+                    {
+                        tip += "\r\nSecure DNS (DoH) обнаружен в: " + secDnsHint + " — отключите при сбоях YouTube/Wintun.";
+                    }
                     if (_hasGameProbeResult && _lastGamePingRttMs > 0)
                     {
                         tip += "\r\nИгровой пинг: " + BuildGamePingDetailSubtitle();
@@ -3061,6 +3169,7 @@ namespace NetPulse.Bypass
                     }
 
                     OnEngineLog("Сеть обновлена: кэш маршрутов, DoH и пул Telegram сброшены.");
+                    CheckBrowserSecureDnsAsync();
                 }
                 catch (Exception ex)
                 {
@@ -3696,6 +3805,11 @@ namespace NetPulse.Bypass
                 {
                     sb.AppendLine("GamePing: " + BuildGamePingDetailSubtitle() +
                         " | ActiveGame=" + (string.IsNullOrEmpty(_activeGameProcessName) ? "none" : _activeGameProcessName));
+                }
+                string browserDohHint = _detectedBrowserSecureDnsHint;
+                if (!string.IsNullOrEmpty(browserDohHint))
+                {
+                    sb.AppendLine("BrowserSecureDnsWarning: " + browserDohHint);
                 }
                 if (_logListBox != null && !_logListBox.IsDisposed && _logListBox.Items.Count > 0)
                 {
@@ -4698,10 +4812,15 @@ namespace NetPulse.Bypass
             int row1Y = d.Y + S(40);
             int row2Y = row1Y + cellH + S(8);
 
-            // Card 1: DoH Provider
+            // Card 1: DoH Provider (surface subtle amber Secure DNS hint if browser built-in DoH is enabled)
+            string secDns = _detectedBrowserSecureDnsHint;
             string dohVal = string.IsNullOrEmpty(_cachedDohProvider) ? (DohResolver.LastActiveProvider ?? "Авто") : _cachedDohProvider;
+            string dohChipLabel = string.IsNullOrEmpty(secDns) ? "DoH ПРОВАЙДЕР" : "DoH · ВЫКЛ. В БРАУЗЕРЕ";
+            Color dohChipColor = !string.IsNullOrEmpty(secDns)
+                ? NetPulse7Theme.Amber
+                : (_bypassActive ? NetPulse7Theme.Cyan : NetPulse7Theme.TextMuted);
             DrawSummaryChip(g, new Rectangle(d.X + pad, row1Y, cellW, cellH),
-                "DoH ПРОВАЙДЕР", dohVal, _bypassActive ? NetPulse7Theme.Cyan : NetPulse7Theme.TextMuted, false);
+                dohChipLabel, dohVal, dohChipColor, false);
 
             // Card 2: Active Strategy / Wins
             string stratVal = (winDivertUp && _cachedHyperDesyncActive)
@@ -4817,7 +4936,9 @@ namespace NetPulse.Bypass
             }
             string upStr = FormatUptimeShort(_cachedUptimeSeconds);
             string line1 = string.Format("{0} · RAM: {1} МБ · Аптайм: {2}", NetPulseBuild.DisplayName, wsMb, upStr);
-            string line2 = GetActiveEngineBadgeTag() + " · DoH: " + (_cachedDohProvider ?? "Авто") + " · 0% idle UI";
+            string line2 = !string.IsNullOrEmpty(_detectedBrowserSecureDnsHint)
+                ? ("Вкл. Secure DNS: " + _detectedBrowserSecureDnsHint + " (лучше выкл.)")
+                : (GetActiveEngineBadgeTag() + " · DoH: " + (_cachedDohProvider ?? "Авто") + " · 0% idle UI");
 
             g.DrawString(line1, _uiRes.MonoSmallFont, _uiRes.TextPrimaryBrush,
                 new RectangleF(footRect.X + S(10), footRect.Y + S(5), footRect.Width - S(20), S(16)), _uiRes.LeftMidTrimFormat);

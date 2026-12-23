@@ -155,6 +155,7 @@ namespace NetPulse.Bypass
         {
             UserspaceDesyncStrategy.OobSniSplit,
             UserspaceDesyncStrategy.SldRecord3Tcp1BFlush,
+            UserspaceDesyncStrategy.Compact4Tcp16,
             UserspaceDesyncStrategy.Compact4Record,
             UserspaceDesyncStrategy.Micro4FullFlush,
             UserspaceDesyncStrategy.Hdr2Sni2Bulk,
@@ -166,6 +167,15 @@ namespace NetPulse.Bypass
 
         private readonly ConcurrentDictionary<string, UserspaceStrategyEntry> _hostUserspaceStrategyCache =
             new ConcurrentDictionary<string, UserspaceStrategyEntry>(StringComparer.OrdinalIgnoreCase);
+
+        private sealed class ProxyThrottleStrikeState
+        {
+            public int Strikes;
+            public long WindowStartTicks;
+        }
+        private readonly ConcurrentDictionary<string, ProxyThrottleStrikeState> _midStreamThrottleStrikes =
+            new ConcurrentDictionary<string, ProxyThrottleStrikeState>(StringComparer.OrdinalIgnoreCase);
+        private static readonly long MidStreamThrottleConfirmWindowTicks = TimeSpan.FromSeconds(60).Ticks;
 
         private readonly ConcurrentDictionary<string, ConcurrentQueue<PooledOriginSocket>> _keepAliveOriginPool =
             new ConcurrentDictionary<string, ConcurrentQueue<PooledOriginSocket>>(StringComparer.OrdinalIgnoreCase);
@@ -278,7 +288,7 @@ namespace NetPulse.Bypass
             {
                 int curW, curIo;
                 ThreadPool.GetMinThreads(out curW, out curIo);
-                int minWorkers = Math.Max(64, UserspaceTcpStack.TargetMinThreads);
+                int minWorkers = UserspaceTcpStack.TargetMinThreads;
                 ThreadPool.SetMinThreads(Math.Max(curW, minWorkers), Math.Max(curIo, minWorkers));
             }
             catch { }
@@ -856,6 +866,42 @@ namespace NetPulse.Bypass
             return RecordUserspaceStrategyFailure(host, throttledStrategy);
         }
 
+        private bool RecordMidStreamThrottleStrikeAndCheckConfirmed(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            long now = DateTime.UtcNow.Ticks;
+            if (_midStreamThrottleStrikes.Count >= 256)
+            {
+                long cutoff = now - MidStreamThrottleConfirmWindowTicks;
+                foreach (var kv in _midStreamThrottleStrikes)
+                {
+                    if (kv.Value == null || kv.Value.WindowStartTicks < cutoff)
+                    {
+                        ProxyThrottleStrikeState ignored;
+                        _midStreamThrottleStrikes.TryRemove(kv.Key, out ignored);
+                    }
+                }
+            }
+            ProxyThrottleStrikeState st = _midStreamThrottleStrikes.GetOrAdd(host, _ => new ProxyThrottleStrikeState());
+            lock (st)
+            {
+                if (st.WindowStartTicks <= 0 || (now - st.WindowStartTicks) > MidStreamThrottleConfirmWindowTicks)
+                {
+                    st.WindowStartTicks = now;
+                    st.Strikes = 1;
+                    return false;
+                }
+                st.Strikes++;
+                if (st.Strikes >= 2)
+                {
+                    st.Strikes = 0;
+                    st.WindowStartTicks = now;
+                    return true;
+                }
+                return false;
+            }
+        }
+
         private void PruneUserspaceStrategyCache()
         {
             long cutoff = DateTime.UtcNow.AddMinutes(-30).Ticks;
@@ -913,6 +959,18 @@ namespace NetPulse.Bypass
 
             IPAddress parsed;
             if (IPAddress.TryParse(h, out parsed)) return;
+
+            // Isolate cluster-pinned YouTube GGC nodes (rr*---sn-*) by cluster suffix so a local RU ISP GGC win
+            // (e.g. sn-xapbiu-ov1e using OobSniSplit) NEVER poisons EU Google GGCs (e.g. sn-u15hn5-50 / sn-5hnekn7l)!
+            int ggcNodeIdx;
+            string ggcPrefix;
+            string ggcSuffix;
+            if (DohResolver.TryParseGgcSiblingCluster(h, out ggcNodeIdx, out ggcPrefix, out ggcSuffix) &&
+                !string.IsNullOrEmpty(ggcSuffix))
+            {
+                parentKey = "ggc-cluster:" + ggcSuffix;
+                return;
+            }
 
             int lastDot = h.LastIndexOf('.');
             if (lastDot <= 0) return;
@@ -1835,12 +1893,20 @@ namespace NetPulse.Bypass
 
         private Socket EstablishOutboundSocket(string targetHost, int targetPort, bool isDomestic, int ipOffset = 0)
         {
+            return EstablishOutboundSocket(targetHost, targetPort, isDomestic, ipOffset, 0, CancellationToken.None);
+        }
+
+        private Socket EstablishOutboundSocket(string targetHost, int targetPort, bool isDomestic, int ipOffset, int timeoutOverrideMs, CancellationToken outerCt)
+        {
             if (IsSelfTarget(targetHost, targetPort))
             {
                 Interlocked.Increment(ref _selfLoopBlockedCount);
                 return null;
             }
-            int directTimeoutMs = (_profile == BypassProfile.L3RelayBridge) ? 1200 : 3500;
+            if (outerCt.IsCancellationRequested) return null;
+            int directTimeoutMs = timeoutOverrideMs > 0
+                ? timeoutOverrideMs
+                : ((_profile == BypassProfile.L3RelayBridge) ? 1200 : (DohResolver.IsClusterPinnedGgcHost(targetHost) ? 1800 : 3500));
             if (!isDomestic && ipOffset == 0 && _profile == BypassProfile.L3RelayBridge && L3RelayManager.GetCandidateRelays().Count > 0)
             {
                 Socket relaySock = L3RelayManager.ConnectViaRelayCascade(targetHost, targetPort, 2400);
@@ -1851,12 +1917,57 @@ namespace NetPulse.Bypass
                 }
             }
 
-            Socket direct = DialDirectWithHappyEyeballs(targetHost, targetPort, directTimeoutMs, isDomestic, ipOffset);
+            Socket direct = DialDirectWithHappyEyeballs(targetHost, targetPort, directTimeoutMs, isDomestic, ipOffset, outerCt);
             if (direct != null)
             {
                 ConfigureHighSpeedSocket(direct);
             }
             return direct;
+        }
+
+        private static Socket TryDialHealthyGgcSiblingSocket(string hostHint, int targetPort, uint deadIp4, int timeoutMs, CancellationToken ct)
+        {
+            if (string.IsNullOrEmpty(hostHint) || !DohResolver.IsClusterPinnedGgcHost(hostHint))
+                return null;
+            uint siblingIp4;
+            if (!DohResolver.TryPickHealthyGgcSiblingIp(hostHint, deadIp4, out siblingIp4) || siblingIp4 == 0u || siblingIp4 == deadIp4)
+                return null;
+            IPAddress sip = new IPAddress(new byte[]
+            {
+                (byte)((siblingIp4 >> 24) & 0xFFu),
+                (byte)((siblingIp4 >> 16) & 0xFFu),
+                (byte)((siblingIp4 >> 8) & 0xFFu),
+                (byte)(siblingIp4 & 0xFFu)
+            });
+            Socket s = TryConnectSingleIp(sip, targetPort, Math.Max(400, timeoutMs), ct, hostHint);
+            if (s != null) ConfigureHighSpeedSocket(s);
+            return s;
+        }
+
+        private static uint TryGetRemoteIpv4HostOrder(Socket sock)
+        {
+            if (sock == null) return 0u;
+            try
+            {
+                var rep = sock.RemoteEndPoint as IPEndPoint;
+                if (rep != null && rep.AddressFamily == AddressFamily.InterNetwork && !IsPrivateOrLocalIp(rep.Address))
+                    return PolymorphicStealthCodec.Ipv4AddressToUint(rep.Address);
+            }
+            catch { }
+            return 0u;
+        }
+
+        private static string TryGetRemoteIpString(Socket sock)
+        {
+            if (sock == null) return null;
+            try
+            {
+                var rep = sock.RemoteEndPoint as IPEndPoint;
+                if (rep != null && rep.Address != null && !IsPrivateOrLocalIp(rep.Address))
+                    return rep.Address.ToString();
+            }
+            catch { }
+            return null;
         }
 
         private bool HandleSocks5UdpAssociate(Socket clientTcp, NetworkStream clientStream, string clientDstHint, int clientPortHint)
@@ -2886,6 +2997,10 @@ namespace NetPulse.Bypass
                             int tgDc = isDomestic ? 0 : TelegramWssFront.DetectTelegramDc(targetHost);
                             bool deferTelegramConnect = tgDc > 0 && (targetPort == 443 || targetPort == 80 || targetPort == 5222);
                             Socket preConnectedRemote = deferTelegramConnect ? null : EstablishOutboundSocket(targetHost, targetPort, isDomestic);
+                            if (preConnectedRemote == null && !deferTelegramConnect && !isDomestic && DohResolver.IsClusterPinnedGgcHost(targetHost))
+                            {
+                                preConnectedRemote = TryDialHealthyGgcSiblingSocket(targetHost, targetPort, 0u, 1500, CancellationToken.None);
+                            }
 
                             if (preConnectedRemote == null && tgDc == 0)
                             {
@@ -4089,12 +4204,19 @@ namespace NetPulse.Bypass
                                  IsGoogleOrYouTubeProxyRaceHost(desyncHostHint) && !IsLoopbackTargetHost(targetHost))
                         {
                             Socket primarySock = remoteSocket;
+                            uint primaryIp4 = TryGetRemoteIpv4HostOrder(primarySock);
                             remoteSocket = null;
+
+                            // EU/global Google GGCs need slightly more headroom than local 5-15ms ISP GGCs so all 5 parallel legs finish.
+                            int ggcRaceBudgetMs = (DohResolver.IsClusterPinnedGgcHost(desyncHostHint) &&
+                                primaryIp4 != 0u && ((primaryIp4 >> 24) & 0xFFu) != 95u)
+                                ? 1600
+                                : WintunHybridEngine.GgcParallelRaceBudgetMs;
 
                             UserspaceDesyncStrategy winningStrat;
                             Socket raceWinner = TryRaceGgcTlsHandshake(
                                 primarySock, targetHost, targetPort, desyncHostHint,
-                                firstPacket, firstLen, WintunHybridEngine.GgcParallelRaceBudgetMs,
+                                firstPacket, firstLen, ggcRaceBudgetMs,
                                 out winningStrat, out ggcInitialReply, out ggcInitialReplyLen);
 
                             if (raceWinner != null)
@@ -4103,15 +4225,26 @@ namespace NetPulse.Bypass
                                 pipeUsStrategy = winningStrat;
                                 retryFirstHello = null;
                                 initialReplyValidated = true;
+                                string winIpStr = TryGetRemoteIpString(raceWinner);
                                 RecordUserspaceStrategySuccess(desyncHostHint, winningStrat);
                                 IspStrategyCore.RecordProvisionalSuccess(
-                                    desyncHostHint, null, BidirectionalSaeaPipe.MapUserspaceToKernelStrategy(winningStrat));
+                                    desyncHostHint, winIpStr, BidirectionalSaeaPipe.MapUserspaceToKernelStrategy(winningStrat));
                             }
                             else
                             {
                                 pipeUsStrategy = RecordUserspaceStrategyFailure(
                                     desyncHostHint, pipeUsStrategy);
-                                remoteSocket = EstablishOutboundSocket(targetHost, targetPort, isDomestic, 3);
+                                if (primaryIp4 != 0u && DohResolver.IsClusterPinnedGgcHost(desyncHostHint))
+                                {
+                                    DohResolver.MarkGgcSiblingDead(primaryIp4, 90);
+                                    DohResolver.RecordPopHealthFeedback(primaryIp4, -1, true);
+                                    IspStrategyCore.RecordBlackholedTcp443Ip(primaryIp4, desyncHostHint);
+                                }
+                                remoteSocket = TryDialHealthyGgcSiblingSocket(desyncHostHint, targetPort, primaryIp4, 1500, CancellationToken.None);
+                                if (remoteSocket == null)
+                                {
+                                    remoteSocket = EstablishOutboundSocket(targetHost, targetPort, isDomestic, 3, 1500, CancellationToken.None);
+                                }
                                 if (remoteSocket == null)
                                 {
                                     if (pooledFirstPacket != null)
@@ -4505,7 +4638,9 @@ namespace NetPulse.Bypass
             int remainingLegs = legCount;
             int eventRefs = legCount + 1;
             var doneEvent = new ManualResetEventSlim(false);
-            long deadlineTicks = DateTime.UtcNow.AddMilliseconds(Math.Max(600, timeoutMs)).Ticks;
+            var raceCts = new CancellationTokenSource();
+            int clampedBudgetMs = Math.Max(600, timeoutMs);
+            long deadlineTicks = DateTime.UtcNow.AddMilliseconds(clampedBudgetMs).Ticks;
 
             for (int i = 0; i < legCount; i++)
             {
@@ -4524,9 +4659,9 @@ namespace NetPulse.Bypass
                         else
                         {
                             int remConnMs = (int)Math.Max(200, (deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
-                            if (remConnMs > 250)
+                            if (remConnMs > 250 && !raceCts.IsCancellationRequested)
                             {
-                                sock = EstablishOutboundSocket(targetHost, targetPort, false, legIdx);
+                                sock = EstablishOutboundSocket(targetHost, targetPort, false, legIdx, Math.Min(remConnMs, 1000), raceCts.Token);
                             }
                         }
 
@@ -4549,7 +4684,7 @@ namespace NetPulse.Bypass
 
                         recvBuf = RentPumpBuffer();
                         int totalRead = 0;
-                        while (totalRead < 5)
+                        while (totalRead < 6)
                         {
                             int remMs = (int)((deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
                             if (remMs <= 30) break;
@@ -4563,8 +4698,8 @@ namespace NetPulse.Bypass
                             totalRead += n;
                         }
 
-                        bool validServerHello = totalRead >= 5 &&
-                            recvBuf[0] == 0x16 && recvBuf[1] == 0x03 &&
+                        bool validServerHello = totalRead >= 6 &&
+                            recvBuf[0] == 0x16 && recvBuf[1] == 0x03 && recvBuf[5] == 0x02 &&
                             !TlsDpiSplitter.LooksLikeFatalTlsAlert(recvBuf, totalRead) &&
                             !TlsDpiSplitter.LooksLikeIspBlockRedirect(recvBuf, totalRead);
 
@@ -4584,6 +4719,7 @@ namespace NetPulse.Bypass
                             if (wonThisLeg)
                             {
                                 recvBuf = null;
+                                try { raceCts.Cancel(); } catch { }
                                 try { doneEvent.Set(); } catch { }
                             }
                         }
@@ -4612,6 +4748,7 @@ namespace NetPulse.Bypass
                         }
                         if (Interlocked.Decrement(ref eventRefs) == 0)
                         {
+                            try { raceCts.Dispose(); } catch { }
                             try { doneEvent.Dispose(); } catch { }
                         }
                     }
@@ -4620,9 +4757,10 @@ namespace NetPulse.Bypass
 
             try
             {
-                doneEvent.Wait(Math.Max(600, timeoutMs));
+                doneEvent.Wait(clampedBudgetMs);
             }
             catch { }
+            try { raceCts.Cancel(); } catch { }
 
             Socket winnerSocket = null;
             lock (raceLock)
@@ -4649,6 +4787,7 @@ namespace NetPulse.Bypass
 
             if (Interlocked.Decrement(ref eventRefs) == 0)
             {
+                try { raceCts.Dispose(); } catch { }
                 try { doneEvent.Dispose(); } catch { }
             }
 
@@ -4711,13 +4850,19 @@ namespace NetPulse.Bypass
 
         public static Socket DialDirectWithHappyEyeballs(string targetHost, int targetPort, int timeoutMs, bool isDomestic, int ipOffset)
         {
+            return DialDirectWithHappyEyeballs(targetHost, targetPort, timeoutMs, isDomestic, ipOffset, CancellationToken.None);
+        }
+
+        public static Socket DialDirectWithHappyEyeballs(string targetHost, int targetPort, int timeoutMs, bool isDomestic, int ipOffset, CancellationToken outerCt)
+        {
+            if (outerCt.IsCancellationRequested) return null;
             var budgetSw = Stopwatch.StartNew();
-            IPAddress[] addresses = ResolveAddressesForTarget(targetHost, Math.Min(timeoutMs, 1800), isDomestic);
-            if (addresses == null || addresses.Length == 0) return null;
-            int remainingTimeoutMs = Math.Max(1800, timeoutMs - (int)budgetSw.ElapsedMilliseconds);
+            IPAddress[] addresses = ResolveAddressesForTarget(targetHost, Math.Min(timeoutMs, 1500), isDomestic);
+            if (addresses == null || addresses.Length == 0 || outerCt.IsCancellationRequested) return null;
+            int remainingTimeoutMs = Math.Max(400, timeoutMs - (int)budgetSw.ElapsedMilliseconds);
 
             // Prioritize healthy IPv4s first for reliable sub-25ms direct carrier routing;
-            // deprioritize known blackholed TCP:443 IPv4s behind healthy candidates so Happy Eyeballs never stalls.
+            // deprioritize known blackholed TCP:443 IPv4s (with hostHint so shared Google/CDN entries match!)
             var ordered = new List<IPAddress>(addresses.Length);
             List<IPAddress> blackholedV4 = null;
             for (int i = 0; i < addresses.Length; i++)
@@ -4727,7 +4872,7 @@ namespace NetPulse.Bypass
                     if (targetPort == 443 && !isDomestic && !IsPrivateOrLocalIp(addresses[i]))
                     {
                         uint v4 = PolymorphicStealthCodec.Ipv4AddressToUint(addresses[i]);
-                        if (v4 != 0 && IspStrategyCore.IsBlackholedTcp443Ip(v4))
+                        if (v4 != 0 && (IspStrategyCore.IsBlackholedTcp443Ip(v4, targetHost) || DohResolver.IsGgcSiblingKnownDead(v4)))
                         {
                             if (blackholedV4 == null) blackholedV4 = new List<IPAddress>(2);
                             blackholedV4.Add(addresses[i]);
@@ -4768,7 +4913,7 @@ namespace NetPulse.Bypass
             }
             if (ordered.Count == 1 && !isTelegramTarget)
             {
-                return TryConnectSingleIp(ordered[0], targetPort, remainingTimeoutMs, CancellationToken.None);
+                return TryConnectSingleIp(ordered[0], targetPort, remainingTimeoutMs, outerCt, targetHost);
             }
 
             // Race up to 4 attempts with Happy Eyeballs 120ms stagger;
@@ -4797,7 +4942,7 @@ namespace NetPulse.Bypass
             Socket winner = null;
             object lockObj = new object();
             var winEvent = new ManualResetEventSlim(false);
-            var cts = new CancellationTokenSource();
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
             int pending = raceCount;
             int raceRefs = 1;
             Action releaseDialHandles = () =>
@@ -4831,7 +4976,7 @@ namespace NetPulse.Bypass
                     try
                     {
                         if (cts.IsCancellationRequested || winEvent.IsSet) return;
-                        s = TryConnectSingleIp(candidateIp, targetPort, attemptTimeoutMs, cts.Token);
+                        s = TryConnectSingleIp(candidateIp, targetPort, attemptTimeoutMs, cts.Token, targetHost);
                         if (s != null)
                         {
                             lock (lockObj)
@@ -4871,7 +5016,7 @@ namespace NetPulse.Bypass
             return winner;
         }
 
-        private static Socket TryConnectSingleIp(IPAddress ip, int targetPort, int timeoutMs, CancellationToken ct)
+        private static Socket TryConnectSingleIp(IPAddress ip, int targetPort, int timeoutMs, CancellationToken ct, string hostHint = null)
         {
             Socket sock = null;
             ushort trackedPort = 0;
@@ -4902,9 +5047,9 @@ namespace NetPulse.Bypass
                             byte[] b = ip.GetAddressBytes();
                             uint v4 = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
                             DohResolver.RecordPopHealthFeedback(v4, -1, true);
-                            if (targetPort == 443 && timeoutMs >= 1200 && !IsPrivateOrLocalIp(ip))
+                            if (targetPort == 443 && timeoutMs >= 1000 && !IsPrivateOrLocalIp(ip))
                             {
-                                IspStrategyCore.RecordBlackholedTcp443Ip(v4, null);
+                                IspStrategyCore.RecordBlackholedTcp443Ip(v4, hostHint);
                             }
                         }
                         SafeCloseOutboundSocket(sock, trackedPort);
@@ -4933,7 +5078,7 @@ namespace NetPulse.Bypass
                     DohResolver.RecordPopHealthFeedback(v4, -1, true);
                     if (targetPort == 443 && se.SocketErrorCode == SocketError.ConnectionReset && !IsPrivateOrLocalIp(ip))
                     {
-                        IspStrategyCore.RecordBlackholedTcp443Ip(v4, null);
+                        IspStrategyCore.RecordBlackholedTcp443Ip(v4, hostHint);
                     }
                 }
                 SafeCloseOutboundSocket(sock, trackedPort);
@@ -5317,6 +5462,9 @@ namespace NetPulse.Bypass
             private long _remoteBytesForwarded;
             private long _clientAppBytesForwarded;
             private long _lastRemoteDataTicks;
+            private long _pipeEstablishedUtcTicks;
+            private volatile string _remoteIpStr;
+            private int _postTlsOutcomeReported;
             private int _midStreamThrottleReported;
             private int _aborted;
             private int _halfClosed;
@@ -5333,6 +5481,7 @@ namespace NetPulse.Bypass
                 _owner = owner;
                 _clientSocket = clientSocket;
                 _remoteSocket = remoteSocket;
+                _remoteIpStr = TryGetRemoteIpString(remoteSocket);
                 _targetHost = targetHost;
                 _targetPort = targetPort;
                 _strategyHost = strategyHost;
@@ -5341,8 +5490,9 @@ namespace NetPulse.Bypass
                 _usStrategy = usStrategy;
                 _retryFirstHello = retryFirstHello;
                 _isDomestic = isDomestic;
-                _maxRetries = (_retryFirstHello != null) ? (_useUserspaceV4 ? 4 : 1) : 0;
+                _maxRetries = (_retryFirstHello != null) ? (_useUserspaceV4 ? 3 : 1) : 0;
                 _firstReplyValidated = initialReplyValidated ? 1 : 0;
+                if (initialReplyValidated) _pipeEstablishedUtcTicks = DateTime.UtcNow.Ticks;
                 _id = Interlocked.Increment(ref owner._nextPipeId);
                 owner._activeCloseCallbacks[_id] = AbortBoth;
                 owner._activePipes[_id] = this;
@@ -5384,8 +5534,8 @@ namespace NetPulse.Bypass
             {
                 int r = Volatile.Read(ref _retryCount);
                 if (IsLoopbackTargetHost(_targetHost)) return 700;
-                if (IsGoogleVideoHost(_strategyHost)) return r == 0 ? 1500 : 1800;
-                return r == 0 ? 1500 : (r == 1 ? 1800 : 2200);
+                if (IsGoogleVideoHost(_strategyHost)) return r == 0 ? 950 : (r == 1 ? 1200 : 1400);
+                return r == 0 ? 1200 : (r == 1 ? 1500 : 1800);
             }
 
             public void Start()
@@ -5489,8 +5639,27 @@ namespace NetPulse.Bypass
                 if (bytes <= 0 || Volatile.Read(ref _firstReplyValidated) != 1 || !_useUserspaceV4 || string.IsNullOrEmpty(_strategyHost))
                     return;
 
-                Interlocked.Add(ref _remoteBytesForwarded, bytes);
+                long total = Interlocked.Add(ref _remoteBytesForwarded, bytes);
                 Interlocked.Exchange(ref _lastRemoteDataTicks, DateTime.UtcNow.Ticks);
+                if (total >= IspStrategyCore.SustainedTransferMinBytes)
+                {
+                    ReportPostTlsOutcomeOnce(true);
+                }
+            }
+
+            private void ReportPostTlsOutcomeOnce(bool cleanTransfer)
+            {
+                if (!_useUserspaceV4 || string.IsNullOrEmpty(_strategyHost) || IsLoopbackTargetHost(_targetHost)) return;
+                if (Volatile.Read(ref _firstReplyValidated) != 1) return;
+                if (Interlocked.CompareExchange(ref _postTlsOutcomeReported, 1, 0) != 0) return;
+
+                long totalRx = Interlocked.Read(ref _remoteBytesForwarded);
+                long estTicks = Interlocked.Read(ref _pipeEstablishedUtcTicks);
+                int elapsedMs = estTicks > 0
+                    ? (int)Math.Max(0, Math.Min(int.MaxValue, (DateTime.UtcNow.Ticks - estTicks) / TimeSpan.TicksPerMillisecond))
+                    : 0;
+                IspStrategyCore.RecordPostTlsOutcome(
+                    _strategyHost, _remoteIpStr, (int)MapUserspaceToKernelStrategy(_usStrategy), cleanTransfer, totalRx, elapsedMs);
             }
 
             private void ReportMidStreamThrottleOnce()
@@ -5500,11 +5669,12 @@ namespace NetPulse.Bypass
                 long total = Interlocked.Read(ref _remoteBytesForwarded);
                 if (total < 10240 || total > 73728) return;
                 if (Interlocked.CompareExchange(ref _midStreamThrottleReported, 1, 0) != 0) return;
+                if (!_owner.RecordMidStreamThrottleStrikeAndCheckConfirmed(_strategyHost)) return;
 
                 _owner.DemoteUserspaceStrategyOnMidStreamThrottle(_strategyHost, _usStrategy);
                 if (!IsLoopbackTargetHost(_targetHost))
                 {
-                    IspStrategyCore.RecordMidStreamThrottle(_strategyHost, null, MapUserspaceToKernelStrategy(_usStrategy));
+                    IspStrategyCore.RecordMidStreamThrottle(_strategyHost, _remoteIpStr, MapUserspaceToKernelStrategy(_usStrategy));
                 }
             }
 
@@ -5518,6 +5688,7 @@ namespace NetPulse.Bypass
                 }
                 if (Interlocked.CompareExchange(ref _firstReplyValidated, 1, 0) == 0)
                 {
+                    Interlocked.Exchange(ref _pipeEstablishedUtcTicks, DateTime.UtcNow.Ticks);
                     DisarmFirstReplyWatchdog(true);
                     _retryFirstHello = null;
                     if (!string.IsNullOrEmpty(_strategyHost))
@@ -5527,7 +5698,7 @@ namespace NetPulse.Bypass
                             _owner.RecordUserspaceStrategySuccess(_strategyHost, _usStrategy);
                             if (!IsLoopbackTargetHost(_targetHost))
                             {
-                                IspStrategyCore.RecordProvisionalSuccess(_strategyHost, null, MapUserspaceToKernelStrategy(_usStrategy));
+                                IspStrategyCore.RecordProvisionalSuccess(_strategyHost, _remoteIpStr, MapUserspaceToKernelStrategy(_usStrategy));
                             }
                         }
                         else
@@ -5623,23 +5794,24 @@ namespace NetPulse.Bypass
                         _remoteSocket = null;
                     }
                     bool prevWasRst = Interlocked.Exchange(ref _lastFirstReplyWasRst, 0) != 0;
-                    // Separate active TCP RST from slow handshake timeouts: only blackhole on RST (>=2) or repeated timeouts (>=3)
-                    if (_targetPort == 443 && oldRemote != null && !IsLoopbackTargetHost(_targetHost) &&
-                        ((prevWasRst && attempt >= 2) || attempt >= 3))
+                    uint deadIp4 = 0u;
+                    // Separate active TCP RST from slow handshake timeouts: penalize POP health on failure,
+                    // quarantine degraded GGC siblings on >=2 fails, and blackhole TCP:443 on RST (>=2) or repeated timeout (>=2).
+                    if (_targetPort == 443 && oldRemote != null && !IsLoopbackTargetHost(_targetHost))
                     {
-                        try
+                        deadIp4 = TryGetRemoteIpv4HostOrder(oldRemote);
+                        if (deadIp4 != 0u)
                         {
-                            var rep = oldRemote.RemoteEndPoint as IPEndPoint;
-                            if (rep != null && rep.AddressFamily == AddressFamily.InterNetwork && !IsPrivateOrLocalIp(rep.Address))
+                            DohResolver.RecordPopHealthFeedback(deadIp4, -1, true);
+                            if (prevWasRst || attempt >= 2)
                             {
-                                uint deadIp4 = PolymorphicStealthCodec.Ipv4AddressToUint(rep.Address);
-                                if (deadIp4 != 0)
-                                {
-                                    IspStrategyCore.RecordBlackholedTcp443Ip(deadIp4, _strategyHost);
-                                }
+                                IspStrategyCore.RecordBlackholedTcp443Ip(deadIp4, _strategyHost);
+                            }
+                            if (attempt >= 2 && DohResolver.IsClusterPinnedGgcHost(_strategyHost))
+                            {
+                                DohResolver.MarkGgcSiblingDead(deadIp4, 90);
                             }
                         }
-                        catch { }
                     }
                     SafeCloseOutboundSocket(oldRemote);
 
@@ -5663,7 +5835,14 @@ namespace NetPulse.Bypass
                     try
                     {
                         int ipShift = (attempt <= 1) ? 0 : (attempt - 1);
-                        newRemote = _owner.EstablishOutboundSocket(_targetHost, _targetPort, _isDomestic, ipShift);
+                        if (attempt >= 2 && DohResolver.IsClusterPinnedGgcHost(_strategyHost))
+                        {
+                            newRemote = TryDialHealthyGgcSiblingSocket(_strategyHost, _targetPort, deadIp4, 1200, CancellationToken.None);
+                        }
+                        if (newRemote == null)
+                        {
+                            newRemote = _owner.EstablishOutboundSocket(_targetHost, _targetPort, _isDomestic, ipShift, 1500, CancellationToken.None);
+                        }
                         if (newRemote == null)
                         {
                             continue;
@@ -5705,6 +5884,7 @@ namespace NetPulse.Bypass
                                 return false;
                             }
                             _remoteSocket = newRemote;
+                            _remoteIpStr = TryGetRemoteIpString(newRemote);
                             _c2r.Dst = newRemote;
                             _r2c.Src = newRemote;
                         }
@@ -5807,6 +5987,7 @@ namespace NetPulse.Bypass
                         if (ReferenceEquals(dstSocket, _clientSocket))
                         {
                             ReportMidStreamThrottleOnce();
+                            ReportPostTlsOutcomeOnce(false);
                         }
                         else if (ReferenceEquals(dstSocket, _c2r.Dst) && IsGoogleVideoHost(_strategyHost))
                         {
@@ -5818,6 +5999,7 @@ namespace NetPulse.Bypass
                                 (DateTime.UtcNow.Ticks - lastTicks) >= TimeSpan.FromMilliseconds(4500).Ticks)
                             {
                                 ReportMidStreamThrottleOnce();
+                                ReportPostTlsOutcomeOnce(false);
                             }
                         }
                     }
@@ -5833,6 +6015,10 @@ namespace NetPulse.Bypass
 
                 if (Interlocked.Increment(ref _directionsDone) >= 2)
                 {
+                    if (!error && Volatile.Read(ref _aborted) == 0)
+                    {
+                        ReportPostTlsOutcomeOnce(true);
+                    }
                     DisarmFirstReplyWatchdog(true);
                     Action ignored;
                     BidirectionalSaeaPipe ignoredPipe;

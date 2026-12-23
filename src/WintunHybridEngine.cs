@@ -29,7 +29,7 @@ namespace NetPulse.Bypass
     /// </summary>
     public sealed class WintunHybridEngine : IDisposable
     {
-        public const string EngineVersion = "2.5.2";
+        public const string EngineVersion = "2.5.3";
         public static string GetEngineVersion() { return EngineVersion; }
 
         public const string AdapterName = "NetPulse Tunnel";
@@ -372,6 +372,8 @@ namespace NetPulse.Bypass
         internal const int LocalIspGgcPostTlsStallThresholdMs = 3500;
         internal const int LocalIspGgcRetryStallThresholdMs = 4500;
         internal const int LocalIspGgcReusedPostTlsStallThresholdMs = 6000;
+        internal const int ActiveStreamIdleStallThresholdMs = 15000;
+        internal const int ActiveUploadGraceMs = 1500;
         internal const long LocalIspGgcReusedMinRxBytes = 262144;
         internal const int LocalIspGgcReusedMinResponses = 4;
         internal const int LocalIspGgcRetryStallWindowMs = 10000;
@@ -384,6 +386,8 @@ namespace NetPulse.Bypass
         private const long LocalIspGgcPostTlsStallThresholdTicks = LocalIspGgcPostTlsStallThresholdMs * TimeSpan.TicksPerMillisecond;
         private const long LocalIspGgcRetryStallThresholdTicks = LocalIspGgcRetryStallThresholdMs * TimeSpan.TicksPerMillisecond;
         private const long LocalIspGgcReusedPostTlsStallThresholdTicks = LocalIspGgcReusedPostTlsStallThresholdMs * TimeSpan.TicksPerMillisecond;
+        private const long ActiveStreamIdleStallThresholdTicks = ActiveStreamIdleStallThresholdMs * TimeSpan.TicksPerMillisecond;
+        private const long ActiveUploadGraceTicks = ActiveUploadGraceMs * TimeSpan.TicksPerMillisecond;
         private const long LocalIspGgcRetryStallWindowTicks = LocalIspGgcRetryStallWindowMs * TimeSpan.TicksPerMillisecond;
         private static readonly long SingleRecordOnlyHostTtlTicks = TimeSpan.FromMinutes(SingleRecordOnlyHostTtlMinutes).Ticks;
         private static readonly long Dead443ClusterParentTtlTicks = TimeSpan.FromMinutes(30).Ticks;
@@ -1585,10 +1589,18 @@ namespace NetPulse.Bypass
                         using (var proc = Process.GetCurrentProcess())
                         {
                             ProcessPriorityClass curPrio = proc.PriorityClass;
-                            if (curPrio != ProcessPriorityClass.High && curPrio != ProcessPriorityClass.RealTime)
+                            if (curPrio != ProcessPriorityClass.AboveNormal &&
+                                curPrio != ProcessPriorityClass.High &&
+                                curPrio != ProcessPriorityClass.RealTime)
                             {
                                 _savedProcessPriority = curPrio;
-                                proc.PriorityClass = ProcessPriorityClass.High;
+                                proc.PriorityClass = ProcessPriorityClass.AboveNormal;
+                                _elevatedProcessPriority = true;
+                            }
+                            else if (curPrio == ProcessPriorityClass.High)
+                            {
+                                _savedProcessPriority = ProcessPriorityClass.Normal;
+                                proc.PriorityClass = ProcessPriorityClass.AboveNormal;
                                 _elevatedProcessPriority = true;
                             }
                         }
@@ -1785,7 +1797,8 @@ namespace NetPulse.Bypass
                     {
                         using (var proc = Process.GetCurrentProcess())
                         {
-                            if (proc.PriorityClass == ProcessPriorityClass.High)
+                            if (proc.PriorityClass == ProcessPriorityClass.High ||
+                                proc.PriorityClass == ProcessPriorityClass.AboveNormal)
                                 proc.PriorityClass = _savedProcessPriority;
                         }
                         _elevatedProcessPriority = false;
@@ -5144,6 +5157,11 @@ namespace NetPulse.Bypass
 
         internal static bool ShouldStripWintunDnsQuery(string qname, ushort qtype, bool hasGlobalIpv6, bool ispGameThrottling)
         {
+            return ShouldStripWintunDnsQuery(qname, qtype, hasGlobalIpv6, ispGameThrottling, IsAnyInstanceRunning);
+        }
+
+        internal static bool ShouldStripWintunDnsQuery(string qname, ushort qtype, bool hasGlobalIpv6, bool ispGameThrottling, bool forceStripForeignAaaa)
+        {
             WinDivertEngine.DnsQueryAction action = WinDivertEngine.ClassifyOutboundDnsQuery(
                 qname, qtype, hasGlobalIpv6, ispGameThrottling, false);
             if (action == WinDivertEngine.DnsQueryAction.StripEmptyNoError)
@@ -5162,10 +5180,9 @@ namespace NetPulse.Bypass
                 return false;
             }
 
-            // V2.3.3 Wintun DNS strip:
-            // - Strip AAAA (28) ONLY when confirmed no global IPv6 connectivity (never while unprobed on cold start!).
-            // - Scope HTTPS (65) & SVCB (64) stripping strictly to DohResolver.ShouldStripSvcbHttpsRecord(qname).
-            if (qtype == 28 && !hasGlobalIpv6)
+            // Wintun is IPv4-only: always return StripEmptyNoError for AAAA (28) on foreign bypass domains
+            // while Wintun is active so traffic never leaks over native IPv6!
+            if (qtype == 28 && (!hasGlobalIpv6 || forceStripForeignAaaa))
                 return true;
             if ((qtype == 65 || qtype == 64) && DohResolver.ShouldStripSvcbHttpsRecord(qname))
                 return true;
@@ -5281,8 +5298,9 @@ namespace NetPulse.Bypass
                 out txId, out qname, out qtype, out qclass) || qclass != 1)
                 return;
 
-            // Fast-path 1 (<0.1ms): Strip HTTPS (65) / SVCB (64) on scoped targets and AAAA (28) only when confirmed no IPv6
-            if (ShouldStripWintunDnsQuery(qname, qtype, HasGlobalIpv6OrUnprobed(), WinDivertEngine.IspGameThrottlingDetected))
+            // Fast-path 1 (<0.1ms): Strip HTTPS (65) / SVCB (64) on scoped targets and ALWAYS strip AAAA (28)
+            // on foreign bypass domains while Wintun is active (prevents IPv6 bypass leaks).
+            if (ShouldStripWintunDnsQuery(qname, qtype, HasGlobalIpv6OrUnprobed(), WinDivertEngine.IspGameThrottlingDetected, true))
             {
                 byte[] emptyWire = PacketDesyncCodec.BuildEmptyNoErrorDnsWire(rxBuf, pkt.PayloadOffset, pkt.PayloadLength);
                 if (emptyWire != null)
@@ -5730,7 +5748,7 @@ namespace NetPulse.Bypass
                     if (!PacketDesyncCodec.TryParseDnsQuery(query, 0, msgLen, out txId, out qname, out qtype, out qclass) || qclass != 1)
                         return;
 
-                    if (ShouldStripWintunDnsQuery(qname, qtype, HasGlobalIpv6OrUnprobed(), WinDivertEngine.IspGameThrottlingDetected))
+                    if (ShouldStripWintunDnsQuery(qname, qtype, HasGlobalIpv6OrUnprobed(), WinDivertEngine.IspGameThrottlingDetected, true))
                     {
                         byte[] emptyTcpWire = PacketDesyncCodec.BuildEmptyNoErrorDnsWire(query, 0, msgLen);
                         if (emptyTcpWire != null && emptyTcpWire.Length >= 12)
@@ -6083,42 +6101,34 @@ namespace NetPulse.Bypass
 
                 bool isLocalIspGgc = Volatile.Read(ref _isLocalIspGgcBridge) != 0;
                 bool isMidVideoGlobalStall = false;
+                long totalRx = Interlocked.Read(ref _remoteBytesForwarded);
+                int totalResp = Volatile.Read(ref _postTlsRemoteResponsesReceived);
+                // Protect active streaming/SABR POST /videoplayback uploads and live playback:
+                // - Never abort while client is actively sending body/H2 frames within the last 1500ms.
+                // - Once sustained RX/responses exist, switch to a 15s ZERO-progress idle timeout instead of 3.5-6s wall-clock!
+                if (lastSend > awaitSince && (nowTicks - lastSend) < ActiveUploadGraceTicks)
+                    return false;
+
+                long lastProgressTicks = Math.Max(awaitSince, Math.Max(lastRecv, lastSend));
                 long thresholdTicks;
-                if (isLocalIspGgc)
+                bool isActiveStream = totalRx >= PostTlsStallMaxRxBytes || totalResp > LocalIspGgcReusedMinResponses;
+                if (isActiveStream)
                 {
-                    // Local ISP GGC: protect heavily-reused live video streams (>=256KB & >4 responses)
-                    // up to 6000ms; fresh sockets abort cold-SABR misses at 3500ms (4500ms on retry within 10s).
-                    bool isHeavilyReused = Interlocked.Read(ref _remoteBytesForwarded) >= LocalIspGgcReusedMinRxBytes &&
-                        Volatile.Read(ref _postTlsRemoteResponsesReceived) > LocalIspGgcReusedMinResponses;
-                    if (isHeavilyReused)
-                    {
-                        thresholdTicks = LocalIspGgcReusedPostTlsStallThresholdTicks;
-                    }
-                    else
-                    {
-                        thresholdTicks = _owner.HasRecentLocalIspGgcStall(_dstIpHostOrder, nowTicks)
-                            ? LocalIspGgcRetryStallThresholdTicks
-                            : LocalIspGgcPostTlsStallThresholdTicks;
-                    }
+                    if (!isLocalIspGgc) isMidVideoGlobalStall = true;
+                    thresholdTicks = ActiveStreamIdleStallThresholdTicks;
+                }
+                else if (isLocalIspGgc)
+                {
+                    thresholdTicks = _owner.HasRecentLocalIspGgcStall(_dstIpHostOrder, nowTicks)
+                        ? LocalIspGgcRetryStallThresholdTicks
+                        : LocalIspGgcPostTlsStallThresholdTicks;
                 }
                 else
                 {
-                    // Global Google GGC (74.125.*, 173.194.*, 208.117.224+, 172.253.*):
-                    // - Fresh/low-RX (<64KB && <=6 callbacks): abort at 4500ms (evict cache, NO dead-443 IP blacklist).
-                    // - Mid-video (>=64KB || >6 callbacks): abort at 6000ms without IP blacklisting.
-                    if (Interlocked.Read(ref _remoteBytesForwarded) >= PostTlsStallMaxRxBytes ||
-                        Volatile.Read(ref _postTlsRemoteResponsesReceived) > PostTlsStallMaxGlobalCallbacks)
-                    {
-                        isMidVideoGlobalStall = true;
-                        thresholdTicks = GlobalGgcMidVideoStallThresholdTicks;
-                    }
-                    else
-                    {
-                        thresholdTicks = PostTlsStallThresholdTicks;
-                    }
+                    thresholdTicks = PostTlsStallThresholdTicks;
                 }
 
-                if ((nowTicks - awaitSince) < thresholdTicks)
+                if ((nowTicks - lastProgressTicks) < thresholdTicks)
                     return false;
                 if (Interlocked.CompareExchange(ref _postTlsStallReported, 1, 0) != 0)
                     return false;

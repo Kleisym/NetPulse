@@ -106,17 +106,47 @@ namespace NetPulse.Bypass
         /// flushes separate wire TCP segments instead of coalescing back-to-back Socket.Send() calls
         /// (which Thread.Yield() fails to prevent), without hitting 15.6ms Thread.Sleep(1) stalls.
         /// </summary>
+        private static int _activeMicroFlushes;
+
         public static void WaitMicroFlush(int microseconds)
         {
             if (microseconds <= 0) return;
-            // v2.4.0: Cap micro-flush spin tightly at 250us so parallel TLS handshakes never burn milliseconds of CPU spinning.
-            int clampedUs = microseconds > 250 ? 250 : microseconds;
-            long waitTicks = (StopwatchTicksPerSecond * clampedUs) / 1000000L;
-            if (waitTicks <= 0) waitTicks = 1;
-            long start = System.Diagnostics.Stopwatch.GetTimestamp();
-            while ((System.Diagnostics.Stopwatch.GetTimestamp() - start) < waitTicks)
+            // v2.5.3: Skip busy-spin under concurrent handshake bursts (>=4 callers) and bound iterations
+            // with cooperative Thread.Yield() so parallel Shorts legs never peg CPU cores.
+            int conc = Interlocked.Increment(ref _activeMicroFlushes);
+            try
             {
-                Thread.SpinWait(32);
+                if (conc >= 4)
+                {
+                    Thread.Yield();
+                    return;
+                }
+                int clampedUs = microseconds > 250 ? 250 : microseconds;
+                if (conc >= 2 && clampedUs > 100)
+                {
+                    clampedUs = 100;
+                }
+                long waitTicks = (StopwatchTicksPerSecond * clampedUs) / 1000000L;
+                if (waitTicks <= 0) waitTicks = 1;
+                long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                int maxIters = conc >= 2 ? 128 : 2048;
+                int iters = 0;
+                while ((System.Diagnostics.Stopwatch.GetTimestamp() - start) < waitTicks && iters < maxIters)
+                {
+                    iters++;
+                    if ((iters & 31) == 0)
+                    {
+                        Thread.Yield();
+                    }
+                    else
+                    {
+                        Thread.SpinWait(16);
+                    }
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _activeMicroFlushes);
             }
         }
 
@@ -1064,22 +1094,14 @@ namespace NetPulse.Bypass
                         byte preOobByte = PolymorphicStealthCodec.NextNonZeroOobByte();
                         socket.Send(new byte[] { preOobByte }, 0, 1, SocketFlags.OutOfBand);
                         WaitMicroFlush(250);
-                        SendAllSocket(socket, rec2[0], 0, rec2[0].Length);
-                        SendAllSocket(socket, rec2[1], 0, rec2[1].Length);
+                        SendTlsRecordChunked512(socket, rec2[0], false);
+                        SendTlsRecordChunked512(socket, rec2[1], false);
                         return detectedSni;
                     }
-                    if (rec2[0].Length > 2)
-                    {
-                        SendAllSocket(socket, rec2[0], 0, 2);
-                        SendAllSocket(socket, rec2[0], 2, rec2[0].Length - 2);
-                    }
-                    else
-                    {
-                        SendAllSocket(socket, rec2[0], 0, rec2[0].Length);
-                    }
+                    SendTlsRecordChunked512(socket, rec2[0], true);
                     byte oobByte = PolymorphicStealthCodec.NextNonZeroOobByte();
                     socket.Send(new byte[] { oobByte }, 0, 1, SocketFlags.OutOfBand);
-                    SendAllSocket(socket, rec2[1], 0, rec2[1].Length);
+                    SendTlsRecordChunked512(socket, rec2[1], false);
                     return detectedSni;
                 }
             }
@@ -1541,6 +1563,76 @@ namespace NetPulse.Bypass
                 }
             }
             return detectedSni;
+        }
+
+        private static void SendTlsRecordChunked512(Socket socket, byte[] rec, bool splitFirst2Bytes)
+        {
+            if (rec == null || rec.Length == 0) return;
+            if (rec.Length <= 5 || rec[0] != 0x16 || rec[1] != 0x03)
+            {
+                if (splitFirst2Bytes && rec.Length > 2)
+                {
+                    SendAllSocket(socket, rec, 0, 2);
+                    SendAllSocket(socket, rec, 2, rec.Length - 2);
+                }
+                else
+                {
+                    SendAllSocket(socket, rec, 0, rec.Length);
+                }
+                return;
+            }
+
+            int payloadLen = ((rec[3] & 0xFF) << 8) | (rec[4] & 0xFF);
+            int recEnd = 5 + payloadLen;
+            if (payloadLen <= 0 || recEnd > rec.Length)
+            {
+                if (splitFirst2Bytes && rec.Length > 2)
+                {
+                    SendAllSocket(socket, rec, 0, 2);
+                    SendAllSocket(socket, rec, 2, rec.Length - 2);
+                }
+                else
+                {
+                    SendAllSocket(socket, rec, 0, rec.Length);
+                }
+                return;
+            }
+
+            if (payloadLen <= MaxCompactRecordPayloadBytes)
+            {
+                if (splitFirst2Bytes && rec.Length > 2)
+                {
+                    SendAllSocket(socket, rec, 0, 2);
+                    SendAllSocket(socket, rec, 2, rec.Length - 2);
+                }
+                else
+                {
+                    SendAllSocket(socket, rec, 0, rec.Length);
+                }
+                return;
+            }
+
+            byte verMaj = rec[1];
+            byte verMin = rec[2];
+            int trailingLen = rec.Length - recEnd;
+            var subRecs = new List<byte[]>((payloadLen / MaxCompactRecordPayloadBytes) + 2);
+            AddMssSafeChunkedTlsRecords(
+                subRecs, verMaj, verMin, rec, 5, payloadLen,
+                trailingLen > 0 ? rec : null, recEnd, trailingLen);
+
+            for (int i = 0; i < subRecs.Count; i++)
+            {
+                byte[] sr = subRecs[i];
+                if (i == 0 && splitFirst2Bytes && sr.Length > 2)
+                {
+                    SendAllSocket(socket, sr, 0, 2);
+                    SendAllSocket(socket, sr, 2, sr.Length - 2);
+                }
+                else
+                {
+                    SendAllSocket(socket, sr, 0, sr.Length);
+                }
+            }
         }
 
         public static void SendAllSocket(Socket socket, byte[] buf, int offset, int count)

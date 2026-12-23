@@ -12,16 +12,16 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("NetPulse")]
-[assembly: AssemblyDescription("NetPulse 2.5.2 — HyperDesync Turbo Multi-Browser DPI Bypass, Instant YouTube/Shorts & Game Accelerator")]
+[assembly: AssemblyDescription("NetPulse 2.5.3 — HyperDesync Turbo Multi-Browser DPI Bypass, Instant YouTube/Shorts & Game Accelerator")]
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("NetPulse")]
 [assembly: AssemblyProduct("NetPulse")]
 [assembly: AssemblyCopyright("Copyright © 2026 NetPulse")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
-[assembly: AssemblyVersion("2.5.2.0")]
-[assembly: AssemblyFileVersion("2.5.2.0")]
-[assembly: AssemblyInformationalVersion("2.5.2")]
+[assembly: AssemblyVersion("2.5.3.0")]
+[assembly: AssemblyFileVersion("2.5.3.0")]
+[assembly: AssemblyInformationalVersion("2.5.3")]
 
 namespace NetPulse.Bypass
 {
@@ -437,7 +437,7 @@ namespace NetPulse.Bypass
             {
                 int curW, curIo;
                 ThreadPool.GetMinThreads(out curW, out curIo);
-                int minWorkers = Math.Max(64, UserspaceTcpStack.TargetMinThreads);
+                int minWorkers = UserspaceTcpStack.TargetMinThreads;
                 ThreadPool.SetMinThreads(Math.Max(curW, minWorkers), Math.Max(curIo, minWorkers));
             }
             catch { }
