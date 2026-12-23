@@ -1583,10 +1583,10 @@ namespace NetPulse.Bypass
                 }
                 if (!tldAlpha) continue;
 
-                // SLD must contain at least one ASCII letter and have sensible length
+                // SLD must contain at least one ASCII letter and reject truncated 1-char suffixes (e.g. "r.com" from "otm-r.com")
                 int sldStart = prevDot >= runStart ? (prevDot + 1) : runStart;
                 int sldLen = lastDot - sldStart;
-                if (sldLen < 1 || (labelLen == 2 && sldLen < 2)) continue;
+                if (sldLen < 2 || (runStart == offset && candLen < 6)) continue;
                 bool sldHasLetter = false;
                 for (int k = sldStart; k < lastDot; k++)
                 {

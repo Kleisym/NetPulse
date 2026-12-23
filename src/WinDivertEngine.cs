@@ -969,6 +969,7 @@ namespace NetPulse.Bypass
         private readonly WinDivertAddress[] _mainQuicBatchAddrs = new WinDivertAddress[2];
         private ProcessPriorityClass _savedProcessPriority = ProcessPriorityClass.Normal;
         private bool _elevatedProcessPriority;
+        private int _timerBoostHeld;
 
         private readonly ThreadBufferPool _tgPool = new ThreadBufferPool(64, 2048);
         private readonly byte[] _tgBatchBuf = new byte[131072];
@@ -1227,6 +1228,10 @@ namespace NetPulse.Bypass
             }
             catch { }
             NetworkAccelerator.ApplyProcessAntiThrottle();
+            if (Interlocked.CompareExchange(ref _timerBoostHeld, 1, 0) == 0)
+            {
+                try { NetworkAccelerator.AcquireTimerResolution(); } catch { }
+            }
 
             bool wasServiceRunningBefore = IsServiceRunning("WinDivert");
             TryRepairStaleWinDivertService(activeDir);
@@ -1985,6 +1990,10 @@ namespace NetPulse.Bypass
             if (Interlocked.Exchange(ref _instanceCountedRunning, 0) == 1)
             {
                 Interlocked.Decrement(ref _activeInstanceCount);
+            }
+            if (Interlocked.Exchange(ref _timerBoostHeld, 0) == 1)
+            {
+                try { NetworkAccelerator.ReleaseTimerResolution(); } catch { }
             }
 
             ShutdownHandle(_handle);
@@ -5023,7 +5032,22 @@ namespace NetPulse.Bypass
             KernelTlsStrategy failedStrat = (pending.TierUsed == 0)
                 ? KernelTlsStrategy.FakeLessCompactDisorder
                 : (pending.HasContStrategy ? pending.ContStrategyUsed : pending.StrategyUsed);
-            KernelTlsStrategy nextStrat = IspStrategyCore.RotateStrategyOnFailure(pending.Host, ipStr, failedStrat);
+            KernelTlsStrategy nextStrat;
+            if (alertDesc == 0x32 &&
+                (failedStrat == KernelTlsStrategy.ExactSeqBadAckSplit ||
+                 failedStrat == KernelTlsStrategy.ExactSeqNoAckFlagSplit ||
+                 failedStrat == KernelTlsStrategy.ExactSeqBadSumDisorder ||
+                 failedStrat == KernelTlsStrategy.SeqOverlapAndMultiFooling))
+            {
+                // Strict TLS 1.2/Envoy/GFE server returned decode_error (0x32): drop fakes immediately -> S5 FakeLessMicroInOrder!
+                IspStrategyCore.RotateStrategyOnFailure(pending.Host, ipStr, failedStrat);
+                nextStrat = KernelTlsStrategy.FakeLessMicroInOrder;
+                IspStrategyCore.RecordStrategySuccess(pending.Host, ipStr, nextStrat);
+            }
+            else
+            {
+                nextStrat = IspStrategyCore.RotateStrategyOnFailure(pending.Host, ipStr, failedStrat);
+            }
             Interlocked.Increment(ref _strategyRotationsCount);
 
             if (!pkt.IsIPv6 && pkt.IPv4SrcAddr != 0u)
@@ -5033,7 +5057,7 @@ namespace NetPulse.Bypass
 
             Log("Авто-DPI: TLS Fatal Alert (0x" + alertDesc.ToString("X2") + ") от " +
                 (string.IsNullOrEmpty(pending.Host) ? ipStr : pending.Host) +
-                " — ротация на " + nextStrat + " + HyperDesync.");
+                " — переход на " + nextStrat + " + HyperDesync.");
         }
 
         private void ObserveInboundServerHello(in ParsedPacket pkt, long nowTicks)

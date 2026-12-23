@@ -27,8 +27,8 @@ namespace NetPulse.Bypass
     }
 
     /// <summary>
-    /// NetPulse v2.5.1 Proprietary Dual-Layer HyperDesync Engine:
-    /// Selective Shadow-NAT TLS Record Re-Framer x Kernel L4 Desync + Silent ECMP Multi-Recipe Hedge
+    /// NetPulse v2.5.2 Proprietary Dual-Layer HyperDesync Engine (Hyper-Turbo Multi-Browser):
+    /// Selective Shadow-NAT TLS Record Re-Framer x Kernel L4 Desync + 3-Wave ECMP Multi-Recipe Hedge
     /// + Healthy GGC Sibling Failover + Zero-Parse 128KB Pooled IOCP Splice.
     /// Zero Wintun, zero NRPT, zero WARP, zero MITM/CA (100% TLS 1.3 / X25519MLKEM768 transcript-exact).
     /// </summary>
@@ -37,14 +37,14 @@ namespace NetPulse.Bypass
         public const int DefaultPort = 10812;
         public const int MaxFallbackPort = 10830;
         public const int PortReleaseGraceMs = 1200;
-        public const int MaxConcurrentHedgeLegs = 128;
+        public const int MaxConcurrentHedgeLegs = 160;
         public const int ClientHelloReadTimeoutMs = 800;
         public const int MaxClientHelloBufferBytes = 20480;
-        public const int MinHedgeDelayMs = 200;
-        public const int MaxHedgeDelayMs = 1200;
-        public const int LegConnectTimeoutMs = 1800;
-        public const int LegFirstByteTimeoutMs = 2500;
-        public const int RaceOverallTimeoutMs = 4500;
+        public const int MinHedgeDelayMs = 65;
+        public const int MaxHedgeDelayMs = 140;
+        public const int LegConnectTimeoutMs = 1200;
+        public const int LegFirstByteTimeoutMs = 1800;
+        public const int RaceOverallTimeoutMs = 2600;
         public const int HalfCloseWatchdogMs = 15000;
         public const int RecipeCacheTtlMinutes = 15;
         public const int MaxRecipeCacheEntries = 1024;
@@ -609,7 +609,7 @@ namespace NetPulse.Bypass
                 {
                     listener = new TcpListener(IPAddress.Any, cand);
                     listener.ExclusiveAddressUse = true;
-                    listener.Start(256);
+                    listener.Start(512);
                     int boundPort = ((IPEndPoint)listener.LocalEndpoint).Port;
                     _listener = listener;
                     Volatile.Write(ref _port, boundPort);
@@ -1042,16 +1042,45 @@ namespace NetPulse.Bypass
             return null;
         }
 
-        private HyperOutboundRecipe[] BuildOrderedRecipes(string sniHost, uint origDstIp)
+        internal static HyperOutboundRecipe[] BuildOrderedRecipesForTest(string sniHost, HyperOutboundRecipe remembered)
+        {
+            return BuildOrderedRecipesCore(sniHost, remembered);
+        }
+
+        private HyperOutboundRecipe[] BuildOrderedRecipes(string sniHost, uint origDstIp, out bool hadRemembered)
         {
             HyperOutboundRecipe remembered = LookupRememberedWinner(sniHost, origDstIp);
-            HyperOutboundRecipe[] defaults = new HyperOutboundRecipe[]
+            hadRemembered = (remembered != HyperOutboundRecipe.None);
+            return BuildOrderedRecipesCore(sniHost, remembered);
+        }
+
+        private static HyperOutboundRecipe[] BuildOrderedRecipesCore(string sniHost, HyperOutboundRecipe remembered)
+        {
+            bool oobHostile = !string.IsNullOrEmpty(sniHost) &&
+                (PacketDesyncCodec.IsOobHostileOrCloudFrontHost(sniHost) ||
+                 PacketDesyncCodec.IsPureDomesticDomain(sniHost) ||
+                 PacketDesyncCodec.IsAntiCheatDomain(sniHost));
+
+            HyperOutboundRecipe[] defaults = oobHostile
+                ? new HyperOutboundRecipe[]
+                {
+                    HyperOutboundRecipe.UserspaceCompact4Tcp16,
+                    HyperOutboundRecipe.KernelBadSumDisorder,
+                    HyperOutboundRecipe.KernelBadAckMd5Disorder,
+                    HyperOutboundRecipe.UserspaceCompact4Tcp16
+                }
+                : new HyperOutboundRecipe[]
+                {
+                    HyperOutboundRecipe.KernelBadSumDisorder,
+                    HyperOutboundRecipe.UserspaceCompact4Tcp16,
+                    HyperOutboundRecipe.KernelBadAckMd5Disorder,
+                    HyperOutboundRecipe.UserspaceOobRaw
+                };
+
+            if (oobHostile && (remembered == HyperOutboundRecipe.UserspaceOobRaw || remembered == HyperOutboundRecipe.UserspaceOobMicro))
             {
-                HyperOutboundRecipe.KernelBadSumDisorder,
-                HyperOutboundRecipe.KernelBadAckMd5Disorder,
-                HyperOutboundRecipe.UserspaceCompact4Tcp16,
-                HyperOutboundRecipe.UserspaceOobRaw
-            };
+                remembered = HyperOutboundRecipe.UserspaceCompact4Tcp16;
+            }
             if (remembered == HyperOutboundRecipe.None || remembered == defaults[0])
             {
                 return defaults;
@@ -1066,6 +1095,10 @@ namespace NetPulse.Bypass
                 {
                     ordered[idx++] = defaults[i];
                 }
+            }
+            while (idx < 4)
+            {
+                ordered[idx++] = HyperOutboundRecipe.UserspaceCompact4Tcp16;
             }
             return ordered;
         }
@@ -1225,6 +1258,8 @@ namespace NetPulse.Bypass
             public readonly byte[] ReframedHello;
             public readonly HyperReframedHint ReframedHint;
             public readonly HyperOutboundRecipe[] Recipes;
+            public readonly bool HasRememberedRecipe;
+            public readonly bool OobHostile;
             public readonly Action ReleaseSessionCount;
             public readonly Stopwatch RaceClock = Stopwatch.StartNew();
             public readonly CancellationTokenSource Cts = new CancellationTokenSource();
@@ -1232,11 +1267,13 @@ namespace NetPulse.Bypass
             public Timer Leg2Timer;
             public Timer Leg3Timer;
             public Timer Leg5Timer;
+            public Timer Wave3Timer;
             public Timer DeadlineTimer;
 
             public int Leg2Started;
             public int Leg3Started;
             public int Leg5Started;
+            public int Wave3Started;
             public int InFlightLegs;
             public int OrigDstConfirmedFailures;
             public int OrigDstConnectFailed;
@@ -1263,6 +1300,8 @@ namespace NetPulse.Bypass
                 byte[] reframedHello,
                 HyperReframedHint reframedHint,
                 HyperOutboundRecipe[] recipes,
+                bool hasRememberedRecipe,
+                bool oobHostile,
                 Action releaseSessionCount)
             {
                 SessionId = sessionId;
@@ -1274,6 +1313,8 @@ namespace NetPulse.Bypass
                 ReframedHello = reframedHello;
                 ReframedHint = reframedHint;
                 Recipes = recipes;
+                HasRememberedRecipe = hasRememberedRecipe;
+                OobHostile = oobHostile;
                 ReleaseSessionCount = releaseSessionCount;
             }
         }
@@ -1289,10 +1330,15 @@ namespace NetPulse.Bypass
             HyperReframedHint reframedHint,
             Action releaseSessionCount)
         {
-            HyperOutboundRecipe[] recipes = BuildOrderedRecipes(sniHost, origDstIp);
+            bool hadRemembered;
+            HyperOutboundRecipe[] recipes = BuildOrderedRecipes(sniHost, origDstIp, out hadRemembered);
+            bool oobHostile = !string.IsNullOrEmpty(sniHost) &&
+                (PacketDesyncCodec.IsOobHostileOrCloudFrontHost(sniHost) ||
+                 PacketDesyncCodec.IsPureDomesticDomain(sniHost) ||
+                 PacketDesyncCodec.IsAntiCheatDomain(sniHost));
             HedgeRaceState race = new HedgeRaceState(
                 sessionId, clientSocket, origDstIp, targetPort,
-                sniHost, rawHello, reframedHello, reframedHint, recipes, releaseSessionCount);
+                sniHost, rawHello, reframedHello, reframedHint, recipes, hadRemembered, oobHostile, releaseSessionCount);
 
             _activeSessionTeardowns[sessionId] = delegate
             {
@@ -1306,6 +1352,7 @@ namespace NetPulse.Bypass
             race.Leg2Timer = new Timer(delegate { TryLaunchLeg2(race); }, null, Timeout.Infinite, Timeout.Infinite);
             race.Leg3Timer = new Timer(delegate { TryLaunchLeg3And4(race); }, null, Timeout.Infinite, Timeout.Infinite);
             race.Leg5Timer = new Timer(delegate { TryLaunchLeg5Sibling(race); }, null, Timeout.Infinite, Timeout.Infinite);
+            race.Wave3Timer = new Timer(delegate { TryLaunchWave3EcmpRetry(race); }, null, Timeout.Infinite, Timeout.Infinite);
             race.DeadlineTimer = new Timer(delegate { FinishRaceWithoutWinner(race); }, null, Timeout.Infinite, Timeout.Infinite);
 
             try { race.Leg2Timer.Change(baseDelayMs, Timeout.Infinite); } catch { }
@@ -1329,10 +1376,20 @@ namespace NetPulse.Bypass
                 return;
             }
 
-            int targetDelayMs = Math.Max(MinHedgeDelayMs, Math.Min(420, synRttMs * 2));
-            int elapsedMs = (int)race.RaceClock.ElapsedMilliseconds;
-            int remainingMs = targetDelayMs - elapsedMs;
-            if (remainingMs > 15)
+            // Local RU GGCs (synRtt ~4ms) keep 65ms margin so 13ms Leg 1 wins emit zero extra packets.
+            // Cold-cache foreign/EU hosts (synRtt >= 25ms) fire Leg 2 almost immediately (10ms) to erase +380..450ms wait.
+            int remainingMs;
+            if (!race.HasRememberedRecipe && synRttMs >= 25)
+            {
+                remainingMs = 10;
+            }
+            else
+            {
+                int targetDelayMs = Math.Max(MinHedgeDelayMs, Math.Min(MaxHedgeDelayMs, (synRttMs * 3) / 2));
+                int elapsedMs = (int)race.RaceClock.ElapsedMilliseconds;
+                remainingMs = targetDelayMs - elapsedMs;
+            }
+            if (remainingMs >= 10)
             {
                 lock (race.SyncLock)
                 {
@@ -1359,8 +1416,9 @@ namespace NetPulse.Bypass
                 if (Interlocked.CompareExchange(ref race.Leg2Started, 1, 0) != 0) return;
                 started = true;
 
-                int leg3DelayMs = HedgeDelayMsOverrideForTest > 0 ? HedgeDelayMsOverrideForTest : 180;
-                int leg5DelayMs = HedgeDelayMsOverrideForTest > 0 ? (HedgeDelayMsOverrideForTest + 60) : 240;
+                int leg3DelayMs = HedgeDelayMsOverrideForTest > 0 ? HedgeDelayMsOverrideForTest : 90;
+                int leg5DelayMs = HedgeDelayMsOverrideForTest > 0 ? (HedgeDelayMsOverrideForTest + 40) : 120;
+                int wave3DelayMs = HedgeDelayMsOverrideForTest > 0 ? (HedgeDelayMsOverrideForTest + 120) : 420;
                 lock (race.SyncLock)
                 {
                     if (Volatile.Read(ref race.Finalized) == 0)
@@ -1372,6 +1430,10 @@ namespace NetPulse.Bypass
                         if (race.Leg5Timer != null)
                         {
                             try { race.Leg5Timer.Change(leg5DelayMs, Timeout.Infinite); } catch { }
+                        }
+                        if (race.Wave3Timer != null)
+                        {
+                            try { race.Wave3Timer.Change(wave3DelayMs, Timeout.Infinite); } catch { }
                         }
                     }
                 }
@@ -1400,7 +1462,7 @@ namespace NetPulse.Bypass
         {
             if (race == null || Volatile.Read(ref race.Finalized) != 0 || !_running) return;
 
-            // Sentinel guard BEFORE Leg3Started CAS prevents fast-failing Legs 3/4 from ending race before Leg 5 launches.
+            // Sentinel guard BEFORE Leg3Started CAS prevents fast-failing Legs 3/4 from ending race before Leg 5/Wave 3 launch.
             Interlocked.Increment(ref race.InFlightLegs);
             bool started = false;
             try
@@ -1409,9 +1471,12 @@ namespace NetPulse.Bypass
                 if (Interlocked.CompareExchange(ref race.Leg3Started, 1, 0) != 0) return;
                 started = true;
 
-                // Launch Leg 3 (UserspaceCompact4Tcp16) AND Leg 4 (UserspaceOobRaw) simultaneously — both bypass Handle 1!
+                // Launch Leg 3 (recipes[2]) AND Leg 4 (UserspaceOobMicro on non-OOB-hostile, else recipes[3]) simultaneously
                 LaunchHedgeLeg(race, 3, race.OrigDstIp, race.Recipes[2], false);
-                LaunchHedgeLeg(race, 4, race.OrigDstIp, race.Recipes[3], false);
+                HyperOutboundRecipe leg4Recipe = race.OobHostile
+                    ? HyperOutboundRecipe.UserspaceCompact4Tcp16
+                    : HyperOutboundRecipe.UserspaceOobMicro;
+                LaunchHedgeLeg(race, 4, race.OrigDstIp, leg4Recipe, false);
             }
             finally
             {
@@ -1425,14 +1490,7 @@ namespace NetPulse.Bypass
                     }
                     if (remaining <= 0 && !hasWinner && Volatile.Read(ref race.Finalized) == 0)
                     {
-                        if (Volatile.Read(ref race.Leg5Started) == 0)
-                        {
-                            TryLaunchLeg5Sibling(race);
-                        }
-                        else
-                        {
-                            FinishRaceWithoutWinner(race);
-                        }
+                        AdvanceHedgeOrFinish(race);
                     }
                 }
             }
@@ -1462,6 +1520,11 @@ namespace NetPulse.Bypass
                 {
                     LaunchHedgeLeg(race, 5, siblingIp, race.Recipes[0], true);
                 }
+                else if (Volatile.Read(ref race.OrigDstConnectFailed) == 0)
+                {
+                    // No healthy sibling available -> fire recipes[3] (e.g. UserspaceOobRaw) on a fresh ECMP ephemeral port
+                    LaunchHedgeLeg(race, 5, race.OrigDstIp, race.Recipes[3], false);
+                }
             }
             finally
             {
@@ -1475,16 +1538,89 @@ namespace NetPulse.Bypass
                     }
                     if (remaining <= 0 && !hasWinner && Volatile.Read(ref race.Finalized) == 0)
                     {
-                        if (Volatile.Read(ref race.Leg3Started) == 0)
-                        {
-                            TryLaunchLeg3And4(race);
-                        }
-                        else
-                        {
-                            FinishRaceWithoutWinner(race);
-                        }
+                        AdvanceHedgeOrFinish(race);
                     }
                 }
+            }
+        }
+
+        private void TryLaunchWave3EcmpRetry(HedgeRaceState race)
+        {
+            if (race == null || Volatile.Read(ref race.Finalized) != 0 || !_running) return;
+
+            // Sentinel guard BEFORE Wave3Started CAS so fast-fail cannot finish prematurely.
+            Interlocked.Increment(ref race.InFlightLegs);
+            bool started = false;
+            try
+            {
+                if (Volatile.Read(ref race.Finalized) != 0 || !_running) return;
+                if (Interlocked.CompareExchange(ref race.Wave3Started, 1, 0) != 0) return;
+                started = true;
+
+                // Fresh-ephemeral-port ECMP retry wave (fixes ~50-70% per-wave drops on EU/87.245.220.x paths)
+                uint siblingIp = 0u;
+                bool hasSibling = !string.IsNullOrEmpty(race.SniHost) &&
+                    DohResolver.TryPickHealthyGgcSiblingIp(race.SniHost, race.OrigDstIp, out siblingIp) &&
+                    siblingIp != 0u &&
+                    siblingIp != race.OrigDstIp &&
+                    (AllowLoopbackTargetForTest || !IsPrivateOrLoopbackIpv4(siblingIp));
+
+                HyperOutboundRecipe leg6Recipe = race.OobHostile
+                    ? HyperOutboundRecipe.UserspaceCompact4Tcp16
+                    : (race.Recipes[0] == HyperOutboundRecipe.UserspaceCompact4Tcp16
+                        ? HyperOutboundRecipe.UserspaceOobRaw
+                        : HyperOutboundRecipe.UserspaceCompact4Tcp16);
+                if (Volatile.Read(ref race.OrigDstConnectFailed) == 0)
+                {
+                    LaunchHedgeLeg(race, 6, race.OrigDstIp, leg6Recipe, false);
+                }
+                if (hasSibling)
+                {
+                    LaunchHedgeLeg(race, 7, siblingIp, HyperOutboundRecipe.UserspaceCompact4Tcp16, true);
+                }
+                else if (Volatile.Read(ref race.OrigDstConnectFailed) == 0)
+                {
+                    HyperOutboundRecipe leg7Recipe = race.OobHostile
+                        ? HyperOutboundRecipe.KernelBadSumDisorder
+                        : race.Recipes[0];
+                    LaunchHedgeLeg(race, 7, race.OrigDstIp, leg7Recipe, false);
+                }
+            }
+            finally
+            {
+                int remaining = Interlocked.Decrement(ref race.InFlightLegs);
+                if (started)
+                {
+                    bool hasWinner;
+                    lock (race.SyncLock)
+                    {
+                        hasWinner = race.WinnerClaimed;
+                    }
+                    if (remaining <= 0 && !hasWinner && Volatile.Read(ref race.Finalized) == 0)
+                    {
+                        AdvanceHedgeOrFinish(race);
+                    }
+                }
+            }
+        }
+
+        private void AdvanceHedgeOrFinish(HedgeRaceState race)
+        {
+            if (Volatile.Read(ref race.Leg3Started) == 0)
+            {
+                TryLaunchLeg3And4(race);
+            }
+            else if (Volatile.Read(ref race.Leg5Started) == 0)
+            {
+                TryLaunchLeg5Sibling(race);
+            }
+            else if (Volatile.Read(ref race.Wave3Started) == 0)
+            {
+                TryLaunchWave3EcmpRetry(race);
+            }
+            else
+            {
+                FinishRaceWithoutWinner(race);
             }
         }
 
@@ -1733,19 +1869,9 @@ namespace NetPulse.Bypass
                     {
                         TryLaunchLeg2(race);
                     }
-                    else if (remainingInFlight <= 0 && Volatile.Read(ref race.Leg3Started) == 0)
+                    else if (remainingInFlight <= 0)
                     {
-                        TryLaunchLeg3And4(race);
-                    }
-                    else if (remainingInFlight <= 0 && Volatile.Read(ref race.Leg5Started) == 0)
-                    {
-                        TryLaunchLeg5Sibling(race);
-                    }
-                    else if (remainingInFlight <= 0 &&
-                             Volatile.Read(ref race.Leg3Started) != 0 &&
-                             Volatile.Read(ref race.Leg5Started) != 0)
-                    {
-                        FinishRaceWithoutWinner(race);
+                        AdvanceHedgeOrFinish(race);
                     }
                 }
 
@@ -1988,6 +2114,11 @@ namespace NetPulse.Bypass
             {
                 try { race.Leg5Timer.Dispose(); } catch { }
                 race.Leg5Timer = null;
+            }
+            if (race.Wave3Timer != null)
+            {
+                try { race.Wave3Timer.Dispose(); } catch { }
+                race.Wave3Timer = null;
             }
             if (race.DeadlineTimer != null)
             {
