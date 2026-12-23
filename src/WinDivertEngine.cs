@@ -490,10 +490,12 @@ namespace NetPulse.Bypass
         public static volatile bool UseUniversalUrgOobProtocol = true;
         public static volatile bool UseProactiveDoh = false;
         /// <summary>
-        /// v3.4.0 100% Local DNS Invariant: disables ALL third-party DNS/DoH servers (8.8.8.8, 8.8.4.4, 1.1.1.1, 9.9.9.9)
-        /// by default — both proactive and passive fallback — so every DNS lookup stays strictly on the user's own OS/router DNS.
+        /// v3.5.1 System-DNS-First + Passive NXDOMAIN-Only Rescue:
+        /// UseProactiveDoh stays false (ALL normal queries go strictly to the user's own OS/router DNS).
+        /// AllowThirdPartyDnsFallback fires ONLY when the ISP/router DNS actually returns NXDOMAIN/SERVFAIL/REFUSED
+        /// or a sinkhole (live-verified: 192.168.0.1 returned Non-existent domain for www.youtube.com!).
         /// </summary>
-        public static volatile bool AllowThirdPartyDnsFallback = false;
+        public static volatile bool AllowThirdPartyDnsFallback = true;
         internal const int HyperEscalateRetransmitThreshold = 1;
         internal const int HyperEscalateMinElapsedMs = 0;
         private const int MaxInboundNatTcpPayload = 1440;     // MTU-safe LSOv2 segmentation bound for inbound NAT injection
@@ -8035,7 +8037,9 @@ namespace NetPulse.Bypass
             {
                 try
                 {
-                    IPAddress[] resolved = DohResolver.ResolveForProxy(host, 1500);
+                    IPAddress[] resolved = (UseProactiveDoh || AllowThirdPartyDnsFallback)
+                        ? DohResolver.ResolveForProxy(host, 1500)
+                        : Dns.GetHostAddresses(host);
                     if (resolved != null)
                     {
                         for (int i = 0; i < resolved.Length; i++)

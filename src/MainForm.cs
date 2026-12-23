@@ -3785,7 +3785,7 @@ namespace NetPulse.Bypass
                     ", Games=" + _tileGames.StatusText);
                 if (snap != null)
                 {
-                    sb.AppendLine("DNS: " + (WinDivertEngine.UseProactiveDoh ? ("DoH (" + (snap.DohProvider ?? "Auto") + ")") : "Системный (авто-резерв при подмене/NXDOMAIN)") +
+                    sb.AppendLine("DNS: " + (WinDivertEngine.UseProactiveDoh ? ("DoH (" + (snap.DohProvider ?? "Auto") + ")") : "Системный (резерв только при NXDOMAIN/подмене)") +
                         " | RAM: " + snap.WorkingSetMb + " MB | Uptime: " + snap.UptimeSeconds + "s | TG Pool: " + snap.TgPoolReadyCount);
                     if (!string.IsNullOrEmpty(snap.ActiveStrategySummary))
                     {

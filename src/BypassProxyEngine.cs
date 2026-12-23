@@ -3735,9 +3735,9 @@ namespace NetPulse.Bypass
             {
                 Version = NetPulseBuild.Version,
                 ActiveStrategySummary = IspStrategyCore.GetActiveStrategySummary() ?? "",
-                DohProvider = (WinDivertEngine.UseProactiveDoh || WinDivertEngine.AllowThirdPartyDnsFallback)
+                DohProvider = WinDivertEngine.UseProactiveDoh
                     ? (DohResolver.LastActiveProvider ?? "")
-                    : "Локальный (системный DNS)",
+                    : "Системный DNS (резерв при NXDOMAIN)",
                 WorkingSetMb = GetCachedWorkingSetMb(),
                 UptimeSeconds = uptimeSec,
                 SelfHealCount = WinDivertEngine.GlobalSelfHealCount,
@@ -4866,15 +4866,7 @@ namespace NetPulse.Bypass
             if (IPAddress.TryParse(clean, out literal))
                 return new IPAddress[] { literal };
 
-            if (!isDomestic)
-            {
-                // Proxy traffic resolves via DoH / unpoisoned public DNS first to defeat router NXDOMAIN & ISP stub IPs
-                IPAddress[] dohAddrs = DohResolver.ResolveForProxy(clean, timeoutMs);
-                if (dohAddrs != null && dohAddrs.Length > 0)
-                    return dohAddrs;
-            }
-
-            // Domestic / game servers (or fallback if encrypted/public DNS unreachable): fast OS DNS
+            // Always try OS/router DNS first (0 third-party traffic for healthy domains).
             try
             {
                 var osTask = Dns.GetHostAddressesAsync(clean);
@@ -4890,6 +4882,14 @@ namespace NetPulse.Bypass
                 }
             }
             catch { }
+
+            // Passive rescue ONLY if OS/router DNS returned NXDOMAIN/sinkhole/empty (e.g. www.youtube.com NXDOMAIN).
+            if (!isDomestic && (WinDivertEngine.UseProactiveDoh || WinDivertEngine.AllowThirdPartyDnsFallback))
+            {
+                IPAddress[] dohAddrs = DohResolver.ResolveForProxy(clean, timeoutMs);
+                if (dohAddrs != null && dohAddrs.Length > 0)
+                    return dohAddrs;
+            }
             return null;
         }
 
@@ -6568,14 +6568,16 @@ namespace NetPulse.Bypass
             int tcpRttMs = -1;
             try
             {
-                // Prefer zero-RTT RAM DoH cache, then encrypted DoH before falling back to OS DNS (avoids ISP sinkholes).
                 IPAddress[] ips = null;
-                if (!DohResolver.TryGetCachedAddresses(host, out ips) || ips == null || ips.Length == 0)
+                if (WinDivertEngine.UseProactiveDoh || WinDivertEngine.AllowThirdPartyDnsFallback)
                 {
-                    int dnsBudget = Math.Min(RemainingProbeBudgetMs(deadlineTicks), Math.Max(500, effectiveTimeoutMs / 2));
-                    if (dnsBudget > 100)
+                    if (!DohResolver.TryGetCachedAddresses(host, out ips) || ips == null || ips.Length == 0)
                     {
-                        ips = DohResolver.Resolve(host, dnsBudget);
+                        int dnsBudget = Math.Min(RemainingProbeBudgetMs(deadlineTicks), Math.Max(500, effectiveTimeoutMs / 2));
+                        if (dnsBudget > 100)
+                        {
+                            ips = DohResolver.Resolve(host, dnsBudget);
+                        }
                     }
                 }
                 if ((ips == null || ips.Length == 0) && RemainingProbeBudgetMs(deadlineTicks) > 200)
