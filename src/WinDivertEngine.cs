@@ -5824,15 +5824,14 @@ namespace NetPulse.Bypass
             }
             Interlocked.Increment(ref _strategyRotationsCount);
 
-            if (pending.UsedUrgOob)
-            {
-                MarkUrgOobBypassed(pending.Host, pending.DstIp, nowTicks);
-            }
-
             bool armedHyper = false;
             if (!pkt.IsIPv6 && pkt.IPv4SrcAddr != 0u)
             {
                 armedHyper = ArmHyperDesyncIpv4(pkt.IPv4SrcAddr, pending.Host, false);
+            }
+            if (!armedHyper && pending.UsedUrgOob)
+            {
+                MarkUrgOobBypassed(pending.Host, pending.DstIp, nowTicks);
             }
 
             Log("Авто-DPI: TLS Fatal Alert (0x" + alertDesc.ToString("X2") + ") от " +
@@ -6245,9 +6244,10 @@ namespace NetPulse.Bypass
 
             string ipStr = FormatFlowIpKey(est.DstIp);
             string rstKey = !string.IsNullOrEmpty(est.Host) ? est.Host : ipStr;
-            int rstCount = RecordRstBurstAndGetCount(rstKey, nowTicks);
-            int unconfirmedThreshold = isGoogleVideoHost ? 3 : 2;
-            if (!confirmedDpiRst && rstCount < unconfirmedThreshold) return;
+            // v3.5.2: NEVER disable working Reverse-Disorder Unified Pure-L4 or rotate healthy hosts
+            // (e.g. rr1-xap during Shorts swipes) on unconfirmed normal server/browser RSTs!
+            if (!confirmedDpiRst) return;
+            RecordRstBurstAndGetCount(rstKey, nowTicks);
 
             if (confirmedDpiRst && !pkt.IsIPv6 && pkt.IPv4SrcAddr != 0u)
             {

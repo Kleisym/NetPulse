@@ -12,16 +12,16 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("NetPulse")]
-[assembly: AssemblyDescription("NetPulse 3.5.1 — Reverse-Disorder Pure-L4 + 0ms HyperDesync & Strictly Local DNS")]
+[assembly: AssemblyDescription("NetPulse 3.5.2 — Anti-Flap Unified Reverse-Disorder Pure-L4 + 0ms HyperDesync")]
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("NetPulse")]
 [assembly: AssemblyProduct("NetPulse")]
 [assembly: AssemblyCopyright("Copyright © 2026 NetPulse")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
-[assembly: AssemblyVersion("3.5.1.0")]
-[assembly: AssemblyFileVersion("3.5.1.0")]
-[assembly: AssemblyInformationalVersion("3.5.1")]
+[assembly: AssemblyVersion("3.5.2.0")]
+[assembly: AssemblyFileVersion("3.5.2.0")]
+[assembly: AssemblyInformationalVersion("3.5.2")]
 
 namespace NetPulse.Bypass
 {

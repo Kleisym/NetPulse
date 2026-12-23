@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "3.5.1";
-        public const string Version = "3.5.1.0";
-        public const string SemVer = "3.5.1";
+        public const string ShortVersion = "3.5.2";
+        public const string Version = "3.5.2.0";
+        public const string SemVer = "3.5.2";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -88,7 +88,7 @@ namespace NetPulse.Bypass
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "3.5.1";
+        public const string CacheVersionString = "3.5.2";
         internal const int CacheSchemaVersion = 8;
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
