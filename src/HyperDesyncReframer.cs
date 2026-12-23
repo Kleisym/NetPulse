@@ -2049,7 +2049,7 @@ namespace NetPulse.Bypass
             race.Wave3Timer = new Timer(delegate { TryLaunchWave3EcmpRetry(race); }, null, Timeout.Infinite, Timeout.Infinite);
             race.DeadlineTimer = new Timer(delegate { FinishRaceWithoutWinner(race); }, null, Timeout.Infinite, Timeout.Infinite);
 
-            try { race.Leg2Timer.Change(baseDelayMs, Timeout.Infinite); } catch { }
+            int leg2InitialDelayMs = (HedgeDelayMsOverrideForTest > 0) ? baseDelayMs : (leanHedgeOnly ? baseDelayMs : 0);
             try { race.DeadlineTimer.Change(overallTimeoutMs, Timeout.Infinite); } catch { }
 
             // If origDstIp was already soft-quarantined (e.g. degraded 87.245.220.76), fast-start sibling Leg 5 at 15ms!
@@ -2070,7 +2070,11 @@ namespace NetPulse.Bypass
             if (!LaunchHedgeLeg(race, 1, origDstIp, leg1Recipe, false, leg1RawPlain))
             {
                 FinishRaceWithoutWinner(race);
+                return;
             }
+
+            // Arm Leg 2 AFTER Leg 1 holds InFlightLegs >= 1 (0ms simultaneous launch on armed hosts, zero startup race!)
+            try { race.Leg2Timer.Change(leg2InitialDelayMs, Timeout.Infinite); } catch { }
         }
 
         private void OnLeg1SynConnected(HedgeRaceState race, int synRttMs)
@@ -2087,9 +2091,13 @@ namespace NetPulse.Bypass
             // Whenever recipe is NOT yet byte-verified (HasVerifiedRecipe==false), fire Leg 2 quickly (<= 15ms)
             // on ALL hosts (including local Russian GGCs where synRtt=4ms) instead of stalling 65ms on a failing leg!
             int remainingMs;
-            if (!race.HasVerifiedRecipe)
+            if (!race.LeanHedgeOnly)
             {
-                remainingMs = 15;
+                remainingMs = 0;
+            }
+            else if (!race.HasVerifiedRecipe)
+            {
+                remainingMs = 0;
             }
             else if (race.IsLocalGgc && synRttMs < 25)
             {
@@ -2130,9 +2138,9 @@ namespace NetPulse.Bypass
                 if (Interlocked.CompareExchange(ref race.Leg2Started, 1, 0) != 0) return;
                 started = true;
 
-                int leg3DelayMs = HedgeDelayMsOverrideForTest > 0 ? HedgeDelayMsOverrideForTest : 45;
-                int leg5DelayMs = HedgeDelayMsOverrideForTest > 0 ? (HedgeDelayMsOverrideForTest + 40) : 75;
-                int wave3DelayMs = HedgeDelayMsOverrideForTest > 0 ? (HedgeDelayMsOverrideForTest + 120) : 220;
+                int leg3DelayMs = HedgeDelayMsOverrideForTest > 0 ? HedgeDelayMsOverrideForTest : 15;
+                int leg5DelayMs = HedgeDelayMsOverrideForTest > 0 ? (HedgeDelayMsOverrideForTest + 40) : 35;
+                int wave3DelayMs = HedgeDelayMsOverrideForTest > 0 ? (HedgeDelayMsOverrideForTest + 120) : 120;
                 if (!race.LeanHedgeOnly)
                 {
                     lock (race.SyncLock)

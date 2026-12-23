@@ -495,7 +495,7 @@ namespace NetPulse.Bypass
         /// </summary>
         public static volatile bool AllowThirdPartyDnsFallback = false;
         internal const int HyperEscalateRetransmitThreshold = 1;
-        internal const int HyperEscalateMinElapsedMs = 650;
+        internal const int HyperEscalateMinElapsedMs = 0;
         private const int MaxInboundNatTcpPayload = 1440;     // MTU-safe LSOv2 segmentation bound for inbound NAT injection
         internal const ulong KernelQueueLength = 16384;       // WinDivert 2.2.2 WINDIVERT_PARAM_QUEUE_LENGTH_MAX = 16384
         internal const ulong KernelQueueTimeMs = 250;
