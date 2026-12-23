@@ -4004,6 +4004,7 @@ namespace NetPulse.Bypass
                         int directPort = (targetPort == 80) ? 443 : targetPort;
                         if (TelegramWssFront.TryDialDirectMtprotoFallback(targetHost, directPort, effectiveDc, 320, out directMtSock, out directMtPort))
                         {
+                            TelegramWssFront.MarkTelegramProxyActivity();
                             if (preConnectedRemote != null) SafeCloseOutboundSocket(preConnectedRemote);
                             if (pooledFirstPacket != null)
                             {

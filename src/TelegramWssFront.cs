@@ -246,6 +246,16 @@ namespace NetPulse.Bypass
             _dcWssDeadUntil.TryRemove(dcId, out ignored);
         }
 
+        internal static void MarkDcWssRejected(int dcId)
+        {
+            // Telegram EU/non-EU frontend explicitly rejected /apiws on this DC with 302/301/404:
+            // suppress repeated hedged WSS retry storms for 120s (cleared immediately on network change/refresh).
+            _dcWssDeadUntil[dcId] = DateTime.UtcNow.AddSeconds(120).Ticks;
+            PrewarmedWsPool.PurgeOnDemandDc(dcId);
+        }
+
+        internal static void ClearDcWssDeadForTest(int dcId) => ClearDcWssDead(dcId);
+
         public static string NextWhitelistSni()
         {
             return PolymorphicStealthCodec.PickBenignSni();
@@ -1402,7 +1412,16 @@ namespace NetPulse.Bypass
                             }
                             else if (tcpOk && !raceToken.IsCancellationRequested)
                             {
-                                DemoteBrokenPreferredEdge(dcId, ipToDial);
+                                if (fastFailDc && (httpStatus == 302 || httpStatus == 301 || httpStatus == 404))
+                                {
+                                    MarkDcWssRejected(dcId);
+                                    try { winEvt.Set(); } catch { }
+                                    try { raceCts.Cancel(); } catch { }
+                                }
+                                else
+                                {
+                                    DemoteBrokenPreferredEdge(dcId, ipToDial);
+                                }
                             }
                         }
                         catch { }
@@ -2794,6 +2813,10 @@ namespace NetPulse.Bypass
                         ClearDcWssDead(dcId);
                         return hedged;
                     }
+                    if (IsDcWssDead(dcId))
+                    {
+                        return null;
+                    }
                 }
             }
 
@@ -2892,10 +2915,7 @@ namespace NetPulse.Bypass
                     }
                     if (fastFailDc && (httpStatus == 302 || httpStatus == 301 || httpStatus == 404))
                     {
-                        // Telegram EU/non-EU frontend explicitly rejected /apiws on this DC with 302/301/404:
-                        // suppress repeated 1.1s WSS retry storms for 120s (cleared immediately on network change/refresh).
-                        _dcWssDeadUntil[dcId] = DateTime.UtcNow.AddSeconds(120).Ticks;
-                        PrewarmedWsPool.PurgeOnDemandDc(dcId);
+                        MarkDcWssRejected(dcId);
                         return null;
                     }
                     DemoteBrokenPreferredEdge(dcId, ip);
@@ -4659,6 +4679,7 @@ namespace NetPulse.Bypass
                             int directPortNum = (origDstPort == 80) ? 443 : origDstPort;
                             if (TryDialDirectMtprotoFallback(origDstIp, directPortNum, effectiveDc, 650, out directSock, out directPort))
                             {
+                                MarkTelegramProxyActivity();
                                 try
                                 {
                                     using (directSock)
