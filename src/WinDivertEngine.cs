@@ -549,6 +549,7 @@ namespace NetPulse.Bypass
             public bool IsUnescalatedGame;
             public bool RotatedOnce;
             public bool TimeoutEscalated;
+            public bool UsedUrgOob;
         }
 
         private sealed class BlackholedGgcEntry
@@ -564,6 +565,7 @@ namespace NetPulse.Bypass
             public IpAddrKey DstIp;
             public KernelTlsStrategy StrategyUsed;
             public long EstablishedTicks;
+            public bool UsedUrgOob;
         }
 
         private struct HostTierEntry
@@ -931,6 +933,9 @@ namespace NetPulse.Bypass
         private readonly IpLruTable<long> _domesticOrGameIps = new IpLruTable<long>(1024);
         private readonly IpLruTable<long> _autoLearnedBlockedIps = new IpLruTable<long>(1024);
         private readonly ConcurrentDictionary<string, long> _autoLearnedBlockedHosts = new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        private readonly IpLruTable<long> _urgOobBypassedIps = new IpLruTable<long>(512);
+        private readonly ConcurrentDictionary<string, long> _urgOobBypassedHosts = new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        internal const int UrgOobFallbackCooldownMinutes = 15;
         private readonly ConcurrentDictionary<string, HostTierEntry> _hostStrategyTiers = new ConcurrentDictionary<string, HostTierEntry>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<ulong, PendingUnknownHello> _recentUnknownHellos = new ConcurrentDictionary<ulong, PendingUnknownHello>();
         private readonly ConcurrentDictionary<ulong, EstablishedTlsFlow> _establishedTlsFlows = new ConcurrentDictionary<ulong, EstablishedTlsFlow>();
@@ -2444,6 +2449,8 @@ namespace NetPulse.Bypass
             _domesticOrGameIps.Clear();
             _autoLearnedBlockedIps.Clear();
             _autoLearnedBlockedHosts.Clear();
+            _urgOobBypassedIps.Clear();
+            _urgOobBypassedHosts.Clear();
             _hostStrategyTiers.Clear();
             _recentUnknownHellos.Clear();
             _establishedTlsFlows.Clear();
@@ -2607,6 +2614,8 @@ namespace NetPulse.Bypass
                 _domesticOrGameIps.Clear();
                 _autoLearnedBlockedIps.Clear();
                 _autoLearnedBlockedHosts.Clear();
+                _urgOobBypassedIps.Clear();
+                _urgOobBypassedHosts.Clear();
                 _hostStrategyTiers.Clear();
                 _recentUnknownHellos.Clear();
                 _lastClientHelloSeqByFlow.Clear();
@@ -2749,6 +2758,8 @@ namespace NetPulse.Bypass
                 _antiCheatIps.Clear();
                 _autoLearnedBlockedIps.Clear();
                 _autoLearnedBlockedHosts.Clear();
+                _urgOobBypassedIps.Clear();
+                _urgOobBypassedHosts.Clear();
                 _hostStrategyTiers.Clear();
                 _recentUnknownHellos.Clear();
                 _lastClientHelloSeqByFlow.Clear();
@@ -5006,6 +5017,8 @@ namespace NetPulse.Bypass
             _domesticOrGameIps.Clear();
             _autoLearnedBlockedIps.Clear();
             _autoLearnedBlockedHosts.Clear();
+            _urgOobBypassedIps.Clear();
+            _urgOobBypassedHosts.Clear();
             _hostStrategyTiers.Clear();
             _recentUnknownHellos.Clear();
             _establishedTlsFlows.Clear();
@@ -5252,7 +5265,7 @@ namespace NetPulse.Bypass
             try
             {
                 if (_telegramNatTable.IsEmpty && _hyperNatTable.IsEmpty && _hyperArmedIpv4s.IsEmpty &&
-                    _hostStrategyTiers.IsEmpty && _autoLearnedBlockedHosts.IsEmpty &&
+                    _hostStrategyTiers.IsEmpty && _autoLearnedBlockedHosts.IsEmpty && _urgOobBypassedHosts.IsEmpty &&
                     _rescuedGameDnsHosts.IsEmpty && _multiSegHelloEnds.IsEmpty && _lastClientHelloSeqByFlow.IsEmpty &&
                     _voiceFlowStates.IsEmpty && _gameUdpHandshakeStates.IsEmpty && _pendingGameDnsQueries.IsEmpty &&
                     _recentUnknownHellos.IsEmpty && _establishedTlsFlows.IsEmpty && _recentRstHostWindows.IsEmpty && !IspGameThrottlingDetected)
@@ -5311,6 +5324,18 @@ namespace NetPulse.Bypass
                         }
                     }
                     if (_autoLearnedBlockedHosts.Count > 1024) EvictHalf(_autoLearnedBlockedHosts);
+                }
+                if (!_urgOobBypassedHosts.IsEmpty)
+                {
+                    foreach (var kv in _urgOobBypassedHosts)
+                    {
+                        if (kv.Value <= nowTicks)
+                        {
+                            long rem;
+                            _urgOobBypassedHosts.TryRemove(kv.Key, out rem);
+                        }
+                    }
+                    if (_urgOobBypassedHosts.Count > 1024) EvictHalf(_urgOobBypassedHosts);
                 }
                 if (!_rescuedGameDnsHosts.IsEmpty)
                 {
@@ -5885,7 +5910,8 @@ namespace NetPulse.Bypass
                     Host = pending.Host,
                     DstIp = pending.DstIp,
                     StrategyUsed = wonStrategy,
-                    EstablishedTicks = nowTicks
+                    EstablishedTicks = nowTicks,
+                    UsedUrgOob = pending.UsedUrgOob
                 };
                 Interlocked.Increment(ref _serverHelloLockedCount);
             }
@@ -6107,6 +6133,10 @@ namespace NetPulse.Bypass
                         EscalateHostTier(pending.Host, nextTier, nowTicks);
                     }
 
+                    if (pending.UsedUrgOob)
+                    {
+                        MarkUrgOobBypassed(pending.Host, pending.DstIp, nowTicks);
+                    }
                     KernelTlsStrategy failedStrat = (pending.TierUsed == 0)
                         ? KernelTlsStrategy.FakeLessCompactDisorder
                         : (pending.HasContStrategy ? pending.ContStrategyUsed : pending.StrategyUsed);
@@ -6201,6 +6231,10 @@ namespace NetPulse.Bypass
             {
                 DohResolver.RecordPopHealthFeedback(pkt.IPv4SrcAddr, -1, true);
             }
+            if (est.UsedUrgOob)
+            {
+                MarkUrgOobBypassed(est.Host, est.DstIp, nowTicks);
+            }
             KernelTlsStrategy nextStrat = IspStrategyCore.RecordMidStreamThrottle(est.Host, ipStr, est.StrategyUsed);
             Interlocked.Increment(ref _strategyRotationsCount);
             Log("Авто-DPI: mid-stream RST/16КБ дросселирование " + rstKey + " — ротация на " + nextStrat);
@@ -6288,6 +6322,38 @@ namespace NetPulse.Bypass
                 }
             }
             if (_recentUnknownHellos.Count > 512) EvictHalf(_recentUnknownHellos);
+        }
+
+        internal void MarkUrgOobBypassed(string host, in IpAddrKey dstIp, long nowTicks)
+        {
+            long exp = nowTicks + TimeSpan.FromMinutes(UrgOobFallbackCooldownMinutes).Ticks;
+            if (!string.IsNullOrEmpty(host))
+            {
+                if (_urgOobBypassedHosts.Count > 1024) EvictHalf(_urgOobBypassedHosts);
+                _urgOobBypassedHosts[host] = exp;
+                return;
+            }
+            _urgOobBypassedIps.Put(dstIp, exp, nowTicks);
+        }
+
+        internal bool IsUrgOobBypassed(string host, in IpAddrKey dstIp, long nowTicks)
+        {
+            if (!string.IsNullOrEmpty(host))
+            {
+                if (_urgOobBypassedHosts.IsEmpty) return false;
+                long exp;
+                if (_urgOobBypassedHosts.TryGetValue(host, out exp))
+                {
+                    if (exp > nowTicks) return true;
+                    long rem;
+                    _urgOobBypassedHosts.TryRemove(host, out rem);
+                }
+                return false;
+            }
+            long ipExp;
+            return _urgOobBypassedIps.Count > 0 &&
+                _urgOobBypassedIps.TryGet(dstIp, out ipExp, out _) &&
+                ipExp > nowTicks;
         }
 
         private bool IsAutoLearnedHost(string host, long nowTicks)
@@ -7041,6 +7107,10 @@ namespace NetPulse.Bypass
                     flowElapsedTicks >= HyperEscalateMinElapsedTicks)
                 {
                     timeoutEscalated = true;
+                    if (hasPrevPending && prevPending.UsedUrgOob)
+                    {
+                        MarkUrgOobBypassed(effectiveSni, dstIpKey, nowTicks);
+                    }
                     if (!pkt.IsIPv6 && pkt.IPv4DstAddr != 0u)
                     {
                         ArmHyperDesyncIpv4(pkt.IPv4DstAddr, effectiveSni, false);
@@ -7157,6 +7227,11 @@ namespace NetPulse.Bypass
                 bool hasContStrat = isContinuation || (hasPrevPending && prevPending.HasContStrategy);
                 KernelTlsStrategy savedContStrat = isContinuation ? strategy : (hasPrevPending ? prevPending.ContStrategyUsed : KernelTlsStrategy.FakeLessCompactDisorder);
 
+                bool useUrgOobNow = !(isSniLessMultiSeg && !knownTarget) &&
+                    UseUniversalUrgOobProtocol && !EnableHyperNatPlane && !isRetransmit && !rotatedOnce &&
+                    tierVal >= 2 && (!hasPrevPending || !prevPending.RotatedOnce) &&
+                    !IsUrgOobBypassed(effectiveSni, dstIpKey, nowTicks);
+
                 TrackLastClientHelloSeq(flowKey, preservedHelloSeq, nowTicks);
                 _recentUnknownHellos[flowKey] = new PendingUnknownHello
                 {
@@ -7180,7 +7255,8 @@ namespace NetPulse.Bypass
                     ContStrategyUsed = savedContStrat,
                     HasContStrategy = hasContStrat,
                     RotatedOnce = rotatedOnce,
-                    TimeoutEscalated = timeoutEscalated
+                    TimeoutEscalated = timeoutEscalated,
+                    UsedUrgOob = useUrgOobNow
                 };
 
                 if (isSniLessMultiSeg && !knownTarget)
@@ -7223,11 +7299,10 @@ namespace NetPulse.Bypass
                     Volatile.Write(ref _lastEvaluatedStrategy, (int)strategy);
                     byte autoTtl, measuredHops;
                     LookupAutoTtlAndHops(pkt, out autoTtl, out measuredHops);
-                    // v3.0 Unified Pure-L4 Universal Protocol: Fake-URG/OOB + [0..1][1..5][5..sni+1][sni+1..sldMid][bulk@450B]
+                    // v3.0.1 Unified Pure-L4 Universal Protocol: Fake-URG/OOB + [0..1][1..5][5..sni+1][sni+1..sldMid][bulk@450B]
                     // on first attempt for ALL non-domestic, non-anti-cheat, non-game flows (IPv4 + IPv6, 0B Seq/Ack delta).
-                    // Automatically falls back to S2->S6->S4->S1->S3 on retransmit/rotation.
-                    if (UseUniversalUrgOobProtocol && !EnableHyperNatPlane && !isRetransmit && !rotatedOnce &&
-                        tierVal >= 2 && (!hasPrevPending || !prevPending.RotatedOnce))
+                    // Automatically falls back to S2->S6->S4->S1->S3 on retransmit/rotation, and bypasses Fake-URG for 15m per host on confirmed DPI RST/timeout.
+                    if (useUrgOobNow)
                     {
                         PacketDesyncCodec.BuildUniversalUrgOobSplitInto(
                             buf, recvLen, pkt, isContinuation, sniAbs, sni, _mainPool, suppressLayer1ContFakes);

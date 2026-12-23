@@ -4769,6 +4769,7 @@ namespace NetPulse.Bypass
         private static bool IsTelegramWebDomain(string clean)
         {
             if (string.IsNullOrEmpty(clean)) return false;
+            if (TelegramWssFront.IsNonEuWebDcHost(clean)) return false;
             return clean.Equals("api.telegram.org", StringComparison.OrdinalIgnoreCase) ||
                    clean.EndsWith(".web.telegram.org", StringComparison.OrdinalIgnoreCase) ||
                    clean.Equals("web.telegram.org", StringComparison.OrdinalIgnoreCase) ||

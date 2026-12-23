@@ -52,8 +52,8 @@ namespace NetPulse.Bypass
     /// </summary>
     public static class TelegramWssFront
     {
-        public const int WsStreamBufferSize = 65536;    // 64 KB stream buffer
-        public const int WsSocketBufferSize = 131072;   // 128 KB kernel TCP buffers
+        public const int WsStreamBufferSize = 65536;     // 64 KB stream buffer
+        public const int WsSocketBufferSize = 1048576;   // 1 MB kernel TCP buffers (prevents 10 Mbps BDP cap on 100ms RTT DC2/DC4 media)
         public const int KeepalivePingIntervalMs = 30000; // Legacy active-bridge contract constant
         public const int KeepalivePongTimeoutMs = 20000;  // Legacy active-bridge contract constant
         public const int PortReleaseGraceSeconds = 15;    // Let trailing FIN/ACK exit cleanly without NAT loop
@@ -4162,14 +4162,31 @@ namespace NetPulse.Bypass
             return true;
         }
 
+        internal static bool IsNonEuWebDcHost(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            string sniLower = host.Trim().TrimEnd('.').ToLowerInvariant();
+            return sniLower.StartsWith("kws1", StringComparison.Ordinal) ||
+                   sniLower.StartsWith("kws3", StringComparison.Ordinal) ||
+                   sniLower.StartsWith("kws5", StringComparison.Ordinal) ||
+                   sniLower.StartsWith("zws1", StringComparison.Ordinal) ||
+                   sniLower.StartsWith("zws3", StringComparison.Ordinal) ||
+                   sniLower.StartsWith("zws5", StringComparison.Ordinal) ||
+                   sniLower == "pluto.web.telegram.org" ||
+                   sniLower == "aurora.web.telegram.org" ||
+                   sniLower == "flora.web.telegram.org";
+        }
+
         internal static List<string> ResolveHttpsEdgeCandidates(string detectedSni, string origDstIp)
         {
             var candidates = new List<string>(6);
             string sniLower = string.IsNullOrEmpty(detectedSni) ? "" : detectedSni.Trim().ToLowerInvariant();
+            // Only DC2/DC4 web hosts serve 101 Switching Protocols on 149.154.167.220 (kws1/3/5, zws1/3/5, pluto/aurora/flora return 302).
+            bool isNonEuWebDc = IsNonEuWebDcHost(sniLower);
             bool isTelegramCoreWeb =
                 sniLower == "api.telegram.org" ||
                 sniLower == "web.telegram.org" ||
-                sniLower.EndsWith(".web.telegram.org", StringComparison.Ordinal) ||
+                (!isNonEuWebDc && sniLower.EndsWith(".web.telegram.org", StringComparison.Ordinal)) ||
                 sniLower == "telegram.org" ||
                 sniLower == "t.me" ||
                 sniLower.EndsWith(".t.me", StringComparison.Ordinal);
@@ -4756,8 +4773,8 @@ namespace NetPulse.Bypass
                             try
                             {
                                 ConfigureWssSocket(direct220Sock);
-                                direct220Sock.ReceiveTimeout = 1600;
-                                direct220Sock.SendTimeout = 2500;
+                                direct220Sock.ReceiveTimeout = 600;
+                                direct220Sock.SendTimeout = 2000;
                                 TlsDpiSplitter.SendAllSocket(direct220Sock, firstBuf, 0, firstLen);
 
                                 int directRespLen = direct220Sock.Receive(peekResp, 0, peekResp.Length, SocketFlags.None);
