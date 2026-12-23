@@ -1740,8 +1740,8 @@ namespace NetPulse.Bypass
 
                     if (signaled)
                     {
-                        // Debounce burst arming (e.g. 20 IPs on page load -> 1 handle reopen instead of 20).
-                        Thread.Sleep(80);
+                        // Debounce burst arming briefly (10ms) so newly resolved Shorts rr* IPs are armed before first SYN.
+                        Thread.Sleep(10);
                         if (!_running) break;
                     }
                     else
@@ -6608,6 +6608,13 @@ namespace NetPulse.Bypass
                         ? IpAddrKey.FromIPv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo)
                         : IpAddrKey.FromIPv4(pkt.IPv4DstAddr);
                     _discordVoiceIps.Put(dcKey, nowTicks + TimeSpan.FromMinutes(VoiceFlowIdleEvictionMinutes).Ticks, nowTicks);
+                }
+
+                if (!string.IsNullOrEmpty(sni) && !pkt.IsIPv6 && pkt.IPv4DstAddr != 0u && IsGgcHyperPreArmHost(sni))
+                {
+                    // Pre-arm cached-DNS YouTube/Shorts/SoundCloud/Discord IPv4s (e.g. www.youtube.com, m.youtube.com, rr*)
+                    // on their very first ClientHello instead of waiting for 2 RTOs (1200ms) or mid-stream RST/16KB!
+                    ArmHyperDesyncIpv4(pkt.IPv4DstAddr, sni, false);
                 }
 
                 bool isAntiCheat = !string.IsNullOrEmpty(sni) && PacketDesyncCodec.IsAntiCheatDomain(sni);

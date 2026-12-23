@@ -2130,9 +2130,9 @@ namespace NetPulse.Bypass
                 if (Interlocked.CompareExchange(ref race.Leg2Started, 1, 0) != 0) return;
                 started = true;
 
-                int leg3DelayMs = HedgeDelayMsOverrideForTest > 0 ? HedgeDelayMsOverrideForTest : 90;
-                int leg5DelayMs = HedgeDelayMsOverrideForTest > 0 ? (HedgeDelayMsOverrideForTest + 40) : 120;
-                int wave3DelayMs = HedgeDelayMsOverrideForTest > 0 ? (HedgeDelayMsOverrideForTest + 120) : 420;
+                int leg3DelayMs = HedgeDelayMsOverrideForTest > 0 ? HedgeDelayMsOverrideForTest : 45;
+                int leg5DelayMs = HedgeDelayMsOverrideForTest > 0 ? (HedgeDelayMsOverrideForTest + 40) : 75;
+                int wave3DelayMs = HedgeDelayMsOverrideForTest > 0 ? (HedgeDelayMsOverrideForTest + 120) : 220;
                 if (!race.LeanHedgeOnly)
                 {
                     lock (race.SyncLock)
