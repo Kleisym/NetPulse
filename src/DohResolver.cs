@@ -6428,9 +6428,9 @@ namespace NetPulse.Bypass
                             continue;
                         }
                     }
-                    else if (candRcode == 3 && encryptedStillPending)
+                    else if ((candRcode == 3 || IsEmptyACnameOnlyReply(candidate, qtype)) && encryptedStillPending)
                     {
-                        // Defer NXDOMAIN behind clean 1.1.1.1 / 8.8.8.8 answers still in flight
+                        // Defer NXDOMAIN and CNAME-only empty A replies behind clean unfiltered DoH answers still in flight
                         deferredEncryptedWireNx = res;
                         continue;
                     }
@@ -6604,6 +6604,16 @@ namespace NetPulse.Bypass
                     url.IndexOf("1.0.0.1", StringComparison.Ordinal) >= 0);
         }
 
+        private static bool IsEmptyACnameOnlyReply(byte[] wire, ushort qtype)
+        {
+            if (qtype != 1 || wire == null || wire.Length < 12) return false;
+            if ((wire[3] & 0x0F) != 0) return false;
+            int anCount = ((wire[6] & 0xFF) << 8) | (wire[7] & 0xFF);
+            if (anCount <= 0) return false;
+            List<uint> ips = ExtractPublicIpv4sFromDnsWire(wire);
+            return ips == null || ips.Count == 0;
+        }
+
         private static bool AreAllWireIpv4sDeadOrBlackholed(byte[] wire, string qname)
         {
             if (wire == null || wire.Length < 12) return false;
@@ -6712,6 +6722,40 @@ namespace NetPulse.Bypass
                             if (IsAcceptableDnsWireReply(res.Wire, qname, qtype, true))
                             {
                                 int bRcode = res.Wire[3] & 0x0F;
+                                bool emptyCnameA = (bRcode == 0 && IsEmptyACnameOnlyReply(res.Wire, qtype));
+                                if (emptyCnameA)
+                                {
+                                    // Geo-DNS empty CNAME-only A reply (e.g. tr.rbxcdn.com from Google ECS 8.8.8.8):
+                                    // defer it and immediately hedge onto non-ECS fallback (1.1.1.1/1.0.0.1/9.9.9.9)!
+                                    if (deferredNx.Wire == null) deferredNx = res;
+                                    if (!hedgeLaunched)
+                                    {
+                                        hedgeLaunched = true;
+                                        hedgeDeadline = null;
+                                        if (fallbackUrl != null)
+                                        {
+                                            Task<WireQueryResult> fCname = QuerySingleDohRawWireAsync(fallbackUrl, normalizedQuery, timerCts.Token, qname, qtype);
+                                            pending.Add(fCname);
+                                            allSpawned.Add(fCname);
+                                        }
+                                        if (hedgedGoogle != null)
+                                        {
+                                            Task<WireQueryResult> gCname = QuerySingleDohRawWireAsync(hedgedGoogle, normalizedQuery, timerCts.Token, qname, qtype);
+                                            googleTasks.Add(gCname);
+                                            pending.Add(gCname);
+                                            allSpawned.Add(gCname);
+                                        }
+                                    }
+                                    if (fallbackReply.Wire != null && !IsEmptyACnameOnlyReply(fallbackReply.Wire, qtype))
+                                    {
+                                        try { timerCts.Cancel(); } catch { }
+                                        return fallbackReply;
+                                    }
+                                    if (pending.Count > 0)
+                                    {
+                                        continue;
+                                    }
+                                }
                                 if (bRcode == 3 && !isGoogle && (googleTasks.Count > 0 || !hedgeLaunched))
                                 {
                                     deferredNx = res;
@@ -6834,6 +6878,23 @@ namespace NetPulse.Bypass
                             if (IsAcceptableDnsWireReply(res.Wire, qname, qtype, true))
                             {
                                 int bRcode = res.Wire[3] & 0x0F;
+                                if (bRcode == 0 && IsEmptyACnameOnlyReply(res.Wire, qtype))
+                                {
+                                    if (deferredPoolNx.Wire == null) deferredPoolNx = res;
+                                    if (nextIdx < ranked.Length)
+                                    {
+                                        string nextUrlEmpty = ranked[nextIdx++];
+                                        primaryInFlightUrl = nextUrlEmpty;
+                                        Task<WireQueryResult> te = QuerySingleDohRawWireAsync(nextUrlEmpty, normalizedQuery, timerCts.Token, qname, qtype);
+                                        tasks.Add(te);
+                                        allSpawned.Add(te);
+                                        urlByTask[te] = nextUrlEmpty;
+                                    }
+                                    if (tasks.Count > 0)
+                                    {
+                                        continue;
+                                    }
+                                }
                                 if (bRcode == 3 && !IsPrimaryUnfilteredDohUrl(doneUrl) && tasks.Count > 0)
                                 {
                                     deferredPoolNx = res;

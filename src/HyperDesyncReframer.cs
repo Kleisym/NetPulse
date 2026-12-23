@@ -30,7 +30,7 @@ namespace NetPulse.Bypass
     }
 
     /// <summary>
-    /// NetPulse v2.5.3 Proprietary Dual-Layer HyperDesync Engine (Hyper-Turbo Multi-Browser):
+    /// NetPulse v2.5.4 Proprietary Dual-Layer HyperDesync Engine (Hyper-Turbo Multi-Browser):
     /// Selective Shadow-NAT TLS Record Re-Framer x Kernel L4 Desync + 3-Wave ECMP Multi-Recipe Hedge
     /// + Healthy GGC Sibling Failover + Zero-Parse 128KB Pooled IOCP Splice.
     /// Zero Wintun, zero NRPT, zero WARP, zero MITM/CA (100% TLS 1.3 / X25519MLKEM768 transcript-exact).
@@ -61,7 +61,7 @@ namespace NetPulse.Bypass
         public const int MaxConcurrentLegsPerHost = 14;
         public const int WinnerIpSoftQuarantineSeconds = 30;
         public const int SuspectedClusterTtlSeconds = 30;
-        public const int ProbeCoalesceWaitMs = 180;
+        public const int ProbeCoalesceWaitMs = 45;
         public const int MaxRecipeCacheEntries = 1024;
         public const int SocketBufferSize = 524288;
         public const int SpliceBufferSize = 131072;
@@ -164,6 +164,8 @@ namespace NetPulse.Bypass
             new ConcurrentDictionary<string, HostGateEntry>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<uint, long> _softQuarantinedIps =
             new ConcurrentDictionary<uint, long>();
+        private readonly ConcurrentDictionary<string, long> _foreignGgcRawFirstUntilTicks =
+            new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<long, Action> _activeSessionTeardowns =
             new ConcurrentDictionary<long, Action>();
 
@@ -1707,7 +1709,19 @@ namespace NetPulse.Bypass
                     try { DohResolver.MarkGgcSiblingDead(winnerIp, 30); } catch { }
                 }
             }
-            if (recipe == HyperOutboundRecipe.None) return;
+            if (recipe == HyperOutboundRecipe.None)
+            {
+                if (IsGgcHost(sniHost))
+                {
+                    string rawKey = GetForeignGgcRawKey(sniHost);
+                    if (!string.IsNullOrEmpty(rawKey))
+                    {
+                        long ignoredRaw;
+                        _foreignGgcRawFirstUntilTicks.TryRemove(rawKey, out ignoredRaw);
+                    }
+                }
+                return;
+            }
             Interlocked.Increment(ref _totalPostTlsFailuresCount);
             DemoteRecipeOnFailure(sniHost, winnerIp, recipe);
             MarkClusterSuspected(sniHost, recipe);
@@ -1739,6 +1753,38 @@ namespace NetPulse.Bypass
             });
             Volatile.Write(ref entry.LastTouchTicks, DateTime.UtcNow.Ticks);
             return entry;
+        }
+
+        private static bool IsForeignGgc(bool isLocalGgc, string sniHost)
+        {
+            return !isLocalGgc && IsGgcHost(sniHost);
+        }
+
+        private static string GetForeignGgcRawKey(string sniHost)
+        {
+            if (string.IsNullOrEmpty(sniHost)) return null;
+            int nodeIdx;
+            string prefix, suffix;
+            if (DohResolver.TryParseGgcSiblingCluster(sniHost, out nodeIdx, out prefix, out suffix) &&
+                !string.IsNullOrEmpty(suffix))
+            {
+                return "c:" + suffix.ToLowerInvariant();
+            }
+            return "h:" + sniHost.Trim().ToLowerInvariant();
+        }
+
+        private bool ShouldUseForeignGgcRawFirst(string sniHost)
+        {
+            string key = GetForeignGgcRawKey(sniHost);
+            if (string.IsNullOrEmpty(key)) return false;
+            long until;
+            if (_foreignGgcRawFirstUntilTicks.TryGetValue(key, out until))
+            {
+                if (until > DateTime.UtcNow.Ticks) return true;
+                long ignored;
+                _foreignGgcRawFirstUntilTicks.TryRemove(key, out ignored);
+            }
+            return false;
         }
 
         private static string BuildProbeCoalesceKey(string sniHost, uint origDstIp)
@@ -1789,6 +1835,7 @@ namespace NetPulse.Bypass
             public Timer Wave3Timer;
             public Timer DeadlineTimer;
 
+            public bool Leg1UsedRawPlain;
             public int Leg2Started;
             public int Leg3Started;
             public int Leg5Started;
@@ -1993,8 +2040,14 @@ namespace NetPulse.Bypass
                 try { race.Leg5Timer.Change(15, Timeout.Infinite); } catch { }
             }
 
+            // On foreign GGCs (e.g. rr4---sn-u15hn5-50 where single-send went 10/10 vs 500B-split 7/10),
+            // lead with raw untouched ClientHello once learned, or hedge it directly on Leg 2 (even in LeanHedgeOnly!).
+            bool leg1RawPlain = IsForeignGgc(isLocalGgc, sniHost) && ShouldUseForeignGgcRawFirst(sniHost);
+            race.Leg1UsedRawPlain = leg1RawPlain;
+            HyperOutboundRecipe leg1Recipe = leg1RawPlain ? HyperOutboundRecipe.None : recipes[0];
+
             // Also ensure hostSemToRelease is released if race reservation failed!
-            if (!LaunchHedgeLeg(race, 1, origDstIp, recipes[0], false))
+            if (!LaunchHedgeLeg(race, 1, origDstIp, leg1Recipe, false, leg1RawPlain))
             {
                 FinishRaceWithoutWinner(race);
             }
@@ -2076,7 +2129,22 @@ namespace NetPulse.Bypass
                     }
                 }
 
-                LaunchHedgeLeg(race, 2, race.OrigDstIp, race.Recipes[1], false);
+                bool isForeignGgc = IsForeignGgc(race.IsLocalGgc, race.SniHost);
+                if (isForeignGgc)
+                {
+                    if (race.Leg1UsedRawPlain)
+                    {
+                        LaunchHedgeLeg(race, 2, race.OrigDstIp, race.Recipes[0], false, false);
+                    }
+                    else
+                    {
+                        LaunchHedgeLeg(race, 2, race.OrigDstIp, HyperOutboundRecipe.None, false, true);
+                    }
+                }
+                else
+                {
+                    LaunchHedgeLeg(race, 2, race.OrigDstIp, race.Recipes[1], false);
+                }
             }
             finally
             {
@@ -2092,7 +2160,14 @@ namespace NetPulse.Bypass
                     {
                         if (race.LeanHedgeOnly)
                         {
-                            FinishRaceWithoutWinner(race);
+                            if (IsForeignGgc(race.IsLocalGgc, race.SniHost) && Volatile.Read(ref race.Leg5Started) == 0)
+                            {
+                                TryLaunchLeg5Sibling(race);
+                            }
+                            else
+                            {
+                                FinishRaceWithoutWinner(race);
+                            }
                         }
                         else
                         {
@@ -3044,6 +3119,15 @@ namespace NetPulse.Bypass
             bool isSibling = race.WinnerIsSibling;
 
             // Record ServerHello-only win strictly as Provisional (3m TTL; NEVER overwrites Verified 15m entries!)
+            if (winnerRecipe == HyperOutboundRecipe.None && IsForeignGgc(race.IsLocalGgc, race.SniHost))
+            {
+                string rawKey = GetForeignGgcRawKey(race.SniHost);
+                if (!string.IsNullOrEmpty(rawKey))
+                {
+                    if (_foreignGgcRawFirstUntilTicks.Count > 256) _foreignGgcRawFirstUntilTicks.Clear();
+                    _foreignGgcRawFirstUntilTicks[rawKey] = DateTime.UtcNow.Ticks + TimeSpan.FromMinutes(10).Ticks;
+                }
+            }
             RememberWinningRecipe(race.SniHost, winnerIp, winnerRecipe, false);
             if (isSibling && race.OrigDstIp != 0u && race.OrigDstIp != winnerIp && IsGgcHost(race.SniHost))
             {
