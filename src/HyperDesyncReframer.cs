@@ -58,7 +58,9 @@ namespace NetPulse.Bypass
         public const int VerifiedMinElapsedMs = 2000;
         public const int EarlyFailureMaxRxBytes = 65536;
         public const int EarlyFailureMaxElapsedMs = 10000;
-        public const int MaxConcurrentLegsPerHost = 14;
+        public const int MaxConcurrentLegsPerHost = 64;
+        public const int MaxConcurrentPrimaryLegsPerHost = 32;
+        public const int ReservedHedgeLegsPerHost = 32;
         public const int WinnerIpSoftQuarantineSeconds = 30;
         public const int SuspectedClusterTtlSeconds = 30;
         public const int ProbeCoalesceWaitMs = 45;
@@ -122,6 +124,7 @@ namespace NetPulse.Bypass
         private sealed class HostGateEntry
         {
             public readonly SemaphoreSlim Gate = new SemaphoreSlim(MaxConcurrentLegsPerHost, MaxConcurrentLegsPerHost);
+            public readonly SemaphoreSlim PrimaryGate = new SemaphoreSlim(MaxConcurrentPrimaryLegsPerHost, MaxConcurrentPrimaryLegsPerHost);
             public long LastTouchTicks;
         }
 
@@ -2066,12 +2069,12 @@ namespace NetPulse.Bypass
                 return;
             }
 
-            // Local RU GGCs (synRtt ~4ms) keep 65ms margin so 13ms Leg 1 wins emit zero extra packets.
-            // Cold-cache foreign/EU hosts (synRtt >= 25ms) fire Leg 2 almost immediately (10ms) to erase +380..450ms wait.
+            // On foreign/EU GGCs (synRtt >= 25ms), fire Leg 2 quickly (<= 15ms) whenever the recipe is NOT yet
+            // byte-verified (HasVerifiedRecipe==false) so Shorts scrolling never eats +136ms waiting on a flaky Provisional leg.
             int remainingMs;
-            if (!race.HasRememberedRecipe && synRttMs >= 25)
+            if (!race.HasVerifiedRecipe && synRttMs >= 25)
             {
-                remainingMs = 10;
+                remainingMs = 15;
             }
             else
             {
@@ -2378,15 +2381,31 @@ namespace NetPulse.Bypass
         }
 
         private bool AcquireHedgeLegPermits(
-            HedgeRaceState race, int legIndex, uint targetIpHostOrder, out SemaphoreSlim hostSemToRelease)
+            HedgeRaceState race, int legIndex, uint targetIpHostOrder, out SemaphoreSlim hostSemToRelease, out SemaphoreSlim primarySemToRelease)
         {
             hostSemToRelease = null;
+            primarySemToRelease = null;
             HostGateEntry hostGate = GetHostLegGate(race.SniHost, targetIpHostOrder);
             bool acquiredHost = false;
+            bool acquiredPrimary = false;
             bool acquiredGlobal = false;
             try
             {
-                acquiredHost = hostGate.Gate.Wait(legIndex == 1 ? 100 : 0);
+                if (legIndex == 1)
+                {
+                    // Separate primary cap (32) leaves >= 32 host slots strictly reserved for Leg 2..7 hedges
+                    // so a YouTube Shorts burst of 16-32 parallel streams can NEVER starve recovery legs!
+                    acquiredPrimary = hostGate.PrimaryGate.Wait(200);
+                    if (!acquiredPrimary)
+                    {
+                        Interlocked.Increment(ref _totalSaturationCount);
+                    }
+                    acquiredHost = hostGate.Gate.Wait(100);
+                }
+                else
+                {
+                    acquiredHost = hostGate.Gate.Wait(0);
+                }
                 if (!acquiredHost && legIndex == 1)
                 {
                     Interlocked.Increment(ref _totalSaturationCount);
@@ -2404,6 +2423,10 @@ namespace NetPulse.Bypass
                 {
                     try { hostGate.Gate.Release(); } catch { }
                 }
+                if (acquiredPrimary)
+                {
+                    try { hostGate.PrimaryGate.Release(); } catch { }
+                }
                 return false;
             }
             if (!acquiredHost && legIndex != 1)
@@ -2413,6 +2436,7 @@ namespace NetPulse.Bypass
                 return false;
             }
             hostSemToRelease = acquiredHost ? hostGate.Gate : null;
+            primarySemToRelease = acquiredPrimary ? hostGate.PrimaryGate : null;
             return true;
         }
 
@@ -2428,8 +2452,9 @@ namespace NetPulse.Bypass
             if (race == null || Volatile.Read(ref race.Finalized) != 0 || !_running) return false;
 
             SemaphoreSlim hostSemToRelease;
+            SemaphoreSlim primarySemToRelease;
 
-            if (!AcquireHedgeLegPermits(race, legIndex, targetIpHostOrder, out hostSemToRelease))
+            if (!AcquireHedgeLegPermits(race, legIndex, targetIpHostOrder, out hostSemToRelease, out primarySemToRelease))
             {
                 return false;
             }
@@ -2450,6 +2475,10 @@ namespace NetPulse.Bypass
                 {
                     try { hostSemToRelease.Release(); } catch { }
                 }
+                if (primarySemToRelease != null)
+                {
+                    try { primarySemToRelease.Release(); } catch { }
+                }
                 try { _hedgeLegGate.Release(); } catch { }
                 return false;
             }
@@ -2457,7 +2486,7 @@ namespace NetPulse.Bypass
             try
             {
                 // Genuine async IOCP worker — releases ThreadPool thread during Connect, Send, and Receive/alert-grace!
-                Task _ = RunHedgeLegAsync(race, legIndex, targetIpHostOrder, recipe, isSibling, useRawHello, hostSemToRelease);
+                Task _ = RunHedgeLegAsync(race, legIndex, targetIpHostOrder, recipe, isSibling, useRawHello, hostSemToRelease, primarySemToRelease);
                 return true;
             }
             catch
@@ -2468,6 +2497,10 @@ namespace NetPulse.Bypass
                 {
                     try { hostSemToRelease.Release(); } catch { }
                 }
+                if (primarySemToRelease != null)
+                {
+                    try { primarySemToRelease.Release(); } catch { }
+                }
                 try { _hedgeLegGate.Release(); } catch { }
                 return false;
             }
@@ -2475,7 +2508,8 @@ namespace NetPulse.Bypass
 
         private async Task RunHedgeLegAsync(
             HedgeRaceState race, int legIndex, uint targetIpHostOrder,
-            HyperOutboundRecipe recipe, bool isSibling, bool useRawHello, SemaphoreSlim hostSemToRelease)
+            HyperOutboundRecipe recipe, bool isSibling, bool useRawHello,
+            SemaphoreSlim hostSemToRelease, SemaphoreSlim primarySemToRelease)
         {
             Socket sock = null;
             ushort localPort = 0;
@@ -2680,6 +2714,10 @@ namespace NetPulse.Bypass
                 if (hostSemToRelease != null)
                 {
                     try { hostSemToRelease.Release(); } catch { }
+                }
+                if (primarySemToRelease != null)
+                {
+                    try { primarySemToRelease.Release(); } catch { }
                 }
                 try { _hedgeLegGate.Release(); } catch { }
             }

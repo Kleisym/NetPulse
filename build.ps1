@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $OutExe = Join-Path $DistDir "NetPulse.exe"
-$OutZip = Join-Path $DistDir "NetPulse-v2.5.5-Portable.zip"
+$OutZip = Join-Path $DistDir "NetPulse-v2.5.6-Portable.zip"
 $GuideTxt = Join-Path $DistDir "HOW_TO_USE_RU.txt"
 $Manifest = Join-Path $SrcDir "app.manifest"
 $AppIcon = Join-Path $SrcDir "netpulse.ico"
@@ -54,7 +54,7 @@ if (Test-Path $LegacyLockedDir) {
     }
 }
 
-foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip", "NetPulse-v6.6.0-Portable.zip", "NetPulse-v6.7.0-Portable.zip", "NetPulse-v7.0.0-Portable.zip", "NetPulse-v2.0.0-Portable.zip", "NetPulse-v2.1.0-Portable.zip", "NetPulse-v2.1.1-Portable.zip", "NetPulse-v2.1.2-Portable.zip", "NetPulse-v2.1.3-Portable.zip", "NetPulse-v2.2.1-Portable.zip", "NetPulse-v2.2.2-Portable.zip", "NetPulse-v2.3.0-Portable.zip", "NetPulse-v2.3.1-Portable.zip", "NetPulse-v2.3.2-Portable.zip", "NetPulse-v2.3.3-Portable.zip", "NetPulse-v2.3.4-Portable.zip", "NetPulse-v2.3.5-Portable.zip", "NetPulse-v2.4.0-Portable.zip", "NetPulse-v2.4.1-Portable.zip", "NetPulse-v2.5.0-Portable.zip", "NetPulse-v2.5.1-Portable.zip", "NetPulse-v2.5.2-Portable.zip", "NetPulse-v2.5.3-Portable.zip", "NetPulse-v2.5.4-Portable.zip")) {
+foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip", "NetPulse-v6.6.0-Portable.zip", "NetPulse-v6.7.0-Portable.zip", "NetPulse-v7.0.0-Portable.zip", "NetPulse-v2.0.0-Portable.zip", "NetPulse-v2.1.0-Portable.zip", "NetPulse-v2.1.1-Portable.zip", "NetPulse-v2.1.2-Portable.zip", "NetPulse-v2.1.3-Portable.zip", "NetPulse-v2.2.1-Portable.zip", "NetPulse-v2.2.2-Portable.zip", "NetPulse-v2.3.0-Portable.zip", "NetPulse-v2.3.1-Portable.zip", "NetPulse-v2.3.2-Portable.zip", "NetPulse-v2.3.3-Portable.zip", "NetPulse-v2.3.4-Portable.zip", "NetPulse-v2.3.5-Portable.zip", "NetPulse-v2.4.0-Portable.zip", "NetPulse-v2.4.1-Portable.zip", "NetPulse-v2.5.0-Portable.zip", "NetPulse-v2.5.1-Portable.zip", "NetPulse-v2.5.2-Portable.zip", "NetPulse-v2.5.3-Portable.zip", "NetPulse-v2.5.4-Portable.zip", "NetPulse-v2.5.5-Portable.zip")) {
     $p = Join-Path $DistDir $oldArtifact
     if (Test-Path $p) {
         try {
@@ -204,7 +204,7 @@ function Invoke-NetPulseCompile {
 $StageExe = Join-Path $DistDir "NetPulse.stage.exe"
 if (Test-Path $StageExe) { Remove-Item -Force $StageExe -ErrorAction SilentlyContinue }
 
-Write-Host "Compiling clean standalone single-file NetPulse.exe v2.5.5.0 (requireAdministrator, zero UPX/obfuscation)..."
+Write-Host "Compiling clean standalone single-file NetPulse.exe v2.5.6.0 (requireAdministrator, zero UPX/obfuscation)..."
 Invoke-NetPulseCompile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe" -Files $SrcFiles
 
 if (Test-Path $OutExe) {
@@ -238,21 +238,21 @@ $FileInfo = Get-Item $OutExe
 $Sha256 = Get-Sha256Hex $OutExe
 Write-Host "Successfully built: $($FileInfo.FullName) ($($FileInfo.Length) bytes, SHA256=$Sha256)"
 
-# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v2.5.5 HyperDesync
+# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v2.5.6 HyperDesync
 $GuideLines = @(
     "======================================================================",
-    "  NetPulse v2.5.5 HyperDesync — Turbo Multi-Browser WinDivert",
+    "  NetPulse v2.5.6 HyperDesync — Turbo Multi-Browser WinDivert",
     "  (1 файл .exe · YouTube · Shorts · SoundCloud · Discord · TG · Игры)",
     "======================================================================",
     "",
-    "NetPulse 2.5.5 HyperDesync (NetPulse.exe) — ультралёгкая утилита в одном",
+    "NetPulse 2.5.6 HyperDesync (NetPulse.exe) — ультралёгкая утилита в одном",
     "файле для Windows с интерактивным вращающимся 3D-кубом, архитектурой",
     "Dual-Layer TLS-Rec-Split × Kernel-L4-Desync + 3-Wave ECMP Hedge",
     "(0 мс оверхеда для игр и установленных соединений), автоматическим",
     "переключением на облегчённый Lean Wintun только для античитов,",
     "мгновенным YouTube и Shorts, SoundCloud, Discord, Telegram и нулём WARP.",
     "",
-    "Главное в NetPulse 2.5.5 HyperDesync:",
+    "Главное в NetPulse 2.5.6 HyperDesync:",
     "  • Dual-Layer HyperDesync + Silent ECMP Hedge и авто-Wintun AC:",
     "    - На уровне TLS выполняется точная нарезка записей (TLS-Rec-Split),",
     "      а на уровне ядра WinDivert — синхронная десинхронизация L4",
@@ -300,7 +300,7 @@ $GuideLines = @(
 [System.IO.File]::WriteAllText($GuideTxt, ($GuideLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Successfully generated guide: $GuideTxt"
 
-# Package NetPulse-v2.5.5-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
+# Package NetPulse-v2.5.6-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
 if (Test-Path $OutZip) {
     Remove-Item -Force $OutZip
 }
