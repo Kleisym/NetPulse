@@ -3727,8 +3727,13 @@ namespace NetPulse.Bypass
             }
             cuts.Sort();
 
+            // v3.5.0 Unified Reverse-Disorder Pure-L4 (matches live-proven 18/18 HTTP:80 disorder!):
+            // emit real segments from tail -> [sniEnd] -> [sldMid] -> [sni+1] -> [5] -> [1] -> [0..1]
+            // (0B added, TCP URG cleared, UrgPtr=0, valid checksums; forces TSPU stream parsers out of sync before [0..1] arrives).
             int prev = 0;
             int ipId = 10;
+            List<int> segStarts = new List<int>(cuts.Count + 2);
+            List<int> segLens = new List<int>(cuts.Count + 2);
             for (int i = 0; i <= cuts.Count; i++)
             {
                 int end = (i < cuts.Count) ? cuts[i] : payloadLen;
@@ -3738,24 +3743,31 @@ namespace NetPulse.Bypass
                 while (segLen > 0)
                 {
                     int take = Math.Min(maxSegPayload, segLen);
-                    bool isFinal = (segStart + take >= payloadLen);
-                    byte segFlags = isFinal ? pkt.TcpFlags : ackPshFlags;
-                    byte[] segBytes = origBuf;
-                    int segOff = payloadOff + segStart;
-                    uint segSeq = unchecked(pkt.TcpSeq + (uint)segStart);
-                    int ipHdrLen = pkt.IpHdrLength;
-                    int tcpHdrLen = pkt.L4HeaderLength;
-                    int totalLen = ipHdrLen + tcpHdrLen + take;
-                    byte[] outPkt = pool.AcquirePacketBuffer(totalLen);
-                    WriteTcpSegmentInto(origBuf, pkt, segBytes, segOff, take,
-                        segSeq, pkt.TcpAck, (byte)(segFlags & ~TcpFlagUrg), pkt.Ttl, false, ipId++, outPkt);
-                    WriteUInt16Be(outPkt, ipHdrLen + 18, 0);
-                    UpdateChecksums(outPkt, totalLen);
-                    actions.Add(pool.AcquireAction(outPkt, totalLen, ipHdrLen, false, false));
+                    segStarts.Add(segStart);
+                    segLens.Add(take);
                     segStart += take;
                     segLen -= take;
                 }
                 prev = end;
+            }
+            for (int i = segStarts.Count - 1; i >= 0; i--)
+            {
+                int segStart = segStarts[i];
+                int take = segLens[i];
+                bool isFinal = (segStart + take >= payloadLen);
+                byte segFlags = isFinal
+                    ? (byte)((pkt.TcpFlags & ~TcpFlagUrg) | TcpFlagAck)
+                    : (byte)((pkt.TcpFlags & ~(TcpFlagPsh | TcpFlagUrg)) | TcpFlagAck);
+                uint segSeq = unchecked(pkt.TcpSeq + (uint)segStart);
+                int ipHdrLen = pkt.IpHdrLength;
+                int tcpHdrLen = pkt.L4HeaderLength;
+                int totalLen = ipHdrLen + tcpHdrLen + take;
+                byte[] outPkt = pool.AcquirePacketBuffer(totalLen);
+                WriteTcpSegmentInto(origBuf, pkt, origBuf, payloadOff + segStart, take,
+                    segSeq, pkt.TcpAck, segFlags, pkt.Ttl, false, ipId++, outPkt);
+                WriteUInt16Be(outPkt, ipHdrLen + 18, 0);
+                UpdateChecksums(outPkt, totalLen);
+                actions.Add(pool.AcquireAction(outPkt, totalLen, ipHdrLen, false, false));
             }
         }
 

@@ -24,7 +24,7 @@ namespace NetPulse.Bypass
             {
 
             log.WriteLine("==================================================================");
-            log.WriteLine(" NetPulse 3.4.1 (Windows PC) — Automated Self-Test Suite v3.4.1");
+            log.WriteLine(" NetPulse 3.5.0 (Windows PC) — Automated Self-Test Suite v3.5.0");
             log.WriteLine("==================================================================");
 
             // 1. TLS ClientHello SNI Multi-Splitter Test (Zero-Sleep 2-Record SNI Midpoint Split + 3-Record Aggressive)
@@ -448,7 +448,7 @@ namespace NetPulse.Bypass
                 string expectedRoot = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "NetPulse", "drivers", WinDivertNative.DriverBinaryCacheDirName);
-                if (WinDivertNative.NativeCacheVersion != "v3.4.1" ||
+                if (WinDivertNative.NativeCacheVersion != "v3.5.0" ||
                     WinDivertNative.DriverBinaryCacheDirName != "windivert-2.2.2" ||
                     string.IsNullOrEmpty(activeDir) ||
                     !activeDir.StartsWith(expectedRoot, StringComparison.OrdinalIgnoreCase))
@@ -4534,10 +4534,10 @@ namespace NetPulse.Bypass
                 if (tierDbd != 1 || fakes != 0 || segs < 2)
                     throw new Exception("v6.5 IsPassthroughGameDomain (prod.bhvrdbd.com) expected RFC-safe 0-fake split on Packet #1 (got tier=" + tierDbd + ", fakes=" + fakes + ", segs=" + segs + ")");
 
-                // Unified v3.4.1 Triple-Vector Pure-L4: non-domestic unlisted foreign sites get Packet-1 Fake-URG + Benign-TLS + BadSeq/MD5 (+Safe AutoTTL)!
+                // Unified v3.5.0 Triple-Vector Pure-L4: non-domestic unlisted foreign sites get Packet-1 Fake-URG + Benign-TLS + BadSeq/MD5 (+Safe AutoTTL)!
                 KernelTlsStrategy stratGame = wde.InspectOutboundTcpStrategyForTest(rawGame, rawGame.Length, pGame, out fakes, out segs);
                 if (stratGame != KernelTlsStrategy.FakeLessCompactDisorder || fakes < 5 || fakes > 6 || segs < 6)
-                    throw new Exception("Unified v3.4.1 Packet-1 must apply Triple-Vector Fake-URG+TLS+BadSeq on unlisted foreign TLS (got strat=" + stratGame + ", fakes=" + fakes + ", segs=" + segs + ")");
+                    throw new Exception("Unified v3.5.0 Packet-1 must apply Triple-Vector Fake-URG+TLS+BadSeq on unlisted foreign TLS (got strat=" + stratGame + ", fakes=" + fakes + ", segs=" + segs + ")");
 
                 KernelTlsStrategy stratDc = wde.InspectOutboundTcpStrategyForTest(rawBlocked, rawBlocked.Length, pBlocked, out fakes, out segs);
                 if (stratDc != KernelTlsStrategy.ExactSeqBadAckSplit || fakes < 1 || segs < 3)
@@ -4555,7 +4555,7 @@ namespace NetPulse.Bypass
 
                 KernelTlsStrategy stratBeforeRst = wde.InspectOutboundTcpStrategyForTest(rawCustom1, rawCustom1.Length, pCustom1, out fakes, out segs);
                 if (stratBeforeRst != KernelTlsStrategy.FakeLessCompactDisorder || fakes < 5 || fakes > 6 || segs < 6)
-                    throw new Exception("Unified v3.4.1 should apply Triple-Vector Fake-URG+TLS+BadSeq on packet #1 (got strat=" + stratBeforeRst + ", fakes=" + fakes + ", segs=" + segs + ")");
+                    throw new Exception("Unified v3.5.0 should apply Triple-Vector Fake-URG+TLS+BadSeq on packet #1 (got strat=" + stratBeforeRst + ", fakes=" + fakes + ", segs=" + segs + ")");
 
                 long tRst1 = DateTime.UtcNow.Ticks + TimeSpan.FromMilliseconds(40).Ticks;
                 byte[] rawRst1 = BuildSyntheticIpv4TcpPacket(
@@ -6205,17 +6205,17 @@ namespace NetPulse.Bypass
             string manualPath = Path.Combine(projRoot, "dist", "HOW_TO_USE_RU.txt");
             if (buildPs1.Contains("Stop-Process"))
                 throw new Exception("build.ps1 still contains unsafe Stop-Process");
-            if (!programCs.Contains("[assembly: AssemblyVersion(\"3.4.1.0\")]") ||
-                (!mainFormCs.Contains("NetPulse 3.4.1") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
+            if (!programCs.Contains("[assembly: AssemblyVersion(\"3.5.0.0\")]") ||
+                (!mainFormCs.Contains("NetPulse 3.5.0") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
                 mainFormCs.Contains("ShowBalloonTip") ||
-                !buildPs1.Contains("NetPulse v3.4.1"))
+                !buildPs1.Contains("NetPulse v3.5.0"))
                 throw new Exception("AssemblyVersion / MainForm title / build.ps1 / zero-ShowBalloonTip check failed");
             bool runningUnderProjectTree = AppDomain.CurrentDomain.BaseDirectory.StartsWith(projRoot, StringComparison.OrdinalIgnoreCase);
             if (runningUnderProjectTree && File.Exists(manualPath))
             {
                 string manualText = File.ReadAllText(manualPath, Encoding.UTF8);
-                if (!manualText.Contains("v3.4.1") && !manualText.Contains("3.4.1"))
-                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v3.4.1 version notes");
+                if (!manualText.Contains("v3.5.0") && !manualText.Contains("3.5.0"))
+                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v3.5.0 version notes");
             }
 
             // 6. v6.4 LAN Router DNS capture + Fake-IP/VPN exclusion in DnsCaptureFilter, CompactFallbackFilter Discord voice,
@@ -6679,7 +6679,7 @@ namespace NetPulse.Bypass
                         int n;
                         while ((n = client.Receive(rx)) > 0) ms.Write(rx, 0, n);
                         string statusResp = Encoding.UTF8.GetString(ms.ToArray());
-                        if (!statusResp.Contains("\"version\":\"3.4.1.0\"") ||
+                        if (!statusResp.Contains("\"version\":\"3.5.0.0\"") ||
                             !statusResp.Contains("\"voiceDecoyTtls\":[") ||
                             !statusResp.Contains("\"strategySummary\":") ||
                             !statusResp.Contains("\"estimatedTspuHop\":"))
@@ -6692,7 +6692,7 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (Program.AppVersionString != "3.4.1.0" ||
+            if (Program.AppVersionString != "3.5.0.0" ||
                 string.IsNullOrEmpty(Program.ShutdownForUpgradeEventName))
                 throw new Exception("Program v2.5.0 upgrade constants missing");
 
@@ -7054,12 +7054,12 @@ namespace NetPulse.Bypass
             }
 
             // 5. Version & Source Integrity Audit (Zero TTL=117, 3-Domain DNS Probe, >=32KB Throttle Probe, Build Manifest)
-            if (Program.AppVersionString != "3.4.1.0" ||
-                IspStrategyCore.CacheVersionString != "3.4.1" ||
-                WinDivertNative.NativeCacheVersion != "v3.4.1" ||
-                WintunNative.NativeCacheVersion != "v3.4.1" ||
-                NetPulseBuild.ShortVersion != "3.4.1" ||
-                NetPulseBuild.Version != "3.4.1.0")
+            if (Program.AppVersionString != "3.5.0.0" ||
+                IspStrategyCore.CacheVersionString != "3.5.0" ||
+                WinDivertNative.NativeCacheVersion != "v3.5.0" ||
+                WintunNative.NativeCacheVersion != "v3.5.0" ||
+                NetPulseBuild.ShortVersion != "3.5.0" ||
+                NetPulseBuild.Version != "3.5.0.0")
                 throw new Exception("v2.5.0.0 version constant mismatch");
 
             string[] srcCandidates = new string[]
@@ -8426,9 +8426,9 @@ namespace NetPulse.Bypass
                 try
                 {
                     EngineHealthSnapshot snap = healthProxy.GetHealthSnapshot();
-                    if (snap == null || snap.Version != "3.4.1.0" || snap.WorkingSetMb <= 0 ||
+                    if (snap == null || snap.Version != "3.5.0.0" || snap.WorkingSetMb <= 0 ||
                         !snap.YoutubeShortsReady || string.IsNullOrEmpty(snap.ActiveStrategySummary) ||
-                        !snap.ActiveStrategySummary.StartsWith("v3.4.1", StringComparison.Ordinal))
+                        !snap.ActiveStrategySummary.StartsWith("v3.5.0", StringComparison.Ordinal))
                         throw new Exception("EngineHealthSnapshot v7.0 invariant failed: ver=" +
                             (snap != null ? snap.Version : "null") + ", sum=" + (snap != null ? snap.ActiveStrategySummary : "null"));
 
@@ -8487,12 +8487,12 @@ namespace NetPulse.Bypass
         private static void RunV64ZeroDegradationAndUnifiedEngineTests(TextWriter log)
         {
             // 1. Version & Driver Cache Constants (v7.0.0)
-            if (NetPulseBuild.ShortVersion != "3.4.1" ||
-                NetPulseBuild.Version != "3.4.1.0" ||
-                NetPulseBuild.SemVer != "3.4.1" ||
-                IspStrategyCore.CacheVersionString != "3.4.1" ||
-                WinDivertNative.NativeCacheVersion != "v3.4.1" ||
-                WintunNative.NativeCacheVersion != "v3.4.1")
+            if (NetPulseBuild.ShortVersion != "3.5.0" ||
+                NetPulseBuild.Version != "3.5.0.0" ||
+                NetPulseBuild.SemVer != "3.5.0" ||
+                IspStrategyCore.CacheVersionString != "3.5.0" ||
+                WinDivertNative.NativeCacheVersion != "v3.5.0" ||
+                WintunNative.NativeCacheVersion != "v3.5.0")
             {
                 throw new Exception("NetPulse v2.5.0 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
                     ", ver=" + NetPulseBuild.Version + ", wd=" + WinDivertNative.NativeCacheVersion + ", wt=" + WintunNative.NativeCacheVersion);
@@ -8632,7 +8632,7 @@ namespace NetPulse.Bypass
                 ParsedPacket.TryParse(rawForeign, rawForeign.Length, out pForeign);
                 KernelTlsStrategy fStrat = wdeU.InspectOutboundTcpStrategyForTest(rawForeign, rawForeign.Length, pForeign, out f, out s);
                 if (fStrat != KernelTlsStrategy.FakeLessCompactDisorder || f < 5 || f > 6 || s < 6)
-                    throw new Exception("v3.4.1 unlisted foreign site failed Triple-Vector Packet-1 desync: strat=" + fStrat + ", fakes=" + f + ", segs=" + s);
+                    throw new Exception("v3.5.0 unlisted foreign site failed Triple-Vector Packet-1 desync: strat=" + fStrat + ", fakes=" + f + ", segs=" + s);
 
                 // Universal QUIC fallback: foreign public QUIC blocked in unified mode, Russian domestic QUIC spared!
                 byte[] foreignQuic = PacketDesyncCodec.BuildFakeQuicInitialPayload("example.com");
@@ -8910,7 +8910,7 @@ namespace NetPulse.Bypass
         {
             // 1. Version & Build Constants (strictly 2.5.0)
             string sv = NetPulseBuild.ShortVersion;
-            if (sv != "3.4.1" ||
+            if (sv != "3.5.0" ||
                 NetPulseBuild.SemVer != sv ||
                 NetPulseBuild.Version != sv + ".0" ||
                 IspStrategyCore.CacheVersionString != sv ||
@@ -10092,7 +10092,7 @@ namespace NetPulse.Bypass
                         if (!File.Exists(wc)) continue;
                         string wdeSrc = File.ReadAllText(wc, Encoding.UTF8);
                         if (!wdeSrc.Contains("ThreadPriority.AboveNormal") || !wdeSrc.Contains("ProcessPriorityClass.AboveNormal"))
-                            throw new Exception("v3.4.1 WinDivertEngine missing AboveNormal thread / AboveNormal process priority");
+                            throw new Exception("v3.5.0 WinDivertEngine missing AboveNormal thread / AboveNormal process priority");
                         if (!wdeSrc.Contains("InjectInboundPairBatch"))
                             throw new Exception("v6.6 WinDivertEngine missing batched single-syscall QUIC VN+ICMP injection");
 
@@ -10375,7 +10375,7 @@ namespace NetPulse.Bypass
         {
             // Verify build version constants stay pinned to 2.5.0
             string svTls = NetPulseBuild.ShortVersion;
-            if (svTls != "3.4.1" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
+            if (svTls != "3.5.0" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
                 throw new Exception("Version drift detected: " + NetPulseBuild.Version);
 
             // Verify TLS 1.3 helper: Win11/Server2022+ enables Tls13 (12288) | Tls12; Win10/Win7 safely falls back to Tls12
@@ -14672,13 +14672,13 @@ namespace NetPulse.Bypass
         private static void RunTest64_NetPulseV2WarpSoundCloudAndUiRedesign(TextWriter log)
         {
             // 1. Version & branding strictly NetPulse 2.5.0 (2.5.0 / 2.5.0.0 / v2.5.0)
-            if (NetPulseBuild.ShortVersion != "3.4.1" ||
-                NetPulseBuild.Version != "3.4.1.0" ||
-                NetPulseBuild.SemVer != "3.4.1" ||
-                NetPulseBuild.DisplayName != "NetPulse 3.4.1" ||
-                WinDivertNative.NativeCacheVersion != "v3.4.1" ||
-                WintunNative.NativeCacheVersion != "v3.4.1" ||
-                WintunHybridEngine.GetEngineVersion() != "3.4.1")
+            if (NetPulseBuild.ShortVersion != "3.5.0" ||
+                NetPulseBuild.Version != "3.5.0.0" ||
+                NetPulseBuild.SemVer != "3.5.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 3.5.0" ||
+                WinDivertNative.NativeCacheVersion != "v3.5.0" ||
+                WintunNative.NativeCacheVersion != "v3.5.0" ||
+                WintunHybridEngine.GetEngineVersion() != "3.5.0")
             {
                 throw new Exception("NetPulse v2.5.0 branding/version constants mismatch: " + NetPulseBuild.DisplayName + " / " + NetPulseBuild.Version);
             }
@@ -15287,7 +15287,7 @@ namespace NetPulse.Bypass
         private static void RunTest68_NetPulseV213PureNativeUniversalBypassDohTcpWarpAndTelemetry(TextWriter log)
         {
             // 1. v2.5.0 Pure-Native Engine (zero WARP/MASQUE runtime, version 2.5.0)
-            if (WintunHybridEngine.GetEngineVersion() != "3.4.1" ||
+            if (WintunHybridEngine.GetEngineVersion() != "3.5.0" ||
                 WintunHybridEngine.WintunRingCapacity != 0x1000000)
             {
                 throw new Exception("v2.3.0 WintunHybridEngine native version or ring capacity mismatch");
@@ -15797,8 +15797,8 @@ namespace NetPulse.Bypass
         private static void RunTest69_NetPulseV214CertSafeUniversalYoutubeRescueAndZeroLagGames(TextWriter log)
         {
             // 1. Version bump & PlainIntact-first / SingleRecordOnly policy invariants (v2.3.0: 120ms bank/WAF, 0ms stagger, 80ms game stagger)
-            if (NetPulseBuild.ShortVersion != "3.4.1" || NetPulseBuild.Version != "3.4.1.0" ||
-                IspStrategyCore.CacheVersionString != "3.4.1")
+            if (NetPulseBuild.ShortVersion != "3.5.0" || NetPulseBuild.Version != "3.5.0.0" ||
+                IspStrategyCore.CacheVersionString != "3.5.0")
             {
                 throw new Exception("NetPulse v2.3.0 version constants mismatch: " +
                     NetPulseBuild.ShortVersion + " / " + NetPulseBuild.Version + " / " + IspStrategyCore.CacheVersionString);
@@ -16073,13 +16073,13 @@ namespace NetPulse.Bypass
         private static void RunTest70_NetPulseV220AuditFixesAndReleaseVerification(TextWriter log)
         {
             // 1. Version bump pinned to 2.5.0 / 2.5.0.0 / v2.5.0
-            if (NetPulseBuild.ShortVersion != "3.4.1" ||
-                NetPulseBuild.Version != "3.4.1.0" ||
-                NetPulseBuild.SemVer != "3.4.1" ||
-                NetPulseBuild.DisplayName != "NetPulse 3.4.1" ||
-                IspStrategyCore.CacheVersionString != "3.4.1" ||
-                WinDivertNative.NativeCacheVersion != "v3.4.1" ||
-                WintunNative.NativeCacheVersion != "v3.4.1")
+            if (NetPulseBuild.ShortVersion != "3.5.0" ||
+                NetPulseBuild.Version != "3.5.0.0" ||
+                NetPulseBuild.SemVer != "3.5.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 3.5.0" ||
+                IspStrategyCore.CacheVersionString != "3.5.0" ||
+                WinDivertNative.NativeCacheVersion != "v3.5.0" ||
+                WintunNative.NativeCacheVersion != "v3.5.0")
             {
                 throw new Exception("NetPulse v2.3.0 version constant mismatch");
             }
@@ -16495,13 +16495,13 @@ namespace NetPulse.Bypass
         private static void RunTest71_NetPulseV221BackgroundStabilityAndZeroWindowFix(TextWriter log)
         {
             // 1. Version bump strictly 2.5.0 / 2.5.0.0 / v2.5.0
-            if (NetPulseBuild.ShortVersion != "3.4.1" ||
-                NetPulseBuild.Version != "3.4.1.0" ||
-                NetPulseBuild.SemVer != "3.4.1" ||
-                NetPulseBuild.DisplayName != "NetPulse 3.4.1" ||
-                IspStrategyCore.CacheVersionString != "3.4.1" ||
-                WinDivertNative.NativeCacheVersion != "v3.4.1" ||
-                WintunNative.NativeCacheVersion != "v3.4.1")
+            if (NetPulseBuild.ShortVersion != "3.5.0" ||
+                NetPulseBuild.Version != "3.5.0.0" ||
+                NetPulseBuild.SemVer != "3.5.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 3.5.0" ||
+                IspStrategyCore.CacheVersionString != "3.5.0" ||
+                WinDivertNative.NativeCacheVersion != "v3.5.0" ||
+                WintunNative.NativeCacheVersion != "v3.5.0")
             {
                 throw new Exception("NetPulse v2.3.0 version constant mismatch!");
             }
@@ -17177,14 +17177,14 @@ namespace NetPulse.Bypass
         private static void RunTest72_NetPulseV222YoutubeV7ParityAnd4CarrierWarp(TextWriter log)
         {
             // 1. Version bump strictly 2.5.0 / 2.5.0.0 / v2.5.0
-            if (NetPulseBuild.ShortVersion != "3.4.1" ||
-                NetPulseBuild.Version != "3.4.1.0" ||
-                NetPulseBuild.SemVer != "3.4.1" ||
-                NetPulseBuild.DisplayName != "NetPulse 3.4.1" ||
-                IspStrategyCore.CacheVersionString != "3.4.1" ||
-                WinDivertNative.NativeCacheVersion != "v3.4.1" ||
-                WintunNative.NativeCacheVersion != "v3.4.1" ||
-                WintunHybridEngine.GetEngineVersion() != "3.4.1")
+            if (NetPulseBuild.ShortVersion != "3.5.0" ||
+                NetPulseBuild.Version != "3.5.0.0" ||
+                NetPulseBuild.SemVer != "3.5.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 3.5.0" ||
+                IspStrategyCore.CacheVersionString != "3.5.0" ||
+                WinDivertNative.NativeCacheVersion != "v3.5.0" ||
+                WintunNative.NativeCacheVersion != "v3.5.0" ||
+                WintunHybridEngine.GetEngineVersion() != "3.5.0")
             {
                 throw new Exception("NetPulse v2.5.0 version constant mismatch!");
             }
@@ -17209,7 +17209,7 @@ namespace NetPulse.Bypass
                     throw new Exception("DohResolver.IsTrueEcsDivergentHost returned false for YouTube/Google host: " + h);
             }
             if (!DohResolver.IsTrueEcsDivergentHost("rr1---sn-xapbiu-ov1e.googlevideo.com"))
-                throw new Exception("Cluster-pinned rr1---sn-* MUST be enabled for ECS divergence check in v3.4.1!");
+                throw new Exception("Cluster-pinned rr1---sn-* MUST be enabled for ECS divergence check in v3.5.0!");
             int pinnedHedge = DohResolver.ComputeAdaptiveDohHedgeDelayMs("https://1.1.1.1/dns-query", "rr1---sn-xapbiu-ov1e.googlevideo.com");
             int ytHedge = DohResolver.ComputeAdaptiveDohHedgeDelayMs("https://1.1.1.1/dns-query", "www.youtube.com");
             if (pinnedHedge != 30 || ytHedge < 30 || ytHedge > 65)
@@ -18723,7 +18723,7 @@ namespace NetPulse.Bypass
         {
             const string ggcHost75 = "rr2---sn-xapbiu-ov1e.googlevideo.com";
 
-            // 1. HyperDesyncReframer v3.4.1 Turbo constants, OOB-hostile ordering, r.com truncation guard & BuildMicroTlsClientHelloRecords transcript integrity
+            // 1. HyperDesyncReframer v3.5.0 Turbo constants, OOB-hostile ordering, r.com truncation guard & BuildMicroTlsClientHelloRecords transcript integrity
             if (HyperDesyncReframer.MaxConcurrentHedgeLegs != 160 ||
                 HyperDesyncReframer.MinHedgeDelayMs != 65 ||
                 HyperDesyncReframer.MaxHedgeDelayMs != 140 ||
@@ -18733,7 +18733,7 @@ namespace NetPulse.Bypass
                 HyperDesyncReframer.HalfCloseWatchdogMs != 15000 ||
                 (int)HyperOutboundRecipe.UserspaceCompact4Tcp16 != 4 ||
                 (int)HyperOutboundRecipe.UserspaceOobRaw != 5)
-                throw new Exception("HyperDesyncReframer v3.4.1 constants/recipes mismatch!");
+                throw new Exception("HyperDesyncReframer v3.5.0 constants/recipes mismatch!");
             if ((int)HyperOutboundRecipe.KernelNoAckFlagDisorder != 6 ||
                 (int)HyperOutboundRecipe.KernelBadAckSplit != 7 ||
                 HyperDesyncReframer.ProbeCoalesceWaitMs != 45 ||
@@ -18741,7 +18741,7 @@ namespace NetPulse.Bypass
                 !WinDivertEngine.MainCaptureFilter.Contains("94.140.14.140") ||
                 !WinDivertEngine.MainCaptureFilter.Contains("94.140.15.141") ||
                 !WinDivertEngine.DnsCaptureFilter.Contains("tcp.DstPort == 53"))
-                throw new Exception("NetPulse v3.4.1 S4/S1 / HyperNAT scoped filter / DoH exclusion / TCP:53 check failed!");
+                throw new Exception("NetPulse v3.5.0 S4/S1 / HyperNAT scoped filter / DoH exclusion / TCP:53 check failed!");
 
             HyperOutboundRecipe[] cfRecipes = HyperDesyncReframer.BuildOrderedRecipesForTest("a-v2.sndcdn.com", HyperOutboundRecipe.UserspaceOobRaw);
             if (cfRecipes == null || cfRecipes.Length != 4 || cfRecipes[0] != HyperOutboundRecipe.UserspaceCompact4Tcp16)
@@ -19101,7 +19101,7 @@ namespace NetPulse.Bypass
 
             log.WriteLine("[PASS] 75. NetPulse v2.5.0 HyperDesync (Micro-TLS Transcript Integrity, Loopback ECMP Hedge & 512KB Splice, Handle 4 Safe NAT & Alert Escalation, Layer-1 Calibrator & OnGgcIpResolved) verified");
 
-            // 76. NetPulse v3.4.1 Empty-A DNS Rescue (tr.rbxcdn.com / trns1.rbxcdn.com), Coexistence Parser & Non-ECS Priority
+            // 76. NetPulse v3.5.0 Empty-A DNS Rescue (tr.rbxcdn.com / trns1.rbxcdn.com), Coexistence Parser & Non-ECS Priority
             {
                 byte[] cnameQ = DohResolver.BuildDnsQueryWire("tr.rbxcdn.com", 1);
                 byte[] cnameOnly = new byte[cnameQ.Length + 16];
@@ -19155,10 +19155,10 @@ namespace NetPulse.Bypass
                 {
                     throw new Exception("ParseEnabledBrowserProxyExtensions failed: count=" + parsedExts.Count);
                 }
-                log.WriteLine("[PASS] 76. NetPulse v3.4.1 Empty-A DNS Rescue (CNAME-only/AN=0 NODATA, non-ECS priority, game rescue, duplicate-key Secure Preferences VPN parser) verified");
+                log.WriteLine("[PASS] 76. NetPulse v3.5.0 Empty-A DNS Rescue (CNAME-only/AN=0 NODATA, non-ECS priority, game rescue, duplicate-key Secure Preferences VPN parser) verified");
             }
 
-            // 77. NetPulse v3.4.1 Shorts Burst Gate (no n=14 hedge starvation)
+            // 77. NetPulse v3.5.0 Shorts Burst Gate (no n=14 hedge starvation)
             {
                 if (HyperDesyncReframer.MaxConcurrentLegsPerHost < 64 ||
                     HyperDesyncReframer.MaxConcurrentPrimaryLegsPerHost < 32 ||
@@ -19166,10 +19166,10 @@ namespace NetPulse.Bypass
                 {
                     throw new Exception("HyperDesyncReframer per-host burst gate too small / missing reserved hedge headroom!");
                 }
-                log.WriteLine("[PASS] 77. NetPulse v3.4.1 Shorts Burst Gate (64 legs/host, 32 primary + >=32 reserved hedges) verified");
+                log.WriteLine("[PASS] 77. NetPulse v3.5.0 Shorts Burst Gate (64 legs/host, 32 primary + >=32 reserved hedges) verified");
             }
 
-            // 78. NetPulse v3.4.1 Full-Speed RWIN (4MB/8MB), Userspace-First Recipes, 192-IP HyperNAT & System-DNS-First
+            // 78. NetPulse v3.5.0 Full-Speed RWIN (4MB/8MB), Userspace-First Recipes, 192-IP HyperNAT & System-DNS-First
             {
                 if (HyperDesyncReframer.SocketBufferSize < 4194304 ||
                     HyperDesyncReframer.BulkSocketBufferSize < 8388608)
@@ -19237,14 +19237,14 @@ namespace NetPulse.Bypass
                     throw new Exception("System-DNS-First ClassifyOutboundDnsQuery contract mismatch!");
                 }
 
-                log.WriteLine("[PASS] 78. NetPulse v3.4.1 Full-Speed RWIN (4MB/8MB), Userspace-First Recipes, 192-IP HyperNAT & System-DNS-First verified");
+                log.WriteLine("[PASS] 78. NetPulse v3.5.0 Full-Speed RWIN (4MB/8MB), Userspace-First Recipes, 192-IP HyperNAT & System-DNS-First verified");
             }
 
-            // 79. NetPulse v3.4.1 Unified Pure-L4 + On-Demand Failure-Driven HyperDesync (Zero DNS Pre-Arm Storm)
+            // 79. NetPulse v3.5.0 Unified Pure-L4 + On-Demand Failure-Driven HyperDesync (Zero DNS Pre-Arm Storm)
             {
                 if (!WinDivertEngine.EnableHyperNatPlane || WinDivertEngine.EnableHyperDnsPreArm)
                 {
-                    throw new Exception("v3.4.1 must enable failure-driven Handle 4 (EnableHyperNatPlane=true) with EnableHyperDnsPreArm=false (zero DNS pre-arm storms / zero bulk capture of healthy sites)!");
+                    throw new Exception("v3.5.0 must enable failure-driven Handle 4 (EnableHyperNatPlane=true) with EnableHyperDnsPreArm=false (zero DNS pre-arm storms / zero bulk capture of healthy sites)!");
                 }
                 using (WinDivertEngine wdePreArm = new WinDivertEngine())
                 {
@@ -19254,15 +19254,15 @@ namespace NetPulse.Bypass
                 }
                 if (!WinDivertEngine.UseUniversalUrgOobProtocol)
                 {
-                    throw new Exception("v3.4.1 UseUniversalUrgOobProtocol must default to true!");
+                    throw new Exception("v3.5.0 UseUniversalUrgOobProtocol must default to true!");
                 }
                 if (WinDivertEngine.UseProactiveDoh || WinDivertEngine.AllowThirdPartyDnsFallback)
                 {
-                    throw new Exception("v3.4.1 must keep ALL third-party DNS/DoH disabled by default (100% local system DNS)!");
+                    throw new Exception("v3.5.0 must keep ALL third-party DNS/DoH disabled by default (100% local system DNS)!");
                 }
                 if (WinDivertEngine.HyperEscalateRetransmitThreshold != 1 || WinDivertEngine.HyperEscalateMinElapsedMs != 0)
                 {
-                    throw new Exception("v3.4.1 must escalate to HyperDesync immediately on RTO #1 (0ms floor)!");
+                    throw new Exception("v3.5.0 must escalate to HyperDesync immediately on RTO #1 (0ms floor)!");
                 }
 
                 // Verify DNS pending key uniqueness across (txId, srcPort, isIPv6)
@@ -19332,10 +19332,10 @@ namespace NetPulse.Bypass
                     !PacketDesyncCodec.HasValidTcpChecksum(fBadSeq.PacketBytes, fBadSeq.PacketLength))
                     throw new Exception("Triple-Vector TLS fake #5 must be BadSeq + valid Ack + valid sum!");
 
-                // Reassemble all non-fake segments and prove 100% byte-exact, 0B Seq shift, URG=0!
-                MemoryStream reasm = new MemoryStream(pqHello.Length);
-                uint expectSeq = pPq.TcpSeq;
-                int realCount = 0;
+                // Reassemble all non-fake segments (emitted in reverse disorder!) and prove 100% byte-exact, 0B Seq shift, URG=0!
+                List<KeyValuePair<uint, byte[]>> realSegs = new List<KeyValuePair<uint, byte[]>>();
+                uint prevWireSeq = 0;
+                bool sawReverseDisorder = false;
                 for (int i = 0; i < pool79.ActionList.Count; i++)
                 {
                     DesyncPacketAction a = pool79.ActionList[i];
@@ -19343,16 +19343,29 @@ namespace NetPulse.Bypass
                     ParsedPacket pr;
                     if (!ParsedPacket.TryParse(a.PacketBytes, a.PacketLength, out pr))
                         throw new Exception("Real split segment failed TryParse!");
-                    if (pr.TcpSeq != expectSeq)
-                        throw new Exception("Real segment Seq shifted! expected=" + expectSeq + " got=" + pr.TcpSeq);
                     if ((pr.TcpFlags & PacketDesyncCodec.TcpFlagUrg) != 0 ||
                         ParsedPacket.ReadUInt16Be(a.PacketBytes, pr.L4Offset + 18) != 0)
                         throw new Exception("Real segment must clear URG flag and UrgPtr!");
                     if (!PacketDesyncCodec.HasValidTcpChecksum(a.PacketBytes, a.PacketLength))
                         throw new Exception("Real segment has invalid TCP checksum!");
-                    reasm.Write(a.PacketBytes, pr.PayloadOffset, pr.PayloadLength);
-                    expectSeq = unchecked(expectSeq + (uint)pr.PayloadLength);
-                    realCount++;
+                    if (realSegs.Count > 0 && pr.TcpSeq < prevWireSeq) sawReverseDisorder = true;
+                    prevWireSeq = pr.TcpSeq;
+                    byte[] slice = new byte[pr.PayloadLength];
+                    Buffer.BlockCopy(a.PacketBytes, pr.PayloadOffset, slice, 0, pr.PayloadLength);
+                    realSegs.Add(new KeyValuePair<uint, byte[]>(pr.TcpSeq, slice));
+                }
+                if (!sawReverseDisorder)
+                    throw new Exception("v3.5.0 BuildUniversalUrgOobSplitInto must emit real segments in reverse disorder!");
+                realSegs.Sort((x, y) => x.Key.CompareTo(y.Key));
+                MemoryStream reasm = new MemoryStream(pqHello.Length);
+                uint expectSeq = pPq.TcpSeq;
+                int realCount = realSegs.Count;
+                for (int i = 0; i < realSegs.Count; i++)
+                {
+                    if (realSegs[i].Key != expectSeq)
+                        throw new Exception("Real segment Seq shifted! expected=" + expectSeq + " got=" + realSegs[i].Key);
+                    reasm.Write(realSegs[i].Value, 0, realSegs[i].Value.Length);
+                    expectSeq = unchecked(expectSeq + (uint)realSegs[i].Value.Length);
                 }
                 byte[] reasmBytes = reasm.ToArray();
                 if (realCount < 4 || reasmBytes.Length != pqHello.Length)
@@ -19399,10 +19412,10 @@ namespace NetPulse.Bypass
                 if (!sawDisorder)
                     throw new Exception("S3 ExactSeqTspuTtlSplit must fall back to compact reverse disorder when Safe AutoTTL lacks >=4 hop margin!");
 
-                log.WriteLine("[PASS] 79. NetPulse v3.4.1 Unified Pure-L4 + On-Demand HyperDesync (Fake-URG/OOB BadAck+BadSum, 0B Seq shift, lazy Handle 4, S3 disorder fallback, DNS TXID key) verified");
+                log.WriteLine("[PASS] 79. NetPulse v3.5.0 Unified Pure-L4 + On-Demand HyperDesync (Fake-URG/OOB BadAck+BadSum, 0B Seq shift, lazy Handle 4, S3 disorder fallback, DNS TXID key) verified");
             }
 
-            // 80. NetPulse v3.4.1 Fake-URG Host-Scoped Fallback, Telegram 1MB Socket Buffers & Non-EU WSS Routing
+            // 80. NetPulse v3.5.0 Fake-URG Host-Scoped Fallback, Telegram 1MB Socket Buffers & Non-EU WSS Routing
             {
                 WinDivertEngine eng80 = new WinDivertEngine();
                 long now80 = DateTime.UtcNow.Ticks;
@@ -19448,7 +19461,7 @@ namespace NetPulse.Bypass
                 if (TelegramWssFront.IsDcWssDead(1))
                     throw new Exception("ClearDcWssDeadForTest(1) did not clear DC1 dead flag!");
 
-                log.WriteLine("[PASS] 80. NetPulse v3.4.1 Fake-URG host-scoped fallback, Telegram 1MB buffers, non-EU WSS routing & hedged 302 rejection cooldown verified");
+                log.WriteLine("[PASS] 80. NetPulse v3.5.0 Fake-URG host-scoped fallback, Telegram 1MB buffers, non-EU WSS routing & hedged 302 rejection cooldown verified");
             }
         }
 
