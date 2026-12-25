@@ -29,7 +29,7 @@ namespace NetPulse.Bypass
     /// </summary>
     public sealed class WintunHybridEngine : IDisposable
     {
-        public const string EngineVersion = "3.5.2";
+        public const string EngineVersion = "4.0.0";
         public static string GetEngineVersion() { return EngineVersion; }
 
         public const string AdapterName = "NetPulse Tunnel";
@@ -224,7 +224,7 @@ namespace NetPulse.Bypass
             new SplitRoutePrefix(95, 161, 64, 0, 20, false),
             new SplitRoutePrefix(194, 221, 250, 0, 24, false),
 
-            // Google / YouTube / Shorts / GGC (strictly excludes 8.8.8.8 & 8.8.4.4 DoH!)
+            // Google / YouTube / Shorts / GGC
             new SplitRoutePrefix(142, 250, 0, 0, 15, false),
             new SplitRoutePrefix(172, 217, 0, 0, 16, false),
             new SplitRoutePrefix(216, 58, 192, 0, 19, false),
@@ -994,6 +994,7 @@ namespace NetPulse.Bypass
         private volatile bool _nrptInstalledByUs;
         private volatile bool _vpnPausedRoutes;
         private volatile IPAddress _cachedPhysicalDnsServer;
+        private string _lastStableIpv4GatewayKey = "";
         internal bool IsVpnSymbiosisPaused => _vpnPausedRoutes;
         private ProcessPriorityClass _savedProcessPriority = ProcessPriorityClass.Normal;
         private bool _elevatedProcessPriority;
@@ -1151,7 +1152,7 @@ namespace NetPulse.Bypass
                     key.SetValue("ConfigOptions", 8, RegistryValueKind.DWord);
                     key.SetValue("GenericDNSServers", dohServers, RegistryValueKind.String);
                     key.SetValue("Name", WintunNrptNamespaces, RegistryValueKind.MultiString);
-                    key.SetValue("DisplayName", "NetPulse Wintun DoH DNS", RegistryValueKind.String);
+                    key.SetValue("DisplayName", "NetPulse Wintun Local DNS", RegistryValueKind.String);
                     key.SetValue("Comment", NrptRuleComment, RegistryValueKind.String);
                     key.SetValue("IPSECCARestriction", "", RegistryValueKind.String);
                 }
@@ -1164,7 +1165,7 @@ namespace NetPulse.Bypass
                     catchAllKey.SetValue("ConfigOptions", 8, RegistryValueKind.DWord);
                     catchAllKey.SetValue("GenericDNSServers", dohServers, RegistryValueKind.String);
                     catchAllKey.SetValue("Name", new string[] { "." }, RegistryValueKind.MultiString);
-                    catchAllKey.SetValue("DisplayName", "NetPulse Wintun Universal DoH DNS", RegistryValueKind.String);
+                    catchAllKey.SetValue("DisplayName", "NetPulse Wintun Universal Local DNS", RegistryValueKind.String);
                     catchAllKey.SetValue("Comment", NrptRuleComment, RegistryValueKind.String);
                     catchAllKey.SetValue("IPSECCARestriction", "", RegistryValueKind.String);
                 }
@@ -1174,7 +1175,7 @@ namespace NetPulse.Bypass
                 string directServers = (physDns != null && physDns.AddressFamily == AddressFamily.InterNetwork &&
                                         !IPAddress.IsLoopback(physDns) && !physDns.Equals(IPAddress.Any))
                     ? physDns.ToString()
-                    : "1.1.1.1;8.8.8.8";
+                    : TunnelDnsIpv4String;
                 using (RegistryKey bypassKey = rootHive.CreateSubKey(rootPath + "\\" + NrptBypassExclusionsGuid))
                 {
                     if (bypassKey == null) { RemoveScopedWintunDnsNrptRule(); return false; }
@@ -1385,7 +1386,6 @@ namespace NetPulse.Bypass
             uint b1 = (ipHostOrder >> 16) & 0xFF;
             if (b0 == 25 || b0 == 26) return false;                    // Hamachi / Radmin VPN
             if (b0 == 198 && (b1 == 18 || b1 == 19)) return false;     // Clash / Sing-box Fake-IP
-            if (WinDivertEngine.IsExcludedDoHIpv4(ipHostOrder)) return false;
             if (IsDomesticRussianKnownIpv4(ipHostOrder)) return false;
             if (DohResolver.IsCachedDomesticOrGameIpv4Fast(ipHostOrder, false)) return false;
             return true;
@@ -1563,22 +1563,22 @@ namespace NetPulse.Bypass
                     _poolOwned = true;
 
                     _lastNetworkFingerprint = DohResolver.GetActiveNetworkFingerprint();
+                    string initStableGw = BypassProxyEngine.BuildStableIpv4GatewayKey();
                     lock (_networkChangeLock)
                     {
                         _lastPhysicalIfIndex = physV4;
                         _lastPhysicalDnsForChange = _cachedPhysicalDnsServer;
+                        _lastStableIpv4GatewayKey = initStableGw;
                     }
                     LoadPersistedDead443GlobalGgcIps();
                     _running = true;
                     Interlocked.Increment(ref _runningInstanceCount);
 
-                    // Subscribe BEFORE DohResolver.StartBackgroundPreWarm() so zero early pre-warmed IPs miss /32 injection!
                     DohResolver.OnForeignIpsResolved += OnForeignDomainResolved;
                     DohResolver.OnDiscordAddressesResolved += OnDiscordDomainResolved;
                     DohResolver.OnBlockedGameAddressesResolved += OnBlockedGameDomainResolved;
                     WinDivertEngine.OnIspGameThrottlingDetected += SyncExistingBlockedGameRoutes;
                     SubscribeNetworkEvents();
-                    DohResolver.StartBackgroundPreWarm();
 
                     Interlocked.Exchange(ref _cleanupTimerArmed, 0);
                     Volatile.Write(ref _cleanupTimerIntervalMs, 0);
@@ -1636,12 +1636,11 @@ namespace NetPulse.Bypass
                             {
                                 SyncExistingBlockedGameRoutes();
                             }
-                            WinDivertEngine.StartBackgroundGameIspProbe(Log);
                         }
                         catch { }
                     });
 
-                    Log("Wintun Full-Parity активен (" + physName + " if=" + physV4 + " · DoH DNS " + TunnelDnsIpv4String + " · YouTube/Shorts/Discord/Telegram/Игры/Все сайты · Античит-совместим)");
+                    Log("Wintun Full-Parity активен (" + physName + " if=" + physV4 + " · Локальный DNS " + TunnelDnsIpv4String + " · YouTube/Shorts/Discord/Telegram/Игры/Все сайты · Античит-совместим)");
                     return true;
                 }
                 catch (Exception ex)
@@ -1669,8 +1668,8 @@ namespace NetPulse.Bypass
 
         /// <summary>
         /// Immediately verifies real post-start connectivity while Wintun is active:
-        /// 1. Confirms physical NIC IP_UNICAST_IF uplink reaches 1.1.1.1/8.8.8.8:443 (zero routing loop).
-        /// 2. Confirms unpoisoned DoH resolution for www.youtube.com returns valid public IPv4 (zero NXDOMAIN).
+        /// 1. Confirms physical NIC IP_UNICAST_IF uplink reaches public web edge TCP:443 (zero routing loop).
+        /// 2. Confirms local OS DNS resolution returns a valid public IPv4.
         /// Callers must call Stop() immediately on failure so ZERO orphaned routes or DNS rules remain.
         /// </summary>
         public bool VerifyLiveConnectivity(out string diagnostic, int timeoutMs = 2500)
@@ -1696,7 +1695,7 @@ namespace NetPulse.Bypass
 
             int probeTimeout = Math.Max(800, Math.Min(4000, timeoutMs));
             bool tcpOk = false;
-            string[] uplinkIps = new[] { "1.1.1.1", "8.8.8.8" };
+            string[] uplinkIps = new[] { "142.250.74.46", "104.16.132.229" };
             for (int i = 0; i < uplinkIps.Length && !tcpOk; i++)
             {
                 if (tcpOverride != null)
@@ -1715,7 +1714,7 @@ namespace NetPulse.Bypass
             }
             if (!tcpOk)
             {
-                diagnostic = "Physical NIC uplink TCP:443 check failed (1.1.1.1 / 8.8.8.8 unreachable)";
+                diagnostic = "Physical NIC uplink TCP:443 check failed (web edge unreachable)";
                 return false;
             }
 
@@ -1724,7 +1723,7 @@ namespace NetPulse.Bypass
             {
                 ytIps = dohOverride != null
                     ? dohOverride("www.youtube.com")
-                    : DohResolver.Resolve("www.youtube.com", probeTimeout);
+                    : DohResolver.Resolve("i.ytimg.com", probeTimeout);
             }
             catch { ytIps = null; }
 
@@ -1742,11 +1741,11 @@ namespace NetPulse.Bypass
             }
             if (!hasValidYtIp)
             {
-                diagnostic = "DoH DNS self-check failed for www.youtube.com";
+                diagnostic = "Local DNS self-check failed";
                 return false;
             }
 
-            diagnostic = "Physical uplink + DoH DNS OK";
+            diagnostic = "Physical uplink + Local DNS OK";
             return true;
         }
 
@@ -2116,8 +2115,8 @@ namespace NetPulse.Bypass
                 {
                     AddDynamicForeignRoutes(null, ggcOnly, isDiscordMedia: false);
                 }
-                // Pre-seed blocked Epic/DBD auth endpoints already in DoH cache without scanning hundreds of unrelated entries
-                string[] priorityAuthHosts = new string[] { "api.epicgames.dev", "steam.live.bhvrdbd.com", "prod.bhvrdbd.com" };
+                // Pre-seed Epic/DBD auth endpoints already in local DNS cache without scanning hundreds of unrelated entries
+                string[] priorityAuthHosts = new string[] { "api.epicgames.dev", "steam.live.bhvrdbd.com" };
                 for (int i = 0; i < priorityAuthHosts.Length; i++)
                 {
                     IPAddress[] ips;
@@ -2225,21 +2224,7 @@ namespace NetPulse.Bypass
 
         internal static bool IsExcludedDoHHost(string host)
         {
-            if (string.IsNullOrWhiteSpace(host)) return false;
-            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
-            if (h.Length == 0) return false;
-            return h == "dns.google" || h.EndsWith(".dns.google", StringComparison.Ordinal) ||
-                   h == "cloudflare-dns.com" || h.EndsWith(".cloudflare-dns.com", StringComparison.Ordinal) ||
-                   h == "one.one.one.one" ||
-                   h == "dns.quad9.net" || h.EndsWith(".quad9.net", StringComparison.Ordinal) ||
-                   h == "dns.adguard-dns.com" || h == "dns.adguard.com" || h.EndsWith(".adguard-dns.com", StringComparison.Ordinal) ||
-                   h == "dns.alidns.com" ||
-                   h == "doh.opendns.com" || h == "dns.opendns.com" ||
-                   h == "dns.nextdns.io" || h.EndsWith(".dns.nextdns.io", StringComparison.Ordinal) ||
-                   h == "doh.dns.sb" ||
-                   h == "dns.comss.one" ||
-                   h == "doh.cleanbrowsing.org" ||
-                   h == "dns.controld.com" || h.EndsWith(".freedns.controld.com", StringComparison.Ordinal);
+            return false;
         }
 
         internal static bool IsPureGameMatchServerHost(string h)
@@ -2897,7 +2882,6 @@ namespace NetPulse.Bypass
                 return false;
             if (pkt.DstPort != 443 ||
                 (IspStrategyCore.ActiveProfile != null && IspStrategyCore.ActiveProfile.IsCleanIsp && !IspStrategyCore.ActiveProfile.DirectQuicBlocked) ||
-                WinDivertEngine.IsExcludedDoHIpv4(pkt.IPv4DstAddr) ||
                 !PacketDesyncCodec.IsQuicInitial(rxBuf, pkt.PayloadOffset, pkt.PayloadLength))
             {
                 return false;
@@ -2933,7 +2917,6 @@ namespace NetPulse.Bypass
         private bool IsKnownQuicBlockedTargetInternal(uint dstIpHostOrder, string hostHintOverride)
         {
             if (DohResolver.IsCachedDomesticOrGameIpv4Fast(dstIpHostOrder, false) ||
-                WinDivertEngine.IsExcludedDoHIpv4(dstIpHostOrder) ||
                 IsDomesticRussianKnownIpv4(dstIpHostOrder) ||
                 IsRobloxSubnetIpv4(dstIpHostOrder))
                 return false;
@@ -3094,7 +3077,6 @@ namespace NetPulse.Bypass
             // (never kills arbitrary HTTP/3 endpoints or game launchers on non-blocked CDNs!)
             if (!fullVpn && pkt.DstPort == 443 &&
                 (IspStrategyCore.ActiveProfile == null || !IspStrategyCore.ActiveProfile.IsCleanIsp || IspStrategyCore.ActiveProfile.DirectQuicBlocked) &&
-                !WinDivertEngine.IsExcludedDoHIpv4(pkt.IPv4DstAddr) &&
                 !IsDomesticRussianKnownIpv4(pkt.IPv4DstAddr) &&
                 IsKnownQuicBlockedTarget(pkt.IPv4DstAddr))
             {
@@ -5162,17 +5144,11 @@ namespace NetPulse.Bypass
 
         internal static bool ShouldStripWintunDnsQuery(string qname, ushort qtype, bool hasGlobalIpv6, bool ispGameThrottling, bool forceStripForeignAaaa)
         {
-            WinDivertEngine.DnsQueryAction action = WinDivertEngine.ClassifyOutboundDnsQuery(
-                qname, qtype, hasGlobalIpv6, ispGameThrottling, false);
-            if (action == WinDivertEngine.DnsQueryAction.StripEmptyNoError)
-                return true;
-
             if (string.IsNullOrWhiteSpace(qname))
                 return false;
             if (PacketDesyncCodec.IsLocalOnlyHostname(qname) ||
                 PacketDesyncCodec.IsNcsiOrConnectivityDomain(qname) ||
                 IsNcsiOrConnectivityCheckDomain(qname) ||
-                IsExcludedDoHHost(qname) ||
                 PacketDesyncCodec.IsPureDomesticDomain(qname) ||
                 BypassProxyEngine.IsPureDomesticOrLocalHost(qname) ||
                 PacketDesyncCodec.IsAntiCheatDomain(qname))
@@ -5180,8 +5156,8 @@ namespace NetPulse.Bypass
                 return false;
             }
 
-            // Wintun is IPv4-only: always return StripEmptyNoError for AAAA (28) on foreign bypass domains
-            // while Wintun is active so traffic never leaks over native IPv6!
+            // Wintun is IPv4-only: return empty NOERROR for AAAA (28) on foreign bypass domains
+            // while Wintun is active so traffic never leaks over native IPv6.
             if (qtype == 28 && (!hasGlobalIpv6 || forceStripForeignAaaa))
                 return true;
             if ((qtype == 65 || qtype == 64) && DohResolver.ShouldStripSvcbHttpsRecord(qname))
@@ -5231,26 +5207,10 @@ namespace NetPulse.Bypass
             {
                 wireResp = dohResolverOverride(querySlice, qname, qtype);
             }
-            else if (PacketDesyncCodec.IsLocalOnlyHostname(qname) ||
-                     PacketDesyncCodec.IsNcsiOrConnectivityDomain(qname) ||
-                     IsNcsiOrConnectivityCheckDomain(qname))
-            {
-                try { wireResp = ForwardDnsUdpToPhysicalAsync(querySlice, 1200).GetAwaiter().GetResult(); }
-                catch { wireResp = null; }
-            }
-            else if (DohResolver.TryGetCachedDnsWire(qname, qtype, out byte[] cached) && cached != null)
-            {
-                wireResp = cached;
-                if (qtype == 1 && DohResolver.IsClusterPinnedGgcHost(qname))
-                {
-                    uint deadIp, healthyIp;
-                    byte[] rewritten = DohResolver.TryRewriteDeadGgcWireResponse(qname, wireResp, out deadIp, out healthyIp);
-                    if (rewritten != null) wireResp = rewritten;
-                }
-            }
             else
             {
-                try { wireResp = DohResolver.ResolveDnsPacketWireAsync(querySlice, qname, qtype, 2000).GetAwaiter().GetResult(); }
+                // V4.0: Forward strictly to the physical NIC's local OS/router DNS server (zero third-party DNS).
+                try { wireResp = ForwardDnsUdpToPhysicalAsync(querySlice, 1500, qname).GetAwaiter().GetResult(); }
                 catch { wireResp = null; }
             }
 
@@ -5322,71 +5282,7 @@ namespace NetPulse.Bypass
                                         PacketDesyncCodec.IsPureDomesticDomain(qname) ||
                                         PacketDesyncCodec.IsAntiCheatDomain(qname);
 
-            // Fast-path 2 (0ms RAM cache hit): answer immediately from DohResolver wire cache.
-            // If any answer IP is TRULY UNSEEN in OS routes, offload route install + DNS reply write to a worker
-            // so /32 route is installed BEFORE Windows sees the DNS reply (0ms route race, non-blocking RxLoop!).
-            if (!preferPhysicalLanDns)
-            {
-                byte[] fastWire;
-                if (DohResolver.TryGetCachedDnsWire(qname, qtype, out fastWire) && fastWire != null)
-                {
-                    if (qtype == 1 && DohResolver.IsClusterPinnedGgcHost(qname))
-                    {
-                        uint deadIp, healthyIp;
-                        byte[] rewritten = DohResolver.TryRewriteDeadGgcWireResponse(qname, fastWire, out deadIp, out healthyIp);
-                        if (rewritten != null) fastWire = rewritten;
-                    }
-                    IPAddress[] unseenIps;
-                    bool unseenIsDiscord;
-                    RegisterDynamicRoutesFromDnsWire(qname, fastWire, bypassRunningCheck: false, offloadUnseenAsync: true,
-                        out unseenIps, out unseenIsDiscord);
-                    if (unseenIps != null && unseenIps.Length > 0)
-                    {
-                        byte[] replyPkt = PacketDesyncCodec.BuildInboundDnsReplyPacket(rxBuf, pkt, fastWire, txId);
-                        if (replyPkt != null)
-                        {
-                            string reqHost = qname;
-                            IPAddress[] reqUnseen = unseenIps;
-                            bool reqDiscord = unseenIsDiscord;
-                            if (Interlocked.Increment(ref _pendingTunDnsDohQueries) > 128)
-                            {
-                                Interlocked.Decrement(ref _pendingTunDnsDohQueries);
-                                EmitTunDnsServFailOnRxLoop(rxBuf, pkt, txId);
-                                return;
-                            }
-                            Task.Run(() =>
-                            {
-                                try
-                                {
-                                    SyncWorkerThreadAntiThrottle();
-                                    if (!_running) return;
-                                    AddDynamicForeignRoutes(reqHost, reqUnseen, isDiscordMedia: reqDiscord, bypassRunningCheck: false);
-                                    if (_running)
-                                    {
-                                        WriteHighPriorityPacketToTun(replyPkt, replyPkt.Length);
-                                        Interlocked.Increment(ref _tunDnsHandledCount);
-                                    }
-                                }
-                                catch { }
-                                finally
-                                {
-                                    Interlocked.Decrement(ref _pendingTunDnsDohQueries);
-                                }
-                            });
-                            return;
-                        }
-                    }
-                    int rlen = PacketDesyncCodec.BuildInboundDnsReplyPacketInto(rxBuf, pkt, fastWire, txId, _dnsReplyScratch);
-                    if (rlen > 0)
-                    {
-                        WriteHighPriorityPacketToTun(_dnsReplyScratch, rlen);
-                        Interlocked.Increment(ref _tunDnsHandledCount);
-                        return;
-                    }
-                }
-            }
-
-            // Separate concurrency budgets so unanswered .local/LAN queries NEVER starve foreign DoH DNS!
+            // Separate concurrency budgets so unanswered .local/LAN queries NEVER starve foreign local DNS!
             if (preferPhysicalLanDns)
             {
                 if (Interlocked.Increment(ref _pendingTunDnsPhysicalQueries) > 64)
@@ -5423,36 +5319,8 @@ namespace NetPulse.Bypass
                     byte[] querySlice = new byte[pktCopyMeta.PayloadLength];
                     Buffer.BlockCopy(pktCopy, pktCopyMeta.PayloadOffset, querySlice, 0, pktCopyMeta.PayloadLength);
 
-                    byte[] wireResp = null;
-                    if (isPhysBudget)
-                    {
-                        wireResp = await ForwardDnsUdpToPhysicalAsync(querySlice, 1200, reqQname).ConfigureAwait(false);
-                        if (wireResp == null && !PacketDesyncCodec.IsLocalOnlyHostname(reqQname))
-                        {
-                            wireResp = await DohResolver.ResolveDnsPacketWireAsync(querySlice, reqQname, reqQtype, 1800).ConfigureAwait(false);
-                        }
-                    }
-                    else
-                    {
-                        wireResp = await DohResolver.ResolveDnsPacketWireAsync(querySlice, reqQname, reqQtype, 2000).ConfigureAwait(false);
-                        if (wireResp == null)
-                        {
-                            byte[] physFallback = await ForwardDnsUdpToPhysicalAsync(querySlice, 1200, reqQname).ConfigureAwait(false);
-                            if (physFallback != null &&
-                                (IsAmbiguousOrCorpDnsName(reqQname) || !PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(physFallback, 0, physFallback.Length, reqQname)))
-                            {
-                                wireResp = physFallback;
-                            }
-                        }
-                        else if (IsDnsNxdomainReply(wireResp) && IsAmbiguousOrCorpDnsName(reqQname))
-                        {
-                            byte[] physResp = await ForwardDnsUdpToPhysicalAsync(querySlice, 800, reqQname).ConfigureAwait(false);
-                            if (physResp != null && physResp.Length >= 12 && (physResp[3] & 0x0F) == 0)
-                            {
-                                wireResp = physResp;
-                            }
-                        }
-                    }
+                    // V4.0: Forward ALL in-TUN DNS queries strictly to the physical NIC's local OS/router DNS server.
+                    byte[] wireResp = await ForwardDnsUdpToPhysicalAsync(querySlice, 1500, reqQname).ConfigureAwait(false);
 
                     if (wireResp != null && _running)
                     {
@@ -5495,7 +5363,7 @@ namespace NetPulse.Bypass
         {
             if (queryWire == null || queryWire.Length < 12) return null;
             IPAddress upstream = _cachedPhysicalDnsServer ?? PhysicalInterfaceRouter.FindPhysicalIpv4DnsServer();
-            if (upstream == null) upstream = IPAddress.Parse("1.1.1.1");
+            if (upstream == null) return null;
 
             Socket s = null;
             try
@@ -5772,44 +5640,8 @@ namespace NetPulse.Bypass
                                                 PacketDesyncCodec.IsAntiCheatDomain(qname);
 
                     byte[] wireResp = null;
-                    if (preferPhysicalLanDns)
-                    {
-                        try { wireResp = ForwardDnsUdpToPhysicalAsync(query, 1200, qname).GetAwaiter().GetResult(); }
-                        catch { wireResp = null; }
-                        if (wireResp == null && !PacketDesyncCodec.IsLocalOnlyHostname(qname))
-                        {
-                            try { wireResp = DohResolver.ResolveDnsPacketWireAsync(query, qname, qtype, 1800).GetAwaiter().GetResult(); }
-                            catch { wireResp = null; }
-                        }
-                    }
-                    else
-                    {
-                        try { wireResp = DohResolver.ResolveDnsPacketWireAsync(query, qname, qtype, 2200).GetAwaiter().GetResult(); }
-                        catch { wireResp = null; }
-                        if (wireResp == null)
-                        {
-                            try
-                            {
-                                byte[] physFallback = ForwardDnsUdpToPhysicalAsync(query, 1200, qname).GetAwaiter().GetResult();
-                                if (physFallback != null &&
-                                    (IsAmbiguousOrCorpDnsName(qname) || !PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(physFallback, 0, physFallback.Length, qname)))
-                                {
-                                    wireResp = physFallback;
-                                }
-                            }
-                            catch { wireResp = null; }
-                        }
-                        else if (IsDnsNxdomainReply(wireResp) && IsAmbiguousOrCorpDnsName(qname))
-                        {
-                            try
-                            {
-                                byte[] physResp = ForwardDnsUdpToPhysicalAsync(query, 800, qname).GetAwaiter().GetResult();
-                                if (physResp != null && physResp.Length >= 12 && (physResp[3] & 0x0F) == 0)
-                                    wireResp = physResp;
-                            }
-                            catch { }
-                        }
-                    }
+                    try { wireResp = ForwardDnsUdpToPhysicalAsync(query, 1500, qname).GetAwaiter().GetResult(); }
+                    catch { wireResp = null; }
                     if (wireResp == null || wireResp.Length < 12) return;
 
                     if (!preferPhysicalLanDns && !PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(wireResp, 0, wireResp.Length, qname))
@@ -10696,7 +10528,7 @@ namespace NetPulse.Bypass
                     {
                         Log("Wintun: полнотуннельный VPN активен" +
                             (string.IsNullOrEmpty(vpnSnap.ActiveVpnName) ? "" : " (" + vpnSnap.ActiveVpnName + ")") +
-                            " — маршруты и DoH NRPT приостановлены для чистого симбиоза.");
+                            " — маршруты и DNS NRPT приостановлены для чистого симбиоза.");
                     }
                     return;
                 }
@@ -10741,11 +10573,16 @@ namespace NetPulse.Bypass
                     _cachedPhysicalDnsServer = foundDns;
                 }
 
+                string currentStableGw = BypassProxyEngine.BuildStableIpv4GatewayKey();
                 lock (_networkChangeLock)
                 {
                     if (!curIsTransientEmptyFp)
                     {
                         _lastNetworkFingerprint = currentFp;
+                    }
+                    if (!string.IsNullOrEmpty(currentStableGw))
+                    {
+                        _lastStableIpv4GatewayKey = currentStableGw;
                     }
                     if (foundPhys && v4 > 0)
                     {
@@ -10946,6 +10783,7 @@ namespace NetPulse.Bypass
                 bool vpnStateChanged = fullVpnNow != _vpnPausedRoutes;
 
                 string currentFp = DohResolver.GetActiveNetworkFingerprint();
+                string currentStableGw = BypassProxyEngine.BuildStableIpv4GatewayKey();
                 int curV4 = 0, curV6 = 0;
                 string curName = null;
                 bool foundPhys = PhysicalInterfaceRouter.FindPhysicalInternetInterface(out curV4, out curV6, out curName);
@@ -10963,6 +10801,14 @@ namespace NetPulse.Bypass
                     fpChanged = BypassProxyEngine.ShouldResetForNetworkFingerprint(ref peekFp, currentFp);
                     ifChanged = foundPhys && curV4 > 0 && _lastPhysicalIfIndex > 0 && curV4 != _lastPhysicalIfIndex;
                     dnsChanged = curDns != null && !Equals(curDns, _lastPhysicalDnsForChange);
+                    bool stableGwUnchanged = !vpnStateChanged && !ifChanged && !dnsChanged &&
+                        !string.IsNullOrEmpty(_lastStableIpv4GatewayKey) &&
+                        !string.IsNullOrEmpty(currentStableGw) &&
+                        string.Equals(_lastStableIpv4GatewayKey, currentStableGw, StringComparison.Ordinal);
+                    if (stableGwUnchanged)
+                    {
+                        return;
+                    }
                     shouldRefresh = fpChanged || ifChanged || dnsChanged || vpnStateChanged;
                 }
                 if (!shouldRefresh) return;

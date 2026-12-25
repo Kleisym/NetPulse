@@ -862,6 +862,49 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
+        /// Builds a pure-ASCII non-TLS HTTP/1.1 decoy padded cleanly to fit [32..maxLen] bytes.
+        /// Guaranteed ZERO 0x16 / 0x03 TLS record bytes so IP+TLS classifiers (e.g. GGC TSPU) never drop it.
+        /// </summary>
+        public static byte[] BuildPolymorphicAsciiHttpPadding(int maxLen, int desiredLen = 0, string host = null)
+        {
+            if (maxLen < 16) maxLen = 16;
+            byte[] baseHttp = BuildPolymorphicFakeHttp(host);
+            int target = desiredLen > 0 ? Math.Min(maxLen, Math.Max(32, desiredLen)) : Math.Min(maxLen, baseHttp.Length);
+            if (target <= baseHttp.Length)
+            {
+                if (baseHttp.Length == target) return baseHttp;
+                byte[] trimmed = new byte[target];
+                Buffer.BlockCopy(baseHttp, 0, trimmed, 0, target);
+                return trimmed;
+            }
+
+            // Insert ASCII X-Pad header before trailing \r\n (keeping strictly printable ASCII + CRLF, zero 0x16/0x03)
+            int prefixLen = baseHttp.Length >= 2 ? baseHttp.Length - 2 : baseHttp.Length;
+            byte[] padHeader = Encoding.ASCII.GetBytes("X-Pad: ");
+            int needed = target - baseHttp.Length;
+            if (needed <= padHeader.Length + 2)
+            {
+                return baseHttp;
+            }
+            int padValueLen = needed - padHeader.Length - 2;
+            byte[] padded = new byte[target];
+            Buffer.BlockCopy(baseHttp, 0, padded, 0, prefixLen);
+            int pos = prefixLen;
+            Buffer.BlockCopy(padHeader, 0, padded, pos, padHeader.Length);
+            pos += padHeader.Length;
+            const string alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+            for (int i = 0; i < padValueLen; i++)
+            {
+                padded[pos++] = (byte)alphabet[NextInt(0, alphabet.Length)];
+            }
+            padded[pos++] = (byte)'\r';
+            padded[pos++] = (byte)'\n';
+            padded[pos++] = (byte)'\r';
+            padded[pos++] = (byte)'\n';
+            return padded;
+        }
+
+        /// <summary>
         /// Builds a genuine RFC 9001 QUIC v1 Initial packet:
         /// HKDF-SHA256 initial keys + AES-128-GCM encrypted CRYPTO/PADDING frames + AES-128-ECB header protection.
         /// Total length is randomized between 1200 and 1280 bytes with zero plaintext TLS headers on the wire.
@@ -1526,7 +1569,8 @@ namespace NetPulse.Bypass
 
         public static byte NextNonZeroOobByte()
         {
-            return (byte)NextInt(0x01, 0x7F);
+            byte b = (byte)NextInt(0x01, 0x7F);
+            return b == 0x16 ? (byte)0x47 : b; // Never emit 0x16 (TLS Handshake content type)
         }
 
         public static uint NextBadAckDelta()

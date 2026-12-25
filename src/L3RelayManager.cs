@@ -833,7 +833,7 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// One-click Auto-Scanner: fetches public SOCKS5 relay lists via DoH + Multi-Split TLS,
+        /// One-click Auto-Scanner: fetches public SOCKS5 relay lists via local OS DNS + Multi-Split TLS,
         /// probes candidates in parallel for real segmented SOCKS5 reachability, and caches the fastest working relays.
         /// </summary>
         public static List<L3RelayEndpoint> ScanPublicRelays(Action<string> onProgress = null, int maxWinners = 5)
@@ -888,7 +888,7 @@ namespace NetPulse.Bypass
                         {
                             if (Volatile.Read(ref scanDone) != 0) return;
                             var sw = Stopwatch.StartNew();
-                            Socket s = ConnectThroughRelay(cand, "1.1.1.1", 443, 1800);
+                            Socket s = ConnectThroughRelay(cand, "142.250.74.46", 443, 1800);
                             sw.Stop();
                             if (s != null)
                             {

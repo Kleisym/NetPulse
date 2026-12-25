@@ -107,7 +107,7 @@ namespace NetPulse.Bypass
         internal const int NonEuDcEdgeCooldownRepeatSec = 60;
         internal const int NonEuDcDeadCooldownSec = 20;
         internal const int DeepIdleHotFloorPerPrimaryDc = 0;
-        public const int ActiveBridgeSilentWriteDeadPeerMs = 10000;
+        public const int ActiveBridgeSilentWriteDeadPeerMs = 12000;
         public const int ActiveMediaBridgeSilentWriteDeadPeerMs = 20000;
 
         public static bool IsDeadDc135Candidate(int dcId)
@@ -175,8 +175,6 @@ namespace NetPulse.Bypass
             _preferredEdgeByDc.Clear();
             _dcWssDeadUntil.Clear();
             _dcDirectDeadUntil.Clear();
-            _dohWssEdgesByDc.Clear();
-            _dohWssEdgeRefreshTicks.Clear();
             PrewarmedWsPool.HandleNetworkChanged();
         }
 
@@ -198,8 +196,6 @@ namespace NetPulse.Bypass
             _preferredEdgeByDc.Clear();
             _dcWssDeadUntil.Clear();
             _dcDirectDeadUntil.Clear();
-            _dohWssEdgesByDc.Clear();
-            _dohWssEdgeRefreshTicks.Clear();
 
             if (disconnectActiveBridges && !_activeBridgeTeardowns.IsEmpty)
             {
@@ -450,11 +446,6 @@ namespace NetPulse.Bypass
                 : new string[] { mainHost, mediaHost };
         }
 
-        private static readonly ConcurrentDictionary<int, string[]> _dohWssEdgesByDc =
-            new ConcurrentDictionary<int, string[]>();
-        private static readonly ConcurrentDictionary<int, long> _dohWssEdgeRefreshTicks =
-            new ConcurrentDictionary<int, long>();
-
         internal static bool IsValidPublicTelegramEdgeIpv4(string ip)
         {
             if (string.IsNullOrWhiteSpace(ip)) return false;
@@ -490,60 +481,6 @@ namespace NetPulse.Bypass
             }
         }
 
-        private static void TriggerBackgroundDohWssEdgeRefresh(int dcId)
-        {
-            int dc = (dcId >= 1 && dcId <= 5) ? dcId : 2;
-            long nowTicks = DateTime.UtcNow.Ticks;
-            long lastTicks;
-            if (_dohWssEdgeRefreshTicks.TryGetValue(dc, out lastTicks) &&
-                nowTicks - lastTicks < TimeSpan.FromSeconds(60).Ticks)
-            {
-                return;
-            }
-            _dohWssEdgeRefreshTicks[dc] = nowTicks;
-
-            ThreadPool.QueueUserWorkItem(_ =>
-            {
-                try
-                {
-                    RefreshDohWssEdgesForDcNow(dc, 1200);
-                }
-                catch { }
-            });
-        }
-
-        internal static void RefreshDohWssEdgesForDcNow(int dcId, int timeoutMs = 1200)
-        {
-            int dc = (dcId >= 1 && dcId <= 5) ? dcId : 2;
-            var merged = new List<string>(8);
-            string[] baseHosts = CandidateWssHostsForDc(dc, false);
-            var discoveryHosts = new List<string>(baseHosts.Length + 1);
-            discoveryHosts.AddRange(baseHosts);
-            discoveryHosts.Add("zws" + dc + ".web.telegram.org");
-
-            for (int h = 0; h < discoveryHosts.Count; h++)
-            {
-                try
-                {
-                    IPAddress[] resolved = DohResolver.Resolve(discoveryHosts[h], timeoutMs);
-                    if (resolved == null) continue;
-                    for (int i = 0; i < resolved.Length; i++)
-                    {
-                        string ip = resolved[i].ToString();
-                        if (IsValidPublicTelegramEdgeIpv4(ip) && !merged.Contains(ip))
-                        {
-                            merged.Add(ip);
-                        }
-                    }
-                }
-                catch { }
-            }
-            if (merged.Count > 0)
-            {
-                _dohWssEdgesByDc[dc] = merged.ToArray();
-            }
-        }
-
         public static string[] VerifiedWssEdgeIpsForDc(int dcId)
         {
             int dc = (dcId >= 1 && dcId <= 5) ? dcId : 2;
@@ -558,21 +495,8 @@ namespace NetPulse.Bypass
                     combined.Add(baseIps[i]);
             }
 
-            // Merge cached DoH results synchronously with ZERO blocking stall
-            string[] cachedDoh;
-            if (_dohWssEdgesByDc.TryGetValue(dc, out cachedDoh) && cachedDoh != null)
-            {
-                for (int i = 0; i < cachedDoh.Length; i++)
-                {
-                    if (IsValidPublicTelegramEdgeIpv4(cachedDoh[i]) &&
-                        (!rejectDc24OnlyEdge || !IsPrimaryHealthyWssEdge(cachedDoh[i])) &&
-                        !combined.Contains(cachedDoh[i]))
-                        combined.Add(cachedDoh[i]);
-                }
-            }
-
+            // Merge pure-local in-memory OS DNS cache entries synchronously (zero external network calls)
             string[] hosts = CandidateWssHostsForDc(dc, false);
-            bool missedCache = false;
             for (int h = 0; h < hosts.Length; h++)
             {
                 IPAddress[] hostIps;
@@ -587,18 +511,6 @@ namespace NetPulse.Bypass
                             combined.Add(ip);
                     }
                 }
-                else
-                {
-                    missedCache = true;
-                }
-            }
-
-            long lastDohRefresh;
-            bool staleDohRefresh = !_dohWssEdgeRefreshTicks.TryGetValue(dc, out lastDohRefresh) ||
-                                   (DateTime.UtcNow.Ticks - lastDohRefresh) > TimeSpan.FromMinutes(10).Ticks;
-            if ((missedCache || staleDohRefresh) && PrewarmedWsPool.IsActive && !PrewarmedWsPool.IsDeepIdle(DateTime.UtcNow.Ticks))
-            {
-                TriggerBackgroundDohWssEdgeRefresh(dc);
             }
 
             return combined.ToArray();
@@ -1144,7 +1056,6 @@ namespace NetPulse.Bypass
             {
                 _edgeFailureCooldownUntil[ip] = DateTime.UtcNow.AddSeconds(15).Ticks;
             }
-            TriggerBackgroundDohWssEdgeRefresh(dcId);
         }
 
         private static void ClearEdgeCooldown(string ip)
@@ -1478,10 +1389,10 @@ namespace NetPulse.Bypass
             public const int RefreshBeforeExpiryMs = 34000;
             public const int PoolKeepalivePingIntervalMs = 18000;
             public const int IdleBackoffThresholdMs = 300000;
-            public const int ActiveMaintenanceIntervalMs = 5000;
+            public const int ActiveMaintenanceIntervalMs = 15000;
             public const int IdleMaintenanceIntervalMs = 90000;
-            public const int MaxPerBucket = 4;
-            public const int MaxTotalEntries = 16;
+            public const int MaxPerBucket = 2;
+            public const int MaxTotalEntries = 6;
             internal static readonly bool UseNonDestructivePoolMaintenance = true;
 
             private sealed class PooledWsEntry
@@ -1960,9 +1871,8 @@ namespace NetPulse.Bypass
             internal static int DesiredBucketFloor(int dcId, bool isMedia, bool tgRecentlyActive)
             {
                 if (dcId != 2 && dcId != 4) return 0;
-                if (!tgRecentlyActive) return 1;
-                if (isMedia) return (dcId == 2) ? 4 : 3;
-                return 2;
+                if (!tgRecentlyActive) return isMedia ? 0 : 1;
+                return 1;
             }
 
             internal static int DesiredDeepIdleFloor(int dcId, bool isMedia)
@@ -2766,25 +2676,6 @@ namespace NetPulse.Bypass
                 else orderedIps.Add(ip);
             }
             bool fastFailDc = (dcId == 1 || dcId == 3 || dcId == 5);
-            bool refreshedDohThisCall = false;
-            if (orderedIps.Count == 0 && fastFailDc && !singleAttemptForBackground && !ct.IsCancellationRequested)
-            {
-                int remDoh = RemainingDeadlineMs(deadlineTicks);
-                if (remDoh >= 300)
-                {
-                    RefreshDohWssEdgesForDcNow(dcId, Math.Min(remDoh, 500));
-                    refreshedDohThisCall = true;
-                    string[] refreshedEdges = VerifiedWssEdgeIpsForDc(dcId);
-                    for (int ri = 0; ri < refreshedEdges.Length; ri++)
-                    {
-                        string rip = refreshedEdges[ri];
-                        if (!orderedIps.Contains(rip) && !IsEdgeOnCooldown(rip))
-                        {
-                            orderedIps.Add(rip);
-                        }
-                    }
-                }
-            }
             if (orderedIps.Count == 0)
             {
                 if (fastFailDc && cooledIps.Count == 0)
@@ -2816,25 +2707,6 @@ namespace NetPulse.Bypass
                     if (IsDcWssDead(dcId))
                     {
                         return null;
-                    }
-                }
-            }
-
-            // Include freshly discovered DoH edges (and cooled fallbacks) for DC1/3/5 immediately on failure
-            if (fastFailDc && !singleAttemptForBackground && !refreshedDohThisCall && !ct.IsCancellationRequested)
-            {
-                int remDoh2 = RemainingDeadlineMs(deadlineTicks);
-                if (remDoh2 >= 350)
-                {
-                    RefreshDohWssEdgesForDcNow(dcId, Math.Min(remDoh2, 500));
-                    string[] refreshedEdges = VerifiedWssEdgeIpsForDc(dcId);
-                    for (int ri = 0; ri < refreshedEdges.Length; ri++)
-                    {
-                        string rip = refreshedEdges[ri];
-                        if (!orderedIps.Contains(rip) && !IsEdgeOnCooldown(rip))
-                        {
-                            orderedIps.Add(rip);
-                        }
                     }
                 }
             }
@@ -4236,7 +4108,7 @@ namespace NetPulse.Bypass
             {
                 try
                 {
-                    // Prefer 0ms zero-RTT RAM DNS cache first; only fall back to live DoH if we have no candidates yet
+                    // Prefer 0ms local RAM cache first; fall back to local OS DNS only when no candidates exist yet
                     IPAddress[] resolved;
                     if (!DohResolver.TryGetCachedAddresses(detectedSni, out resolved) || resolved == null || resolved.Length == 0)
                     {
@@ -5438,9 +5310,10 @@ namespace NetPulse.Bypass
                     TelegramWssFront.HandleTransparentStream(clientStream, origDstIp, origDstPort, 6000, clientSocket);
                 }
             }
-            catch
+            catch { }
+            finally
             {
-                try { clientSocket.Close(); } catch { }
+                try { clientSocket?.Close(); } catch { }
             }
         }
 

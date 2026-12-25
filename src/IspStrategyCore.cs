@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "3.5.2";
-        public const string Version = "3.5.2.0";
-        public const string SemVer = "3.5.2";
+        public const string ShortVersion = "4.0.0";
+        public const string Version = "4.0.0.0";
+        public const string SemVer = "4.0.0";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -88,8 +88,8 @@ namespace NetPulse.Bypass
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "3.5.2";
-        internal const int CacheSchemaVersion = 8;
+        public const string CacheVersionString = "4.0.0";
+        internal const int CacheSchemaVersion = 9;
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
 
@@ -1028,17 +1028,30 @@ namespace NetPulse.Bypass
             return sld;
         }
 
+        internal static bool IsMultiTenantSharedDomainForTest(string sld)
+        {
+            if (string.IsNullOrWhiteSpace(sld)) return false;
+            return IsMultiTenantSharedDomain(sld.Trim().TrimEnd('.').ToLowerInvariant());
+        }
+
         private static bool IsMultiTenantSharedDomain(string sld)
         {
             return sld == "cloudfront.net" ||
                    sld == "akamaiedge.net" ||
                    sld == "akamaihd.net" ||
                    sld == "fastly.net" ||
+                   sld == "fastly-edge.com" ||
                    sld == "cloudflare.net" ||
                    sld == "workers.dev" ||
                    sld == "pages.dev" ||
                    sld == "amazonaws.com" ||
                    sld == "googleusercontent.com" ||
+                   sld == "googleapis.com" ||
+                   sld == "google.com" ||
+                   sld == "googlevideo.com" ||
+                   sld == "microsoft.com" ||
+                   sld == "github.com" ||
+                   sld == "githubusercontent.com" ||
                    sld == "azureedge.net";
         }
 

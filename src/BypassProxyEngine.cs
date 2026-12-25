@@ -59,8 +59,8 @@ namespace NetPulse.Bypass
     {
         public const int DefaultSocksPort = 10808;
         public const int DefaultHttpPort = 10809;
-        public const int SocketKernelBufferSize = 4194304;    // 4 MB kernel R/S buffers (Window Scale negotiated on SYN; 0 bytes process WS!)
-        public const int BulkSocketKernelBufferSize = 8388608; // 8 MB bulk kernel recv/send buffers
+        public const int SocketKernelBufferSize = 262144;     // 256 KB kernel R/S buffers (lean steady-state kernel memory)
+        public const int BulkSocketKernelBufferSize = 1048576; // 1 MB bulk kernel recv/send buffers
         public const int PumpBufferSize = 81920;           // 80 KB zero-LOH buffer (< 85 KB LOH threshold)
         private const int SaeaPumpBufferSize = 65536;      // 64 KB zero-LOH pooled IOCP transfer buffer
 
@@ -83,6 +83,7 @@ namespace NetPulse.Bypass
         private Timer _networkChangeTimer;
         private int _networkEventsSubscribed;
         private string _lastNetworkFingerprint;
+        private string _lastStableIpv4GatewayKey = "";
         internal static int IdlePipeTimeoutMsForTest;
         internal int ActivePipeCountForTest => _activePipes.Count;
         internal int OriginPoolBucketCountForTest => _keepAliveOriginPool.Count;
@@ -288,7 +289,7 @@ namespace NetPulse.Bypass
             {
                 int curW, curIo;
                 ThreadPool.GetMinThreads(out curW, out curIo);
-                int minWorkers = Math.Max(64, UserspaceTcpStack.TargetMinThreads);
+                int minWorkers = Math.Max(16, UserspaceTcpStack.TargetMinThreads);
                 ThreadPool.SetMinThreads(Math.Max(curW, minWorkers), Math.Max(curIo, minWorkers));
             }
             catch { }
@@ -300,15 +301,13 @@ namespace NetPulse.Bypass
             }
             catch { }
 
-            // Pre-warm DNS cache, 64 KB zero-LOH SAEA IOCP buffers, polymorphic rings, and Telegram Zero-RTT WSS pool
+            // Pre-warm 64 KB zero-LOH SAEA IOCP buffers, polymorphic rings, and Telegram Zero-RTT WSS pool
             PrewarmSaeaPool(2);
             PolymorphicStealthCodec.WarmPrebuiltRingsAsync();
             TelegramWssFront.PrewarmedWsPool.AcquireOwner();
             bool listenersBound = false;
             try
             {
-                DohResolver.StartBackgroundPreWarm();
-
                 int boundSocks;
                 _socksListener = BindListenerWithFallback(
                     socksPort,
@@ -340,6 +339,7 @@ namespace NetPulse.Bypass
             _isRunning = true;
             _startedAtUtcTicks = DateTime.UtcNow.Ticks;
             _lastNetworkFingerprint = DohResolver.GetActiveNetworkFingerprint();
+            _lastStableIpv4GatewayKey = BuildStableIpv4GatewayKey();
             SubscribeNetworkEvents();
             try { _originReaperTimer?.Dispose(); } catch { }
             Interlocked.Exchange(ref _reaperTimerArmed, 0);
@@ -350,19 +350,8 @@ namespace NetPulse.Bypass
             }
             LogEvent("Движок запущен: SOCKS5 127.0.0.1:" + SocksPort + " · HTTP/PAC 127.0.0.1:" + HttpPort, true);
 
-            Thread socksThread = new Thread(AcceptSocksLoop)
-            {
-                IsBackground = true,
-                Name = "NetPulse-SOCKS5-Listener"
-            };
-            socksThread.Start();
-
-            Thread httpThread = new Thread(AcceptHttpLoop)
-            {
-                IsBackground = true,
-                Name = "NetPulse-HTTP-Listener"
-            };
-            httpThread.Start();
+            Task.Run(() => AcceptSocksLoopAsync());
+            Task.Run(() => AcceptHttpLoopAsync());
         }
 
         public void Stop()
@@ -428,7 +417,7 @@ namespace NetPulse.Bypass
                 ClearKeepAliveOriginPool();
                 string netFp = IspFingerprinter.GetCurrentNetworkFingerprint();
                 IspFingerprinter.OnNetworkChanged(netFp, msg => LogEvent(msg, false));
-                LogEvent("Выход из сна: кэш стратегий, пул Telegram WSS и DoH обновлены.", true);
+                LogEvent("Выход из сна: кэш стратегий и пул Telegram WSS обновлены.", true);
             }
             catch { }
         }
@@ -566,34 +555,87 @@ namespace NetPulse.Bypass
             }
         }
 
+        internal static string BuildStableIpv4GatewayKey()
+        {
+            try
+            {
+                var parts = new List<string>(2);
+                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    if (NetworkAccelerator.IsIgnoredVirtualAdapter(nic.Name, nic.Description)) continue;
+                    IPInterfaceProperties props = nic.GetIPProperties();
+                    if (props == null || props.GatewayAddresses == null) continue;
+                    string gw = null;
+                    foreach (GatewayIPAddressInformation g in props.GatewayAddresses)
+                    {
+                        if (g != null && g.Address != null && g.Address.AddressFamily == AddressFamily.InterNetwork)
+                        {
+                            string s = g.Address.ToString();
+                            if (!string.Equals(s, "0.0.0.0", StringComparison.Ordinal)) { gw = s; break; }
+                        }
+                    }
+                    if (string.IsNullOrEmpty(gw)) continue;
+                    string v4 = "";
+                    foreach (UnicastIPAddressInformation u in props.UnicastAddresses)
+                    {
+                        if (u != null && u.Address != null && u.Address.AddressFamily == AddressFamily.InterNetwork)
+                        {
+                            v4 = u.Address.ToString();
+                            break;
+                        }
+                    }
+                    int ifIdx = 0;
+                    try { IPv4InterfaceProperties v4p = props.GetIPv4Properties(); if (v4p != null) ifIdx = v4p.Index; } catch { }
+                    parts.Add(ifIdx + ":" + gw + ":" + v4);
+                }
+                if (parts.Count == 0) return "";
+                parts.Sort(StringComparer.Ordinal);
+                return string.Join("|", parts.ToArray());
+            }
+            catch { return ""; }
+        }
+
         private void HandleDebouncedNetworkChange()
         {
             if (!_isRunning) return;
             try
             {
                 string currentFp = DohResolver.GetActiveNetworkFingerprint();
+                string currentStableIpv4 = BuildStableIpv4GatewayKey();
                 lock (_networkChangeLock)
                 {
                     if (!ShouldResetForNetworkFingerprint(ref _lastNetworkFingerprint, currentFp))
                         return;
+
+                    // Zero-flap guard: if physical IPv4 NIC + gateway did NOT change (e.g. IPv6 RA or overlay churn),
+                    // preserve active caches and pools cleanly.
+                    if (!string.IsNullOrEmpty(_lastStableIpv4GatewayKey) &&
+                        !string.IsNullOrEmpty(currentStableIpv4) &&
+                        string.Equals(_lastStableIpv4GatewayKey, currentStableIpv4, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+                    _lastStableIpv4GatewayKey = currentStableIpv4;
                 }
                 ClearHostStrategyCache();
                 ClearKeepAliveOriginPool();
                 if (TryClaimGlobalNetworkResetForFingerprint(currentFp))
                 {
                     TelegramWssFront.OnNetworkChanged();
-                    DohResolver.OnNetworkChanged();
                 }
                 string netFp = IspFingerprinter.GetCurrentNetworkFingerprint();
                 IspFingerprinter.OnNetworkChanged(netFp, msg => LogEvent(msg, false));
-                LogEvent("Смена сети: кэш DNS/DoH, адаптивная топология и пул соединений обновлены.", true);
+                LogEvent("Смена сети: адаптивная топология и пул соединений обновлены.", true);
             }
             catch { }
         }
 
         /// <summary>
-        /// One-click v6.4 recovery: resets stale proxy/userspace caches, origin keep-alive sockets,
-        /// half-dead pipes, Telegram WSS pools/bridges, DoH + Windows DNS cache, MTU, VPN symbiosis,
+        /// One-click recovery: resets stale proxy/userspace caches, origin keep-alive sockets,
+        /// half-dead pipes, Telegram WSS pools/bridges, MTU, VPN symbiosis,
         /// and ISP topology state cleanly without restarting NetPulse.exe.
         /// </summary>
         public void ForceRefreshNetworkState()
@@ -606,11 +648,12 @@ namespace NetPulse.Bypass
                 try { NetworkAccelerator.RefreshVpnSymbiosisSnapshotNow(); } catch { }
                 try { NetworkAccelerator.RefreshActiveMtu(); } catch { }
                 try { TelegramWssFront.ForceRefreshNow(true); } catch { }
-                try { DohResolver.OnNetworkChanged(); } catch { }
                 string currentFp = DohResolver.GetActiveNetworkFingerprint();
+                string currentStableIpv4 = BuildStableIpv4GatewayKey();
                 lock (_networkChangeLock)
                 {
                     _lastNetworkFingerprint = currentFp;
+                    _lastStableIpv4GatewayKey = currentStableIpv4;
                 }
                 try { IspStrategyCore.HandleNetworkChanged(currentFp); } catch { }
                 try
@@ -619,7 +662,7 @@ namespace NetPulse.Bypass
                     IspFingerprinter.OnNetworkChanged(netFp, msg => LogEvent(msg, false));
                 }
                 catch { }
-                LogEvent("Принудительное обновление сети: DNS/DoH, стратегии и Telegram WSS переподключены.", true);
+                LogEvent("Принудительное обновление сети: кэш стратегий и Telegram WSS переподключены.", true);
             }
             catch { }
         }
@@ -1662,19 +1705,18 @@ namespace NetPulse.Bypass
             return _smartPacMode ? IsDomesticOrDirectHost(host) : IsGameOnlyDirectHost(host);
         }
 
-        private void AcceptSocksLoop()
+        private async Task AcceptSocksLoopAsync()
         {
-            int antiThrottleEpoch = -1;
-            NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
             int consecutiveErrors = 0;
 
             while (_isRunning)
             {
                 try
                 {
-                    Socket client = _socksListener.AcceptSocket();
+                    TcpListener listener = _socksListener;
+                    if (listener == null) break;
+                    Socket client = await listener.AcceptSocketAsync().ConfigureAwait(false);
                     consecutiveErrors = 0;
-                    NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
                     ThreadPool.QueueUserWorkItem(_ => HandleSocks5Client(client));
                 }
                 catch (Exception ex)
@@ -1703,24 +1745,23 @@ namespace NetPulse.Bypass
                             LogEvent("SOCKS5 rebind ошибка: " + rebindEx.Message, true);
                         }
                     }
-                    try { Thread.Sleep(Math.Min(1000, 100 * consecutiveErrors)); } catch { }
+                    try { await Task.Delay(Math.Min(1000, 100 * consecutiveErrors)).ConfigureAwait(false); } catch { }
                 }
             }
         }
 
-        private void AcceptHttpLoop()
+        private async Task AcceptHttpLoopAsync()
         {
-            int antiThrottleEpoch = -1;
-            NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
             int consecutiveErrors = 0;
 
             while (_isRunning)
             {
                 try
                 {
-                    Socket client = _httpListener.AcceptSocket();
+                    TcpListener listener = _httpListener;
+                    if (listener == null) break;
+                    Socket client = await listener.AcceptSocketAsync().ConfigureAwait(false);
                     consecutiveErrors = 0;
-                    NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
                     ThreadPool.QueueUserWorkItem(_ => HandleHttpClient(client));
                 }
                 catch (Exception ex)
@@ -1749,7 +1790,7 @@ namespace NetPulse.Bypass
                             LogEvent("HTTP rebind ошибка: " + rebindEx.Message, true);
                         }
                     }
-                    try { Thread.Sleep(Math.Min(1000, 100 * consecutiveErrors)); } catch { }
+                    try { await Task.Delay(Math.Min(1000, 100 * consecutiveErrors)).ConfigureAwait(false); } catch { }
                 }
             }
         }
@@ -2056,8 +2097,7 @@ namespace NetPulse.Bypass
                 if (WinDivertEngine.IsKnownGoogleOrDiscordQuicIpv4(ip4)) return true;
                 if (DohResolver.IsCachedDomesticOrGameIpv4Fast(ip4, false) ||
                     DohResolver.IsCachedAntiCheatIpv4Fast(ip4) ||
-                    PacketDesyncCodec.IsSinkholeOrBogonIpv4(ip4) ||
-                    WinDivertEngine.IsExcludedDoHIpv4(ip4))
+                    PacketDesyncCodec.IsSinkholeOrBogonIpv4(ip4))
                     return false;
                 return topo != null && topo.DirectQuicBlocked;
             }
@@ -2068,8 +2108,7 @@ namespace NetPulse.Bypass
                 if (WinDivertEngine.IsKnownGoogleOrDiscordQuicIpv6(hi, lo)) return true;
                 if (DohResolver.IsCachedDomesticOrGameIpv6Fast(hi, lo, false) ||
                     DohResolver.IsCachedAntiCheatIpv6Fast(hi, lo) ||
-                    PacketDesyncCodec.IsSinkholeOrBogonIpv6(hi, lo) ||
-                    WinDivertEngine.IsExcludedDoHIpv6(hi, lo))
+                    PacketDesyncCodec.IsSinkholeOrBogonIpv6(hi, lo))
                     return false;
                 return topo != null && topo.DirectQuicBlocked;
             }
@@ -3735,9 +3774,7 @@ namespace NetPulse.Bypass
             {
                 Version = NetPulseBuild.Version,
                 ActiveStrategySummary = IspStrategyCore.GetActiveStrategySummary() ?? "",
-                DohProvider = WinDivertEngine.UseProactiveDoh
-                    ? (DohResolver.LastActiveProvider ?? "")
-                    : "Системный DNS (резерв при NXDOMAIN)",
+                DohProvider = DohResolver.LocalSystemDnsLabel,
                 WorkingSetMb = GetCachedWorkingSetMb(),
                 UptimeSeconds = uptimeSec,
                 SelfHealCount = WinDivertEngine.GlobalSelfHealCount,
@@ -3776,7 +3813,7 @@ namespace NetPulse.Bypass
                 ",\"activeMtu\":" + topo.ActiveMtu +
                 ",\"directQuicBlocked\":" + (topo.DirectQuicBlocked ? "true" : "false") +
                 ",\"has16KbThrottle\":" + (topo.Has16KbThrottle ? "true" : "false") +
-                ",\"hasDnsPoisoning\":" + (topo.HasDnsPoisoning ? "true" : "false") +
+                ",\"hasDnsPoisoning\":false" +
                 ",\"isCleanIsp\":" + (topo.IsCleanIsp ? "true" : "false") +
                 ",\"voiceDecoyTtls\":" + voiceTtlJson +
                 ",\"strategySummary\":\"" + EscapeJsonString(summary) + "\"" +
@@ -4883,19 +4920,11 @@ namespace NetPulse.Bypass
             }
             catch { }
 
-            // Passive rescue ONLY if OS/router DNS returned NXDOMAIN/sinkhole/empty (e.g. www.youtube.com NXDOMAIN).
-            if (!isDomestic && (WinDivertEngine.UseProactiveDoh || WinDivertEngine.AllowThirdPartyDnsFallback))
-            {
-                IPAddress[] dohAddrs = DohResolver.ResolveForProxy(clean, timeoutMs);
-                if (dohAddrs != null && dohAddrs.Length > 0)
-                    return dohAddrs;
-            }
             return null;
         }
 
         /// <summary>
-        /// Happy Eyeballs Parallel TCP Connector (RFC 8305):
-        /// - Respects DohResolver.NeedsDohOverride so game/regional servers retain local ECS POPs
+        /// Happy Eyeballs Parallel TCP Connector (RFC 8305) using local OS DNS.
         /// - Races up to 4 candidate IPs with 120ms stagger, CancellationToken cancellation, immediate
         ///   closing of slow losing sockets, and leak-safe signal handling.
         /// </summary>
@@ -5072,6 +5101,55 @@ namespace NetPulse.Bypass
             return winner;
         }
 
+        private static bool ConnectSocketPollWithTimeout(Socket sock, EndPoint remoteEp, int timeoutMs, CancellationToken ct)
+        {
+            if (sock == null || remoteEp == null || ct.IsCancellationRequested) return false;
+            bool wasBlocking = sock.Blocking;
+            try
+            {
+                sock.Blocking = false;
+                try
+                {
+                    sock.Connect(remoteEp);
+                    sock.Blocking = wasBlocking;
+                    return true;
+                }
+                catch (SocketException se)
+                {
+                    if (se.SocketErrorCode != SocketError.WouldBlock &&
+                        se.SocketErrorCode != SocketError.InProgress &&
+                        se.SocketErrorCode != SocketError.AlreadyInProgress)
+                    {
+                        return false;
+                    }
+                }
+
+                long deadline = Stopwatch.GetTimestamp() + (long)((Math.Max(50, timeoutMs) / 1000.0) * Stopwatch.Frequency);
+                while (true)
+                {
+                    if (ct.IsCancellationRequested) return false;
+                    long remTicks = deadline - Stopwatch.GetTimestamp();
+                    if (remTicks <= 0) return false;
+                    int sliceUs = (int)Math.Min(25000L, Math.Max(1000L, (remTicks * 1000000L) / Stopwatch.Frequency));
+                    if (sock.Poll(sliceUs, SelectMode.SelectWrite))
+                    {
+                        int sockErr = (int)sock.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error);
+                        if (sockErr != 0) return false;
+                        sock.Blocking = wasBlocking;
+                        return true;
+                    }
+                    if (sock.Poll(0, SelectMode.SelectError))
+                    {
+                        return false;
+                    }
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static Socket TryConnectSingleIp(IPAddress ip, int targetPort, int timeoutMs, CancellationToken ct, string hostHint = null)
         {
             Socket sock = null;
@@ -5087,40 +5165,31 @@ namespace NetPulse.Bypass
                     PolymorphicStealthCodec.BindAndTrackBypassPort(sock, out trackedPort);
                 }
                 PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, ip);
-                using (ct.Register(() => { try { sock?.Close(); } catch { } }))
+                var sw = Stopwatch.StartNew();
+                bool connected = ConnectSocketPollWithTimeout(sock, new IPEndPoint(ip, targetPort), timeoutMs, ct);
+                if (!connected || ct.IsCancellationRequested)
                 {
-                    var sw = Stopwatch.StartNew();
-                    IAsyncResult ar = sock.BeginConnect(ip, targetPort, null, null);
-                    bool signaled;
-                    using (WaitHandle wh = ar.AsyncWaitHandle)
-                    {
-                        signaled = wh.WaitOne(timeoutMs);
-                    }
-                    if (!signaled || ct.IsCancellationRequested)
-                    {
-                        if (!ct.IsCancellationRequested && ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
-                        {
-                            byte[] b = ip.GetAddressBytes();
-                            uint v4 = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
-                            DohResolver.RecordPopHealthFeedback(v4, -1, true);
-                            if (targetPort == 443 && timeoutMs >= 1000 && !IsPrivateOrLocalIp(ip))
-                            {
-                                IspStrategyCore.RecordBlackholedTcp443Ip(v4, hostHint);
-                            }
-                        }
-                        SafeCloseOutboundSocket(sock, trackedPort);
-                        return null;
-                    }
-                    sock.EndConnect(ar);
-                    sw.Stop();
-                    if (ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
+                    if (!ct.IsCancellationRequested && ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
                     {
                         byte[] b = ip.GetAddressBytes();
                         uint v4 = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
-                        DohResolver.RecordPopHealthFeedback(v4, Math.Max(1, (int)sw.ElapsedMilliseconds), false);
+                        DohResolver.RecordPopHealthFeedback(v4, -1, true);
+                        if (targetPort == 443 && timeoutMs >= 1000 && !IsPrivateOrLocalIp(ip))
+                        {
+                            IspStrategyCore.RecordBlackholedTcp443Ip(v4, hostHint);
+                        }
                     }
-                    return sock;
+                    SafeCloseOutboundSocket(sock, trackedPort);
+                    return null;
                 }
+                sw.Stop();
+                if (ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
+                {
+                    byte[] b = ip.GetAddressBytes();
+                    uint v4 = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+                    DohResolver.RecordPopHealthFeedback(v4, Math.Max(1, (int)sw.ElapsedMilliseconds), false);
+                }
+                return sock;
             }
             catch (SocketException se)
             {
@@ -6569,18 +6638,7 @@ namespace NetPulse.Bypass
             try
             {
                 IPAddress[] ips = null;
-                if (WinDivertEngine.UseProactiveDoh || WinDivertEngine.AllowThirdPartyDnsFallback)
-                {
-                    if (!DohResolver.TryGetCachedAddresses(host, out ips) || ips == null || ips.Length == 0)
-                    {
-                        int dnsBudget = Math.Min(RemainingProbeBudgetMs(deadlineTicks), Math.Max(500, effectiveTimeoutMs / 2));
-                        if (dnsBudget > 100)
-                        {
-                            ips = DohResolver.Resolve(host, dnsBudget);
-                        }
-                    }
-                }
-                if ((ips == null || ips.Length == 0) && RemainingProbeBudgetMs(deadlineTicks) > 200)
+                if (RemainingProbeBudgetMs(deadlineTicks) > 200)
                 {
                     try { ips = Dns.GetHostAddresses(host); } catch { }
                 }
@@ -6604,8 +6662,6 @@ namespace NetPulse.Bypass
                     : ips[attemptIndex % ips.Length];
 
                 using (var sock = new Socket(targetIp.AddressFamily, SocketType.Stream, ProtocolType.Tcp))
-                using (var deadlineCts = new CancellationTokenSource(remConnect))
-                using (deadlineCts.Token.Register(() => { try { sock.Close(); } catch { } }))
                 {
                     sock.NoDelay = true;
                     sock.ReceiveTimeout = remConnect;
@@ -6614,22 +6670,17 @@ namespace NetPulse.Bypass
 
                     // Start honest end-to-end TCP+TLS+HTTP timer right at SYN (excludes cold DNS, never fakes/subtracts wire RTT)
                     sw.Start();
-                    IAsyncResult ar = sock.BeginConnect(targetIp, port, null, null);
-                    using (WaitHandle wh = ar.AsyncWaitHandle)
+                    if (!ConnectSocketPollWithTimeout(sock, new IPEndPoint(targetIp, port), remConnect, CancellationToken.None))
                     {
-                        if (!wh.WaitOne(remConnect))
+                        try { sock.Close(); } catch { }
+                        if (targetIp.AddressFamily == AddressFamily.InterNetwork)
                         {
-                            try { sock.Close(); } catch { }
-                            if (targetIp.AddressFamily == AddressFamily.InterNetwork)
-                            {
-                                byte[] fb = targetIp.GetAddressBytes();
-                                uint fv4 = ((uint)fb[0] << 24) | ((uint)fb[1] << 16) | ((uint)fb[2] << 8) | fb[3];
-                                DohResolver.RecordPopHealthFeedback(fv4, -1, true);
-                            }
-                            throw new TimeoutException("TCP таймаут (" + targetIp + ")");
+                            byte[] fb = targetIp.GetAddressBytes();
+                            uint fv4 = ((uint)fb[0] << 24) | ((uint)fb[1] << 16) | ((uint)fb[2] << 8) | fb[3];
+                            DohResolver.RecordPopHealthFeedback(fv4, -1, true);
                         }
+                        throw new TimeoutException("TCP таймаут (" + targetIp + ")");
                     }
-                    sock.EndConnect(ar);
                     tcpRttMs = Math.Max(1, (int)sw.ElapsedMilliseconds);
                     if (targetIp.AddressFamily == AddressFamily.InterNetwork)
                     {

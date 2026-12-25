@@ -298,10 +298,7 @@ namespace NetPulse.Bypass
                     PacketDesyncCodec.IsPureDomesticDomain("gosuslugi.ru") &&
                     PacketDesyncCodec.IsPureDomesticDomain("yandex.ru") &&
                     PacketDesyncCodec.IsAntiCheatDomain("easyanticheat.net") &&
-                    PacketDesyncCodec.IsPassthroughGameDomain("bhvrdbd.com") &&
-                    !DohResolver.NeedsDohOverride("vk.com") &&
-                    !DohResolver.NeedsDohOverride("bhvrdbd.com") &&
-                    !DohResolver.NeedsDohOverride("cloudfront.net");
+                    PacketDesyncCodec.IsPassthroughGameDomain("bhvrdbd.com");
                 bool yaDirectOk = ProbeDirectDomestic("ya.ru");
                 bool polyOk = VerifyPolymorphicStealthVariance(outLog);
                 outLog.WriteLine(string.Format("  ClassifierIsolation={0} | DirectDomestic(ya.ru)={1} | PolymorphicStealth={2}",
@@ -413,15 +410,6 @@ namespace NetPulse.Bypass
 
         private static IPAddress ResolveFirstIpv4(string host, int timeoutMs)
         {
-            IPAddress[] ips = DohResolver.ResolveForProxy(host, timeoutMs);
-            if (ips != null)
-            {
-                foreach (IPAddress ip in ips)
-                {
-                    if (ip != null && ip.AddressFamily == AddressFamily.InterNetwork && DohResolver.IsValidPublicUnicastIp(ip))
-                        return ip;
-                }
-            }
             try
             {
                 foreach (IPAddress ip in Dns.GetHostAddresses(host))

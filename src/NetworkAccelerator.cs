@@ -736,7 +736,7 @@ namespace NetPulse.Bypass
             if (interfaceMtu <= 0) return 1340;
             // Reserve 60 bytes (IPv6 40B or IPv4 20B + TCP 20B + optional TCP options/PPPoE headroom)
             int mss = interfaceMtu - 60;
-            if (mss < 1160) mss = 1160;
+            if (mss < 256) mss = 256;
             if (mss > 1420) mss = 1420;
             return mss;
         }
@@ -1010,6 +1010,10 @@ namespace NetPulse.Bypass
         private static VpnSymbiosisSnapshot _testOverrideSnapshot;
         private static bool _lastNotifiedFullTunnel;
         private static string _lastNotifiedVpnName = "";
+        private static int _pendingVpnFullState = -1; // -1 none, 0 false, 1 true
+        private static long _pendingVpnFullFirstUtcTicks;
+        private static int _pendingVpnFullSamples;
+        private const int VpnSymbiosisTransitionDebounceMs = 2000;
         private static int _vpnMonitorStarted;
         private static int _vpnRefreshInFlight;
         private static int _vpnRefreshPending;
@@ -1319,13 +1323,13 @@ namespace NetPulse.Bypass
 
             Interlocked.Increment(ref _vpnOsProbeCount);
             var list = new List<VpnAdapterProbeInfo>(8);
-            uint bestIf8 = 0, bestIf1 = 0, bestIfWeb = 0;
+            uint bestIfWeb = 0;
             uint webProbeNetOrder = unchecked((uint)IPAddress.HostToNetworkOrder(
                 unchecked((int)((93u << 24) | (184u << 16) | (216u << 8) | 34u)))); // 93.184.216.34
-            try { WintunNative.GetBestInterface(0x08080808u, out bestIf8); } catch { bestIf8 = 0; }
-            try { WintunNative.GetBestInterface(0x01010101u, out bestIf1); } catch { bestIf1 = 0; }
             try { WintunNative.GetBestInterface(webProbeNetOrder, out bestIfWeb); } catch { bestIfWeb = 0; }
             uint defaultRouteOwnerIf = PhysicalInterfaceRouter.QueryLowestMetricDefaultIpv4IfIndex();
+            uint bestIf8 = defaultRouteOwnerIf;
+            uint bestIf1 = bestIfWeb;
 
             bool enumSucceeded = false;
             try
@@ -1414,13 +1418,66 @@ namespace NetPulse.Bypass
             bool shouldFire = false;
             bool fireFull = false;
             string fireName = "";
+            bool scheduleConfirmRecheck = false;
+            long nowUtcTicks = DateTime.UtcNow.Ticks;
             lock (_vpnCacheLock)
             {
                 if (Volatile.Read(ref _testOverrideSnapshot) != null)
                     return;
-                Volatile.Write(ref _vpnSnapshot, nextSnap);
-                Volatile.Write(ref _vpnHasRefreshedOnce, 1);
-                NotifyVpnSymbiosisIfChangedLocked(nextSnap, out shouldFire, out fireFull, out fireName);
+
+                bool hadPriorRefresh = Volatile.Read(ref _vpnHasRefreshedOnce) != 0;
+                VpnSymbiosisSnapshot prevSnap = Volatile.Read(ref _vpnSnapshot) ?? VpnSymbiosisSnapshot.Empty;
+                bool fullChanged = hadPriorRefresh && (evalFull != prevSnap.FullTunnelVpnActive);
+
+                if (fullChanged)
+                {
+                    // Debounce FullTunnelVpnActive transitions: require 2 consecutive matching samples >= 2s apart
+                    // so transient VPN/adapter route glitches never cause spurious bypass pause/resume flaps.
+                    int desiredState = evalFull ? 1 : 0;
+                    if (_pendingVpnFullState != desiredState)
+                    {
+                        _pendingVpnFullState = desiredState;
+                        _pendingVpnFullFirstUtcTicks = nowUtcTicks;
+                        _pendingVpnFullSamples = 1;
+                        scheduleConfirmRecheck = true;
+                    }
+                    else
+                    {
+                        _pendingVpnFullSamples++;
+                        long elapsedMs = (nowUtcTicks - _pendingVpnFullFirstUtcTicks) / TimeSpan.TicksPerMillisecond;
+                        if (_pendingVpnFullSamples >= 2 && elapsedMs >= VpnSymbiosisTransitionDebounceMs)
+                        {
+                            _pendingVpnFullState = -1;
+                            _pendingVpnFullFirstUtcTicks = 0;
+                            _pendingVpnFullSamples = 0;
+                            Volatile.Write(ref _vpnSnapshot, nextSnap);
+                            Volatile.Write(ref _vpnHasRefreshedOnce, 1);
+                            NotifyVpnSymbiosisIfChangedLocked(nextSnap, out shouldFire, out fireFull, out fireName);
+                        }
+                        else
+                        {
+                            scheduleConfirmRecheck = true;
+                        }
+                    }
+                }
+                else
+                {
+                    _pendingVpnFullState = -1;
+                    _pendingVpnFullFirstUtcTicks = 0;
+                    _pendingVpnFullSamples = 0;
+                    Volatile.Write(ref _vpnSnapshot, nextSnap);
+                    Volatile.Write(ref _vpnHasRefreshedOnce, 1);
+                    NotifyVpnSymbiosisIfChangedLocked(nextSnap, out shouldFire, out fireFull, out fireName);
+                }
+            }
+            if (scheduleConfirmRecheck)
+            {
+                try
+                {
+                    Timer t = _vpnDebounceTimer;
+                    if (t != null) t.Change(VpnSymbiosisTransitionDebounceMs + 100, Timeout.Infinite);
+                }
+                catch { }
             }
             if (shouldFire)
             {
@@ -2851,85 +2908,6 @@ namespace NetPulse.Bypass
 
         public static bool AreNicHardwareTweaksApplied => _nicHardwareTweaksApplied;
 
-        /// <summary>
-        /// Safely tunes active physical NIC NDIS advanced properties (*EEE=0, EEELinkAdvertisement=0,
-        /// ULPMode=0, *InterruptModeration=0, *FlowControl=0, *RSS=1)
-        /// via Registry (Admin required). Properties unsupported by the driver are silently skipped.
-        /// Original values are backed up under HKCU\Software\NetPulse\NetAccelBackup\NicClass and automatically
-        /// restored on Exit / RestoreSystemTweaks() / startup crash recovery. Does NOT bounce live NICs.
-        /// </summary>
-        public static int ApplyOptionalNicHardwareTweaks(
-            bool disableEee = true,
-            bool disableInterruptModeration = true,
-            bool enableRss = true)
-        {
-            if (!WinDivertNative.IsAdministrator()) return 0;
-            if (!disableEee && !disableInterruptModeration && !enableRss) return 0;
-
-            int tunedCount = 0;
-            lock (SyncLock)
-            {
-                try
-                {
-                    List<string> activeAdapterIds;
-                    DetectActiveInterfaceMtu(out activeAdapterIds);
-                    if (activeAdapterIds == null || activeAdapterIds.Count == 0) return 0;
-
-                    var activeSet = new HashSet<string>(activeAdapterIds, StringComparer.OrdinalIgnoreCase);
-                    using (RegistryKey classRoot = Registry.LocalMachine.OpenSubKey(NicClassRootKeyPath, false))
-                    using (RegistryKey backupRoot = Registry.CurrentUser.CreateSubKey(BackupRootPath + @"\NicClass"))
-                    {
-                        if (classRoot == null || backupRoot == null) return 0;
-                        foreach (string subName in classRoot.GetSubKeyNames())
-                        {
-                            if (subName.Length != 4) continue;
-                            bool allDigits = true;
-                            for (int i = 0; i < subName.Length; i++)
-                            {
-                                if (subName[i] < '0' || subName[i] > '9') { allDigits = false; break; }
-                            }
-                            if (!allDigits) continue;
-
-                            try
-                            {
-                                using (RegistryKey nicKey = classRoot.OpenSubKey(subName, true))
-                                {
-                                    if (nicKey == null) continue;
-                                    string cfgId = nicKey.GetValue("NetCfgInstanceId") as string;
-                                    if (string.IsNullOrWhiteSpace(cfgId) || !activeSet.Contains(cfgId))
-                                        continue;
-
-                                    bool anyOnNic = false;
-                                    string[] nicProps = new string[] { "*EEE", "EEELinkAdvertisement", "ULPMode", "*InterruptModeration", "*FlowControl", "*RSS" };
-                                    string[] nicTargets = new string[] { "0", "0", "0", "0", "0", "1" };
-                                    bool[] nicFlags = new bool[] { disableEee, disableEee, disableEee, disableInterruptModeration, disableInterruptModeration, enableRss };
-                                    RegistryKey nicBackup = null;
-                                    try
-                                    {
-                                        for (int pi = 0; pi < nicProps.Length; pi++)
-                                        {
-                                            if (!nicFlags[pi]) continue;
-                                            if (TryApplySupportedNicStringProp(nicKey, () => nicBackup ?? (nicBackup = backupRoot.CreateSubKey(subName)), nicProps[pi], nicTargets[pi]))
-                                                anyOnNic = true;
-                                        }
-                                    }
-                                    finally
-                                    {
-                                        if (nicBackup != null) nicBackup.Dispose();
-                                    }
-                                    if (anyOnNic) tunedCount++;
-                                }
-                            }
-                            catch { }
-                        }
-                    }
-                    if (tunedCount > 0) _nicHardwareTweaksApplied = true;
-                }
-                catch { }
-            }
-            return tunedCount;
-        }
-
         public static void RestoreOptionalNicHardwareTweaks()
         {
             if (!WinDivertNative.IsAdministrator())
@@ -2954,76 +2932,6 @@ namespace NetPulse.Bypass
                 }
                 catch { }
                 _nicHardwareTweaksApplied = false;
-            }
-        }
-
-        private static bool TryApplySupportedNicStringProp(RegistryKey nicKey, Func<RegistryKey> getNicBackup, string propName, string targetValue)
-        {
-            try
-            {
-                object existing = nicKey.GetValue(propName);
-                bool hasEnumParam = false;
-                bool targetAllowed = false;
-                using (RegistryKey enumKey = nicKey.OpenSubKey(@"Ndi\params\" + propName + @"\enum", false))
-                {
-                    if (enumKey != null)
-                    {
-                        hasEnumParam = true;
-                        targetAllowed = enumKey.GetValue(targetValue) != null;
-                    }
-                }
-
-                if (hasEnumParam)
-                {
-                    if (!targetAllowed) return false;
-                }
-                else
-                {
-                    if (existing == null) return false;
-                }
-
-                RegistryKey nicBackup = getNicBackup();
-                if (nicBackup == null) return false;
-
-                string savedFlag = propName + "_Saved";
-                if (nicBackup.GetValue(savedFlag) == null)
-                {
-                    if (existing == null)
-                    {
-                        nicBackup.SetValue(savedFlag, 0, RegistryValueKind.DWord);
-                    }
-                    else
-                    {
-                        RegistryValueKind kind = nicKey.GetValueKind(propName);
-                        nicBackup.SetValue(savedFlag, 1, RegistryValueKind.DWord);
-                        nicBackup.SetValue(propName + "_Kind", (int)kind, RegistryValueKind.DWord);
-                        if (kind == RegistryValueKind.DWord)
-                        {
-                            nicBackup.SetValue(propName + "_Orig", Convert.ToInt32(existing), RegistryValueKind.DWord);
-                        }
-                        else
-                        {
-                            nicBackup.SetValue(propName + "_Orig", Convert.ToString(existing) ?? "", RegistryValueKind.String);
-                        }
-                    }
-                }
-
-                RegistryValueKind writeKind = existing != null ? nicKey.GetValueKind(propName) : RegistryValueKind.String;
-                if (writeKind == RegistryValueKind.DWord)
-                {
-                    int targetDw;
-                    if (!int.TryParse(targetValue, out targetDw)) return false;
-                    nicKey.SetValue(propName, targetDw, RegistryValueKind.DWord);
-                }
-                else
-                {
-                    nicKey.SetValue(propName, targetValue, RegistryValueKind.String);
-                }
-                return true;
-            }
-            catch
-            {
-                return false;
             }
         }
 

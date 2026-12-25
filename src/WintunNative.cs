@@ -690,9 +690,9 @@ namespace NetPulse.Bypass
                     return true;
                 }
 
-                // Fallback 1: GetBestInterface(1.1.1.1) provided it is not virtual/tunnel
-                uint bestIf;
-                if (WintunNative.GetBestInterface(0x01010101u, out bestIf) == 0 && bestIf > 0)
+                // Fallback 1: lowest-metric default IPv4 route via GetIpForwardTable2 provided it is not virtual/tunnel
+                uint bestIf = QueryLowestMetricDefaultIpv4IfIndex();
+                if (bestIf > 0)
                 {
                     foreach (NetworkInterface ni in allNics)
                     {
@@ -712,7 +712,7 @@ namespace NetPulse.Bypass
                     }
 
                     // Fallback 2 (Hyper-V / VM / Cloud PC hosts where the sole uplink is a guest NIC):
-                    // accept GetBestInterface(1.1.1.1) when it is UP with an IPv4 gateway and NOT a VPN/TUN adapter.
+                    // accept lowest-metric default route when it is UP with an IPv4 gateway and NOT a VPN/TUN adapter.
                     foreach (NetworkInterface ni in allNics)
                     {
                         try

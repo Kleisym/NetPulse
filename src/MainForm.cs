@@ -10,6 +10,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -17,12 +18,8 @@ using System.Windows.Forms;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// NetPulse v2.5.0 — Matte Architectural 3D Block/DPI Cube Desktop UI for HyperDesync Dual-Layer WinDivert (0ms) &amp;
-    /// Automatic Zero-Flap Anti-Cheat Wintun Fallback.
-    /// Interactive pure GDI+ 3D matte carbon cube representing the DPI block (sealed when OFF; outer plates open outward
-    /// revealing the bypassed wireframe core when ON), 6-pill face selector rail, tactile 2D Face Dock (Shield, Services,
-    /// Games live ping/jitter/loss, Network, Settings, Logs), collapsible full Diagnostics Drawer, matte dark tray menu, live VPN symbiosis,
-    /// and strict 0.0% idle UI CPU.
+    /// NetPulse v4.0.0 — Matte Architectural 3D Block/DPI Cube Desktop UI for Unified Phantom-Shift L4 WinDivert (0ms),
+    /// 100% Local System DNS, and Automatic Zero-Flap Anti-Cheat Wintun Fallback.
     /// </summary>
     public sealed class MainForm : Form
     {
@@ -72,20 +69,18 @@ namespace NetPulse.Bypass
         private bool _suppressToggleEvents;
         private string _lastTelemetryTip = "";
         private string _lastStatusTooltipShown = "";
-        private string _statusMessage = "Готов к запуску · " + NetPulseBuild.DisplayName + " · Kernel WinDivert (0ms)";
+        private string _statusMessage = "Готов к запуску · " + NetPulseBuild.DisplayName + " · Phantom-Shift L4 v4.0 (0ms)";
         private Color _statusColor = NetPulse7Theme.TextSecondary;
         private Color _lastDwmBorderAccent = Color.Empty;
 
         // Pre-emptive fast anti-cheat watcher interval kept for legacy reference;
-        // WinDivertEngine already polls anti-cheat internally and fires OnAntiCheatHandoffRequired,
-        // so MainForm uses a deduplicated 5000ms safety-net interval to eliminate duplicate 250/500ms SCM/Toolhelp32 churn.
+        // WinDivertEngine already polls kernel anti-cheat services internally and fires OnAntiCheatHandoffRequired,
+        // so MainForm only runs _acMonitorTimer while in Lean Wintun fallback (watching for AC exit cooldown).
         internal const int FastAntiCheatPollIntervalMs = 250;
         internal const int DeduplicatedAntiCheatPollIntervalMs = 5000;
-        private volatile string _detectedBrowserSecureDnsHint;
-        private string _lastLoggedBrowserSecureDnsHint;
 
-        private const string KernelEngineTag = "Kernel WinDivert (0ms)";
-        private const string HyperKernelEngineTag = "Unified L4 v3.0 (0ms)";
+        private const string KernelEngineTag = "Phantom-Shift L4 v4.0 (0ms)";
+        private const string LocalSystemDnsLabel = "Системный (локальный)";
         private const string WintunAcEngineTag = "Wintun (Античит)";
         private const string UnifiedEngineTag = KernelEngineTag;
 
@@ -112,18 +107,14 @@ namespace NetPulse.Bypass
         private long _cachedWorkingSetMb;
         private long _lastWorkingSetReadTicks;
         private long _cachedUptimeSeconds;
-        private string _cachedDohProvider = "Авто";
         private int _cachedStrategyWins;
         private long _cachedSelfHealCount;
         private int _cachedRouteCount;
         private int _cachedTcpFlows;
         private int _cachedUdpSessions;
-        private bool _cachedHyperDesyncActive;
-        private int _cachedHyperArmedIpv4Count;
-        private long _cachedHyperDesyncWinsCount;
-        private long _cachedHyperDesyncHedgeWinsCount;
 
-        // Lightweight real game ping/jitter/loss telemetry (every 5s ONLY when visible & not minimized)
+        // Lightweight real game ping/jitter/loss telemetry (every 5s ONLY when visible & not minimized):
+        // Probes active game process remote IPv4 peer (via GetExtendedTcpTable) or local LAN default gateway — zero 3rd-party DNS servers.
         private System.Windows.Forms.Timer _gamePingTimer;
         private int _gamePingInFlight;
         private volatile bool _uiVisibleForGameProbe;
@@ -139,14 +130,8 @@ namespace NetPulse.Bypass
         private readonly bool[] _gamePingOkSamples = new bool[10];
         private int _gamePingSampleIdx;
         private int _gamePingSampleCount;
-        private string _stickyGameGatewayIp;
-        private bool _stickyGameGatewayIsTcp;
-        private long _stickyGameGatewayTcpSinceTicks;
-        private int _stickyGameGatewayFails;
         private long _lastGamePingAttemptTicks;
         private static readonly byte[] GameIcmpPayload = new byte[32];
-        private static readonly string[] GameProbeGateways = new string[] { "77.88.8.8", "1.1.1.1" };
-        private const string GameProbeFallbackIp = "1.1.1.1";
 
         // Bounded recent logs ring for Logs dock face (thread-safe lock, zero GC churn when idle)
         private readonly object _recentLogsLock = new object();
@@ -308,11 +293,12 @@ namespace NetPulse.Bypass
             _pulseTimer = new System.Windows.Forms.Timer { Interval = 260 };
             _pulseTimer.Tick += OnPulseAnimationTick;
 
-            // Lightweight EU game ping/jitter/loss probe timer (ONLY runs when visible & not minimized)
+            // Lightweight local game/gateway ping/jitter/loss probe timer (ONLY runs when visible & not minimized)
             _gamePingTimer = new System.Windows.Forms.Timer { Interval = 5000 };
             _gamePingTimer.Tick += OnGamePingTimerTick;
 
-            _wintunWatchdogTimer = new System.Threading.Timer(OnWintunWatchdogTick, null, 15000, 15000);
+            // Armed strictly when Wintun fallback / VPN sync / driver recovery needs periodic reconciliation (paused while WinDivert is healthy)
+            _wintunWatchdogTimer = new System.Threading.Timer(OnWintunWatchdogTick, null, Timeout.Infinite, Timeout.Infinite);
             _acMonitorTimer = new System.Threading.Timer(OnAntiCheatMonitorTick, null, Timeout.Infinite, Timeout.Infinite);
 
             _engine.OnLogEvent += OnEngineLog;
@@ -365,10 +351,7 @@ namespace NetPulse.Bypass
 
         private string GetKernelEngineTag()
         {
-            return (_winDivert != null && _winDivert.IsRunning &&
-                    (_winDivert.IsHyperDesyncActive || WinDivertEngine.UseUniversalUrgOobProtocol))
-                ? HyperKernelEngineTag
-                : KernelEngineTag;
+            return KernelEngineTag;
         }
 
         private string GetActiveEngineBadgeTag()
@@ -481,17 +464,10 @@ namespace NetPulse.Bypass
                 {
                     if (snap.WorkingSetMb > 0) _cachedWorkingSetMb = snap.WorkingSetMb;
                     _cachedUptimeSeconds = snap.UptimeSeconds;
-                    _cachedDohProvider = !string.IsNullOrEmpty(snap.DohProvider)
-                        ? snap.DohProvider
-                        : (DohResolver.LastActiveProvider ?? "Авто");
                     _cachedStrategyWins = snap.HostStrategyCacheCount + snap.UserspaceStrategyCacheCount;
                     baseSelfHeal = snap.SelfHealCount;
                     _cachedSelfHealCount = baseSelfHeal;
                     _cachedTcpFlows = snap.ActivePipes;
-                }
-                else
-                {
-                    _cachedDohProvider = DohResolver.LastActiveProvider ?? "Авто";
                 }
             }
             catch { }
@@ -503,10 +479,6 @@ namespace NetPulse.Bypass
                     _cachedRouteCount = _wintun.DynamicForeignRouteCount;
                     _cachedTcpFlows = _wintun.ActiveTcpFlows;
                     _cachedUdpSessions = _wintun.ActiveUdpSessions;
-                    _cachedHyperDesyncActive = false;
-                    _cachedHyperArmedIpv4Count = 0;
-                    _cachedHyperDesyncWinsCount = 0;
-                    _cachedHyperDesyncHedgeWinsCount = 0;
                 }
                 else if (_winDivert != null && _winDivert.IsRunning)
                 {
@@ -516,19 +488,11 @@ namespace NetPulse.Bypass
                     if (shLocked > _cachedStrategyWins && shLocked <= int.MaxValue)
                         _cachedStrategyWins = (int)shLocked;
                     _cachedSelfHealCount = baseSelfHeal + _winDivert.SelfHealCount;
-                    _cachedHyperDesyncActive = _winDivert.IsHyperDesyncActive;
-                    _cachedHyperArmedIpv4Count = _winDivert.HyperArmedIpv4Count;
-                    _cachedHyperDesyncWinsCount = _winDivert.HyperDesyncWinsCount;
-                    _cachedHyperDesyncHedgeWinsCount = _winDivert.HyperDesyncHedgeWinsCount;
                 }
                 else
                 {
                     _cachedRouteCount = 0;
                     _cachedUdpSessions = 0;
-                    _cachedHyperDesyncActive = false;
-                    _cachedHyperArmedIpv4Count = 0;
-                    _cachedHyperDesyncWinsCount = 0;
-                    _cachedHyperDesyncHedgeWinsCount = 0;
                 }
             }
             catch { }
@@ -603,10 +567,10 @@ namespace NetPulse.Bypass
             string gamesMetric = string.IsNullOrEmpty(_tileGames.StatusText) ? "—" : _tileGames.StatusText;
             _cubeControl.SetFaceMetricText(NetPulseCubeFace.Games, gamesMetric);
 
-            // Face 3: SystemNet (live RAM MB or DoH OK)
+            // Face 3: SystemNet (live RAM MB or Local DNS)
             string netMetric = _cachedWorkingSetMb > 0
                 ? (_cachedWorkingSetMb + " МБ")
-                : (_bypassActive ? "DoH OK" : "—");
+                : (_bypassActive ? "Лок. DNS" : "—");
             _cubeControl.SetFaceMetricText(NetPulseCubeFace.SystemNet, netMetric);
 
             // Face 4: Settings
@@ -904,10 +868,7 @@ namespace NetPulse.Bypass
                 ForeColor = NetPulse7Theme.TextMuted,
                 Font = _uiRes.MonoSmallFont,
                 AutoEllipsis = true,
-                Text = NetPulseBuild.DisplayName + " · " +
-                    (WinDivertEngine.UseProactiveDoh
-                        ? ("DoH: " + (DohResolver.LastActiveProvider ?? "Авто"))
-                        : "DNS: Системный (авто-резерв)") + " · 0 МБ · 0с"
+                Text = NetPulseBuild.DisplayName + " · DNS: " + LocalSystemDnsLabel + " · 0 МБ · 0с"
             };
             _advancedPanel.Controls.Add(_telemetryLabel);
 
@@ -929,7 +890,7 @@ namespace NetPulse.Bypass
             _toolTip.SetToolTip(_minimizeToTrayToggle,
                 "Если включено, кнопка × сворачивает окно в трей. Полный выход — через меню в трее.");
             _toolTip.SetToolTip(_refreshNetworkBtn,
-                "Сбрасывает кэш маршрутов и DoH, переподключает Telegram и обновляет состояние сети.");
+                "Сбрасывает кэш маршрутов, переподключает Telegram и обновляет состояние сети.");
             _toolTip.SetToolTip(_copyDiagBtn,
                 "Копирует диагностический отчёт " + NetPulseBuild.DisplayName + " и последние строки журнала в буфер обмена.");
         }
@@ -1160,7 +1121,7 @@ namespace NetPulse.Bypass
             {
                 return hasGame ? (game + " (активен) · " + NetPulse7Theme.GamesStripSubtitle) : NetPulse7Theme.GamesStripSubtitle;
             }
-            string target = string.IsNullOrEmpty(_lastGameProbeTarget) ? "EU" : _lastGameProbeTarget;
+            string target = string.IsNullOrEmpty(_lastGameProbeTarget) ? "Шлюз LAN" : _lastGameProbeTarget;
             int rtt = _lastGamePingRttMs;
             int jitter = _lastGameJitterMs;
             int loss = _lastGameLossPct;
@@ -1338,7 +1299,7 @@ namespace NetPulse.Bypass
             {
                 model.EnginePillText = "ОБНОВЛ";
                 model.MainTitle = "Обновление сети";
-                model.SubLine = "Сброс DoH, кэша стратегий и пула Telegram";
+                model.SubLine = "Сброс кэша маршрутов и пула Telegram";
                 model.PowerButtonText = "Ждите";
                 return model;
             }
@@ -1346,10 +1307,10 @@ namespace NetPulse.Bypass
             if (transitioning)
             {
                 model.EnginePillText = _bypassActive ? "СТОП" : "ЗАПУСК";
-                model.MainTitle = _bypassActive ? "Отключение защиты" : "Запуск ядра WinDivert";
+                model.MainTitle = _bypassActive ? "Отключение защиты" : "Запуск Phantom-Shift L4";
                 model.SubLine = _bypassActive
                     ? "Восстановление сетевых параметров Windows"
-                    : "Инициализация Kernel WinDivert (0ms) и DoH";
+                    : "Инициализация " + KernelEngineTag;
                 model.PowerButtonText = "Ждите";
                 return model;
             }
@@ -1365,22 +1326,18 @@ namespace NetPulse.Bypass
 
             if (state == PowerHeroVisualState.ActiveKernel)
             {
-                string doh = DohResolver.LastActiveProvider;
-                string dohPart = string.IsNullOrEmpty(doh) ? "DoH" : ("DoH (" + doh + ")");
                 model.EnginePillText = "ЯДРО";
                 model.MainTitle = "Обход активен";
-                model.SubLine = GetKernelEngineTag() + " · " + dohPart;
+                model.SubLine = GetKernelEngineTag() + " · Локальный DNS";
                 model.PowerButtonText = "Выключить";
                 return model;
             }
 
             if (state == PowerHeroVisualState.ActiveGameWintun)
             {
-                string doh = DohResolver.LastActiveProvider;
-                string dohPart = string.IsNullOrEmpty(doh) ? "DoH" : ("DoH (" + doh + ")");
                 model.EnginePillText = "WINTUN";
                 model.MainTitle = "Обход активен";
-                model.SubLine = GetActiveEngineBadgeTag() + " · " + dohPart;
+                model.SubLine = GetActiveEngineBadgeTag() + " · Локальный DNS";
                 model.PowerButtonText = "Выключить";
                 return model;
             }
@@ -1398,7 +1355,7 @@ namespace NetPulse.Bypass
 
             model.EnginePillText = "ВЫКЛ";
             model.MainTitle = "Защита выключена";
-            model.SubLine = KernelEngineTag + " · авто-Wintun · DoH";
+            model.SubLine = KernelEngineTag + " · авто-Wintun · Лок. DNS";
             model.PowerButtonText = "Включить";
             return model;
         }
@@ -1466,6 +1423,8 @@ namespace NetPulse.Bypass
                 SyncCubeVisualState(instant: false);
                 UpdateDwmBorderAccentSafe();
                 UpdateTrayVisuals();
+                UpdateAntiCheatMonitorTimerState();
+                UpdateWintunWatchdogTimerState();
                 RefreshTelemetrySummary();
                 SafeInvalidate();
             });
@@ -1507,10 +1466,7 @@ namespace NetPulse.Bypass
                 }
                 else if (_bypassActive && IsWinDivertRunning())
                 {
-                    string wdLabel = (_winDivert != null && _winDivert.IsHyperDesyncActive)
-                        ? "HyperDesync 0ms"
-                        : ((_winDivert != null && WinDivertEngine.UseUniversalUrgOobProtocol) ? "Unified L4 0ms" : "WinDivert 0ms");
-                    _trayHeaderItem.Text = "● " + NetPulseBuild.DisplayName + " · " + wdLabel + " (" + wsMb + " МБ)";
+                    _trayHeaderItem.Text = "● " + NetPulseBuild.DisplayName + " · Phantom-Shift L4 0ms (" + wsMb + " МБ)";
                 }
                 else if (_bypassActive && IsWintunRunning())
                 {
@@ -1646,107 +1602,6 @@ namespace NetPulse.Bypass
             }
 
             IspFingerprinter.StartBackgroundDiscovery(OnEngineLog);
-            CheckBrowserSecureDnsAsync();
-        }
-
-        private void CheckBrowserSecureDnsAsync()
-        {
-            ThreadPool.QueueUserWorkItem(_ =>
-            {
-                try
-                {
-                    string detected = DetectBrowserBuiltInDoh();
-                    _detectedBrowserSecureDnsHint = detected;
-                    if (!string.IsNullOrEmpty(detected))
-                    {
-                        string prev = Interlocked.Exchange(ref _lastLoggedBrowserSecureDnsHint, detected);
-                        if (!string.Equals(prev, detected, StringComparison.Ordinal))
-                        {
-                            OnEngineLog("Подсказка: в " + detected + " включён Secure DNS (DoH) — при сбоях YouTube/Wintun отключите встроенный DoH в настройках браузера.");
-                            SafeInvalidate(_healthCardBounds);
-                        }
-                    }
-                }
-                catch { }
-            });
-        }
-
-        private static string DetectBrowserBuiltInDoh()
-        {
-            var found = new List<string>(3);
-            try
-            {
-                // Policy-based Secure DNS (HKCU/HKLM)
-                string[] policyKeys = new string[]
-                {
-                    @"SOFTWARE\Policies\Google\Chrome",
-                    @"SOFTWARE\Policies\Microsoft\Edge",
-                    @"SOFTWARE\Policies\Yandex\YandexBrowser",
-                    @"SOFTWARE\Policies\BraveSoftware\Brave"
-                };
-                string[] policyNames = new string[] { "Chrome", "Edge", "Яндекс Браузер", "Brave" };
-                for (int i = 0; i < policyKeys.Length; i++)
-                {
-                    bool hit = false;
-                    foreach (var hive in new[] { Microsoft.Win32.Registry.CurrentUser, Microsoft.Win32.Registry.LocalMachine })
-                    {
-                        try
-                        {
-                            using (var k = hive.OpenSubKey(policyKeys[i], false))
-                            {
-                                if (k == null) continue;
-                                string mode = k.GetValue("DnsOverHttpsMode") as string;
-                                if (string.Equals(mode, "secure", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    hit = true;
-                                    break;
-                                }
-                            }
-                        }
-                        catch { }
-                    }
-                    if (hit && !found.Contains(policyNames[i])) found.Add(policyNames[i]);
-                }
-
-                // Chromium Local State JSON check (lightweight targeted string scan, zero full JSON DOM allocation)
-                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                if (!string.IsNullOrEmpty(localAppData))
-                {
-                    var browsers = new KeyValuePair<string, string>[]
-                    {
-                        new KeyValuePair<string, string>("Chrome", Path.Combine(localAppData, @"Google\Chrome\User Data\Local State")),
-                        new KeyValuePair<string, string>("Яндекс Браузер", Path.Combine(localAppData, @"Yandex\YandexBrowser\User Data\Local State")),
-                        new KeyValuePair<string, string>("Edge", Path.Combine(localAppData, @"Microsoft\Edge\User Data\Local State")),
-                        new KeyValuePair<string, string>("Brave", Path.Combine(localAppData, @"BraveSoftware\Brave-Browser\User Data\Local State"))
-                    };
-                    for (int i = 0; i < browsers.Length; i++)
-                    {
-                        string name = browsers[i].Key;
-                        if (found.Contains(name)) continue;
-                        string path = browsers[i].Value;
-                        if (!File.Exists(path)) continue;
-                        try
-                        {
-                            var fi = new FileInfo(path);
-                            if (fi.Length <= 0 || fi.Length > 8 * 1024 * 1024) continue;
-                            string text = File.ReadAllText(path, Encoding.UTF8);
-                            int dohIdx = text.IndexOf("\"dns_over_https\"", StringComparison.Ordinal);
-                            if (dohIdx < 0) continue;
-                            int endIdx = text.IndexOf('}', dohIdx);
-                            if (endIdx <= dohIdx) endIdx = Math.Min(text.Length, dohIdx + 256);
-                            string slice = text.Substring(dohIdx, endIdx - dohIdx);
-                            if (slice.IndexOf("\"mode\":\"secure\"", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                slice.IndexOf("\"mode\": \"secure\"", StringComparison.OrdinalIgnoreCase) >= 0)
-                            {
-                                found.Add(name);
-                            }
-                        }
-                        catch { }
-                    }
-                }
-            }
-            catch { }
-            return found.Count > 0 ? string.Join(", ", found.ToArray()) : null;
         }
 
         private void OnFormShown(object sender, EventArgs e)
@@ -1852,6 +1707,196 @@ namespace NetPulse.Bypass
             ProbeGameTelemetryAsync(force: false);
         }
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct GAME_PROCESSENTRY32W
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MIB_TCPROW_OWNER_PID
+        {
+            public uint dwState;
+            public uint dwLocalAddr;
+            public uint dwLocalPort;
+            public uint dwRemoteAddr;
+            public uint dwRemotePort;
+            public uint dwOwningPid;
+        }
+
+        private const uint TH32CS_SNAPPROCESS = 0x00000002;
+        private const int AF_INET = 2;
+        private const int TCP_TABLE_OWNER_PID_ALL = 5;
+        private const uint MIB_TCP_STATE_ESTAB = 5;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool Process32FirstW(IntPtr hSnapshot, ref GAME_PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool Process32NextW(IntPtr hSnapshot, ref GAME_PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("iphlpapi.dll", SetLastError = true)]
+        private static extern uint GetExtendedTcpTable(
+            IntPtr pTcpTable, ref int dwOutBufLen, [MarshalAs(UnmanagedType.Bool)] bool sort,
+            int ipVersion, int tblClass, uint reserved);
+
+        internal static bool IsPublicRoutableIpv4HostOrder(uint ip)
+        {
+            if (ip == 0u) return false;
+            uint b0 = (ip >> 24) & 0xFFu;
+            uint b1 = (ip >> 16) & 0xFFu;
+            if (b0 == 0u || b0 == 10u || b0 == 25u || b0 == 26u || b0 == 127u || b0 >= 224u) return false; // 25/8 Hamachi, 26/8 Radmin VPN
+            if (b0 == 100u && b1 >= 64u && b1 <= 127u) return false; // CGNAT
+            if (b0 == 169u && b1 == 254u) return false;              // Link-local
+            if (b0 == 172u && b1 >= 16u && b1 <= 31u) return false;  // RFC1918
+            if (b0 == 192u && b1 == 168u) return false;              // RFC1918
+            if (b0 == 198u && (b1 == 18u || b1 == 19u)) return false;// Benchmarking / Fake-IP
+            return true;
+        }
+
+        internal static bool TryFindActiveGameRemoteIpv4Peer(out string peerIp, out int peerPort, out string gameDisplayName)
+        {
+            peerIp = null;
+            peerPort = 0;
+            gameDisplayName = null;
+
+            Dictionary<uint, string> gamePids = null;
+            IntPtr hSnap = IntPtr.Zero;
+            try
+            {
+                hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if (hSnap != IntPtr.Zero && hSnap != new IntPtr(-1))
+                {
+                    var pe = new GAME_PROCESSENTRY32W();
+                    pe.dwSize = (uint)Marshal.SizeOf(typeof(GAME_PROCESSENTRY32W));
+                    if (Process32FirstW(hSnap, ref pe))
+                    {
+                        do
+                        {
+                            string disp;
+                            if (NetworkAccelerator.TryMatchGameProcessName(pe.szExeFile, out disp))
+                            {
+                                if (gamePids == null) gamePids = new Dictionary<uint, string>(4);
+                                gamePids[pe.th32ProcessID] = disp;
+                                if (gameDisplayName == null) gameDisplayName = disp;
+                            }
+                        } while (Process32NextW(hSnap, ref pe));
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (hSnap != IntPtr.Zero && hSnap != new IntPtr(-1))
+                {
+                    try { CloseHandle(hSnap); } catch { }
+                }
+            }
+
+            if (gamePids == null || gamePids.Count == 0)
+                return false;
+
+            IntPtr buf = IntPtr.Zero;
+            try
+            {
+                int bufSize = 0;
+                uint rc = GetExtendedTcpTable(IntPtr.Zero, ref bufSize, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+                if (bufSize <= 4) return false;
+                bufSize += 4096;
+                buf = Marshal.AllocHGlobal(bufSize);
+                rc = GetExtendedTcpTable(buf, ref bufSize, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+                if (rc != 0) return false;
+
+                int rowCount = Marshal.ReadInt32(buf);
+                int rowSize = Marshal.SizeOf(typeof(MIB_TCPROW_OWNER_PID));
+                IntPtr rowPtr = IntPtr.Add(buf, 4);
+                for (int i = 0; i < rowCount; i++)
+                {
+                    MIB_TCPROW_OWNER_PID row = (MIB_TCPROW_OWNER_PID)Marshal.PtrToStructure(rowPtr, typeof(MIB_TCPROW_OWNER_PID));
+                    rowPtr = IntPtr.Add(rowPtr, rowSize);
+                    string disp;
+                    if (row.dwState != MIB_TCP_STATE_ESTAB || !gamePids.TryGetValue(row.dwOwningPid, out disp))
+                        continue;
+
+                    // MIB_TCPROW_OWNER_PID stores dwRemoteAddr in network byte order (LSB = first octet)
+                    uint raw = row.dwRemoteAddr;
+                    uint b0 = raw & 0xFFu;
+                    uint b1 = (raw >> 8) & 0xFFu;
+                    uint b2 = (raw >> 16) & 0xFFu;
+                    uint b3 = (raw >> 24) & 0xFFu;
+                    uint hostOrder = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+                    if (!IsPublicRoutableIpv4HostOrder(hostOrder))
+                        continue;
+
+                    int rPort = (int)(((row.dwRemotePort & 0xFFu) << 8) | ((row.dwRemotePort >> 8) & 0xFFu));
+                    if (rPort <= 0 || rPort > 65535) rPort = 443;
+                    peerIp = b0 + "." + b1 + "." + b2 + "." + b3;
+                    peerPort = rPort;
+                    gameDisplayName = disp;
+                    return true;
+                }
+            }
+            catch { }
+            finally
+            {
+                if (buf != IntPtr.Zero)
+                {
+                    try { Marshal.FreeHGlobal(buf); } catch { }
+                }
+            }
+            return false;
+        }
+
+        internal static string FindActiveLocalDefaultGatewayIpv4()
+        {
+            try
+            {
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
+                {
+                    NetworkInterface nic = nics[i];
+                    if (nic == null || nic.OperationalStatus != OperationalStatus.Up) continue;
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                        continue;
+                    if (NetworkAccelerator.IsIgnoredVirtualAdapter(nic.Name, nic.Description))
+                        continue;
+
+                    IPInterfaceProperties props = nic.GetIPProperties();
+                    if (props == null || props.GatewayAddresses == null) continue;
+                    foreach (GatewayIPAddressInformation gw in props.GatewayAddresses)
+                    {
+                        if (gw == null || gw.Address == null || gw.Address.AddressFamily != AddressFamily.InterNetwork)
+                            continue;
+                        if (IPAddress.IsLoopback(gw.Address) || gw.Address.Equals(IPAddress.Any))
+                            continue;
+                        return gw.Address.ToString();
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
         private void ProbeGameTelemetryAsync(bool force)
         {
             if (_exitingCleanly || IsDisposed || !_uiVisibleForGameProbe) return;
@@ -1874,105 +1919,59 @@ namespace NetPulse.Bypass
                     if (_exitingCleanly || IsDisposed || !_uiVisibleForGameProbe) return;
 
                     string detectedGame = null;
-                    try { detectedGame = NetworkAccelerator.DetectRunningGameProcess(); } catch { }
-                    if (detectedGame != null) detectedGame = detectedGame.Trim();
-
                     string chosenTarget = null;
-                    string probeMethod = "ICMP";
+                    string probeMethod = "LAN";
                     int measuredRtt = -1;
 
-                    // Sticky gateway keeps network footprint to 1 tiny ICMP/TCP probe per 5s while visible
-                    string stickyIp = _stickyGameGatewayIp;
-                    bool stickyTcp = _stickyGameGatewayIsTcp;
-                    if (!string.IsNullOrEmpty(stickyIp) &&
-                        (!stickyTcp || ((Stopwatch.GetTimestamp() - Interlocked.Read(ref _stickyGameGatewayTcpSinceTicks)) < (60L * Stopwatch.Frequency))))
+                    // 1. Prefer active game process's live non-RFC1918 remote peer (zero 3rd-party DNS servers!)
+                    string gamePeerIp;
+                    int gamePeerPort;
+                    string gameNameFromPeer;
+                    if (TryFindActiveGameRemoteIpv4Peer(out gamePeerIp, out gamePeerPort, out gameNameFromPeer))
                     {
-                        if (stickyTcp)
+                        detectedGame = gameNameFromPeer;
+                        int peerIcmp = TryIcmpPingRttMs(gamePeerIp, 900);
+                        if (peerIcmp > 0)
                         {
-                            probeMethod = "TCP";
-                            measuredRtt = TryTcpConnectRttMs(stickyIp, 443, 900);
+                            measuredRtt = peerIcmp;
+                            chosenTarget = gamePeerIp;
+                            probeMethod = "ICMP";
                         }
                         else
                         {
-                            measuredRtt = TryIcmpPingRttMs(stickyIp, 900);
-                        }
-                        if (measuredRtt > 0)
-                        {
-                            chosenTarget = stickyIp;
-                            _stickyGameGatewayFails = 0;
-                        }
-                        else
-                        {
-                            _stickyGameGatewayFails++;
-                            if (_stickyGameGatewayFails >= 2)
+                            int peerTcp = TryTcpConnectRttMs(gamePeerIp, gamePeerPort > 0 ? gamePeerPort : 443, 900);
+                            if (peerTcp > 0)
                             {
-                                _stickyGameGatewayIp = null;
-                                _stickyGameGatewayIsTcp = false;
-                                _stickyGameGatewayFails = 0;
+                                measuredRtt = peerTcp;
+                                chosenTarget = gamePeerIp;
+                                probeMethod = "TCP";
                             }
                         }
                     }
-                    else if (stickyTcp)
+                    else
                     {
-                        // Periodically re-probe ICMP gateways after 60s on sticky TCP fallback
-                        _stickyGameGatewayIp = null;
-                        _stickyGameGatewayIsTcp = false;
-                        _stickyGameGatewayFails = 0;
+                        try { detectedGame = NetworkAccelerator.DetectRunningGameProcess(); } catch { }
                     }
+                    if (detectedGame != null) detectedGame = detectedGame.Trim();
 
-                    if (measuredRtt <= 0 && string.IsNullOrEmpty(_stickyGameGatewayIp))
+                    // 2. Fallback / idle: measure local LAN default gateway ICMP (e.g. Шлюз 192.168.0.1 (LAN))
+                    if (measuredRtt <= 0)
                     {
-                        int bestRtt = int.MaxValue;
-                        string bestIp = null;
-                        for (int i = 0; i < GameProbeGateways.Length; i++)
+                        string localGw = FindActiveLocalDefaultGatewayIpv4();
+                        if (!string.IsNullOrEmpty(localGw))
                         {
-                            if (_exitingCleanly || !_uiVisibleForGameProbe) return;
-                            int r = TryIcmpPingRttMs(GameProbeGateways[i], 900);
-                            if (r > 0 && r < bestRtt)
+                            int gwRtt = TryIcmpPingRttMs(localGw, 900);
+                            chosenTarget = "Шлюз " + localGw;
+                            probeMethod = "LAN";
+                            if (gwRtt > 0)
                             {
-                                bestRtt = r;
-                                bestIp = GameProbeGateways[i];
+                                measuredRtt = gwRtt;
                             }
-                        }
-                        if (bestIp != null)
-                        {
-                            measuredRtt = bestRtt;
-                            chosenTarget = bestIp;
-                            _stickyGameGatewayIp = bestIp;
-                            _stickyGameGatewayIsTcp = false;
-                            _stickyGameGatewayFails = 0;
                         }
                         else
                         {
-                            // Fallback gateway: 1.1.1.1 ICMP, then non-blocking TCP 443 connect if ICMP blocked
-                            int cfIcmp = TryIcmpPingRttMs(GameProbeFallbackIp, 900);
-                            if (cfIcmp > 0)
-                            {
-                                measuredRtt = cfIcmp;
-                                chosenTarget = GameProbeFallbackIp;
-                                _stickyGameGatewayIp = GameProbeFallbackIp;
-                                _stickyGameGatewayIsTcp = false;
-                                _stickyGameGatewayFails = 0;
-                            }
-                            else
-                            {
-                                int tcpRtt = TryTcpConnectRttMs(GameProbeFallbackIp, 443, 900);
-                                if (tcpRtt > 0)
-                                {
-                                    measuredRtt = tcpRtt;
-                                    chosenTarget = GameProbeFallbackIp;
-                                    probeMethod = "TCP";
-                                    _stickyGameGatewayIp = GameProbeFallbackIp;
-                                    _stickyGameGatewayIsTcp = true;
-                                    Interlocked.Exchange(ref _stickyGameGatewayTcpSinceTicks, Stopwatch.GetTimestamp());
-                                    _stickyGameGatewayFails = 0;
-                                }
-                                else
-                                {
-                                    chosenTarget = GameProbeGateways[0];
-                                    probeMethod = "ICMP";
-                                }
-                            }
+                            chosenTarget = "Шлюз LAN";
+                            probeMethod = "LAN";
                         }
                     }
 
@@ -2022,7 +2021,7 @@ namespace NetPulse.Bypass
 
                     string targetLabel = !string.IsNullOrEmpty(chosenTarget)
                         ? chosenTarget
-                        : GameProbeFallbackIp;
+                        : "Шлюз LAN";
 
                     _activeGameProcessName = detectedGame ?? "";
                     _lastGameProbeTarget = targetLabel;
@@ -2166,9 +2165,9 @@ namespace NetPulse.Bypass
                 }
                 if (IsWinDivertRunning())
                 {
-                    // Primary detection runs inside WinDivertEngine (OnAntiCheatHandoffRequired);
-                    // keep only a lightweight 5s safety-net tick here (zero duplicate 250ms SCM / 500ms Toolhelp32 polling).
-                    t.Change(DeduplicatedAntiCheatPollIntervalMs, DeduplicatedAntiCheatPollIntervalMs);
+                    // WinDivertEngine.SupervisorLoop already monitors kernel AC drivers and fires OnAntiCheatHandoffRequired;
+                    // keep MainForm._acMonitorTimer paused while WinDivert is active (zero duplicate polling!).
+                    t.Change(Timeout.Infinite, Timeout.Infinite);
                 }
                 else if (IsWintunRunning())
                 {
@@ -2183,6 +2182,28 @@ namespace NetPulse.Bypass
                 else
                 {
                     t.Change(Timeout.Infinite, Timeout.Infinite);
+                }
+            }
+            catch { }
+        }
+
+        private void UpdateWintunWatchdogTimerState()
+        {
+            System.Threading.Timer wt = _wintunWatchdogTimer;
+            if (wt == null) return;
+            try
+            {
+                // Pause the 15s watchdog completely when stopped OR when WinDivert is healthy outside VPN sync
+                // (OnVpnSymbiosisChangedHandler + WinDivertEngine.SupervisorLoop handle runtime transitions reactively).
+                bool shouldRun = !_exitingCleanly && !IsDisposed && _bypassActive &&
+                    (_vpnSyncActive || !IsWinDivertRunning());
+                if (shouldRun)
+                {
+                    wt.Change(15000, 15000);
+                }
+                else
+                {
+                    wt.Change(Timeout.Infinite, Timeout.Infinite);
                 }
             }
             catch { }
@@ -2388,6 +2409,7 @@ namespace NetPulse.Bypass
                     UpdateTrayVisuals();
                     SetTrayText(trayText);
                     UpdateAntiCheatMonitorTimerState();
+                    UpdateWintunWatchdogTimerState();
                     UpdateUiRefreshTimerState();
                     RefreshTelemetrySummary();
                     SafeInvalidate();
@@ -2481,17 +2503,10 @@ namespace NetPulse.Bypass
             {
                 if (snap.WorkingSetMb > 0) _cachedWorkingSetMb = snap.WorkingSetMb;
                 _cachedUptimeSeconds = snap.UptimeSeconds;
-                _cachedDohProvider = !string.IsNullOrEmpty(snap.DohProvider)
-                    ? snap.DohProvider
-                    : (DohResolver.LastActiveProvider ?? "Авто");
                 _cachedStrategyWins = snap.HostStrategyCacheCount + snap.UserspaceStrategyCacheCount;
                 baseSelfHeal = snap.SelfHealCount;
                 _cachedSelfHealCount = baseSelfHeal;
                 _cachedTcpFlows = snap.ActivePipes;
-            }
-            else
-            {
-                _cachedDohProvider = DohResolver.LastActiveProvider ?? "Авто";
             }
 
             try
@@ -2501,10 +2516,6 @@ namespace NetPulse.Bypass
                     _cachedRouteCount = _wintun.DynamicForeignRouteCount;
                     _cachedTcpFlows = _wintun.ActiveTcpFlows;
                     _cachedUdpSessions = _wintun.ActiveUdpSessions;
-                    _cachedHyperDesyncActive = false;
-                    _cachedHyperArmedIpv4Count = 0;
-                    _cachedHyperDesyncWinsCount = 0;
-                    _cachedHyperDesyncHedgeWinsCount = 0;
                 }
                 else if (_winDivert != null && _winDivert.IsRunning)
                 {
@@ -2514,19 +2525,11 @@ namespace NetPulse.Bypass
                     if (shLocked > _cachedStrategyWins && shLocked <= int.MaxValue)
                         _cachedStrategyWins = (int)shLocked;
                     _cachedSelfHealCount = baseSelfHeal + _winDivert.SelfHealCount;
-                    _cachedHyperDesyncActive = _winDivert.IsHyperDesyncActive;
-                    _cachedHyperArmedIpv4Count = _winDivert.HyperArmedIpv4Count;
-                    _cachedHyperDesyncWinsCount = _winDivert.HyperDesyncWinsCount;
-                    _cachedHyperDesyncHedgeWinsCount = _winDivert.HyperDesyncHedgeWinsCount;
                 }
                 else
                 {
                     _cachedRouteCount = 0;
                     _cachedUdpSessions = 0;
-                    _cachedHyperDesyncActive = false;
-                    _cachedHyperArmedIpv4Count = 0;
-                    _cachedHyperDesyncWinsCount = 0;
-                    _cachedHyperDesyncHedgeWinsCount = 0;
                 }
             }
             catch { }
@@ -2552,7 +2555,6 @@ namespace NetPulse.Bypass
             {
                 long wsMb = _cachedWorkingSetMb;
                 string upStr = FormatUptimeShort(_cachedUptimeSeconds);
-                string doh = _cachedDohProvider;
                 long heals = snap != null ? snap.SelfHealCount : 0;
                 string healSuffix = heals > 0 ? (" · Heal:" + heals) : "";
 
@@ -2563,10 +2565,8 @@ namespace NetPulse.Bypass
                 }
                 else
                 {
-                    _telemetryLabel.Text = string.Format("{0} · {1} · {2} МБ · {3}{4}",
-                        NetPulseBuild.DisplayName,
-                        WinDivertEngine.UseProactiveDoh ? ("DoH: " + doh) : "DNS: Системный",
-                        wsMb, upStr, healSuffix);
+                    _telemetryLabel.Text = string.Format("{0} · DNS: Системный · {1} МБ · {2}{3}",
+                        NetPulseBuild.DisplayName, wsMb, upStr, healSuffix);
                 }
 
                 if (_toolTip != null)
@@ -2574,11 +2574,6 @@ namespace NetPulse.Bypass
                     string tip = (snap != null && !string.IsNullOrEmpty(snap.ActiveStrategySummary)
                         ? snap.ActiveStrategySummary
                         : NetPulseBuild.DisplayName);
-                    string secDnsHint = _detectedBrowserSecureDnsHint;
-                    if (!string.IsNullOrEmpty(secDnsHint))
-                    {
-                        tip += "\r\nSecure DNS (DoH) обнаружен в: " + secDnsHint + " — отключите при сбоях YouTube/Wintun.";
-                    }
                     if (_hasGameProbeResult && _lastGamePingRttMs > 0)
                     {
                         tip += "\r\nИгровой пинг: " + BuildGamePingDetailSubtitle();
@@ -2604,23 +2599,20 @@ namespace NetPulse.Bypass
         {
             if (_activeFace == NetPulseCubeFace.Settings)
             {
-                return "S|" + _cachedWorkingSetMb + "|" + FormatUptimeShort(_cachedUptimeSeconds) + "|" + (_cachedDohProvider ?? "");
+                return "S|" + _cachedWorkingSetMb + "|" + FormatUptimeShort(_cachedUptimeSeconds);
             }
             if (_activeFace == NetPulseCubeFace.SystemNet)
             {
                 return "N|" + (_bypassActive ? 1 : 0) + "|" + (IsWinDivertRunning() ? 2 : (IsWintunRunning() ? 1 : 0)) + "|" +
                     _cachedWorkingSetMb + "|" + FormatUptimeShort(_cachedUptimeSeconds) + "|" +
-                    (_cachedDohProvider ?? "") + "|" + _cachedStrategyWins + "|" + _cachedSelfHealCount + "|" +
-                    _cachedRouteCount + "|" + _cachedTcpFlows + "|" + _cachedUdpSessions + "|" +
-                    (_cachedHyperDesyncActive ? 1 : 0) + "|" + _cachedHyperArmedIpv4Count + "|" +
-                    _cachedHyperDesyncWinsCount + "|" + _cachedHyperDesyncHedgeWinsCount;
+                    _cachedStrategyWins + "|" + _cachedSelfHealCount + "|" +
+                    _cachedRouteCount + "|" + _cachedTcpFlows + "|" + _cachedUdpSessions;
             }
             if (_activeFace == NetPulseCubeFace.Shield)
             {
                 return "H|" + (_bypassActive ? 1 : 0) + "|" + (_vpnSyncActive ? 1 : 0) + "|" +
                     (IsWinDivertRunning() ? 2 : (IsWintunRunning() ? 1 : 0)) + "|" + (_inAntiCheatWintunFallback ? 1 : 0) + "|" +
-                    (_cachedHyperDesyncActive ? 1 : 0) + "|" + _cachedWorkingSetMb + "|" +
-                    (_cachedDohProvider ?? "") + "|" +
+                    _cachedWorkingSetMb + "|" +
                     _tileYouTube.Health + "|" + _tileShorts.Health + "|" + _tileSoundCloud.Health + "|" +
                     _tileDiscord.Health + "|" + _tileTelegram.Health + "|" + _tileYouTube.LatencyMs;
             }
@@ -3040,6 +3032,7 @@ namespace NetPulse.Bypass
                     UpdateTrayVisuals();
                     SetTrayText(trayText);
                     UpdateAntiCheatMonitorTimerState();
+                    UpdateWintunWatchdogTimerState();
                     UpdateUiRefreshTimerState();
                     RefreshTelemetrySummary();
                     SafeInvalidate();
@@ -3117,6 +3110,7 @@ namespace NetPulse.Bypass
                     UpdateTrayVisuals();
                     SetTrayText(NetPulseBuild.DisplayName + " — Выключен");
                     UpdateAntiCheatMonitorTimerState();
+                    UpdateWintunWatchdogTimerState();
                     UpdateUiRefreshTimerState();
                     RefreshTelemetrySummary();
                     SafeInvalidate();
@@ -3135,7 +3129,7 @@ namespace NetPulse.Bypass
                 _refreshNetworkBtn.Enabled = false;
                 _refreshNetworkBtn.Text = "Обновление...";
             }
-            _statusMessage = "Сброс кэша маршрутов, DoH и пула Telegram...";
+            _statusMessage = "Сброс кэша маршрутов и пула Telegram...";
             _statusColor = NetPulse7Theme.Amber;
             SetTrayText(NetPulseBuild.DisplayName + " — Обновление сети...");
             SyncCubeVisualState(instant: false);
@@ -3149,7 +3143,7 @@ namespace NetPulse.Bypass
                 string errMsg = null;
                 try
                 {
-                    // ForceRefreshNetworkState() resets proxy/strategy/DoH caches and refreshes Telegram WSS pool
+                    // ForceRefreshNetworkState() resets proxy/strategy caches and refreshes Telegram WSS pool
                     // without touching Windows' global OS DNS cache.
                     _engine.ForceRefreshNetworkState();
                     try { NetworkAccelerator.RefreshVpnSymbiosisSnapshotNow(); } catch { }
@@ -3174,8 +3168,7 @@ namespace NetPulse.Bypass
                         shouldAutoRestoreFullDriver = true;
                     }
 
-                    OnEngineLog("Сеть обновлена: кэш маршрутов, DoH и пул Telegram сброшены.");
-                    CheckBrowserSecureDnsAsync();
+                    OnEngineLog("Сеть обновлена: кэш маршрутов и пул Telegram сброшены.");
                 }
                 catch (Exception ex)
                 {
@@ -3215,8 +3208,8 @@ namespace NetPulse.Bypass
                     else
                     {
                         _statusMessage = _bypassActive
-                            ? "Кэш маршрутов и DoH сброшены · Проверка связи..."
-                            : "Сетевые кэши и DoH очищены";
+                            ? "Кэш маршрутов сброшен · Проверка связи..."
+                            : "Сетевые кэши очищены";
                         _statusColor = NetPulse7Theme.Emerald;
                     }
 
@@ -3226,6 +3219,7 @@ namespace NetPulse.Bypass
                     UpdateTrayVisuals();
                     SetTrayText(BuildActiveTrayTooltip());
                     UpdateAntiCheatMonitorTimerState();
+                    UpdateWintunWatchdogTimerState();
                     UpdateUiRefreshTimerState();
                     RefreshTelemetrySummary();
                     SafeInvalidate();
@@ -3785,37 +3779,30 @@ namespace NetPulse.Bypass
                     ", Games=" + _tileGames.StatusText);
                 if (snap != null)
                 {
-                    sb.AppendLine("DNS: " + (WinDivertEngine.UseProactiveDoh ? ("DoH (" + (snap.DohProvider ?? "Auto") + ")") : "Системный (резерв только при NXDOMAIN/подмене)") +
+                    sb.AppendLine("DNS: " + LocalSystemDnsLabel +
                         " | RAM: " + snap.WorkingSetMb + " MB | Uptime: " + snap.UptimeSeconds + "s | TG Pool: " + snap.TgPoolReadyCount);
                     if (!string.IsNullOrEmpty(snap.ActiveStrategySummary))
                     {
                         sb.AppendLine("Strategy: " + snap.ActiveStrategySummary);
                     }
                 }
-                if (_wintun != null)
+                if (IsWinDivertRunning())
                 {
-                    sb.AppendLine("Network: Mode=Native | Routes=" + _wintun.DynamicForeignRouteCount +
+                    sb.AppendLine("Network: Mode=WinDivert (0ms) | StrategyWins=" + _cachedStrategyWins +
+                        " | Heals=" + _cachedSelfHealCount);
+                }
+                else if (_wintun != null && _wintun.IsRunning)
+                {
+                    sb.AppendLine("Network: Mode=Wintun | Routes=" + _wintun.DynamicForeignRouteCount +
                         " | TcpFlows=" + _wintun.ActiveTcpFlows +
                         " | UdpSessions=" + _wintun.ActiveUdpSessions +
                         " | StrategyWins=" + _cachedStrategyWins +
                         " | Heals=" + _cachedSelfHealCount);
                 }
-                if (_winDivert != null)
-                {
-                    sb.AppendLine("HyperDesync: active=" + _winDivert.IsHyperDesyncActive +
-                        " armed=" + _winDivert.HyperArmedIpv4Count +
-                        " wins=" + _winDivert.HyperDesyncWinsCount +
-                        " hedgeWins=" + _winDivert.HyperDesyncHedgeWinsCount);
-                }
                 if (_hasGameProbeResult)
                 {
                     sb.AppendLine("GamePing: " + BuildGamePingDetailSubtitle() +
                         " | ActiveGame=" + (string.IsNullOrEmpty(_activeGameProcessName) ? "none" : _activeGameProcessName));
-                }
-                string browserDohHint = _detectedBrowserSecureDnsHint;
-                if (!string.IsNullOrEmpty(browserDohHint))
-                {
-                    sb.AppendLine("BrowserSecureDnsWarning: " + browserDohHint);
                 }
                 NetworkAccelerator.CoexistenceSnapshot coex = NetworkAccelerator.GetCoexistenceSnapshot();
                 if (coex.HasAnything)
@@ -4575,7 +4562,7 @@ namespace NetPulse.Bypass
                 : (_vpnSyncActive
                     ? "VPN Sync"
                     : (IsWinDivertRunning()
-                        ? (_cachedHyperDesyncActive ? "HyperDesync · 0мс" : "WinDivert · 0мс")
+                        ? "Phantom-Shift · 0мс"
                         : (IsWintunRunning()
                             ? (_inAntiCheatWintunFallback ? "Wintun · Античит" : "Wintun · прямой")
                             : "Прокси")));
@@ -4602,7 +4589,7 @@ namespace NetPulse.Bypass
             DrawSummaryChip(g, _shieldServicesChipBounds, "СЕРВИСЫ", srvVal, srvClr, _hoverTarget == 9);
 
             long netRamMb = _cachedWorkingSetMb;
-            string netVal = netRamMb > 0 ? (netRamMb + " МБ") : (_bypassActive ? "DoH OK" : "—");
+            string netVal = netRamMb > 0 ? (netRamMb + " МБ") : (_bypassActive ? "Лок. DNS" : "—");
             Color netClr = !_bypassActive
                 ? NetPulse7Theme.TextMuted
                 : ((netRamMb > 0 && netRamMb <= 50) ? NetPulse7Theme.Emerald : ((netRamMb > 0 && netRamMb <= 85) ? NetPulse7Theme.Cyan : NetPulse7Theme.Amber));
@@ -4823,28 +4810,20 @@ namespace NetPulse.Bypass
             int row1Y = d.Y + S(40);
             int row2Y = row1Y + cellH + S(8);
 
-            // Card 1: DoH Provider (surface subtle amber Secure DNS hint if browser built-in DoH is enabled)
-            string secDns = _detectedBrowserSecureDnsHint;
-            string dohVal = string.IsNullOrEmpty(_cachedDohProvider) ? (DohResolver.LastActiveProvider ?? "Авто") : _cachedDohProvider;
-            string dohChipLabel = string.IsNullOrEmpty(secDns) ? "DoH ПРОВАЙДЕР" : "DoH · ВЫКЛ. В БРАУЗЕРЕ";
-            Color dohChipColor = !string.IsNullOrEmpty(secDns)
-                ? NetPulse7Theme.Amber
-                : (_bypassActive ? NetPulse7Theme.Cyan : NetPulse7Theme.TextMuted);
+            // Card 1: Local System DNS (zero third-party DNS/DoH servers)
             DrawSummaryChip(g, new Rectangle(d.X + pad, row1Y, cellW, cellH),
-                dohChipLabel, dohVal, dohChipColor, false);
+                "DNS РЕЖИМ", LocalSystemDnsLabel, _bypassActive ? NetPulse7Theme.Cyan : NetPulse7Theme.TextMuted, false);
 
             // Card 2: Active Strategy / Wins
-            string stratVal = (winDivertUp && _cachedHyperDesyncActive)
-                ? ("Hyper W:" + _cachedHyperDesyncWinsCount + (_cachedHyperDesyncHedgeWinsCount > 0 ? (" H:" + _cachedHyperDesyncHedgeWinsCount) : ""))
-                : (_cachedStrategyWins > 0
-                    ? ("Кэш " + _cachedStrategyWins + (_cachedSelfHealCount > 0 ? (" · H:" + _cachedSelfHealCount) : ""))
-                    : (_bypassActive ? "Нативный" : "Ожидание"));
+            string stratVal = _cachedStrategyWins > 0
+                ? ("Кэш " + _cachedStrategyWins + (_cachedSelfHealCount > 0 ? (" · H:" + _cachedSelfHealCount) : ""))
+                : (_bypassActive ? "Phantom-Shift L4" : "Ожидание");
             DrawSummaryChip(g, new Rectangle(d.X + pad + cellW + cellGap, row1Y, innerW - cellW - cellGap, cellH),
                 "СТРАТЕГИЯ / WINS", stratVal, _bypassActive ? NetPulse7Theme.Emerald : NetPulse7Theme.TextSecondary, false);
 
             // Card 3: Routes / Flows
             string flowVal = winDivertUp
-                ? (_cachedHyperDesyncActive ? (_cachedHyperArmedIpv4Count + " arm · 0мс") : "0 маршр · Ядро 0мс")
+                ? "0 маршр · Ядро 0мс"
                 : (wintunUp
                     ? (_cachedRouteCount + " маршр · " + _cachedTcpFlows + "T/" + _cachedUdpSessions + "U")
                     : (_cachedTcpFlows > 0 ? ("0 маршр · " + _cachedTcpFlows + "T") : "0 маршр · 0 потоков"));
@@ -4947,10 +4926,7 @@ namespace NetPulse.Bypass
             }
             string upStr = FormatUptimeShort(_cachedUptimeSeconds);
             string line1 = string.Format("{0} · RAM: {1} МБ · Аптайм: {2}", NetPulseBuild.DisplayName, wsMb, upStr);
-            string line2 = !string.IsNullOrEmpty(_detectedBrowserSecureDnsHint)
-                ? ("Вкл. Secure DNS: " + _detectedBrowserSecureDnsHint + " (лучше выкл.)")
-                : (GetActiveEngineBadgeTag() + " · " +
-                    (WinDivertEngine.UseProactiveDoh ? ("DoH: " + (_cachedDohProvider ?? "Авто")) : "DNS: Системный") + " · 0% idle UI");
+            string line2 = GetActiveEngineBadgeTag() + " · DNS: Системный · 0% idle UI";
 
             g.DrawString(line1, _uiRes.MonoSmallFont, _uiRes.TextPrimaryBrush,
                 new RectangleF(footRect.X + S(10), footRect.Y + S(5), footRect.Width - S(20), S(16)), _uiRes.LeftMidTrimFormat);

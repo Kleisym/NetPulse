@@ -14,9 +14,9 @@ using System.Threading;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// Zero-admin network topology and ISP behavioral fingerprinter for NetPulse.
-    /// Measures border hops (&lt;250ms parallel TTL 1..14 probes to 1.1.1.1 &amp; 8.8.8.8),
-    /// interface MTU, 3-domain DNS poisoning consensus, QUIC UDP:443 blocking, and &gt;=32KB throttling,
+    /// Zero-admin network topology and ISP behavioral fingerprinter for NetPulse V4.0.
+    /// Measures border hops (&lt;250ms parallel TTL 1..14 probes to web edge targets),
+    /// interface MTU, QUIC UDP:443 blocking, and &gt;=32KB throttling using strictly local OS DNS,
     /// pushing calibrated telemetry into IspStrategyCore without static wire markers (zero TTL=117).
     /// </summary>
     internal static class IspFingerprinter
@@ -57,8 +57,8 @@ namespace NetPulse.Bypass
             int replySize,
             int timeout);
 
-        private static readonly IPAddress CloudflareProbeIp = IPAddress.Parse("1.1.1.1");
-        private static readonly IPAddress GoogleProbeIp = IPAddress.Parse("8.8.8.8");
+        private static readonly IPAddress CloudflareProbeIp = IPAddress.Parse("104.16.132.229");
+        private static readonly IPAddress GoogleProbeIp = IPAddress.Parse("142.250.74.46");
         private static readonly IPAddress GoogleWebProbeIp = IPAddress.Parse("142.250.74.46");
 
         private static int _probeEpoch;
@@ -108,13 +108,11 @@ namespace NetPulse.Bypass
             if (b.Length != 4) return false;
 
             // Cloudflare edge & transit prefixes
-            if (b[0] == 1 && (b[1] == 1 || b[1] == 0) && b[2] == 0 && b[3] == 1) return true;
             if (b[0] == 172 && b[1] >= 68 && b[1] <= 71) return true;
             if (b[0] == 162 && (b[1] == 158 || b[1] == 159)) return true;
             if (b[0] == 104 && b[1] >= 16 && b[1] <= 31) return true;
 
             // Google peering & core transit prefixes
-            if (b[0] == 8 && b[1] == 8 && (b[2] == 8 || b[2] == 4)) return true;
             if (b[0] == 72 && b[1] == 14) return true;
             if (b[0] == 74 && b[1] == 125) return true;
             if (b[0] == 142 && (b[1] == 250 || b[1] == 251)) return true;
@@ -251,7 +249,7 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// Performs parallel zero-admin ICMP TTL=1..14 border-hop discovery to 1.1.1.1 and 8.8.8.8 in <250ms.
+        /// Performs parallel zero-admin ICMP TTL=1..14 border-hop discovery to web edge targets in <250ms.
         /// Uses native iphlpapi IcmpSendEcho on parallel worker threads so straggler cancel never blocks the caller.
         /// </summary>
         public static IspTopologyProfile DiscoverTopologySync(out long probeElapsedMs)
@@ -431,7 +429,6 @@ namespace NetPulse.Bypass
                 ActiveMtu = mtu,
                 DirectQuicBlocked = sameNetwork ? current.DirectQuicBlocked : true,
                 Has16KbThrottle = sameNetwork ? current.Has16KbThrottle : false,
-                HasDnsPoisoning = sameNetwork ? current.HasDnsPoisoning : false,
                 IsCleanIsp = sameNetwork ? current.IsCleanIsp : false,
                 UpdatedAtUtcTicks = DateTime.UtcNow.Ticks
             };
@@ -707,13 +704,9 @@ namespace NetPulse.Bypass
                             ", VoiceDecoyTTL={" + string.Join(",", voiceTtls) + "}");
                     }
 
-                    // Run non-invasive behavioral ISP probes using wire-clean tracked ports (zero TTL=117 wire marker)
+                    // Run non-invasive behavioral ISP probes using wire-clean tracked ports (zero third-party DNS probes)
                     bool quicConfirmed;
                     bool quicBlocked = ProbeDirectQuicBlocked(600, out quicConfirmed);
-                    if (epoch != Volatile.Read(ref _probeEpoch)) return;
-
-                    bool dnsConfirmed;
-                    bool dnsPoisoned = ProbeDnsPoisoning(out dnsConfirmed, 750);
                     if (epoch != Volatile.Read(ref _probeEpoch)) return;
 
                     bool capConfirmed;
@@ -722,10 +715,9 @@ namespace NetPulse.Bypass
                     if (epoch != Volatile.Read(ref _probeEpoch)) return;
 
                     profile.DirectQuicBlocked = quicConfirmed ? quicBlocked : profile.DirectQuicBlocked;
-                    profile.HasDnsPoisoning = dnsConfirmed ? dnsPoisoned : profile.HasDnsPoisoning;
                     profile.Has16KbThrottle = capConfirmed ? throttle16K : profile.Has16KbThrottle;
-                    profile.IsCleanIsp = quicConfirmed && dnsConfirmed && capConfirmed && !rawSniBlocked &&
-                                         !profile.DirectQuicBlocked && !profile.HasDnsPoisoning && !profile.Has16KbThrottle;
+                    profile.IsCleanIsp = quicConfirmed && capConfirmed && !rawSniBlocked &&
+                                         !profile.DirectQuicBlocked && !profile.Has16KbThrottle;
                     profile.UpdatedAtUtcTicks = DateTime.UtcNow.Ticks;
 
                     IspStrategyCore.UpdateTopologyProfile(profile, saveToDisk: true);
@@ -737,7 +729,7 @@ namespace NetPulse.Bypass
                         log("Профиль провайдера v" + NetPulseBuild.ShortVersion + ": " +
                             (profile.IsCleanIsp ? "Чистый ISP" : "ТСПУ/DPI активен") +
                             " [QUIC=" + (profile.DirectQuicBlocked ? "Блок" : "OK") +
-                            ", DNS=" + (profile.HasDnsPoisoning ? "Подмена" : "Чистый") +
+                            ", DNS=Системный" +
                             ", 16KB=" + (profile.Has16KbThrottle ? "Троттлинг" : "OK") +
                             "] · " + IspStrategyCore.GetActiveStrategySummary());
                     }
@@ -804,14 +796,10 @@ namespace NetPulse.Bypass
             return confirmedTargets < 2 || validHandshakeCount < 2;
         }
 
-        private static IPAddress[] ResolveLocalOrDoh(string host, int timeoutMs)
+        private static IPAddress[] ResolveLocalOsDns(string host)
         {
-            if (!WinDivertEngine.UseProactiveDoh && !WinDivertEngine.AllowThirdPartyDnsFallback)
-            {
-                try { return Dns.GetHostAddresses(host); }
-                catch { return Array.Empty<IPAddress>(); }
-            }
-            return DohResolver.ResolveForProxy(host, timeoutMs);
+            try { return Dns.GetHostAddresses(host); }
+            catch { return Array.Empty<IPAddress>(); }
         }
 
         internal static bool ProbeDirectQuicBlocked(int timeoutMs, out bool networkConfirmed)
@@ -834,7 +822,7 @@ namespace NetPulse.Bypass
                     ushort trackedPort = 0;
                     try
                     {
-                        IPAddress[] targets = ResolveLocalOrDoh(host, 1000);
+                        IPAddress[] targets = ResolveLocalOsDns(host);
                         IPAddress targetIp = null;
                         if (targets != null)
                         {
@@ -906,133 +894,6 @@ namespace NetPulse.Bypass
 
             networkConfirmed = Volatile.Read(ref confirmedCounter) > 0;
             return EvaluateMultiTargetQuicBlocked(respSizes, timedOut);
-        }
-
-        private static readonly string[] DnsPoisoningProbeDomains = new string[]
-        {
-            "www.youtube.com",
-            "rutracker.org",
-            "instagram.com"
-        };
-
-        internal static bool ProbeDnsPoisoning(out bool networkConfirmed, int timeoutMs = 750)
-        {
-            networkConfirmed = false;
-            IPAddress dnsServer = FindActiveSystemDnsV4() ?? GoogleProbeIp;
-            if (!WinDivertEngine.UseProactiveDoh && !WinDivertEngine.AllowThirdPartyDnsFallback)
-                return false;
-
-            int confirmedCount = 0;
-            int poisonedCount = 0;
-
-            try
-            {
-                var countdown = new CountdownEvent(DnsPoisoningProbeDomains.Length);
-                int countdownRefs = DnsPoisoningProbeDomains.Length + 1;
-                for (int idx = 0; idx < DnsPoisoningProbeDomains.Length; idx++)
-                {
-                    int domainIdx = idx;
-                    string domain = DnsPoisoningProbeDomains[domainIdx];
-                    ThreadPool.QueueUserWorkItem(_ =>
-                    {
-                        ushort trackedPort = 0;
-                        try
-                        {
-                            IPAddress[] dohIps = DohResolver.ResolveForProxy(domain, 1500);
-                            if (dohIps == null || dohIps.Length == 0)
-                                return; // Offline or DoH unreachable
-
-                            byte[] query = BuildMinimalDnsAQuery(domain, (ushort)(0x4A51 + domainIdx));
-                            byte[] response = null;
-                            bool timedOut = false;
-
-                            using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
-                            {
-                                sock.ReceiveTimeout = timeoutMs;
-                                sock.SendTimeout = timeoutMs;
-                                if (WinDivertEngine.IsAnyInstanceRunning || WintunHybridEngine.IsAnyInstanceRunning)
-                                {
-                                    PolymorphicStealthCodec.BindAndTrackBypassPort(sock, out trackedPort);
-                                }
-                                PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, dnsServer);
-                                sock.Connect(new IPEndPoint(dnsServer, 53));
-                                sock.Send(query);
-
-                                try
-                                {
-                                    byte[] buf = new byte[512];
-                                    int n = sock.Receive(buf);
-                                    if (n >= 12)
-                                    {
-                                        response = new byte[n];
-                                        Buffer.BlockCopy(buf, 0, response, 0, n);
-                                    }
-                                }
-                                catch (SocketException se)
-                                {
-                                    if (se.SocketErrorCode == SocketError.TimedOut)
-                                        timedOut = true;
-                                    else
-                                        return;
-                                }
-                            }
-
-                            Interlocked.Increment(ref confirmedCount);
-                            if (timedOut || IsSingleDnsResponsePoisoned(response))
-                            {
-                                Interlocked.Increment(ref poisonedCount);
-                            }
-                        }
-                        catch { }
-                        finally
-                        {
-                            if (trackedPort != 0)
-                            {
-                                PolymorphicStealthCodec.ReleaseBypassOwnedPort(trackedPort);
-                            }
-                            try { countdown.Signal(); } catch { }
-                            if (Interlocked.Decrement(ref countdownRefs) == 0)
-                            {
-                                try { countdown.Dispose(); } catch { }
-                            }
-                        }
-                    });
-                }
-
-                try { countdown.Wait(Math.Max(1800, timeoutMs + 1600)); } catch { }
-                if (Interlocked.Decrement(ref countdownRefs) == 0)
-                {
-                    try { countdown.Dispose(); } catch { }
-                }
-            }
-            catch { }
-
-            networkConfirmed = Volatile.Read(ref confirmedCount) > 0;
-            return Volatile.Read(ref poisonedCount) > 0;
-        }
-
-        private static bool IsSingleDnsResponsePoisoned(byte[] response)
-        {
-            if (response == null || response.Length < 12)
-                return true;
-
-            int rcode = response[3] & 0x0F;
-            int ancount = (response[6] << 8) | response[7];
-            if (rcode != 0 || ancount == 0)
-                return true;
-
-            List<IPAddress> udpAnswers = ParseSimpleDnsARecords(response);
-            if (udpAnswers.Count == 0)
-                return true;
-
-            foreach (IPAddress ans in udpAnswers)
-            {
-                if (!DohResolver.IsValidPublicUnicastIp(ans))
-                    return true;
-                if (IsKnownBlockpageIp(ans))
-                    return true;
-            }
-            return false;
         }
 
         internal enum HttpsThrottleProbeOutcome
@@ -1166,7 +1027,7 @@ namespace NetPulse.Bypass
         private static HttpsThrottleProbeOutcome ProbeHttpsThrottleQuick(
             string host, string path, int timeoutMs, int minExpectedBodyBytes, bool useCompact4Tcp16)
         {
-            IPAddress[] ips = ResolveLocalOrDoh(host, 1200);
+            IPAddress[] ips = ResolveLocalOsDns(host);
             IPAddress targetIp = null;
             if (ips != null)
             {
@@ -1317,120 +1178,6 @@ namespace NetPulse.Bypass
                 headersDone && totalBodyBytes >= minExpectedBodyBytes,
                 sawStallOrReset,
                 totalHttpBytes);
-        }
-
-        private static IPAddress FindActiveSystemDnsV4()
-        {
-            try
-            {
-                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
-                {
-                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
-                        ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
-                    if (NetworkAccelerator.IsIgnoredVirtualAdapter(ni.Name, ni.Description)) continue;
-
-                    IPInterfaceProperties props = ni.GetIPProperties();
-                    if (props.GatewayAddresses == null || props.GatewayAddresses.Count == 0) continue;
-
-                    foreach (IPAddress dns in props.DnsAddresses)
-                    {
-                        if (dns != null && dns.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(dns))
-                            return dns;
-                    }
-                }
-            }
-            catch { }
-
-            return null;
-        }
-
-        private static byte[] BuildMinimalDnsAQuery(string qname, ushort txId)
-        {
-            var buf = new List<byte>(64);
-            buf.Add((byte)(txId >> 8));
-            buf.Add((byte)(txId & 0xFF));
-            buf.Add(0x01); // RD=1
-            buf.Add(0x00);
-            buf.Add(0x00); buf.Add(0x01); // QDCOUNT=1
-            buf.Add(0x00); buf.Add(0x00);
-            buf.Add(0x00); buf.Add(0x00);
-            buf.Add(0x00); buf.Add(0x00);
-
-            foreach (string label in qname.Split('.'))
-            {
-                byte[] lb = Encoding.ASCII.GetBytes(label);
-                buf.Add((byte)lb.Length);
-                buf.AddRange(lb);
-            }
-            buf.Add(0x00);
-            buf.Add(0x00); buf.Add(0x01); // QTYPE A
-            buf.Add(0x00); buf.Add(0x01); // QCLASS IN
-            return buf.ToArray();
-        }
-
-        private static List<IPAddress> ParseSimpleDnsARecords(byte[] msg)
-        {
-            var list = new List<IPAddress>(4);
-            if (msg == null || msg.Length < 12) return list;
-
-            int qd = (msg[4] << 8) | msg[5];
-            int an = (msg[6] << 8) | msg[7];
-            int pos = 12;
-
-            for (int q = 0; q < qd && pos < msg.Length; q++)
-            {
-                if (!SkipDnsName(msg, ref pos)) return list;
-                pos += 4;
-            }
-
-            for (int a = 0; a < an && pos + 10 <= msg.Length; a++)
-            {
-                if (!SkipDnsName(msg, ref pos)) break;
-                if (pos + 10 > msg.Length) break;
-                int type = (msg[pos] << 8) | msg[pos + 1];
-                int rdlen = (msg[pos + 8] << 8) | msg[pos + 9];
-                pos += 10;
-                if (pos + rdlen > msg.Length) break;
-
-                if (type == 1 && rdlen == 4)
-                {
-                    list.Add(new IPAddress(new[] { msg[pos], msg[pos + 1], msg[pos + 2], msg[pos + 3] }));
-                }
-                pos += rdlen;
-            }
-            return list;
-        }
-
-        private static bool SkipDnsName(byte[] msg, ref int pos)
-        {
-            int safety = 0;
-            while (pos < msg.Length && safety++ < 64)
-            {
-                byte len = msg[pos];
-                if (len == 0)
-                {
-                    pos++;
-                    return true;
-                }
-                if ((len & 0xC0) == 0xC0)
-                {
-                    pos += 2;
-                    return pos <= msg.Length;
-                }
-                pos += 1 + len;
-            }
-            return false;
-        }
-
-        private static bool IsKnownBlockpageIp(IPAddress ip)
-        {
-            byte[] b = ip.GetAddressBytes();
-            if (b.Length != 4) return false;
-            // Well-known Russian ISP RKN sinkhole prefixes (e.g. MGTS/Rostelecom block pages)
-            if (b[0] == 195 && b[1] == 82 && b[2] == 146) return true;
-            if (b[0] == 217 && b[1] == 10 && b[2] == 34) return true;
-            return false;
         }
 
         private static int ClampInt(int v, int min, int max)

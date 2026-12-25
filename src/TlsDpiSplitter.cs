@@ -106,51 +106,27 @@ namespace NetPulse.Bypass
         /// flushes separate wire TCP segments instead of coalescing back-to-back Socket.Send() calls
         /// (which Thread.Yield() fails to prevent), without hitting 15.6ms Thread.Sleep(1) stalls.
         /// </summary>
-        private static int _activeMicroFlushes;
-
         public static void WaitMicroFlush(int microseconds)
         {
             if (microseconds <= 0) return;
-            // v3.0: Raise burst collapse threshold (4 -> 16) so parallel Shorts/multi-app handshakes
-            // still separate TCP segments cleanly instead of coalescing on Thread.Yield().
-            int conc = Interlocked.Increment(ref _activeMicroFlushes);
-            try
+            // V4.0: Per-call bounded micro-flush without global concurrency collapse so parallel handshakes
+            // never degrade into premature Thread.Yield() segment coalescing.
+            int clampedUs = microseconds > 120 ? 120 : microseconds;
+            long waitTicks = (StopwatchTicksPerSecond * clampedUs) / 1000000L;
+            if (waitTicks <= 0) waitTicks = 1;
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            int iters = 0;
+            while ((System.Diagnostics.Stopwatch.GetTimestamp() - start) < waitTicks && iters < 1024)
             {
-                if (conc >= 16)
+                iters++;
+                if ((iters & 15) == 0)
                 {
                     Thread.Yield();
-                    return;
                 }
-                int clampedUs = microseconds > 250 ? 250 : microseconds;
-                if (conc >= 4 && clampedUs > 80)
+                else
                 {
-                    clampedUs = 80;
+                    Thread.SpinWait(8);
                 }
-                else if (conc >= 2 && clampedUs > 100)
-                {
-                    clampedUs = 100;
-                }
-                long waitTicks = (StopwatchTicksPerSecond * clampedUs) / 1000000L;
-                if (waitTicks <= 0) waitTicks = 1;
-                long start = System.Diagnostics.Stopwatch.GetTimestamp();
-                int maxIters = conc >= 4 ? 128 : (conc >= 2 ? 256 : 2048);
-                int iters = 0;
-                while ((System.Diagnostics.Stopwatch.GetTimestamp() - start) < waitTicks && iters < maxIters)
-                {
-                    iters++;
-                    if ((iters & 31) == 0)
-                    {
-                        Thread.Yield();
-                    }
-                    else
-                    {
-                        Thread.SpinWait(16);
-                    }
-                }
-            }
-            finally
-            {
-                Interlocked.Decrement(ref _activeMicroFlushes);
             }
         }
 
