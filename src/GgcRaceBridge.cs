@@ -9,14 +9,13 @@ namespace NetPulse.Bypass
 {
     /// <summary>
     /// Transparent local Happy-Eyeballs multi-port racer &amp; silence-watchdog bridge (0.0.0.0:10815) paired with WinDivertEngine Handle 4 (Priority 3/4):
-    /// - Activates ONLY for promoted googlevideo.com / c.youtube.com /24 subnets (clean/warm local GGCs stay 0ms direct).
-    /// - Race Mode: staggered overlapping async IOCP waves — Wave 1 (K=6 @ t=0ms) + Wave 2 (K=4 @ t=240ms) + Wave 3 (K=4 @ t=580ms),
-    ///   hard cap 1550ms through Handle 1 Phantom-Shift V5 (Rot=0) with ZERO pinned ThreadPool threads.
-    /// - Watchdog-Only Mode (K=1): for slow/cold local GGCs promoted via OUT-FIN stall detection (zero wasted 6-socket race on 5ms local GGC)
-    ///   while still protecting every request with the 1500ms Post-Request Silence Watchdog (and 0ms fast-RST when degraded).
+    /// - Activates ONLY for promoted Google-ASN EU-GGC googlevideo.com / c.youtube.com /24 subnets (local ISP-GGCs stay 0ms direct + HTTP/3).
+    /// - Race Mode: lean surgical staggered overlapping async IOCP waves — Wave 1 (K=3 @ t=0ms) + Wave 2 (K=3 @ t=220ms),
+    ///   hard cap 1100ms through Handle 1 Phantom-Shift V5.1 (Rot=0) with ZERO pinned ThreadPool threads.
+    /// - Watchdog-Only Mode (K=1): retains 1500ms Post-Request Silence Watchdog when explicitly requested.
     /// - Post-Request Silence Watchdog inside SpliceBidirectionalAsync: arms only when >= 256B outbound request data is written (never on idle
     ///   keep-alives), guards against ~250B TLS 1.3 NewSessionTicket / ~40B H2 SETTINGS false-disarm (requires >= 512B reply when flight >= 1024B),
-    ///   and abort-closes both sockets with RST at 1500ms (WatchdogOnly) / 2200ms (RaceMode) so YouTube switches to its healthy fallback quickly.
+    ///   and abort-closes both sockets with RST at 1500ms (WatchdogOnly) / 1400ms (RaceMode) so YouTube switches to its healthy fallback quickly.
     /// - Client-abort rapid-swipe race cancellation (100ms non-consuming Poll(0, SelectRead) && Available == 0) kills zombie races within <= 100ms.
     /// - Half-close 1.2s reverse-pump timeout + 180s idle timeout + OS TCP KeepAlive (15s/2s, cnt=3) -> ZERO CLOSE_WAIT / port leaks.
     /// - Zero idle sockets, zero polling timers, zero TTL=117 markers, capped at 192 concurrent sessions with pooled 64KB buffers.
@@ -25,15 +24,15 @@ namespace NetPulse.Bypass
     {
         public const int DefaultPort = 10815;
         public const int PostRequestSilenceTimeoutMs = 1500;
-        public const int RaceModePostRequestSilenceTimeoutMs = 2200;
-        internal const int Wave1Sockets = 6;
-        internal const int Wave2Sockets = 4;
-        internal const int Wave3Sockets = 4;
-        internal const int Wave2DelayMs = 240;
+        public const int RaceModePostRequestSilenceTimeoutMs = 1400;
+        internal const int Wave1Sockets = 3;
+        internal const int Wave2Sockets = 3;
+        internal const int Wave3Sockets = 0;
+        internal const int Wave2DelayMs = 220;
         internal const int Wave3DelayMs = 580;
-        internal const int TotalRaceCapMs = 1550;
+        internal const int TotalRaceCapMs = 1100;
         internal const int Wave1TimeoutMs = Wave2DelayMs;
-        internal const int Wave2TimeoutMs = Wave3DelayMs - Wave2DelayMs;
+        internal const int Wave2TimeoutMs = TotalRaceCapMs - Wave2DelayMs;
         internal const int MaxConcurrentSessions = 192;
         internal const int SpliceBufferSize = 65536;
         internal const int InitialRespBufferSize = 4096;
@@ -493,17 +492,17 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// Staggered overlapping Happy-Eyeballs race (6 + 4 + 4 = 14 sockets, 0 pinned ThreadPool threads):
-        /// - Wave 1 (K=6) starts at t=0ms.
-        /// - If no valid ServerHello by w2Delay (240ms), Wave 2 (K=4) launches OVERLAPPING Wave 1 (never kills live Wave 1!).
-        /// - If no valid ServerHello by w3Delay (580ms), Wave 3 (K=4) launches OVERLAPPING Waves 1+2 (up to 14 concurrent attempts).
-        /// - Hard total race cap = 1550ms (or scaled cleanly when test overrides Wave1TimeoutOverrideMsForTest / Wave2TimeoutOverrideMsForTest).
+        /// Lean surgical staggered overlapping Happy-Eyeballs race (3 + 3 = 6 sockets, 0 pinned ThreadPool threads):
+        /// - Wave 1 (K=3) starts at t=0ms.
+        /// - If no valid ServerHello by w2Delay (220ms), Wave 2 (K=3) launches OVERLAPPING Wave 1 (never kills live Wave 1!).
+        /// - Optional Wave 3 only fires if Wave3Sockets &gt; 0 (0 in V5.1.0 for lean 6-socket EU-GGC fan-out).
+        /// - Hard total race cap = 1100ms (or scaled cleanly when test overrides Wave1TimeoutOverrideMsForTest / Wave2TimeoutOverrideMsForTest).
         /// </summary>
         private async Task<RaceWinner> RunStaggeredOverlappingRaceAsync(
             Socket clientSocket, IPEndPoint targetEp, byte[] clientHello, CancellationToken stopToken)
         {
             int w2Delay = Wave1TimeoutOverrideMsForTest > 0 ? Wave1TimeoutOverrideMsForTest : Wave2DelayMs;
-            int w2Span = Wave2TimeoutOverrideMsForTest > 0 ? Wave2TimeoutOverrideMsForTest : (Wave3DelayMs - Wave2DelayMs);
+            int w2Span = Wave2TimeoutOverrideMsForTest > 0 ? Wave2TimeoutOverrideMsForTest : Wave2TimeoutMs;
             int w3Delay = w2Delay + Math.Max(40, w2Span);
             int totalCapMs = (Wave1TimeoutOverrideMsForTest > 0 || Wave2TimeoutOverrideMsForTest > 0)
                 ? Math.Max(w3Delay + Math.Max(150, w2Span), TotalRaceCapMs)
@@ -531,12 +530,12 @@ namespace NetPulse.Bypass
             Timer w3Timer = null;
             Timer clientAbortTimer = null;
             int wavesScheduled = 0;
-            int w2Done = 0;
-            int w3Done = 0;
+            int w2Done = Wave2Sockets > 0 ? 0 : 1;
+            int w3Done = Wave3Sockets > 0 ? 0 : 1;
 
             Action<int, int> launchWave = (count, attemptBase) =>
             {
-                if (ct.IsCancellationRequested || Volatile.Read(ref state.WinnerClaimed) != 0)
+                if (count <= 0 || ct.IsCancellationRequested || Volatile.Read(ref state.WinnerClaimed) != 0)
                     return;
                 Interlocked.Add(ref state.WorkersRemaining, count);
                 Interlocked.Add(ref state.RefsRemaining, count);
@@ -557,7 +556,7 @@ namespace NetPulse.Bypass
 
             try
             {
-                // Wave 1 (K=6 @ t=0ms)
+                // Wave 1 (K=3 @ t=0ms)
                 launchWave(Wave1Sockets, 0);
 
                 // Non-consuming client-abort monitor (100ms): detects rapid-swipe FIN/RST without touching buffered bytes
@@ -584,47 +583,58 @@ namespace NetPulse.Bypass
                     }, null, RaceClientAbortPollIntervalMs, RaceClientAbortPollIntervalMs);
                 }
 
-                // Wave 2 (K=4 @ t=240ms, overlapping Wave 1)
-                Interlocked.Increment(ref state.RefsRemaining);
-                Interlocked.Increment(ref wavesScheduled);
-                w2Timer = new Timer(_ =>
+                // Wave 2 (K=3 @ t=220ms, overlapping Wave 1)
+                if (Wave2Sockets > 0)
                 {
-                    if (Interlocked.Exchange(ref w2Done, 1) != 0) return;
-                    try
+                    Interlocked.Increment(ref state.RefsRemaining);
+                    Interlocked.Increment(ref wavesScheduled);
+                    w2Timer = new Timer(_ =>
                     {
-                        launchWave(Wave2Sockets, Wave1Sockets);
-                    }
-                    catch { }
-                    finally
-                    {
-                        if (Interlocked.Decrement(ref wavesScheduled) == 0)
+                        if (Interlocked.Exchange(ref w2Done, 1) != 0) return;
+                        try
                         {
-                            finishScheduling();
+                            launchWave(Wave2Sockets, Wave1Sockets);
                         }
-                        state.ReleaseRef();
-                    }
-                }, null, w2Delay, Timeout.Infinite);
+                        catch { }
+                        finally
+                        {
+                            if (Interlocked.Decrement(ref wavesScheduled) == 0)
+                            {
+                                finishScheduling();
+                            }
+                            state.ReleaseRef();
+                        }
+                    }, null, w2Delay, Timeout.Infinite);
+                }
 
-                // Wave 3 (K=4 @ t=580ms, overlapping Waves 1 & 2)
-                Interlocked.Increment(ref state.RefsRemaining);
-                Interlocked.Increment(ref wavesScheduled);
-                w3Timer = new Timer(_ =>
+                // Wave 3 (disabled when Wave3Sockets == 0)
+                if (Wave3Sockets > 0)
                 {
-                    if (Interlocked.Exchange(ref w3Done, 1) != 0) return;
-                    try
+                    Interlocked.Increment(ref state.RefsRemaining);
+                    Interlocked.Increment(ref wavesScheduled);
+                    w3Timer = new Timer(_ =>
                     {
-                        launchWave(Wave3Sockets, Wave1Sockets + Wave2Sockets);
-                    }
-                    catch { }
-                    finally
-                    {
-                        if (Interlocked.Decrement(ref wavesScheduled) == 0)
+                        if (Interlocked.Exchange(ref w3Done, 1) != 0) return;
+                        try
                         {
-                            finishScheduling();
+                            launchWave(Wave3Sockets, Wave1Sockets + Wave2Sockets);
                         }
-                        state.ReleaseRef();
-                    }
-                }, null, w3Delay, Timeout.Infinite);
+                        catch { }
+                        finally
+                        {
+                            if (Interlocked.Decrement(ref wavesScheduled) == 0)
+                            {
+                                finishScheduling();
+                            }
+                            state.ReleaseRef();
+                        }
+                    }, null, w3Delay, Timeout.Infinite);
+                }
+
+                if (Volatile.Read(ref wavesScheduled) == 0)
+                {
+                    finishScheduling();
+                }
 
                 using (ct.Register(() => winnerTcs.TrySetResult(null)))
                 {

@@ -871,24 +871,38 @@ namespace NetPulse.Bypass
                             return;
 
                         byte[] quicInit = PolymorphicStealthCodec.BuildPolymorphicQuicInitial(host);
-                        using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
+                        Socket probeSock = null;
+                        try
                         {
-                            sock.ReceiveTimeout = timeoutMs;
-                            sock.SendTimeout = timeoutMs;
-                            if (WinDivertEngine.IsAnyInstanceRunning || WintunHybridEngine.IsAnyInstanceRunning)
+                            using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
                             {
-                                PolymorphicStealthCodec.BindAndTrackBypassPort(sock, out trackedPort);
+                                probeSock = sock;
+                                sock.ReceiveTimeout = timeoutMs;
+                                sock.SendTimeout = timeoutMs;
+                                if (WinDivertEngine.IsAnyInstanceRunning || WintunHybridEngine.IsAnyInstanceRunning)
+                                {
+                                    PolymorphicStealthCodec.BindAndTrackBypassPort(sock, targetIp, 443, out trackedPort);
+                                }
+                                PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, targetIp);
+
+                                var ep = new IPEndPoint(targetIp, 443);
+                                sock.Connect(ep);
+                                sock.Send(quicInit);
+                                Interlocked.Increment(ref confirmedCounter);
+
+                                byte[] recv = new byte[1500];
+                                int n = sock.Receive(recv);
+                                respSizes[targetIdx] = n;
                             }
-                            PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, targetIp);
-
-                            var ep = new IPEndPoint(targetIp, 443);
-                            sock.Connect(ep);
-                            sock.Send(quicInit);
-                            Interlocked.Increment(ref confirmedCounter);
-
-                            byte[] recv = new byte[1500];
-                            int n = sock.Receive(recv);
-                            respSizes[targetIdx] = n;
+                        }
+                        finally
+                        {
+                            if (probeSock != null || trackedPort != 0)
+                            {
+                                PolymorphicStealthCodec.ReleaseBypassOwnedSocket(probeSock, trackedPort, 1000,
+                                    PolymorphicStealthCodec.Ipv4AddressToUint(targetIp), 443);
+                                trackedPort = 0;
+                            }
                         }
                     }
                     catch (SocketException se)
@@ -1076,6 +1090,7 @@ namespace NetPulse.Bypass
                 return HttpsThrottleProbeOutcome.UnreachableOrHandshakeFailed;
 
             ushort trackedPort = 0;
+            Socket probeSock = null;
             bool tlsHandshakeSucceeded = false;
             bool headersDone = false;
             bool sawStallOrReset = false;
@@ -1085,12 +1100,13 @@ namespace NetPulse.Bypass
             {
                 using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
                 {
+                    probeSock = sock;
                     sock.NoDelay = true;
                     sock.ReceiveTimeout = timeoutMs;
                     sock.SendTimeout = timeoutMs;
                     if (WinDivertEngine.IsAnyInstanceRunning || WintunHybridEngine.IsAnyInstanceRunning)
                     {
-                        PolymorphicStealthCodec.BindAndTrackBypassPort(sock, out trackedPort);
+                        PolymorphicStealthCodec.BindAndTrackBypassPort(sock, targetIp, 443, out trackedPort);
                     }
                     PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, targetIp);
 
@@ -1197,9 +1213,10 @@ namespace NetPulse.Bypass
             }
             finally
             {
-                if (trackedPort != 0)
+                if (probeSock != null || trackedPort != 0)
                 {
-                    PolymorphicStealthCodec.ReleaseBypassOwnedPort(trackedPort);
+                    PolymorphicStealthCodec.ReleaseBypassOwnedSocket(probeSock, trackedPort, 1000,
+                        PolymorphicStealthCodec.Ipv4AddressToUint(targetIp), 443);
                 }
             }
 

@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -1657,21 +1658,40 @@ namespace NetPulse.Bypass
         public readonly struct PortFlowKey : IEquatable<PortFlowKey>
         {
             public readonly ushort LocalPort;
-            public readonly uint RemoteIp;
+            public readonly ulong RemoteIpHi;
+            public readonly ulong RemoteIpLo;
             public readonly ushort RemotePort;
+            public readonly bool IsIPv6;
+
+            public uint RemoteIp => IsIPv6 ? 0u : (uint)RemoteIpLo;
 
             public PortFlowKey(ushort localPort, uint remoteIp, ushort remotePort)
             {
                 LocalPort = localPort;
-                RemoteIp = remoteIp;
+                RemoteIpHi = 0UL;
+                RemoteIpLo = remoteIp;
                 RemotePort = remotePort;
+                IsIPv6 = false;
             }
+
+            public PortFlowKey(ushort localPort, ulong remoteIpHi, ulong remoteIpLo, ushort remotePort, bool isIPv6)
+            {
+                LocalPort = localPort;
+                RemoteIpHi = remoteIpHi;
+                RemoteIpLo = remoteIpLo;
+                RemotePort = remotePort;
+                IsIPv6 = isIPv6;
+            }
+
+            public bool IsWildcard => !IsIPv6 && RemoteIpLo == 0UL && RemotePort == 0;
 
             public bool Equals(PortFlowKey other)
             {
                 return LocalPort == other.LocalPort &&
-                       RemoteIp == other.RemoteIp &&
-                       RemotePort == other.RemotePort;
+                       IsIPv6 == other.IsIPv6 &&
+                       RemotePort == other.RemotePort &&
+                       RemoteIpLo == other.RemoteIpLo &&
+                       RemoteIpHi == other.RemoteIpHi;
             }
 
             public override bool Equals(object obj) => obj is PortFlowKey k && Equals(k);
@@ -1681,17 +1701,142 @@ namespace NetPulse.Bypass
                 unchecked
                 {
                     int h = LocalPort;
-                    h = (h * 397) ^ (int)RemoteIp;
                     h = (h * 397) ^ RemotePort;
+                    h = (h * 397) ^ (IsIPv6 ? 1 : 0);
+                    h = (h * 397) ^ RemoteIpLo.GetHashCode();
+                    h = (h * 397) ^ RemoteIpHi.GetHashCode();
                     return h;
                 }
             }
         }
 
-        private static readonly ConcurrentDictionary<PortFlowKey, byte> _activePortFlows =
-            new ConcurrentDictionary<PortFlowKey, byte>();
+        private sealed class PortFlowKeyBox
+        {
+            public readonly PortFlowKey Key;
+            public int Released;
+
+            public PortFlowKeyBox(PortFlowKey key)
+            {
+                Key = key;
+            }
+        }
+
+        private struct ActiveFlowEntry
+        {
+            public WeakReference<Socket> SocketRef;
+            public long RegisteredTicks;
+        }
+
+        private static readonly ConcurrentDictionary<PortFlowKey, ActiveFlowEntry> _activePortFlows =
+            new ConcurrentDictionary<PortFlowKey, ActiveFlowEntry>();
         private static readonly ConcurrentDictionary<PortFlowKey, long> _releasedPortFlowDeadlines =
             new ConcurrentDictionary<PortFlowKey, long>();
+        private static readonly ConditionalWeakTable<Socket, PortFlowKeyBox> _socketFlowTable =
+            new ConditionalWeakTable<Socket, PortFlowKeyBox>();
+        private static readonly object _socketFlowTableLock = new object();
+        private static readonly Dictionary<ushort, PortFlowKey> _activeKeyByPort =
+            new Dictionary<ushort, PortFlowKey>();
+        private static readonly object _activePortIndexLock = new object();
+        private static int _portSweepTick;
+
+        internal static int ActivePortFlowCount => _activePortFlows.Count;
+
+        internal static bool HasActiveBypassFlowForPort(ushort port)
+        {
+            if (port == 0) return false;
+            PortFlowKey mapped;
+            bool hasMapped;
+            lock (_activePortIndexLock)
+            {
+                hasMapped = _activeKeyByPort.TryGetValue(port, out mapped);
+            }
+            if (hasMapped && IsExactActiveFlowAlive(mapped))
+            {
+                return true;
+            }
+            foreach (var kv in _activePortFlows)
+            {
+                if (kv.Key.LocalPort == port)
+                {
+                    if (IsActiveEntryAlive(kv.Value)) return true;
+                    EvictDeadActiveFlow(kv.Key);
+                }
+            }
+            return false;
+        }
+
+        private static bool IsSocketDisposed(Socket s)
+        {
+            if (s == null) return true;
+            try
+            {
+                IntPtr h = s.Handle;
+                if (h == IntPtr.Zero || h == new IntPtr(-1)) return true;
+                // On .NET Framework 4.x, Socket.Handle caches the old OS handle after Close() without throwing;
+                // LocalEndPoint checks the internal disposed flag and throws ObjectDisposedException immediately.
+                object _ = s.LocalEndPoint;
+                return false;
+            }
+            catch (ObjectDisposedException)
+            {
+                return true;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static bool IsActiveEntryAlive(ActiveFlowEntry entry)
+        {
+            if (entry.SocketRef == null) return true;
+            Socket s;
+            if (!entry.SocketRef.TryGetTarget(out s)) return false;
+            return !IsSocketDisposed(s);
+        }
+
+        private static void EvictDeadActiveFlow(PortFlowKey key)
+        {
+            ActiveFlowEntry ignored;
+            _activePortFlows.TryRemove(key, out ignored);
+            if (key.IsWildcard)
+            {
+                byte ig;
+                BypassOwnedLocalPorts.TryRemove(key.LocalPort, out ig);
+            }
+            lock (_activePortIndexLock)
+            {
+                PortFlowKey cur;
+                if (_activeKeyByPort.TryGetValue(key.LocalPort, out cur) && cur.Equals(key))
+                {
+                    _activeKeyByPort.Remove(key.LocalPort);
+                }
+            }
+        }
+
+        private static bool IsExactActiveFlowAlive(PortFlowKey key)
+        {
+            ActiveFlowEntry entry;
+            if (!_activePortFlows.TryGetValue(key, out entry)) return false;
+            if (IsActiveEntryAlive(entry)) return true;
+            EvictDeadActiveFlow(key);
+            return false;
+        }
+
+        private static bool IsExactFlowOwned(PortFlowKey exactKey)
+        {
+            if (IsExactActiveFlowAlive(exactKey)) return true;
+
+            long exactDeadline;
+            if (_releasedPortFlowDeadlines.TryGetValue(exactKey, out exactDeadline))
+            {
+                if (exactDeadline > DateTime.UtcNow.Ticks)
+                    return true;
+                long ignored;
+                _releasedPortFlowDeadlines.TryRemove(exactKey, out ignored);
+            }
+            return false;
+        }
 
         public static uint Ipv4AddressToUint(IPAddress ip)
         {
@@ -1701,6 +1846,42 @@ namespace NetPulse.Bypass
             return ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
         }
 
+        public static bool TryIpv6AddressToUlongs(IPAddress ip, out ulong hi, out ulong lo)
+        {
+            hi = 0UL;
+            lo = 0UL;
+            if (ip == null || ip.AddressFamily != AddressFamily.InterNetworkV6) return false;
+            byte[] b = ip.GetAddressBytes();
+            if (b.Length != 16) return false;
+            hi = ReadU64Be(b, 0);
+            lo = ReadU64Be(b, 8);
+            return true;
+        }
+
+        private static PortFlowKey BuildPortFlowKey(ushort localPort, IPAddress remoteIp, ushort remotePort)
+        {
+            if (remoteIp != null)
+            {
+                if (remoteIp.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    return new PortFlowKey(localPort, Ipv4AddressToUint(remoteIp), remotePort);
+                }
+                if (remoteIp.AddressFamily == AddressFamily.InterNetworkV6)
+                {
+                    if (remoteIp.IsIPv4MappedToIPv6)
+                    {
+                        return new PortFlowKey(localPort, Ipv4AddressToUint(remoteIp.MapToIPv4()), remotePort);
+                    }
+                    ulong hi, lo;
+                    if (TryIpv6AddressToUlongs(remoteIp, out hi, out lo))
+                    {
+                        return new PortFlowKey(localPort, hi, lo, remotePort, true);
+                    }
+                }
+            }
+            return new PortFlowKey(localPort, 0u, remotePort);
+        }
+
         public static bool BindAndTrackBypassPort(Socket sock, out ushort boundPort)
         {
             return BindAndTrackBypassPort(sock, 0u, 0, out boundPort);
@@ -1708,7 +1889,25 @@ namespace NetPulse.Bypass
 
         public static bool BindAndTrackBypassPort(Socket sock, IPAddress remoteIp, ushort remotePort, out ushort boundPort)
         {
-            return BindAndTrackBypassPort(sock, Ipv4AddressToUint(remoteIp), remotePort, out boundPort);
+            boundPort = 0;
+            if (sock == null) return false;
+            try
+            {
+                IPAddress bindAddr = (sock.AddressFamily == AddressFamily.InterNetworkV6)
+                    ? IPAddress.IPv6Any
+                    : IPAddress.Any;
+                sock.Bind(new IPEndPoint(bindAddr, 0));
+                var ep = sock.LocalEndPoint as IPEndPoint;
+                if (ep != null && ep.Port > 0 && ep.Port <= 65535)
+                {
+                    boundPort = (ushort)ep.Port;
+                    PortFlowKey key = BuildPortFlowKey(boundPort, remoteIp, remotePort);
+                    RegisterBypassOwnedPortKey(key, sock);
+                    return true;
+                }
+            }
+            catch { }
+            return false;
         }
 
         public static bool BindAndTrackBypassPort(Socket sock, uint remoteIp, ushort remotePort, out ushort boundPort)
@@ -1725,7 +1924,8 @@ namespace NetPulse.Bypass
                 if (ep != null && ep.Port > 0 && ep.Port <= 65535)
                 {
                     boundPort = (ushort)ep.Port;
-                    RegisterBypassOwnedPort(boundPort, remoteIp, remotePort);
+                    var key = new PortFlowKey(boundPort, remoteIp, remotePort);
+                    RegisterBypassOwnedPortKey(key, sock);
                     return true;
                 }
             }
@@ -1733,19 +1933,77 @@ namespace NetPulse.Bypass
             return false;
         }
 
+        private static void RegisterBypassOwnedPortKey(PortFlowKey key, Socket ownerSocket)
+        {
+            if (key.LocalPort == 0) return;
+            long ignored;
+            _releasedPortFlowDeadlines.TryRemove(key, out ignored);
+            if (key.IsWildcard)
+            {
+                _portReleaseDeadlines.TryRemove(key.LocalPort, out ignored);
+                BypassOwnedLocalPorts[key.LocalPort] = 1;
+            }
+            _activePortFlows[key] = new ActiveFlowEntry
+            {
+                SocketRef = ownerSocket != null ? new WeakReference<Socket>(ownerSocket) : null,
+                RegisteredTicks = DateTime.UtcNow.Ticks
+            };
+            lock (_activePortIndexLock)
+            {
+                _activeKeyByPort[key.LocalPort] = key;
+            }
+            if (ownerSocket != null)
+            {
+                var box = new PortFlowKeyBox(key);
+                lock (_socketFlowTableLock)
+                {
+                    _socketFlowTable.Remove(ownerSocket);
+                    _socketFlowTable.Add(ownerSocket, box);
+                }
+            }
+            Interlocked.Increment(ref _trackedPortsTotal);
+
+            if (_activePortFlows.Count > 128 && (Interlocked.Increment(ref _portSweepTick) & 63) == 0)
+            {
+                PruneExpiredPortDeadlines();
+            }
+        }
+
         public static void RegisterBypassOwnedPort(ushort port, uint remoteIp = 0u, ushort remotePort = 0)
         {
             if (port == 0) return;
-            var key = new PortFlowKey(port, remoteIp, remotePort);
-            long ignored;
-            _releasedPortFlowDeadlines.TryRemove(key, out ignored);
-            if (remoteIp == 0u)
+            RegisterBypassOwnedPortKey(new PortFlowKey(port, remoteIp, remotePort), null);
+        }
+
+        public static void RegisterBypassOwnedPortV6(ushort port, ulong remoteIpHi, ulong remoteIpLo, ushort remotePort)
+        {
+            if (port == 0) return;
+            RegisterBypassOwnedPortKey(new PortFlowKey(port, remoteIpHi, remoteIpLo, remotePort, true), null);
+        }
+
+        public static void ReleaseBypassOwnedSocket(Socket sock, ushort fallbackPort = 0, int graceMs = DefaultPortReleaseGraceMs, uint fallbackRemoteIp = 0u, ushort fallbackRemotePort = 0)
+        {
+            if (sock != null)
             {
-                _portReleaseDeadlines.TryRemove(port, out ignored);
-                BypassOwnedLocalPorts[port] = 1;
+                PortFlowKeyBox box;
+                bool found;
+                lock (_socketFlowTableLock)
+                {
+                    found = _socketFlowTable.TryGetValue(sock, out box);
+                }
+                if (found && box != null)
+                {
+                    if (Interlocked.Exchange(ref box.Released, 1) == 0)
+                    {
+                        ReleaseBypassOwnedPortKeyMs(box.Key, graceMs, false);
+                    }
+                    return;
+                }
             }
-            _activePortFlows[key] = 1;
-            Interlocked.Increment(ref _trackedPortsTotal);
+            if (fallbackPort != 0)
+            {
+                ReleaseBypassOwnedPortMs(fallbackPort, graceMs, fallbackRemoteIp, fallbackRemotePort);
+            }
         }
 
         public static void ReleaseBypassOwnedPort(ushort port, int graceSeconds = 1)
@@ -1754,39 +2012,106 @@ namespace NetPulse.Bypass
             ReleaseBypassOwnedPortMs(port, graceMs, 0u, 0);
         }
 
-        public static void ReleaseBypassOwnedPortMs(ushort port, int graceMs = DefaultPortReleaseGraceMs, uint remoteIp = 0u, ushort remotePort = 0)
+        private static void ReleaseBypassOwnedPortKeyMs(PortFlowKey key, int graceMs, bool forceGraceWhenAbsent)
         {
-            if (port == 0) return;
+            if (key.LocalPort == 0) return;
             int clampedMs = graceMs <= 0 ? 0 : Math.Min(graceMs, MaxPortReleaseGraceMs);
             long deadline = clampedMs > 0 ? DateTime.UtcNow.AddMilliseconds(clampedMs).Ticks : 0L;
 
-            var key = new PortFlowKey(port, remoteIp, remotePort);
-            byte ignoredB;
-            _activePortFlows.TryRemove(key, out ignoredB);
+            ActiveFlowEntry ignoredEntry;
+            bool removedActive = _activePortFlows.TryRemove(key, out ignoredEntry);
+            bool removedLegacy = false;
+            if (key.IsWildcard)
+            {
+                byte ignoredB;
+                removedLegacy = BypassOwnedLocalPorts.TryRemove(key.LocalPort, out ignoredB);
+            }
+            lock (_activePortIndexLock)
+            {
+                PortFlowKey cur;
+                if (_activeKeyByPort.TryGetValue(key.LocalPort, out cur) && cur.Equals(key))
+                {
+                    _activeKeyByPort.Remove(key.LocalPort);
+                }
+            }
 
             if (deadline > 0L)
             {
-                _releasedPortFlowDeadlines[key] = deadline;
-                if (remoteIp == 0u)
-                    _portReleaseDeadlines[port] = deadline;
+                if (removedActive || removedLegacy || forceGraceWhenAbsent)
+                {
+                    _releasedPortFlowDeadlines[key] = deadline;
+                    if (key.IsWildcard)
+                    {
+                        _portReleaseDeadlines[key.LocalPort] = deadline;
+                    }
+                }
             }
             else
             {
                 long ignoredDeadline;
                 _releasedPortFlowDeadlines.TryRemove(key, out ignoredDeadline);
-                if (remoteIp == 0u)
-                    _portReleaseDeadlines.TryRemove(port, out ignoredDeadline);
+                if (key.IsWildcard)
+                {
+                    _portReleaseDeadlines.TryRemove(key.LocalPort, out ignoredDeadline);
+                }
             }
 
-            if (remoteIp == 0u)
-            {
-                BypassOwnedLocalPorts.TryRemove(port, out ignoredB);
-            }
-
-            if (_portReleaseDeadlines.Count > 256 || _releasedPortFlowDeadlines.Count > 512)
+            if (_portReleaseDeadlines.Count > 256 ||
+                _releasedPortFlowDeadlines.Count > 512 ||
+                (_activePortFlows.Count > 128 && (Interlocked.Increment(ref _portSweepTick) & 63) == 0))
             {
                 PruneExpiredPortDeadlines();
             }
+        }
+
+        public static void ReleaseBypassOwnedPortMs(ushort port, int graceMs = DefaultPortReleaseGraceMs, uint remoteIp = 0u, ushort remotePort = 0)
+        {
+            if (port == 0) return;
+            if (remoteIp == 0u)
+            {
+                PortFlowKey mappedKey;
+                bool hasMapped;
+                lock (_activePortIndexLock)
+                {
+                    hasMapped = _activeKeyByPort.TryGetValue(port, out mappedKey);
+                }
+                if (hasMapped && !mappedKey.IsWildcard)
+                {
+                    ReleaseBypassOwnedPortKeyMs(mappedKey, graceMs, false);
+                    byte ig;
+                    BypassOwnedLocalPorts.TryRemove(port, out ig);
+                    if (graceMs <= 0)
+                    {
+                        long igD;
+                        _portReleaseDeadlines.TryRemove(port, out igD);
+                    }
+                    return;
+                }
+
+                var wildKey = new PortFlowKey(port, 0u, 0);
+                ReleaseBypassOwnedPortKeyMs(wildKey, graceMs, false);
+                if (graceMs <= 0)
+                {
+                    long igD;
+                    foreach (var kv in _releasedPortFlowDeadlines)
+                    {
+                        if (kv.Key.LocalPort == port)
+                        {
+                            _releasedPortFlowDeadlines.TryRemove(kv.Key, out igD);
+                        }
+                    }
+                }
+                return;
+            }
+
+            var exactKey = new PortFlowKey(port, remoteIp, remotePort);
+            ReleaseBypassOwnedPortKeyMs(exactKey, graceMs, true);
+        }
+
+        public static void ReleaseBypassOwnedPortV6Ms(ushort port, ulong remoteIpHi, ulong remoteIpLo, ushort remotePort, int graceMs = DefaultPortReleaseGraceMs)
+        {
+            if (port == 0) return;
+            ReleaseBypassOwnedPortKeyMs(new PortFlowKey(port, remoteIpHi, remoteIpLo, remotePort, true), graceMs, true);
         }
 
         public static void NotifyExternalPortReuseOrRst(ushort port, uint remoteIp = 0u, ushort remotePort = 0)
@@ -1801,7 +2126,24 @@ namespace NetPulse.Bypass
             _portReleaseDeadlines.TryRemove(port, out ignoredDeadline);
             foreach (var kv in _releasedPortFlowDeadlines)
             {
-                if (kv.Key.LocalPort == port && (remoteIp == 0u || kv.Key.RemoteIp != remoteIp || kv.Key.RemotePort != remotePort))
+                if (kv.Key.LocalPort == port &&
+                    (remoteIp == 0u || kv.Key.IsIPv6 || kv.Key.RemoteIpLo != remoteIp || kv.Key.RemotePort != remotePort))
+                {
+                    _releasedPortFlowDeadlines.TryRemove(kv.Key, out ignoredDeadline);
+                }
+            }
+        }
+
+        public static void NotifyExternalPortReuseOrRstV6(ushort port, ulong remoteIpHi, ulong remoteIpLo, ushort remotePort)
+        {
+            if (port == 0) return;
+            long ignoredDeadline;
+            _releasedPortFlowDeadlines.TryRemove(new PortFlowKey(port, remoteIpHi, remoteIpLo, remotePort, true), out ignoredDeadline);
+            _portReleaseDeadlines.TryRemove(port, out ignoredDeadline);
+            foreach (var kv in _releasedPortFlowDeadlines)
+            {
+                if (kv.Key.LocalPort == port &&
+                    (!kv.Key.IsIPv6 || kv.Key.RemoteIpHi != remoteIpHi || kv.Key.RemoteIpLo != remoteIpLo || kv.Key.RemotePort != remotePort))
                 {
                     _releasedPortFlowDeadlines.TryRemove(kv.Key, out ignoredDeadline);
                 }
@@ -1827,6 +2169,13 @@ namespace NetPulse.Bypass
                     _releasedPortFlowDeadlines.TryRemove(kv.Key, out removed);
                 }
             }
+            foreach (var kv in _activePortFlows)
+            {
+                if (!IsActiveEntryAlive(kv.Value))
+                {
+                    EvictDeadActiveFlow(kv.Key);
+                }
+            }
         }
 
         public static bool IsBypassOwnedLocalPort(ushort port, uint remoteIp = 0u, ushort remotePort = 0)
@@ -1834,30 +2183,62 @@ namespace NetPulse.Bypass
             if (port == 0) return false;
             if (remoteIp != 0u)
             {
-                var exactKey = new PortFlowKey(port, remoteIp, remotePort);
-                if (_activePortFlows.ContainsKey(exactKey)) return true;
+                // Exact IPv4 3-tuple ONLY: NEVER fall back to 1-tuple BypassOwnedLocalPorts!
+                return IsExactFlowOwned(new PortFlowKey(port, remoteIp, remotePort));
+            }
 
-                long exactDeadline;
-                if (_releasedPortFlowDeadlines.TryGetValue(exactKey, out exactDeadline))
+            PortFlowKey mappedKey;
+            bool hasMapped;
+            lock (_activePortIndexLock)
+            {
+                hasMapped = _activeKeyByPort.TryGetValue(port, out mappedKey);
+            }
+            if (hasMapped && IsExactActiveFlowAlive(mappedKey))
+            {
+                return true;
+            }
+
+            if (BypassOwnedLocalPorts.ContainsKey(port))
+            {
+                var wildKey = new PortFlowKey(port, 0u, 0);
+                ActiveFlowEntry wildEntry;
+                if (_activePortFlows.TryGetValue(wildKey, out wildEntry))
                 {
-                    if (exactDeadline > DateTime.UtcNow.Ticks)
-                        return true;
-                    long ignored;
-                    _releasedPortFlowDeadlines.TryRemove(exactKey, out ignored);
+                    if (IsActiveEntryAlive(wildEntry)) return true;
+                    EvictDeadActiveFlow(wildKey);
+                }
+                else
+                {
+                    byte ig;
+                    BypassOwnedLocalPorts.TryRemove(port, out ig);
                 }
             }
 
-            if (BypassOwnedLocalPorts.ContainsKey(port)) return true;
-
+            long now = DateTime.UtcNow.Ticks;
             long deadline;
             if (_portReleaseDeadlines.TryGetValue(port, out deadline))
             {
-                if (deadline > DateTime.UtcNow.Ticks)
-                    return true;
+                if (deadline > now) return true;
                 long ignored;
                 _portReleaseDeadlines.TryRemove(port, out ignored);
             }
+
+            foreach (var kv in _releasedPortFlowDeadlines)
+            {
+                if (kv.Key.LocalPort == port)
+                {
+                    if (kv.Value > now) return true;
+                    long ignored;
+                    _releasedPortFlowDeadlines.TryRemove(kv.Key, out ignored);
+                }
+            }
             return false;
+        }
+
+        public static bool IsBypassOwnedLocalPortV6(ushort port, ulong remoteIpHi, ulong remoteIpLo, ushort remotePort)
+        {
+            if (port == 0 || (remoteIpHi == 0UL && remoteIpLo == 0UL)) return false;
+            return IsExactFlowOwned(new PortFlowKey(port, remoteIpHi, remoteIpLo, remotePort, true));
         }
 
         public static string GetStealthStatsSnapshot()
@@ -1873,7 +2254,7 @@ namespace NetPulse.Bypass
                 Interlocked.Read(ref _fakeHttpBuilt),
                 Interlocked.Read(ref _voiceDecoysBuilt),
                 Interlocked.Read(ref _wsUpgradesBuilt),
-                BypassOwnedLocalPorts.Count + _activePortFlows.Count,
+                _activePortFlows.Count,
                 Interlocked.Read(ref _trackedPortsTotal));
         }
 

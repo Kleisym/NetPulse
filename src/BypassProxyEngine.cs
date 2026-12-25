@@ -1330,6 +1330,11 @@ namespace NetPulse.Bypass
             for (int i = 0; i < toClose.Count; i++) SafeCloseOutboundSocket(toClose[i]);
         }
 
+        internal static void SafeCloseOutboundSocketForTest(Socket sock, ushort fallbackPort = 0)
+        {
+            SafeCloseOutboundSocket(sock, fallbackPort);
+        }
+
         private static void SafeCloseOutboundSocket(Socket sock, ushort fallbackPort = 0)
         {
             if (sock == null)
@@ -1340,12 +1345,15 @@ namespace NetPulse.Bypass
             ushort localPort = fallbackPort;
             uint remoteIp = 0;
             ushort remotePort = 0;
-            try
+            if (localPort == 0)
             {
-                var ep = sock.LocalEndPoint as IPEndPoint;
-                if (ep != null && ep.Port > 0) localPort = (ushort)ep.Port;
+                try
+                {
+                    var ep = sock.LocalEndPoint as IPEndPoint;
+                    if (ep != null && ep.Port > 0) localPort = (ushort)ep.Port;
+                }
+                catch { }
             }
-            catch { }
             try
             {
                 var rep = sock.RemoteEndPoint as IPEndPoint;
@@ -1357,10 +1365,7 @@ namespace NetPulse.Bypass
             }
             catch { }
             try { sock.Close(); } catch { }
-            if (localPort != 0)
-            {
-                PolymorphicStealthCodec.ReleaseBypassOwnedPortMs(localPort, 1200, remoteIp, remotePort);
-            }
+            PolymorphicStealthCodec.ReleaseBypassOwnedSocket(sock, localPort, 1200, remoteIp, remotePort);
         }
 
         public string[] GetRecentEvents()
@@ -4020,19 +4025,34 @@ namespace NetPulse.Bypass
                     SslStream wssStream = TelegramWssFront.OpenSpoofedWssSession(effectiveDc, isMedia, _profile, out wssSock, out usedSni, out trackedPort, out fromPool);
                     if (wssStream != null)
                     {
-                        TelegramWssFront.MarkTelegramProxyActivity();
-                        if (preConnectedRemote != null)
+                        bool handedToBridge = false;
+                        try
                         {
-                            SafeCloseOutboundSocket(preConnectedRemote);
+                            TelegramWssFront.MarkTelegramProxyActivity();
+                            if (preConnectedRemote != null)
+                            {
+                                SafeCloseOutboundSocket(preConnectedRemote);
+                            }
+                            if (pooledFirstPacket != null)
+                            {
+                                ReturnPumpBuffer(pooledFirstPacket);
+                                pooledFirstPacket = null;
+                            }
+                            handedToBridge = true;
+                            TelegramWssFront.BridgeClientToWssWithFailover(clientSocket, clientStream, wssStream, wssSock, trackedPort,
+                                effectiveDc, isMedia, _profile, fromPool, copyInit, firstLen, null);
+                            return;
                         }
-                        if (pooledFirstPacket != null)
+                        finally
                         {
-                            ReturnPumpBuffer(pooledFirstPacket);
-                            pooledFirstPacket = null;
+                            if (!handedToBridge)
+                            {
+                                try { wssStream.Dispose(); } catch { }
+                                try { wssSock?.Close(); } catch { }
+                                if (wssSock != null || trackedPort != 0)
+                                    TelegramWssFront.ReleaseTrackedLocalPort(wssSock, trackedPort);
+                            }
                         }
-                        TelegramWssFront.BridgeClientToWssWithFailover(clientSocket, clientStream, wssStream, wssSock, trackedPort,
-                            effectiveDc, isMedia, _profile, fromPool, copyInit, firstLen, null);
-                        return;
                     }
                     if (rawDc != 0 && !IsLoopbackTargetHost(targetHost) && !TelegramWssFront.ShouldSkipDirectMtprotoFallback(effectiveDc))
                     {
@@ -4066,7 +4086,8 @@ namespace NetPulse.Bypass
                             catch { }
                             finally
                             {
-                                if (directMtPort != 0) TelegramWssFront.ReleaseTrackedLocalPort(directMtPort);
+                                if (directMtSock != null || directMtPort != 0)
+                                    TelegramWssFront.ReleaseTrackedLocalPort(directMtSock, directMtPort);
                             }
                         }
                     }
@@ -4114,17 +4135,32 @@ namespace NetPulse.Bypass
                         SslStream wssStream = TelegramWssFront.OpenSpoofedWssSession(effectiveDc, isMedia, _profile, out wssSock, out usedSni, out trackedPort, out fromPool);
                         if (wssStream != null)
                         {
-                            TelegramWssFront.MarkTelegramProxyActivity();
-                            byte[] copyInit = new byte[firstLen];
-                            Buffer.BlockCopy(firstPacket, 0, copyInit, 0, firstLen);
-                            if (pooledFirstPacket != null)
+                            bool handedToBridge = false;
+                            try
                             {
-                                ReturnPumpBuffer(pooledFirstPacket);
-                                pooledFirstPacket = null;
+                                TelegramWssFront.MarkTelegramProxyActivity();
+                                byte[] copyInit = new byte[firstLen];
+                                Buffer.BlockCopy(firstPacket, 0, copyInit, 0, firstLen);
+                                if (pooledFirstPacket != null)
+                                {
+                                    ReturnPumpBuffer(pooledFirstPacket);
+                                    pooledFirstPacket = null;
+                                }
+                                handedToBridge = true;
+                                TelegramWssFront.BridgeClientToWssWithFailover(clientSocket, clientStream, wssStream, wssSock, trackedPort,
+                                    effectiveDc, isMedia, _profile, fromPool, copyInit, firstLen, null);
+                                return;
                             }
-                            TelegramWssFront.BridgeClientToWssWithFailover(clientSocket, clientStream, wssStream, wssSock, trackedPort,
-                                effectiveDc, isMedia, _profile, fromPool, copyInit, firstLen, null);
-                            return;
+                            finally
+                            {
+                                if (!handedToBridge)
+                                {
+                                    try { wssStream.Dispose(); } catch { }
+                                    try { wssSock?.Close(); } catch { }
+                                    if (wssSock != null || trackedPort != 0)
+                                        TelegramWssFront.ReleaseTrackedLocalPort(wssSock, trackedPort);
+                                }
+                            }
                         }
                     }
                 }
@@ -5167,10 +5203,11 @@ namespace NetPulse.Bypass
                 if (ct.IsCancellationRequested) return null;
                 sock = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
                 ConfigureHighSpeedSocket(sock);
-                // Register ephemeral outbound port in shared bypass registry (ZERO TTL=117 wire marker).
+                // Register exact 3-tuple (localPort, remoteIp, remotePort) in shared bypass registry (ZERO TTL=117 wire marker).
                 if (!IPAddress.IsLoopback(ip) && WinDivertEngine.IsAnyInstanceRunning)
                 {
-                    PolymorphicStealthCodec.BindAndTrackBypassPort(sock, out trackedPort);
+                    ushort rPort = (targetPort > 0 && targetPort <= 65535) ? (ushort)targetPort : (ushort)0;
+                    PolymorphicStealthCodec.BindAndTrackBypassPort(sock, ip, rPort, out trackedPort);
                 }
                 PhysicalInterfaceRouter.ApplyOutboundBypassIfActive(sock, ip);
                 var sw = Stopwatch.StartNew();

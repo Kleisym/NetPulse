@@ -1559,6 +1559,7 @@ namespace NetPulse.Bypass
                 }
 
                 int runStart = pos;
+                int origRunStart = pos;
                 int runCap = Math.Min(bufEnd, scanLimit + 32);
                 while (pos < runCap)
                 {
@@ -1627,6 +1628,8 @@ namespace NetPulse.Bypass
                 if (!tldAlpha) continue;
 
                 // SLD must contain at least one ASCII letter and reject truncated 1-char suffixes (e.g. "r.com" from "otm-r.com")
+                // and segment-boundary-truncated 1-dot tails (e.g. "ud.com" from "myqcloud.com") while keeping >=2-dot tails intact.
+                if ((runStart == offset || (origRunStart == offset && buf[offset] == (byte)'-')) && prevDot < runStart) continue;
                 int sldStart = prevDot >= runStart ? (prevDot + 1) : runStart;
                 int sldLen = lastDot - sldStart;
                 if (sldLen < 2 || (runStart == offset && candLen < 6)) continue;
@@ -2004,6 +2007,82 @@ namespace NetPulse.Bypass
             rst[ipHdrLen + 13] = (byte)(TcpFlagRst | TcpFlagAck);
             UpdateChecksums(rst, totalLen);
             return totalLen;
+        }
+
+        /// <summary>
+        /// Builds an inbound TCP SYN|ACK (0x12, Seq=S, Ack=cli_seq+1, Win=65535) paired with an immediate
+        /// inbound TCP RST|ACK (0x14, Seq=S+1, Ack=cli_seq+1, Win=0) for both IPv4 (40B) and IPv6 (60B).
+        /// Forces Windows tcpip.sys to abort an unreachable SYN in 1-4ms (1 SYN) instead of ~2042ms (5 SYNs).
+        /// </summary>
+        internal static bool BuildInboundTcpSynAckAndRstForSynInto(
+            byte[] origSynPkt, in ParsedPacket pkt,
+            byte[] synAckOut, out int synAckLen,
+            byte[] rstOut, out int rstLen)
+        {
+            synAckLen = 0;
+            rstLen = 0;
+            if (origSynPkt == null || pkt.Protocol != 6 || synAckOut == null || rstOut == null)
+                return false;
+
+            int ipHdrLen = pkt.IsIPv6 ? 40 : 20;
+            int totalLen = ipHdrLen + 20;
+            if (origSynPkt.Length < ipHdrLen || synAckOut.Length < totalLen || rstOut.Length < totalLen)
+                return false;
+
+            Array.Clear(synAckOut, 0, totalLen);
+            if (!pkt.IsIPv6)
+            {
+                synAckOut[0] = 0x45;
+                WriteUInt16Be(synAckOut, 2, (ushort)totalLen);
+                WriteUInt16Be(synAckOut, 4, (ushort)(pkt.SrcPort ^ 0x5A58));
+                synAckOut[6] = 0x40;
+                synAckOut[8] = 64;
+                synAckOut[9] = 6;
+                Buffer.BlockCopy(origSynPkt, 16, synAckOut, 12, 4);
+                Buffer.BlockCopy(origSynPkt, 12, synAckOut, 16, 4);
+            }
+            else
+            {
+                synAckOut[0] = 0x60;
+                WriteUInt16Be(synAckOut, 4, 20);
+                synAckOut[6] = 6;
+                synAckOut[7] = 64;
+                Buffer.BlockCopy(origSynPkt, 24, synAckOut, 8, 16);
+                Buffer.BlockCopy(origSynPkt, 8, synAckOut, 24, 16);
+            }
+
+            uint serverIsn = unchecked(((uint)PolymorphicStealthCodec.NextUInt16() << 16) |
+                                       PolymorphicStealthCodec.NextUInt16());
+            if (serverIsn == 0u || serverIsn == 0xFFFFFFFFu) serverIsn = 0x5A3C1901u;
+            uint clientAck = unchecked(pkt.TcpSeq + 1u);
+
+            WriteUInt16Be(synAckOut, ipHdrLen, pkt.DstPort);
+            WriteUInt16Be(synAckOut, ipHdrLen + 2, pkt.SrcPort);
+            WriteUInt32Be(synAckOut, ipHdrLen + 4, serverIsn);
+            WriteUInt32Be(synAckOut, ipHdrLen + 8, clientAck);
+            synAckOut[ipHdrLen + 12] = 0x50; // Data offset = 20 bytes
+            synAckOut[ipHdrLen + 13] = (byte)(TcpFlagSyn | TcpFlagAck);
+            WriteUInt16Be(synAckOut, ipHdrLen + 14, 65535);
+            UpdateChecksums(synAckOut, totalLen);
+
+            Buffer.BlockCopy(synAckOut, 0, rstOut, 0, totalLen);
+            if (!pkt.IsIPv6)
+            {
+                WriteUInt16Be(rstOut, 4, (ushort)(pkt.SrcPort ^ 0x5A59));
+                rstOut[10] = 0;
+                rstOut[11] = 0;
+            }
+            WriteUInt32Be(rstOut, ipHdrLen + 4, unchecked(serverIsn + 1u));
+            WriteUInt32Be(rstOut, ipHdrLen + 8, clientAck);
+            rstOut[ipHdrLen + 13] = (byte)(TcpFlagRst | TcpFlagAck);
+            WriteUInt16Be(rstOut, ipHdrLen + 14, 0);
+            rstOut[ipHdrLen + 16] = 0;
+            rstOut[ipHdrLen + 17] = 0;
+            UpdateChecksums(rstOut, totalLen);
+
+            synAckLen = totalLen;
+            rstLen = totalLen;
+            return true;
         }
 
         /// <summary>
@@ -2837,21 +2916,25 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// NetPulse V5.0 Phantom-Shift V5 Universal Protocol (public allocation-backed helper for diagnostics/tests).
-        /// Pure C7_BADACK_OPAQUE_SLD_REV: opaque BadAck ([0x20000000..0x3FFFFFFF], -512MB..-1GB, ACK|PSH, valid TCP checksum, full pkt.Ttl)
-        /// lead + preemptive PQ + SLD-mask decoys paired with dual-label (subMid+sldMid) reverse micro-disorder.
-        /// Guarantees: 0 BadSum, 0 NoAck, 0 URG, 0 BadSeq+PAWS, 0 MD5Sig, 0 AutoTTL, 0 TLS 0x16 0x03 decoys,
+        /// NetPulse V5.1 Phantom-Shift V5.1 Universal Protocol (public allocation-backed helper for diagnostics/tests).
+        /// Unified TCP-MD5 (Option 19, RFC 2385 — preserving existing TSopt, valid TCP checksum, exact pkt.TcpAck, full pkt.Ttl)
+        /// opaque lead + preemptive PQ + SLD-mask decoys paired with dual-label (subMid+sldMid) reverse micro-disorder.
+        /// Fallback to D4_FUT future BadAck (+[0x10000000..0x1FFFFFFF]) ONLY when pkt.L4HeaderLength &gt; 40 (Option 19 won't fit).
+        /// For Local ISP-GGCs (6 &lt;= measuredHops &lt;= 14): also adds 1x AutoTTL(measuredHops - 2) opaque lead decoy.
+        /// For Google-ASN EU-GGCs (measuredHops &gt;= 13): also adds 1x AutoTTL(clamp(measuredHops - 4, 8, 11)) Google-SNI FakeTLS decoy.
+        /// Guarantees: 0 D2_PAST BadAck, 0 BadSum, 0 NoAck, 0 URG, 0 BadSeq+PAWS, 0 max.ru FakeTLS on TCP,
         /// 0 HTTP-in-443 decoys, PSH strictly on last-emitted real segment, and maxConsecutiveDupAck &lt;= 1
         /// across every MTU (including 576B PPPoE) and 1-seg / 2-seg / 3-seg PQ ClientHellos.
         /// </summary>
         public static List<DesyncPacketAction> BuildPhantomShiftTls(
             byte[] origBuf, int origLen, in ParsedPacket pkt,
             bool isContinuation = false, bool jitterMid = false, bool suppressContinuationFakes = false,
-            bool omitFakes = false)
+            bool omitFakes = false, byte measuredHops = 0, bool isLocalIspGgc = false, bool isEuGgc = false)
         {
             var actions = new List<DesyncPacketAction>(24);
             BuildPhantomShiftTlsCore(origBuf, origLen, pkt, isContinuation, null, null,
-                actions, null, suppressContinuationFakes, jitterMid, omitFakes);
+                actions, null, suppressContinuationFakes, jitterMid, omitFakes,
+                measuredHops, isLocalIspGgc, isEuGgc);
             return actions;
         }
 
@@ -2859,11 +2942,12 @@ namespace NetPulse.Bypass
             byte[] origBuf, int origLen, in ParsedPacket pkt,
             bool isContinuation, int[] preScannedSniAbs, string preScannedSniHost,
             ThreadBufferPool pool, bool suppressContinuationFakes = false, bool jitterMid = false,
-            bool omitFakes = false)
+            bool omitFakes = false, byte measuredHops = 0, bool isLocalIspGgc = false, bool isEuGgc = false)
         {
             pool.Reset();
             BuildPhantomShiftTlsCore(origBuf, origLen, pkt, isContinuation, preScannedSniAbs, preScannedSniHost,
-                pool.ActionList, pool, suppressContinuationFakes, jitterMid, omitFakes);
+                pool.ActionList, pool, suppressContinuationFakes, jitterMid, omitFakes,
+                measuredHops, isLocalIspGgc, isEuGgc);
         }
 
         private static void ComputeDualLabelSniCuts(
@@ -2980,11 +3064,20 @@ namespace NetPulse.Bypass
             return TryReadTcpTimestampOption(buf, pkt.L4Offset, pkt.L4HeaderLength, out ignoredVal, out ignoredEcr);
         }
 
+        private static uint NextV5FutureBadAckDelta()
+        {
+            // D4_FUT fallback [0x10000000u..0x1FFFFFFFu] ONLY when pkt.L4HeaderLength > 40 (TCP Option 19 won't fit in 60B TCP header).
+            uint hi = (uint)(PolymorphicStealthCodec.NextUInt16() & 0x0FFFu);
+            uint lo = (uint)PolymorphicStealthCodec.NextUInt16();
+            return 0x10000000u | (hi << 16) | lo;
+        }
+
         private static void BuildPhantomShiftTlsCore(
             byte[] origBuf, int origLen, in ParsedPacket pkt,
             bool isContinuation, int[] preScannedSniAbs, string preScannedSniHost,
             List<DesyncPacketAction> actions, ThreadBufferPool pool,
-            bool suppressContinuationFakes, bool jitterMid, bool omitFakes)
+            bool suppressContinuationFakes, bool jitterMid, bool omitFakes,
+            byte measuredHops, bool isLocalIspGgc, bool isEuGgc)
         {
             int payloadOff = pkt.PayloadOffset;
             int payloadLen = pkt.PayloadLength;
@@ -3019,28 +3112,54 @@ namespace NetPulse.Bypass
             }
 
             int maxSegPayload = Math.Min(MaxTcpSegmentPayload, EffectiveMaxTcpPayload);
+            bool canMd5 = pkt.L4HeaderLength <= 40;
+            // Safeguard #1: Account for +20B TCP Option 19 header so MD5 decoys never exceed MTU!
+            int decoyMaxPayload = canMd5 ? Math.Max(64, maxSegPayload - 20) : maxSegPayload;
             byte ackPshFlags = (byte)(TcpFlagAck | TcpFlagPsh);
             bool emitFakes = !omitFakes && !(isContinuation && suppressContinuationFakes);
             bool hasSniInSeg = sniStartRel >= 0 && sniEndRel > sniStartRel;
-            int decoyTargetLen = Math.Min(maxSegPayload, Math.Max(224, sniEndRel > 0 ? sniEndRel + 16 : 224));
+            int decoyTargetLen = Math.Min(decoyMaxPayload, Math.Max(224, sniEndRel > 0 ? sniEndRel + 16 : 224));
             int ipId = NextPhantomIpIdStep();
 
-            // NetPulse V5.0 Phantom-Shift V5 (C7_BADACK_OPAQUE_SLD_REV):
-            // Pure opaque BadAck (ack - [0x20000000..0x3FFFFFFF], ACK|PSH, valid TCP checksum, full pkt.Ttl) lead & preemptive decoys.
-            // ZERO NoAck, ZERO URG, ZERO BadSum, ZERO BadSeq+PAWS, ZERO MD5Sig, ZERO AutoTTL, ZERO FakeTLS, ZERO HTTP-in-443.
+            // NetPulse V5.1 Phantom-Shift V5.1 Unified L4 Core:
+            // Universal TCP-MD5 (Option 19, preserving TSopt, valid TCP checksum, exact pkt.TcpAck, full pkt.Ttl) opaque decoys
+            // (falling back to D4_FUT future BadAck ONLY when pkt.L4HeaderLength > 40 so Option 19 won't fit in 60B header).
+            // ZERO D2_PAST BadAck, ZERO NoAck, ZERO URG, ZERO BadSum, ZERO BadSeq+PAWS, ZERO max.ru FakeTLS on TCP, ZERO HTTP-in-443.
             if (emitFakes)
             {
                 if (!isContinuation)
                 {
-                    // Decoy #1: Lead opaque BadAck decoy at pkt.TcpSeq
-                    uint leadBadAck = unchecked(pkt.TcpAck - PolymorphicStealthCodec.NextV5BadAckDelta());
+                    // Decoy #1: Lead opaque TCP-MD5 decoy at pkt.TcpSeq
+                    uint leadAck = canMd5 ? pkt.TcpAck : unchecked(pkt.TcpAck + NextV5FutureBadAckDelta());
                     byte[] fakeLead = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(
-                        maxSegPayload, JitterDecoyLength(decoyTargetLen, maxSegPayload));
+                        decoyMaxPayload, JitterDecoyLength(decoyTargetLen, decoyMaxPayload));
                     actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeLead, 0, fakeLead.Length,
-                        pkt.TcpSeq, leadBadAck, ackPshFlags, pkt.Ttl, false, ipId, false, true, pool));
+                        pkt.TcpSeq, leadAck, ackPshFlags, pkt.Ttl, canMd5, ipId, false, true, pool));
                     ipId += NextPhantomIpIdStep();
 
-                    // Preemptive PQ Continuation BadAck decoys at Seg 2 / Seg 3 offsets (upward-only jitter)
+                    // Local ISP-GGC TCP fallback: 1x AutoTTL(measuredHops - 2) opaque lead decoy (expires at TSPU before local GGC)
+                    if (isLocalIspGgc && !isEuGgc && measuredHops >= 6 && measuredHops <= 14)
+                    {
+                        byte localTtl = (byte)(measuredHops - 2);
+                        int localLen = Math.Min(maxSegPayload, Math.Max(224, sniEndRel > 0 ? sniEndRel + 16 : 224));
+                        byte[] fakeLocal = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(
+                            maxSegPayload, JitterDecoyLength(localLen, maxSegPayload));
+                        actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeLocal, 0, fakeLocal.Length,
+                            pkt.TcpSeq, pkt.TcpAck, ackPshFlags, localTtl, false, ipId, false, true, pool));
+                        ipId += NextPhantomIpIdStep();
+                    }
+                    // Google-ASN EU-GGC TCP: 1x AutoTTL(clamp(measuredHops - 4, 8, 11)) Google-SNI FakeTLS decoy (NEVER max.ru!)
+                    else if (isEuGgc && measuredHops >= 13)
+                    {
+                        byte euTtl = (byte)Math.Max(8, Math.Min(11, measuredHops - 4));
+                        byte[] fakeGoogleTls = PolymorphicStealthCodec.BuildPolymorphicTlsClientHello("www.google.com");
+                        int fakeGoogleLen = Math.Min(fakeGoogleTls.Length, maxSegPayload);
+                        actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeGoogleTls, 0, fakeGoogleLen,
+                            pkt.TcpSeq, pkt.TcpAck, ackPshFlags, euTtl, false, ipId, false, true, pool));
+                        ipId += NextPhantomIpIdStep();
+                    }
+
+                    // Preemptive PQ Continuation TCP-MD5 decoys at Seg 2 / Seg 3 offsets (upward-only jitter)
                     if (payloadLen >= 11 &&
                         origBuf[payloadOff] == 0x16 && origBuf[payloadOff + 1] == 0x03 && origBuf[payloadOff + 5] == 0x01)
                     {
@@ -3050,24 +3169,24 @@ namespace NetPulse.Bypass
                         {
                             uint contSeq = unchecked(pkt.TcpSeq + (uint)payloadLen);
                             int remAfter1 = totalAnnounced - payloadLen;
-                            int contLen = Math.Min(maxSegPayload, Math.Max(64, remAfter1));
-                            uint cont1BadAck = unchecked(pkt.TcpAck - PolymorphicStealthCodec.NextV5BadAckDelta());
+                            int contLen = Math.Min(decoyMaxPayload, Math.Max(64, remAfter1));
+                            uint cont1Ack = canMd5 ? pkt.TcpAck : unchecked(pkt.TcpAck + NextV5FutureBadAckDelta());
                             byte[] fakeCont1 = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(
-                                maxSegPayload, JitterDecoyLength(contLen, maxSegPayload, upwardOnly: true));
+                                decoyMaxPayload, JitterDecoyLength(contLen, decoyMaxPayload, upwardOnly: true));
                             actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont1, 0, fakeCont1.Length,
-                                contSeq, cont1BadAck, ackPshFlags, pkt.Ttl, false, ipId, false, true, pool));
+                                contSeq, cont1Ack, ackPshFlags, pkt.Ttl, canMd5, ipId, false, true, pool));
                             ipId += NextPhantomIpIdStep();
 
                             int remAfter2 = remAfter1 - payloadLen;
                             if (remAfter2 > 0)
                             {
                                 uint cont2Seq = unchecked(contSeq + (uint)payloadLen);
-                                int cont2Len = Math.Min(maxSegPayload, Math.Max(64, remAfter2));
-                                uint cont2BadAck = unchecked(pkt.TcpAck - PolymorphicStealthCodec.NextV5BadAckDelta());
+                                int cont2Len = Math.Min(decoyMaxPayload, Math.Max(64, remAfter2));
+                                uint cont2Ack = canMd5 ? pkt.TcpAck : unchecked(pkt.TcpAck + NextV5FutureBadAckDelta());
                                 byte[] fakeCont2 = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(
-                                    maxSegPayload, JitterDecoyLength(cont2Len, maxSegPayload, upwardOnly: true));
+                                    decoyMaxPayload, JitterDecoyLength(cont2Len, decoyMaxPayload, upwardOnly: true));
                                 actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont2, 0, fakeCont2.Length,
-                                    cont2Seq, cont2BadAck, ackPshFlags, pkt.Ttl, false, ipId, false, true, pool));
+                                    cont2Seq, cont2Ack, ackPshFlags, pkt.Ttl, canMd5, ipId, false, true, pool));
                                 ipId += NextPhantomIpIdStep();
                             }
                         }
@@ -3075,13 +3194,13 @@ namespace NetPulse.Bypass
                 }
                 else
                 {
-                    // PQ Continuation BadAck decoy at pkt.TcpSeq (when not suppressed by Seg 1 preemptive span)
-                    int contTargetLen = Math.Min(maxSegPayload, Math.Max(64, payloadLen));
-                    uint contBadAck = unchecked(pkt.TcpAck - PolymorphicStealthCodec.NextV5BadAckDelta());
+                    // PQ Continuation TCP-MD5 decoy at pkt.TcpSeq (when not suppressed by Seg 1 preemptive span)
+                    int contTargetLen = Math.Min(decoyMaxPayload, Math.Max(64, payloadLen));
+                    uint contAck = canMd5 ? pkt.TcpAck : unchecked(pkt.TcpAck + NextV5FutureBadAckDelta());
                     byte[] fakeCont = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(
-                        maxSegPayload, JitterDecoyLength(contTargetLen, maxSegPayload, upwardOnly: true));
+                        decoyMaxPayload, JitterDecoyLength(contTargetLen, decoyMaxPayload, upwardOnly: true));
                     actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont, 0, fakeCont.Length,
-                        pkt.TcpSeq, contBadAck, ackPshFlags, pkt.Ttl, false, ipId, false, true, pool));
+                        pkt.TcpSeq, contAck, ackPshFlags, pkt.Ttl, canMd5, ipId, false, true, pool));
                     ipId += NextPhantomIpIdStep();
                 }
             }
@@ -3113,16 +3232,16 @@ namespace NetPulse.Bypass
                         ComputeDualLabelSniCuts(origBuf, payloadOff, payloadLen, sni, 6, jitterMid, false,
                             out cutSub, out cutSld, out hasDualCut);
 
-                        // Single-seg SLD-mask BadAck decoy covering SNI tail (both 3-label dual-cut and 2-label single-cut)
+                        // Single-seg SLD-mask TCP-MD5 decoy covering SNI tail (both 3-label dual-cut and 2-label single-cut)
                         if (emitFakes && hasSniInSeg && actions.Count < 24)
                         {
                             int maskStart = hasDualCut ? cutSub : cutSld;
-                            int maskBaseLen = Math.Min(maxSegPayload, Math.Max(64, sniEndRel - maskStart + 16));
-                            int maskLen = JitterDecoyLength(maskBaseLen, maxSegPayload);
-                            uint sldBadAck = unchecked(pkt.TcpAck - PolymorphicStealthCodec.NextV5BadAckDelta());
-                            byte[] fakeSldMask = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(maxSegPayload, maskLen);
+                            int maskBaseLen = Math.Min(decoyMaxPayload, Math.Max(64, sniEndRel - maskStart + 16));
+                            int maskLen = JitterDecoyLength(maskBaseLen, decoyMaxPayload);
+                            uint sldAck = canMd5 ? pkt.TcpAck : unchecked(pkt.TcpAck + NextV5FutureBadAckDelta());
+                            byte[] fakeSldMask = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(decoyMaxPayload, maskLen);
                             actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeSldMask, 0, fakeSldMask.Length,
-                                unchecked(pkt.TcpSeq + (uint)maskStart), sldBadAck, ackPshFlags, pkt.Ttl, false, ipId, false, true, pool));
+                                unchecked(pkt.TcpSeq + (uint)maskStart), sldAck, ackPshFlags, pkt.Ttl, canMd5, ipId, false, true, pool));
                             ipId += NextPhantomIpIdStep();
                         }
 
@@ -3171,16 +3290,16 @@ namespace NetPulse.Bypass
                     ComputeDualLabelSniCuts(origBuf, payloadOff, payloadLen, sni, 1, jitterMid, true,
                         out cutSub, out cutSld, out hasDualCut);
 
-                    // ALWAYS emit SLD-mask BadAck decoy on Seg 2/3 when SNI is present (even if suppressContinuationFakes == true!)
+                    // ALWAYS emit SLD-mask TCP-MD5 decoy on Seg 2/3 when SNI is present (even if suppressContinuationFakes == true!)
                     if (!omitFakes && hasSniInSeg && actions.Count < 24)
                     {
                         int maskStart = hasDualCut ? cutSub : cutSld;
-                        int maskBaseLen = Math.Min(maxSegPayload, Math.Max(64, sniEndRel - maskStart + 16));
-                        int maskLen = JitterDecoyLength(maskBaseLen, maxSegPayload);
-                        uint sldBadAck = unchecked(pkt.TcpAck - PolymorphicStealthCodec.NextV5BadAckDelta());
-                        byte[] fakeSldMask = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(maxSegPayload, maskLen);
+                        int maskBaseLen = Math.Min(decoyMaxPayload, Math.Max(64, sniEndRel - maskStart + 16));
+                        int maskLen = JitterDecoyLength(maskBaseLen, decoyMaxPayload);
+                        uint sldAck = canMd5 ? pkt.TcpAck : unchecked(pkt.TcpAck + NextV5FutureBadAckDelta());
+                        byte[] fakeSldMask = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(decoyMaxPayload, maskLen);
                         actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeSldMask, 0, fakeSldMask.Length,
-                            unchecked(pkt.TcpSeq + (uint)maskStart), sldBadAck, ackPshFlags, pkt.Ttl, false, ipId, false, true, pool));
+                            unchecked(pkt.TcpSeq + (uint)maskStart), sldAck, ackPshFlags, pkt.Ttl, canMd5, ipId, false, true, pool));
                         ipId += NextPhantomIpIdStep();
                     }
 
@@ -3376,6 +3495,31 @@ namespace NetPulse.Bypass
 
             if (canAddMd5)
             {
+                // Ensure any trailing EOL (0x00) padding in original TCP options is converted to NOP (0x01)
+                // so RFC 793 / RFC 2385 parsers always reach the appended Option 19 MD5 signature.
+                if (tcpHdrLen > 20)
+                {
+                    int cur = ipHdrLen + 20;
+                    int optEnd = ipHdrLen + tcpHdrLen;
+                    while (cur < optEnd)
+                    {
+                        byte kind = outPkt[cur];
+                        if (kind == 0)
+                        {
+                            for (int p = cur; p < optEnd; p++) outPkt[p] = 1;
+                            break;
+                        }
+                        if (kind == 1)
+                        {
+                            cur++;
+                            continue;
+                        }
+                        if (cur + 1 >= optEnd) break;
+                        int olen = outPkt[cur + 1];
+                        if (olen < 2 || cur + olen > optEnd) break;
+                        cur += olen;
+                    }
+                }
                 int optOff = ipHdrLen + tcpHdrLen;
                 outPkt[optOff] = 19;     // TCP MD5 Signature option
                 outPkt[optOff + 1] = 18; // Length = 18

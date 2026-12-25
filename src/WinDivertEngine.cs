@@ -405,7 +405,9 @@ namespace NetPulse.Bypass
         internal const int MaxPromotedGgcSlash24Subnets = 16;
         internal const int EcmpRehashMinRtoCount = 2;
         internal const int EcmpRehashMinElapsedMs = 650;
+        internal const int EcmpRehashPartialAckBlackholeMinElapsedMs = 1200;
         internal const int EcmpRehashActiveDeadlineMinMs = 2400;
+        internal const int EcmpRehashActiveDeadlineUnblockedMinMs = 3500;
         internal const int EcmpRehashActiveDeadlineGgcMinMs = 850;
         internal const int EcmpRehashActiveDeadlineBackoffMs = 3000;
         internal const int EcmpRehashActiveDeadlineFastAttemptsPerIp = 2;
@@ -413,6 +415,7 @@ namespace NetPulse.Bypass
         internal const int EcmpRehashDeadlineTickMs = 100;
         internal const int EcmpRehashPerIpWindowMs = 1000;
         internal const int EcmpRehashMaxPerIpPerWindow = 8;
+        internal const int LocalIspGgcIpv4ExpiryMinutes = 60;
         internal const int MaxInboundNatTcpPayload = 1460;    // Standard Ethernet MSS (zero 1448B -> 1440+8B localhost split)
         internal const int DirectGgcPostStallMinMs = 4000;
         internal const uint DirectGgcStallMaxAckAdvanceBytes = 512u; // Tolerates ~40-300B TLS 1.3 NewSessionTicket / H2 SETTINGS
@@ -440,8 +443,8 @@ namespace NetPulse.Bypass
         internal const ulong GgcQueueLength = KernelQueueLength;
         internal const ulong GgcQueueSizeBytes = KernelQueueSizeBytes;
         private const int MultiSegHelloExpirySeconds = 10;
-        internal const int CleanSplitOnlyMinutes = 3;
-        internal const int CleanSplitAlertConfirmWindowSeconds = 15;
+        internal const int CleanSplitOnlyMinutes = 15;
+        internal const int CleanSplitAlertConfirmWindowSeconds = 120;
         private const int MaxCleanSplitOnlyHosts = 512;
         private const int AutoDpiLearnMinutes = 60;
         private const int AutoDpiRstWindowMs = 2500;
@@ -493,6 +496,8 @@ namespace NetPulse.Bypass
             public bool PreemptiveContSent;
             public uint PreemptiveContEndSeq;
             public uint LastContSeq;
+            public string PartialSniPrefix;
+            public int RemainingSniBytes;
         }
 
         private struct EcmpIpWindow
@@ -525,6 +530,10 @@ namespace NetPulse.Bypass
             public int Seg2RtoCount;
             public long LastSeg1RtoTicks;
             public long LastSeg2RtoTicks;
+            public bool SawPartialAck;
+            public uint LastPartialAckSeq;
+            public int SamePartialAckCount;
+            public long LastPartialAckTicks;
             public bool IsUnescalatedGame;
             public bool ActiveDeadlineEligible;
         }
@@ -1039,6 +1048,7 @@ namespace NetPulse.Bypass
         private readonly ConcurrentDictionary<string, long> _cleanSplitOnlyHosts = new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, CleanSplitAlertState> _cleanSplitAlertTrack = new ConcurrentDictionary<string, CleanSplitAlertState>(StringComparer.OrdinalIgnoreCase);
         private readonly IpLruTable<long> _ggcHappyEyeballsIps = new IpLruTable<long>(256);
+        private readonly IpLruTable<long> _localIspGgcIpv4s = new IpLruTable<long>(256);
         private readonly ConcurrentDictionary<TelegramNatKey, TelegramNatEntry> _ggcNatTable = new ConcurrentDictionary<TelegramNatKey, TelegramNatEntry>();
         private readonly ConcurrentDictionary<ulong, PendingUnknownHello> _recentUnknownHellos = new ConcurrentDictionary<ulong, PendingUnknownHello>();
         private readonly ConcurrentDictionary<ulong, EstablishedTlsFlow> _establishedTlsFlows = new ConcurrentDictionary<ulong, EstablishedTlsFlow>();
@@ -1067,6 +1077,9 @@ namespace NetPulse.Bypass
         private long _tlsFatalAlertsObserved;
         private long _cleanSplitLearnedCount;
         private long _inboundHttpOn443DroppedCount;
+        private long _localGgcQuicBadSumInjectedCount;
+        private long _zeroCopyBulkPassthroughPackets;
+        private long _tgDeadDcFastFailsCount;
         private int _lastFastFailRstLenForTest;
         internal Func<long> UtcNowTicksOverrideForTest;
         public long EcmpRehashFastFailsCount => Interlocked.Read(ref _ecmpRehashFastFailsCount);
@@ -1076,6 +1089,9 @@ namespace NetPulse.Bypass
         internal long TlsFatalAlertsObservedForTest => Interlocked.Read(ref _tlsFatalAlertsObserved);
         internal long CleanSplitLearnedCountForTest => Interlocked.Read(ref _cleanSplitLearnedCount);
         internal long InboundHttpOn443DroppedCountForTest => Interlocked.Read(ref _inboundHttpOn443DroppedCount);
+        internal long LocalGgcQuicBadSumInjectedCountForTest => Interlocked.Read(ref _localGgcQuicBadSumInjectedCount);
+        internal long ZeroCopyBulkPassthroughPacketsForTest => Interlocked.Read(ref _zeroCopyBulkPassthroughPackets);
+        internal long TgDeadDcFastFailsCountForTest => Interlocked.Read(ref _tgDeadDcFastFailsCount);
         internal int LastFastFailRstLenForTest => Volatile.Read(ref _lastFastFailRstLenForTest);
         internal int TelegramNatEntryCountForTest => _telegramNatTable.Count;
 
@@ -1158,7 +1174,10 @@ namespace NetPulse.Bypass
         private readonly ThreadBufferPool _tgPool = new ThreadBufferPool(96, 2048);
         private readonly byte[] _tgBatchBuf = new byte[163840];
         private readonly WinDivertAddress[] _tgBatchAddrs = new WinDivertAddress[96];
+        private readonly byte[] _tgScratchSynAck = new byte[128];
         private readonly byte[] _tgScratchRst = new byte[128];
+        private readonly byte[] _tgFailFastBatchBuf = new byte[256];
+        private readonly WinDivertAddress[] _tgFailFastBatchAddrs = new WinDivertAddress[2];
         private readonly byte[] _tgScratchIcmp6 = new byte[256];
 
         public static List<byte[]> BuildVoiceDecoyBurstForTest(byte[] origBuf, int origLen, in ParsedPacket pkt)
@@ -2544,6 +2563,9 @@ namespace NetPulse.Bypass
             Interlocked.Exchange(ref _tlsFatalAlertsObserved, 0);
             Interlocked.Exchange(ref _cleanSplitLearnedCount, 0);
             Interlocked.Exchange(ref _inboundHttpOn443DroppedCount, 0);
+            Interlocked.Exchange(ref _localGgcQuicBadSumInjectedCount, 0);
+            Interlocked.Exchange(ref _zeroCopyBulkPassthroughPackets, 0);
+            Interlocked.Exchange(ref _tgDeadDcFastFailsCount, 0);
             _recentRstHostWindows.Clear();
             _ispGameThrottlingSetUtcTicks = 0;
             _telegramNatTable.Clear();
@@ -2995,31 +3017,21 @@ namespace NetPulse.Bypass
                         }
 
                         // 2. Fail-fast IPv6 Telegram DC SYNs whenever Telegram Auto-WSS NAT is active (or IPv4-only):
-                        //    unconditionally inject ICMPv6 Destination Unreachable (Code 1 Admin Prohibited + Code 0 No Route) + TCP RST|ACK
-                        //    so Windows tcpip.sys aborts immediately instead of retrying SYN over ~2060ms.
+                        //    inject SYN|ACK (0x12, Seq=S, Ack=cli_seq+1, Win=65535) immediately followed by RST|ACK (0x14, Seq=S+1, Ack=cli_seq+1)
+                        //    so Windows tcpip.sys exits SYN_SENT in 1-4ms (1 SYN) instead of retrying 5 SYNs over ~2042ms!
                         if (pkt.IsIPv6 &&
                             (pkt.TcpFlags & PacketDesyncCodec.TcpFlagSyn) != 0 &&
                             (pkt.TcpFlags & PacketDesyncCodec.TcpFlagAck) == 0 &&
                             PacketDesyncCodec.IsTelegramDcIPv6Dst(recvBuf, singleLen) &&
                             ((_telegramNatEnabled && _tgBridge.IsRunning) || !DohResolver.HasGlobalIpv6Connectivity()))
                         {
-                            bool aborted = false;
-                            int icmp1Len = PacketDesyncCodec.BuildInboundIcmpv6DestUnreachableForSynInto(recvBuf, pkt, _tgScratchIcmp6, 1);
-                            if (icmp1Len > 0 && InjectInboundPacket(h, null, _tgScratchIcmp6, icmp1Len, true, 58, ref addr))
-                            {
-                                aborted = true;
-                            }
-                            int icmp0Len = PacketDesyncCodec.BuildInboundIcmpv6DestUnreachableForSynInto(recvBuf, pkt, _tgScratchIcmp6, 0);
-                            if (icmp0Len > 0 && InjectInboundPacket(h, null, _tgScratchIcmp6, icmp0Len, true, 58, ref addr))
-                            {
-                                aborted = true;
-                            }
-                            int rstLen = PacketDesyncCodec.BuildInboundTcpRstForSynInto(recvBuf, pkt, _tgScratchRst);
-                            if (rstLen > 0 && InjectInboundPacket(h, null, _tgScratchRst, rstLen, true, 6, ref addr))
-                            {
-                                aborted = true;
-                            }
-                            if (aborted)
+                            int synAckLen, rstLen;
+                            if (PacketDesyncCodec.BuildInboundTcpSynAckAndRstForSynInto(
+                                    recvBuf, pkt, _tgScratchSynAck, out synAckLen, _tgScratchRst, out rstLen) &&
+                                InjectInboundPairBatch(h, null,
+                                    _tgScratchSynAck, synAckLen,
+                                    _tgScratchRst, rstLen,
+                                    true, ref addr, _tgFailFastBatchBuf, _tgFailFastBatchAddrs))
                             {
                                 continue;
                             }
@@ -3031,8 +3043,7 @@ namespace NetPulse.Bypass
                             !PacketDesyncCodec.IsExcludedOrPrivateIp(recvBuf, pkt) &&
                             (pkt.DstPort == 80 || pkt.DstPort == 443 || pkt.DstPort == 5222) &&
                             PacketDesyncCodec.IsTelegramDcIPv4(pkt.IPv4DstAddr) &&
-                            !PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IPv4DstAddr, pkt.DstPort) &&
-                            !TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IPv4DstAddr, pkt.DstPort))
+                            !IsBypassOwnedFlow(pkt))
                         {
                             if (HandleTelegramOutboundNat(h, recvBuf, singleLen, pkt, ref addr))
                                 continue;
@@ -3240,6 +3251,11 @@ namespace NetPulse.Bypass
             return PacketDesyncCodec.IsGoogleVideoOrCdnHost(qname) && IsGgcRaceEligibleIpv4(ipHostOrder);
         }
 
+        internal void ObserveGgcDnsReplyForTest(byte[] dnsBuf, int offset, int len, string qname, long nowTicks)
+        {
+            TryProactivelyPrePromoteGgcFromDnsReply(dnsBuf, offset, len, qname, nowTicks);
+        }
+
         private void TryProactivelyPrePromoteGgcFromDnsReply(byte[] dnsBuf, int offset, int len, string qname, long nowTicks)
         {
             if (dnsBuf == null || offset < 0 || len < 17 || offset + len > dnsBuf.Length ||
@@ -3275,6 +3291,10 @@ namespace NetPulse.Bypass
                             qname, IpAddrKey.FromIPv4(ip4), nowTicks,
                             watchdogOnly: false, synchronousSwap: false);
                     }
+                    else if (IsLocalIspGgcCandidate(qname, ip4))
+                    {
+                        RecordLocalIspGgcIpv4(ip4, nowTicks);
+                    }
                 }
                 pos += rdLen;
             }
@@ -3294,6 +3314,10 @@ namespace NetPulse.Bypass
                     PromoteGgcHappyEyeballsIpIfEligible(
                         qname, IpAddrKey.FromIPv4(ip4), nowTicks,
                         watchdogOnly: false, synchronousSwap: false);
+                }
+                else if (IsLocalIspGgcCandidate(qname, ip4))
+                {
+                    RecordLocalIspGgcIpv4(ip4, nowTicks);
                 }
             }
         }
@@ -4424,6 +4448,26 @@ namespace NetPulse.Bypass
                 NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
                 RefreshVpnSymbiosisIfNeeded(false);
 
+                // V5.1.0 Zero-Copy Fast-Path Batch Passthrough for bulk outbound TLS data:
+                // When no multi-segment ClientHellos or direct GGC tracks are active and every packet in recvBuf
+                // is outbound TCP on bypass TLS ports (non-SYN/FIN/RST, non-ClientHello), reinject recvBuf directly
+                // in one WinDivertSend/WinDivertSendEx call with ZERO Buffer.BlockCopy and ZERO ParsedPacket.TryParse!
+                if (_multiSegHelloEnds.IsEmpty && _trackedDirectGgcFlows.IsEmpty &&
+                    CanZeroCopyFastPathBulkTlsBatch(recvBuf, (int)recvLen, recvAddrs, pktCount))
+                {
+                    uint fastSent;
+                    bool fastOk = pktCount == 1
+                        ? WinDivertNative.WinDivertSend(h, recvBuf, recvLen, out fastSent, ref recvAddrs[0])
+                        : WinDivertNative.WinDivertSendEx(
+                            h, recvBuf, recvLen, out fastSent, 0,
+                            recvAddrs, (uint)(pktCount * WinDivertNative.AddressSizeBytes), IntPtr.Zero);
+                    if (fastOk)
+                    {
+                        Interlocked.Add(ref _zeroCopyBulkPassthroughPackets, pktCount);
+                        continue;
+                    }
+                }
+
                 int offset = 0;
                 _mainPassBytes = 0;
                 _mainPassCount = 0;
@@ -4556,9 +4600,7 @@ namespace NetPulse.Bypass
                         // 3. Outbound TCP (TLS ClientHello / Strictly Tracked PQ Continuation / HTTP)
                         if (pkt.Protocol == 6 && addr.Outbound)
                         {
-                            if (IsExcludedDohDest(pkt) ||
-                                PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort) ||
-                                TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort))
+                            if (IsExcludedDohDest(pkt) || IsBypassOwnedFlow(pkt))
                             {
                                 EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
                                     passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
@@ -4576,8 +4618,7 @@ namespace NetPulse.Bypass
                         // 4. Outbound UDP (QUIC :443 Version Negotiation + ICMP fallback, Adaptive Discord Voice)
                         if (pkt.Protocol == 17 && addr.Outbound)
                         {
-                            if (PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort) ||
-                                TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort))
+                            if (IsBypassOwnedFlow(pkt))
                             {
                                 EnqueueOrSendPassthroughSlice(h, null, recvBuf, pktStart, singleLen, ref addr, pktCount,
                                     passBuf, ref _mainPassBytes, passAddrs, ref _mainPassCount, passFallbackScratch);
@@ -4630,6 +4671,82 @@ namespace NetPulse.Bypass
             int plen = pkt.PayloadLength;
             if (plen < 11 || off + 6 > len) return false;
             return buf[off] == 0x16 && buf[off + 1] == 0x03 && buf[off + 5] == 0x02;
+        }
+
+        internal static bool CanZeroCopyFastPathBulkTlsBatch(
+            byte[] recvBuf, int recvLen, WinDivertAddress[] recvAddrs, int pktCount)
+        {
+            if (recvBuf == null || recvAddrs == null || pktCount <= 0 || recvLen < 40 || pktCount > recvAddrs.Length)
+                return false;
+
+            int scanOff = 0;
+            for (int i = 0; i < pktCount; i++)
+            {
+                if (!recvAddrs[i].Outbound) return false;
+                int rem = recvLen - scanOff;
+                int sLen = pktCount == 1
+                    ? recvLen
+                    : PacketDesyncCodec.DetermineBatchPacketLength(recvBuf, scanOff, rem, i == pktCount - 1);
+                if (sLen <= 0 || sLen > rem) return false;
+
+                int ver = (recvBuf[scanOff] >> 4) & 0x0F;
+                int l4Off;
+                int pktEnd;
+                if (ver == 4)
+                {
+                    if (sLen < 40) return false;
+                    // Reject IPv4 fragments (MF bit or non-zero fragment offset) so payload bytes are never parsed as TCP header
+                    if (((recvBuf[scanOff + 6] & 0x3F) != 0) || recvBuf[scanOff + 7] != 0) return false;
+                    int ihl = (recvBuf[scanOff] & 0x0F) * 4;
+                    if (ihl < 20 || ihl + 20 > sLen) return false;
+                    if (recvBuf[scanOff + 9] != 6) return false;
+                    int ipTot = ((recvBuf[scanOff + 2] & 0xFF) << 8) | (recvBuf[scanOff + 3] & 0xFF);
+                    if (ipTot < ihl + 20 || ipTot > sLen) return false;
+                    l4Off = scanOff + ihl;
+                    pktEnd = scanOff + ipTot;
+                }
+                else if (ver == 6)
+                {
+                    if (sLen < 60) return false;
+                    if (recvBuf[scanOff + 6] != 6) return false;
+                    int v6Pay = ((recvBuf[scanOff + 4] & 0xFF) << 8) | (recvBuf[scanOff + 5] & 0xFF);
+                    if (v6Pay < 20 || 40 + v6Pay > sLen) return false;
+                    l4Off = scanOff + 40;
+                    pktEnd = scanOff + 40 + v6Pay;
+                }
+                else
+                {
+                    return false;
+                }
+
+                int dstPort = ((recvBuf[l4Off + 2] & 0xFF) << 8) | (recvBuf[l4Off + 3] & 0xFF);
+                if (dstPort != 443 && dstPort != 2053 && dstPort != 2083 &&
+                    dstPort != 2087 && dstPort != 2096 && dstPort != 8443)
+                {
+                    return false;
+                }
+
+                // Reject SYN (0x02), FIN (0x01), or RST (0x04) so RTT tracking & flow teardown always run
+                if ((recvBuf[l4Off + 13] & 0x07) != 0)
+                    return false;
+
+                int tcpHdrLen = ((recvBuf[l4Off + 12] >> 4) & 0x0F) * 4;
+                if (tcpHdrLen < 20 || l4Off + tcpHdrLen > pktEnd)
+                    return false;
+
+                int payOff = l4Off + tcpHdrLen;
+                int payLen = pktEnd - payOff;
+                if (payLen >= 6 &&
+                    recvBuf[payOff] == 0x16 &&
+                    recvBuf[payOff + 1] == 0x03 &&
+                    recvBuf[payOff + 5] == 0x01)
+                {
+                    return false;
+                }
+
+                scanOff += sLen;
+            }
+            return scanOff == recvLen;
         }
 
         private static bool IsTlsFatalAlertPacket(byte[] buf, int len, ParsedPacket pkt)
@@ -4809,6 +4926,30 @@ namespace NetPulse.Bypass
             bool isSyn = (pkt.TcpFlags & PacketDesyncCodec.TcpFlagSyn) != 0 &&
                          (pkt.TcpFlags & PacketDesyncCodec.TcpFlagAck) == 0;
             bool isFin = (pkt.TcpFlags & PacketDesyncCodec.TcpFlagFin) != 0;
+
+            // Decision 5B: Dead-DC1/3/5 Handle-2 bypass — fail-fast with SYN|ACK -> RST|ACK directly from Handle 2
+            // without inserting into _telegramNatTable or churning :10810 SYN_RECEIVED (NEVER fires for DC2/DC4!).
+            if (isSyn && _tgBridge.ShouldFastFailDeadDc135InHandle2(pkt.IPv4DstAddr))
+            {
+                int synAckLen, rstLen;
+                if (PacketDesyncCodec.BuildInboundTcpSynAckAndRstForSynInto(
+                        buf, pkt, _tgScratchSynAck, out synAckLen, _tgScratchRst, out rstLen) &&
+                    InjectInboundPairBatch(h, null,
+                        _tgScratchSynAck, synAckLen,
+                        _tgScratchRst, rstLen,
+                        false, ref addr, _tgFailFastBatchBuf, _tgFailFastBatchAddrs))
+                {
+                    Interlocked.Increment(ref _tgDeadDcFastFailsCount);
+                    return true;
+                }
+            }
+            // Drop stray post-SYN|ACK non-SYN packets (e.g. pure ACK before RST|ACK) cleanly without creating a phantom NAT entry
+            if (!isSyn && !_telegramNatTable.ContainsKey(natKey) &&
+                _tgBridge.ShouldFastFailDeadDc135InHandle2(pkt.IPv4DstAddr))
+            {
+                return true;
+            }
+
             long nowTicks = CurrentUtcTicks();
 
             TelegramNatEntry entry;
@@ -4958,6 +5099,50 @@ namespace NetPulse.Bypass
             _ggcDegradedFastRstSlash24s.Clear();
             _ggcSilenceStreakBySlash24.Clear();
             _trackedDirectGgcFlows.Clear();
+            _localIspGgcIpv4s.Clear();
+        }
+
+        internal static bool IsLocalIspGgcCandidate(string host, uint ipHostOrder)
+        {
+            if (ipHostOrder == 0u || string.IsNullOrEmpty(host) || IsPrivateOrReservedIpv4(ipHostOrder))
+                return false;
+            return PacketDesyncCodec.IsGoogleVideoOrCdnHost(host) && !IsGgcRaceEligibleIpv4(ipHostOrder);
+        }
+
+        private void RecordLocalIspGgcIpv4(uint ipHostOrder, long nowTicks)
+        {
+            if (ipHostOrder == 0u || IsPrivateOrReservedIpv4(ipHostOrder) || IsGgcRaceEligibleIpv4(ipHostOrder))
+                return;
+            long ts = nowTicks > 0 ? nowTicks : CurrentUtcTicks();
+            _localIspGgcIpv4s.Put(
+                IpAddrKey.FromIPv4(ipHostOrder),
+                ts + TimeSpan.FromMinutes(LocalIspGgcIpv4ExpiryMinutes).Ticks,
+                ts);
+        }
+
+        private bool IsLocalIspGgcIpv4(uint ipHostOrder, long nowTicks)
+        {
+            if (ipHostOrder == 0u || _localIspGgcIpv4s.Count == 0 || IsGgcRaceEligibleIpv4(ipHostOrder))
+                return false;
+            long exp;
+            return _localIspGgcIpv4s.TryGet(IpAddrKey.FromIPv4(ipHostOrder), out exp, out _) && exp > nowTicks;
+        }
+
+        internal void RecordLocalIspGgcIpv4ForTest(uint ipHostOrder, long nowTicks)
+        {
+            RecordLocalIspGgcIpv4(ipHostOrder, nowTicks);
+        }
+
+        internal bool IsLocalIspGgcIpv4ForTest(uint ipHostOrder, long nowTicks)
+        {
+            return IsLocalIspGgcIpv4(ipHostOrder, nowTicks);
+        }
+
+        internal void RecordMeasuredHopsForTest(uint ipHostOrder, byte measuredHops, long nowTicks)
+        {
+            if (ipHostOrder == 0u || measuredHops == 0) return;
+            long ts = nowTicks > 0 ? nowTicks : CurrentUtcTicks();
+            _measuredHopsCache.Put(IpAddrKey.FromIPv4(ipHostOrder), measuredHops, ts);
         }
 
         private bool IsGgcHappyEyeballsIp(uint dstIpHostOrder, long nowTicks)
@@ -4974,7 +5159,7 @@ namespace NetPulse.Bypass
 
         private bool IsGgcWatchdogOnlyIpv4(uint dstIpHostOrder, long nowTicks)
         {
-            if (dstIpHostOrder == 0u || _ggcWatchdogOnlySlash24s.IsEmpty) return false;
+            if (dstIpHostOrder == 0u || !IsGgcRaceEligibleIpv4(dstIpHostOrder) || _ggcWatchdogOnlySlash24s.IsEmpty) return false;
             uint slash24 = dstIpHostOrder & 0xFFFFFF00u;
             long raceExp;
             if (!_ggcRaceRequiredSlash24s.IsEmpty && _ggcRaceRequiredSlash24s.TryGetValue(slash24, out raceExp) && raceExp > nowTicks)
@@ -4983,32 +5168,11 @@ namespace NetPulse.Bypass
             return _ggcWatchdogOnlySlash24s.TryGetValue(slash24, out wdExp) && wdExp > nowTicks;
         }
 
-        private bool HasOtherNonDegradedGgcSlash24(uint excludedSlash24, long nowTicks)
-        {
-            if (_seenHealthyGgcSlash24s.IsEmpty) return false;
-            foreach (KeyValuePair<uint, long> kv in _seenHealthyGgcSlash24s)
-            {
-                if (kv.Key == excludedSlash24 || kv.Value <= nowTicks) continue;
-                long degExp;
-                if (!_ggcDegradedFastRstSlash24s.IsEmpty &&
-                    _ggcDegradedFastRstSlash24s.TryGetValue(kv.Key, out degExp) &&
-                    degExp > nowTicks)
-                {
-                    continue;
-                }
-                return true;
-            }
-            return false;
-        }
-
         private bool IsGgcDegradedFastRstIpv4(uint dstIpHostOrder, long nowTicks)
         {
-            if (dstIpHostOrder == 0u || _ggcDegradedFastRstSlash24s.IsEmpty) return false;
-            uint slash24 = dstIpHostOrder & 0xFFFFFF00u;
-            long degExp;
-            if (!_ggcDegradedFastRstSlash24s.TryGetValue(slash24, out degExp) || degExp <= nowTicks)
-                return false;
-            return HasOtherNonDegradedGgcSlash24(slash24, nowTicks);
+            // v5.1.0: Disabled self-reinforcing 10-minute 0ms fast-RST blackout.
+            // Never blacklist any GGC /24 before dialing; EU-GGCs use Handle 4 K=6+4+4 + 2200ms silence abort.
+            return false;
         }
 
         private void RecordSeenHealthyGgcSlash24(uint dstIpHostOrder, long nowTicks)
@@ -5024,44 +5188,8 @@ namespace NetPulse.Bypass
 
         private void RecordGgcSilenceAbortForIpv4(uint dstIpHostOrder, long nowTicks)
         {
-            if (dstIpHostOrder == 0u || IsPrivateOrReservedIpv4(dstIpHostOrder)) return;
-            if (!IsGgcWatchdogOnlyIpv4(dstIpHostOrder, nowTicks)) return;
-
-            uint slash24 = dstIpHostOrder & 0xFFFFFF00u;
-            if (_ggcSilenceStreakBySlash24.Count >= 64 && !_ggcSilenceStreakBySlash24.ContainsKey(slash24))
-            {
-                EvictHalf(_ggcSilenceStreakBySlash24);
-            }
-            GgcSilenceStreakState st = _ggcSilenceStreakBySlash24.GetOrAdd(slash24, _ => new GgcSilenceStreakState());
-            long windowTicks = TimeSpan.FromMinutes(GgcSilenceStreakWindowMinutes).Ticks;
-            int streak;
-            lock (st)
-            {
-                if (st.ConsecutiveCount <= 0 || nowTicks < st.WindowStartTicks || (nowTicks - st.WindowStartTicks) > windowTicks)
-                {
-                    st.WindowStartTicks = nowTicks;
-                    st.ConsecutiveCount = 1;
-                }
-                else
-                {
-                    st.ConsecutiveCount++;
-                }
-                streak = st.ConsecutiveCount;
-            }
-
-            if (streak >= GgcSilenceStreakThreshold && HasOtherNonDegradedGgcSlash24(slash24, nowTicks))
-            {
-                long until = nowTicks + TimeSpan.FromMinutes(GgcDegradedFastRstMinutes).Ticks;
-                long prevExp;
-                bool alreadyActive = _ggcDegradedFastRstSlash24s.TryGetValue(slash24, out prevExp) && prevExp > nowTicks;
-                _ggcDegradedFastRstSlash24s[slash24] = until;
-                if (!alreadyActive)
-                {
-                    Log("GGC Fast-Failover: деградировавшая локальная подсеть " +
-                        FormatFlowIpKey(IpAddrKey.FromIPv4(slash24)) +
-                        "/24 — 0ms fast-RST на " + GgcDegradedFastRstMinutes + "м (мгновенный переход на рабочий GGC).");
-                }
-            }
+            // v5.1.0: Safe no-op — never enter a 10-minute 0ms fast-RST blackout for any GGC /24.
+            return;
         }
 
         private void RecordGgcHealthyReplyForIpv4(uint dstIpHostOrder, long nowTicks)
@@ -5114,6 +5242,9 @@ namespace NetPulse.Bypass
             if (dstIp.IsIPv6 || dstIp.Lo == 0UL) return false;
             uint ip4 = (uint)dstIp.Lo;
             if (IsPrivateOrReservedIpv4(ip4)) return false;
+            // v5.1.0: Strictly Google-ASN EU-GGCs (74.125/16, 209.85.128/17, 173.194/16, 87.245.192/18);
+            // local ISP-hosted GGCs stay 100% direct 0ms on Handle 1 (plus native HTTP/3 FAKE_QUIC_BADSUM)!
+            if (!IsGgcRaceEligibleIpv4(ip4)) return false;
             if (!PacketDesyncCodec.IsGoogleVideoOrCdnHost(host)) return false;
 
             uint slash24 = ip4 & 0xFFFFFF00u;
@@ -5186,7 +5317,7 @@ namespace NetPulse.Bypass
                 {
                     Log("GGC Happy-Eyeballs: промотирована подсеть " +
                         FormatFlowIpKey(IpAddrKey.FromIPv4(slash24)) + "/24 (" + host +
-                        ") — K=6+4+4 параллельная гонка портов (0ms RST).");
+                        ") — K=3+3 параллельная гонка портов (1400ms watchdog).");
                 }
             }
 
@@ -5259,6 +5390,13 @@ namespace NetPulse.Bypass
             return BuildDynamicGgcRaceCaptureFilter(bridgePort, SnapshotPromotedGgcSlash24Prefixes(nowTicks));
         }
 
+        internal bool PromoteGgcHappyEyeballsIpIfEligibleForTest(string host, uint dstIpHostOrder, long nowTicks, bool watchdogOnly = false)
+        {
+            return PromoteGgcHappyEyeballsIpIfEligible(
+                host, IpAddrKey.FromIPv4(dstIpHostOrder), nowTicks,
+                watchdogOnly: watchdogOnly, synchronousSwap: false, deferHandleSwap: true);
+        }
+
         internal void PromoteGgcHappyEyeballsIpv4ForTest(uint dstIpHostOrder, long nowTicks, bool watchdogOnly = false)
         {
             if (dstIpHostOrder == 0u || IsPrivateOrReservedIpv4(dstIpHostOrder)) return;
@@ -5311,6 +5449,7 @@ namespace NetPulse.Bypass
         {
             TrackedDirectGgcFlow flow;
             if (!_trackedDirectGgcFlows.TryRemove(flowKey, out flow)) return;
+            if (!IsGgcRaceEligibleIpv4(flow.DstIpHostOrder)) return;
 
             long pendingTicks = Interlocked.Read(ref flow.PendingPostTicks);
             if (pendingTicks != 0 &&
@@ -5331,8 +5470,7 @@ namespace NetPulse.Bypass
         {
             if (pkt.IsIPv6 || pkt.Protocol != 6 || pkt.DstPort != 443) return false;
             if (GgcRaceBridge.IsOwnedUpstreamPort(pkt.SrcPort) ||
-                PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IPv4DstAddr, pkt.DstPort) ||
-                TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IPv4DstAddr, pkt.DstPort))
+                IsBypassOwnedFlow(pkt))
             {
                 return false;
             }
@@ -5438,8 +5576,7 @@ namespace NetPulse.Bypass
                             if (_ggcBridge.IsRunning &&
                                 pkt.DstPort == 443 &&
                                 !GgcRaceBridge.IsOwnedUpstreamPort(pkt.SrcPort) &&
-                                !PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IPv4DstAddr, pkt.DstPort) &&
-                                !TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IPv4DstAddr, pkt.DstPort))
+                                !IsBypassOwnedFlow(pkt))
                             {
                                 if (HandleGgcOutboundNat(h, recvBuf, singleLen, pkt, ggcPool, ggcBatchBuf, ggcBatchAddrs, ref addr))
                                     continue;
@@ -5710,6 +5847,9 @@ namespace NetPulse.Bypass
             Interlocked.Exchange(ref _tlsFatalAlertsObserved, 0);
             Interlocked.Exchange(ref _cleanSplitLearnedCount, 0);
             Interlocked.Exchange(ref _inboundHttpOn443DroppedCount, 0);
+            Interlocked.Exchange(ref _localGgcQuicBadSumInjectedCount, 0);
+            Interlocked.Exchange(ref _zeroCopyBulkPassthroughPackets, 0);
+            Interlocked.Exchange(ref _tgDeadDcFastFailsCount, 0);
             _recentRstHostWindows.Clear();
             _ispGameThrottlingSetUtcTicks = 0;
             GameBypassAutoTriggered = false;
@@ -6194,6 +6334,12 @@ namespace NetPulse.Bypass
             }
         }
 
+        internal string GetPendingHelloHostForTest(in ParsedPacket pkt)
+        {
+            PendingUnknownHello h;
+            return _recentUnknownHellos.TryGetValue(BuildFlowKey(pkt), out h) ? h.Host : null;
+        }
+
         internal bool InspectOutboundTcpForTest(byte[] buf, int recvLen, in ParsedPacket pkt)
         {
             WinDivertAddress dummyAddr = default(WinDivertAddress);
@@ -6424,6 +6570,9 @@ namespace NetPulse.Bypass
                 PendingUnknownHello snap = kv.Value;
                 if (!snap.ActiveDeadlineEligible || snap.IsUnescalatedGame || snap.DeadlineTicks <= 0 || nowTicks < snap.DeadlineTicks)
                     continue;
+                // Do NOT kill a healthy partial-ACKed flow while it is recovering cleanly in-order!
+                if (snap.SawPartialAck && snap.SamePartialAckCount < 2)
+                    continue;
                 if (!string.IsNullOrEmpty(snap.Host) &&
                     (PacketDesyncCodec.IsPureDomesticDomain(snap.Host) ||
                      PacketDesyncCodec.IsAntiCheatDomain(snap.Host)))
@@ -6435,6 +6584,7 @@ namespace NetPulse.Bypass
                     continue;
 
                 if (!removed.ActiveDeadlineEligible || removed.IsUnescalatedGame ||
+                    (removed.SawPartialAck && removed.SamePartialAckCount < 2) ||
                     removed.DeadlineTicks <= 0 || nowTicks < removed.DeadlineTicks)
                     continue;
 
@@ -6804,7 +6954,7 @@ namespace NetPulse.Bypass
             }
 
             byte alertDesc = (buf != null && pkt.PayloadOffset + 6 < len) ? buf[pkt.PayloadOffset + 6] : (byte)0;
-            bool eligibleAlert = alertDesc == 0x0A || alertDesc == 0x32;
+            bool eligibleAlert = alertDesc == 0x0A || alertDesc == 0x28 || alertDesc == 0x2F || alertDesc == 0x32;
             string ipStr = FormatFlowIpKey(pending.DstIp);
             bool learnedNow = false;
             if (eligibleAlert && !IsProtectedFromCleanSplitOnly(pending.Host, pending.DstIp, nowTicks))
@@ -6841,7 +6991,7 @@ namespace NetPulse.Bypass
             }
             Log("TLS Fatal Alert (0x" + alertDesc.ToString("X2") + ") от " +
                 (string.IsNullOrEmpty(pending.Host) ? ipStr : pending.Host) +
-                (learnedNow ? " — подтверждено (2x), включён чистый split (3m, Rot=0)." : "."));
+                (learnedNow ? " — подтверждено (2x), включён чистый split (" + CleanSplitOnlyMinutes + "m, Rot=0)." : "."));
         }
 
         private void ObserveInboundServerHello(in ParsedPacket pkt, long nowTicks)
@@ -6928,20 +7078,29 @@ namespace NetPulse.Bypass
                     if (dstIp4 != 0u && !IsPrivateOrReservedIpv4(dstIp4))
                     {
                         RecordSeenHealthyGgcSlash24(dstIp4, nowTicks);
-                        if (!IsGgcHappyEyeballsIp(dstIp4, nowTicks))
+                        // v5.1.0: Local ISP-GGCs (!IsGgcRaceEligibleIpv4) are recorded into _localIspGgcIpv4s for native
+                        // HTTP/3 FAKE_QUIC_BADSUM & AutoTTL TCP fallback, and stay 100% direct 0ms on Handle 1!
+                        if (IsGgcRaceEligibleIpv4(dstIp4))
                         {
-                            if ((Interlocked.Increment(ref _hotMapInsertTick) & 63) == 0 && _trackedDirectGgcFlows.Count >= DirectGgcTrackedFlowMaxCount)
+                            if (!IsGgcHappyEyeballsIp(dstIp4, nowTicks))
                             {
-                                EvictOldestHalfBy(_trackedDirectGgcFlows, f => f.EstablishedTicks, DirectGgcTrackedFlowMaxCount / 2);
+                                if ((Interlocked.Increment(ref _hotMapInsertTick) & 63) == 0 && _trackedDirectGgcFlows.Count >= DirectGgcTrackedFlowMaxCount)
+                                {
+                                    EvictOldestHalfBy(_trackedDirectGgcFlows, f => f.EstablishedTicks, DirectGgcTrackedFlowMaxCount / 2);
+                                }
+                                _trackedDirectGgcFlows[revKey] = new TrackedDirectGgcFlow
+                                {
+                                    Host = pending.Host,
+                                    DstIpHostOrder = dstIp4,
+                                    EstablishedTicks = nowTicks,
+                                    PendingPostTicks = 0,
+                                    PendingPostAck = 0
+                                };
                             }
-                            _trackedDirectGgcFlows[revKey] = new TrackedDirectGgcFlow
-                            {
-                                Host = pending.Host,
-                                DstIpHostOrder = dstIp4,
-                                EstablishedTicks = nowTicks,
-                                PendingPostTicks = 0,
-                                PendingPostAck = 0
-                            };
+                        }
+                        else
+                        {
+                            RecordLocalIspGgcIpv4(dstIp4, nowTicks);
                         }
                     }
                 }
@@ -7070,9 +7229,16 @@ namespace NetPulse.Bypass
 
         private void ObserveInboundTcpRst(in ParsedPacket pkt, long nowTicks)
         {
-            if (!pkt.IsIPv6 && pkt.DstPort > 0)
+            if (pkt.DstPort > 0)
             {
-                PolymorphicStealthCodec.NotifyExternalPortReuseOrRst(pkt.DstPort, pkt.IPv4SrcAddr, pkt.SrcPort);
+                if (!pkt.IsIPv6)
+                {
+                    PolymorphicStealthCodec.NotifyExternalPortReuseOrRst(pkt.DstPort, pkt.IPv4SrcAddr, pkt.SrcPort);
+                }
+                else
+                {
+                    PolymorphicStealthCodec.NotifyExternalPortReuseOrRstV6(pkt.DstPort, pkt.IPv6SrcAddrHi, pkt.IPv6SrcAddrLo, pkt.SrcPort);
+                }
             }
             ulong revKey = BuildReverseFlowKey(pkt);
             if (!_synSentTicksByFlow.IsEmpty)
@@ -7255,8 +7421,7 @@ namespace NetPulse.Bypass
             uint b0 = (ip >> 24) & 0xFF;
             uint b1 = (ip >> 16) & 0xFF;
             uint b2 = (ip >> 8) & 0xFF;
-            // Google / YouTube / Shorts GGC & ISP cache subnets (incl. 95.181.16.0/20, 172.253.*, 192.178.*, 216.239.32/19, 208.117.224/19)
-            if (b0 == 95 && b1 == 181 && b2 >= 16 && b2 <= 31) return true;
+            // Google / YouTube / Shorts GGC subnets (172.253.*, 192.178.*, 216.239.32/19, 208.117.224/19, etc.; local ISP-GGCs are dynamically learned!)
             if (b0 == 142 && (b1 == 250 || b1 == 251)) return true;
             if (b0 == 172 && (b1 == 217 || b1 == 253)) return true;
             if (b0 == 192 && b1 == 178) return true;
@@ -7355,10 +7520,13 @@ namespace NetPulse.Bypass
             uint b0 = (ip >> 24) & 0xFF;
             uint b1 = (ip >> 16) & 0xFF;
             uint b2 = (ip >> 8) & 0xFF;
-            // Yandex (77.88.0.0/18, 5.255.255.0/24, 87.250.250.0/24, 213.180.193.0/24)
+            // Yandex (77.88.0.0/18, 5.255.255.0/24, 37.9.64.0/18, 87.250.224.0/19, 93.158.128.0/18, 141.8.134.0/24, 213.180.193.0/24)
             if (b0 == 77 && b1 == 88 && b2 <= 63) return true;
             if (b0 == 5 && b1 == 255 && b2 == 255) return true;
-            if (b0 == 87 && b1 == 250 && b2 == 250) return true;
+            if (b0 == 37 && b1 == 9 && b2 >= 64 && b2 <= 127) return true;
+            if (b0 == 87 && b1 == 250 && b2 >= 224) return true;
+            if (b0 == 93 && b1 == 158 && b2 >= 128 && b2 <= 191) return true;
+            if (b0 == 141 && b1 == 8 && b2 == 134) return true;
             if (b0 == 213 && b1 == 180 && b2 == 193) return true;
             // VK (87.240.128.0/18, 95.142.192.0/20)
             if (b0 == 87 && b1 == 240 && b2 >= 128 && b2 <= 191) return true;
@@ -7376,9 +7544,16 @@ namespace NetPulse.Bypass
 
         private bool ShouldBlockQuicForDestination(byte[] buf, int recvLen, in ParsedPacket pkt)
         {
-            long nowTicks = DateTime.UtcNow.Ticks;
-            if (IsAntiCheatIp(pkt, nowTicks) || IsPureDomesticIp(pkt, nowTicks))
+            long nowTicks = CurrentUtcTicks();
+            if (IsAntiCheatIp(pkt, nowTicks))
                 return false;
+            // Local ISP-GGCs use native HTTP/3 FAKE_QUIC_BADSUM (never blocked with VN+ICMP!)
+            if (!pkt.IsIPv6 && IsLocalIspGgcIpv4(pkt.IPv4DstAddr, nowTicks))
+                return false;
+            // Check Google-ASN EU-GGCs & known Google/Discord/strict-TSPU QUIC destinations ABOVE IsPureDomesticIp
+            // so EU-GGCs ALWAYS get <0.2ms VN+ICMP fast-fallback (never raw-leaked!).
+            if (!pkt.IsIPv6 && IsGgcRaceEligibleIpv4(pkt.IPv4DstAddr))
+                return true;
             if (DohResolver.IsStrictTspuDestination(buf, recvLen, pkt.IsIPv6))
                 return true;
             if (DohResolver.IsBypassTargetDestination(buf, recvLen, pkt.IsIPv6))
@@ -7389,6 +7564,8 @@ namespace NetPulse.Bypass
                 return true;
             if (pkt.IsIPv6 && IsKnownGoogleOrDiscordQuicIpv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo))
                 return true;
+            if (IsPureDomesticIp(pkt, nowTicks))
+                return false;
 
             // v4.2 Ultra-Low-Latency QUIC Fast-Fallback: block QUIC Initial (<0.2ms batched VN + ICMP fallback to TCP)
             // for ALL non-domestic, non-anti-cheat, non-dedicated-game foreign destinations on any non-clean TSPU ISP!
@@ -7407,10 +7584,20 @@ namespace NetPulse.Bypass
             return false;
         }
 
+        private static bool IsBypassOwnedFlow(in ParsedPacket pkt)
+        {
+            if (!pkt.IsIPv6)
+            {
+                return PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IPv4DstAddr, pkt.DstPort) ||
+                       TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IPv4DstAddr, pkt.DstPort);
+            }
+            return PolymorphicStealthCodec.IsBypassOwnedLocalPortV6(pkt.SrcPort, pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo, pkt.DstPort) ||
+                   TelegramWssFront.IsBypassOwnedLocalPortV6(pkt.SrcPort, pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo, pkt.DstPort);
+        }
+
         private bool HandleOutboundTcp(byte[] buf, int recvLen, in ParsedPacket pkt, ref WinDivertAddress addr)
         {
-            if (PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort) ||
-                TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort))
+            if (IsBypassOwnedFlow(pkt))
             {
                 return false;
             }
@@ -7529,7 +7716,35 @@ namespace NetPulse.Bypass
                 }
                 else
                 {
-                    sniAbs = PacketDesyncCodec.FindSniSpanInContinuation(buf, off, plen, out sni);
+                    if (hasSegState &&
+                        segState.RemainingSniBytes > 0 &&
+                        pkt.TcpSeq == segState.Seg1EndSeq &&
+                        plen >= segState.RemainingSniBytes)
+                    {
+                        int rem = segState.RemainingSniBytes;
+                        bool validTail = true;
+                        for (int k = 0; k < rem; k++)
+                        {
+                            int c = buf[off + k] & 0xFF;
+                            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                      (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+                            if (!ok) { validTail = false; break; }
+                        }
+                        if (validTail)
+                        {
+                            string tail = System.Text.Encoding.ASCII.GetString(buf, off, rem);
+                            string reconstructed = ((segState.PartialSniPrefix ?? string.Empty) + tail).ToLowerInvariant();
+                            if (reconstructed.Length >= 4 && reconstructed.IndexOf('.') > 0)
+                            {
+                                sni = reconstructed;
+                                sniAbs = new int[] { off, off + rem };
+                            }
+                        }
+                    }
+                    if (sniAbs == null)
+                    {
+                        sniAbs = PacketDesyncCodec.FindSniSpanInContinuation(buf, off, plen, out sni);
+                    }
                 }
 
                 if (!string.IsNullOrEmpty(sni) && PacketDesyncCodec.IsDiscordHost(sni))
@@ -7652,9 +7867,10 @@ namespace NetPulse.Bypass
                 bool withinRetryWindow = !hasPrevPending || prevPending.SentTicks == 0 ||
                     (nowTicks - prevPending.SentTicks) <= TimeSpan.FromSeconds(15).Ticks;
 
-                // Partial-ACK Seg-1 tail retransmit: !isClientHello whose Seq falls strictly inside Seg 1 [StartSeq..Seg1EndSeq)
+                // Partial-ACK Seg-1 tail retransmit: !isClientHello whose Seq falls strictly inside Seg 1 (StartSeq..Seg1EndSeq)
                 bool isPartialAckSeg1Retransmit = isContinuation && hasSegState && withinRetryWindow &&
                     hasPrevPending && prevPending.SentTicks != 0 &&
+                    SeqGreaterThan(pkt.TcpSeq, segState.StartSeq) &&
                     SeqLessThan(pkt.TcpSeq, segState.Seg1EndSeq);
 
                 // Continuation Seg-2/Seg-3 retransmit: !isClientHello >= Seg1EndSeq whose Seq falls below HighWaterSeq or repeats ContSeq/Cont2Seq
@@ -7663,6 +7879,14 @@ namespace NetPulse.Bypass
                     ((hasSegState && SeqLessThan(pkt.TcpSeq, segState.HighWaterSeq)) ||
                      (prevPending.ContSeq != 0 && prevPending.ContSeq == pkt.TcpSeq) ||
                      (prevPending.Cont2Seq != 0 && prevPending.Cont2Seq == pkt.TcpSeq));
+
+                // Partial-ACK mid-Seg-2/Seg-3 tail retransmit: server ACKed inside Seg 2/3 (NOT a full segment-boundary RTO)
+                bool isPartialAckContRetransmit = isContRetransmit && hasSegState &&
+                    pkt.TcpSeq != segState.Seg1EndSeq &&
+                    pkt.TcpSeq != prevPending.ContSeq &&
+                    pkt.TcpSeq != prevPending.Cont2Seq;
+
+                bool isPartialAckRetransmit = isPartialAckSeg1Retransmit || isPartialAckContRetransmit;
 
                 bool isRetransmit = withinRetryWindow &&
                     ((hasPrevSeq && prevSeq == pkt.TcpSeq) ||
@@ -7679,6 +7903,12 @@ namespace NetPulse.Bypass
                     bool isMultiSeg = (seg1TotalAnnounced > plen && recLen <= 16384);
                     uint seg1End = unchecked(pkt.TcpSeq + (uint)plen);
                     uint totalEnd = unchecked(pkt.TcpSeq + (uint)seg1TotalAnnounced);
+                    string partialSniPrefix = null;
+                    int remainingSniBytes = 0;
+                    if (isMultiSeg)
+                    {
+                        TlsDpiSplitter.TryExtractPartialTlsSniPrefix(buf, off, plen, out partialSniPrefix, out remainingSniBytes);
+                    }
                     MultiSegHelloState existingSeg;
                     bool keepPrevHighWater = _multiSegHelloEnds.TryGetValue(flowKey, out existingSeg) &&
                         existingSeg.StartSeq == pkt.TcpSeq &&
@@ -7696,7 +7926,9 @@ namespace NetPulse.Bypass
                             ? PacketDesyncCodec.ComputePreemptiveContEndSeq(
                                 pkt.TcpSeq, plen, seg1TotalAnnounced, PacketDesyncCodec.ActiveMaxTcpSegmentPayload)
                             : 0u,
-                        LastContSeq = keepPrevHighWater ? existingSeg.LastContSeq : 0u
+                        LastContSeq = keepPrevHighWater ? existingSeg.LastContSeq : 0u,
+                        PartialSniPrefix = partialSniPrefix,
+                        RemainingSniBytes = remainingSniBytes
                     };
                 }
 
@@ -7708,9 +7940,9 @@ namespace NetPulse.Bypass
                     IsAutoLearnedIp(pkt, nowTicks);
                 bool isPassthroughGame = !string.IsNullOrEmpty(effectiveSni) && PacketDesyncCodec.IsPassthroughGameDomain(effectiveSni);
                 bool cleanSplitOnly = IsCleanSplitOnly(effectiveSni, dstIpKey, nowTicks);
-                if (cleanSplitOnly && isRetransmit)
+                if (cleanSplitOnly && isRetransmit && !isPartialAckRetransmit)
                 {
-                    // Auto-revert cleanSplitOnly immediately on retransmit and re-enable full decoys on this very retry!
+                    // Auto-revert cleanSplitOnly immediately on full-segment retransmit and re-enable full decoys on this very retry!
                     ClearCleanSplitOnly(effectiveSni, dstIpKey);
                     cleanSplitOnly = false;
                 }
@@ -7772,6 +8004,29 @@ namespace NetPulse.Bypass
                         }
                     }
 
+                    if (isPartialAckRetransmit)
+                    {
+                        // Partial-ACK loss recovery on game flow: clean untouched in-order passthrough (0 decoys, 0 reverse split!)
+                        PruneRecentUnknownHellosIfNeeded(nowTicks);
+                        uint preservedGamePartSeq = (hasPrevPending && prevPending.LastSeq != 0) ? prevPending.LastSeq : pkt.TcpSeq;
+                        TrackLastClientHelloSeq(flowKey, preservedGamePartSeq, nowTicks);
+                        _recentUnknownHellos[flowKey] = new PendingUnknownHello
+                        {
+                            Host = effectiveSni,
+                            HostKey = hostKey,
+                            DstIp = dstIpKey,
+                            LastSeq = preservedGamePartSeq,
+                            SentTicks = nowTicks,
+                            FirstSentTicks = hasPrevPending && prevPending.FirstSentTicks > 0 ? prevPending.FirstSentTicks : nowTicks,
+                            SawPartialAck = true,
+                            LastPartialAckSeq = pkt.TcpSeq,
+                            SamePartialAckCount = 1,
+                            LastPartialAckTicks = nowTicks,
+                            IsUnescalatedGame = false
+                        };
+                        return false;
+                    }
+
                     PruneRecentUnknownHellosIfNeeded(nowTicks);
                     uint preservedEscSeq = (isContinuation && hasPrevPending && prevPending.LastSeq != 0) ? prevPending.LastSeq : pkt.TcpSeq;
                     TrackLastClientHelloSeq(flowKey, preservedEscSeq, nowTicks);
@@ -7803,6 +8058,7 @@ namespace NetPulse.Bypass
                 int effRttMs = hasMeasuredRtt ? measuredRttMs : EcmpRehashDefaultRttMs;
                 long segDedupTicks = Math.Max(150L, (long)effRttMs) * TimeSpan.TicksPerMillisecond;
                 long minElapsedTicks = Math.Max((long)EcmpRehashMinElapsedMs, 4L * (long)effRttMs) * TimeSpan.TicksPerMillisecond;
+                long partialBlackholeMinElapsedTicks = Math.Max((long)EcmpRehashPartialAckBlackholeMinElapsedMs, 5L * (long)effRttMs) * TimeSpan.TicksPerMillisecond;
 
                 int prevSeg1Rto = hasPrevPending ? prevPending.Seg1RtoCount : 0;
                 int prevSeg2Rto = hasPrevPending ? prevPending.Seg2RtoCount : 0;
@@ -7813,7 +8069,37 @@ namespace NetPulse.Bypass
                 long nextSeg1RtoTicks = prevSeg1RtoTicks;
                 long nextSeg2RtoTicks = prevSeg2RtoTicks;
 
-                if (isRetransmit)
+                bool nextSawPartialAck = hasPrevPending && withinRetryWindow && prevPending.SawPartialAck;
+                uint nextLastPartialAckSeq = (hasPrevPending && withinRetryWindow) ? prevPending.LastPartialAckSeq : 0u;
+                int nextSamePartialAckCount = (hasPrevPending && withinRetryWindow) ? prevPending.SamePartialAckCount : 0;
+                long nextLastPartialAckTicks = (hasPrevPending && withinRetryWindow) ? prevPending.LastPartialAckTicks : 0L;
+
+                if (isPartialAckRetransmit)
+                {
+                    // Decision 4: Partial-ACK proves server received head of ClientHello (NOT a dead TSPU blade!).
+                    // Do NOT increment Seg1RtoCount/Seg2RtoCount; track repeated stalls of the exact same partial-ACK tail
+                    // so 1-packet loss on AWS/CloudFront/COS recovers cleanly in 1 RTT with 0 ECMP-Rehash, while a genuine
+                    // Blade-B blackhole (same tail repeating >= 2x over >= max(1200ms, 5*RTT)) still triggers ECMP-Rehash!
+                    bool samePartialSeq = nextSawPartialAck && nextLastPartialAckSeq == pkt.TcpSeq;
+                    if (samePartialSeq)
+                    {
+                        bool dupPartial = nextLastPartialAckTicks > 0 && nowTicks >= nextLastPartialAckTicks &&
+                            (nowTicks - nextLastPartialAckTicks) < segDedupTicks;
+                        if (!dupPartial)
+                        {
+                            nextSamePartialAckCount = Math.Max(1, nextSamePartialAckCount) + 1;
+                            nextLastPartialAckTicks = nowTicks;
+                        }
+                    }
+                    else
+                    {
+                        nextSawPartialAck = true;
+                        nextLastPartialAckSeq = pkt.TcpSeq;
+                        nextSamePartialAckCount = 1;
+                        nextLastPartialAckTicks = nowTicks;
+                    }
+                }
+                else if (isRetransmit)
                 {
                     if (isContRetransmit)
                     {
@@ -7842,6 +8128,10 @@ namespace NetPulse.Bypass
                     nextSeg2Rto = 0;
                     nextSeg1RtoTicks = 0L;
                     nextSeg2RtoTicks = 0L;
+                    nextSawPartialAck = false;
+                    nextLastPartialAckSeq = 0u;
+                    nextSamePartialAckCount = 0;
+                    nextLastPartialAckTicks = 0L;
                 }
 
                 int maxSegRtoCount = Math.Max(nextSeg1Rto, nextSeg2Rto);
@@ -7851,17 +8141,21 @@ namespace NetPulse.Bypass
                 long flowElapsedTicks = nowTicks >= firstFlowTicks ? (nowTicks - firstFlowTicks) : 0L;
 
                 bool isGgcRacerOwned = !pkt.IsIPv6 && GgcRaceBridge.IsRacerActivePort(pkt.SrcPort);
-                bool willTriggerRtoFastFail = !isGgcRacerOwned && isRetransmit && hasPrevPending &&
-                    maxSegRtoCount >= EcmpRehashMinRtoCount &&
-                    flowElapsedTicks >= minElapsedTicks;
-                if (isRetransmit && !isGgcRacerOwned && !willTriggerRtoFastFail)
+                bool willTriggerPartialBlackholeRehash = !isGgcRacerOwned && isPartialAckRetransmit && hasPrevPending &&
+                    nextSamePartialAckCount >= 2 &&
+                    flowElapsedTicks >= partialBlackholeMinElapsedTicks;
+                bool willTriggerRtoFastFail = willTriggerPartialBlackholeRehash ||
+                    (!isGgcRacerOwned && isRetransmit && !isPartialAckRetransmit && hasPrevPending &&
+                     maxSegRtoCount >= EcmpRehashMinRtoCount &&
+                     flowElapsedTicks >= minElapsedTicks);
+                if (isRetransmit && !isPartialAckRetransmit && !isGgcRacerOwned && !willTriggerRtoFastFail)
                 {
                     PromoteGgcHappyEyeballsIpIfEligible(effectiveSni, dstIpKey, nowTicks);
                 }
 
-                // NetPulse V5.0.0 RTT-Aware ECMP-Rehash Fast-Fail:
-                // Fires on silent bad TSPU blades when >= 2 RTOs (including partial-ACK [S0+5..L] tail retransmits)
-                // AND >= max(650ms, 4 * effRttMs) elapsed with no ServerHello; skipped on GgcRaceBridge owned upstream ports.
+                // NetPulse V5.1.0 RTT-Aware ECMP-Rehash Fast-Fail:
+                // Fires on silent bad TSPU blades when >= 2 full-segment RTOs (& >= max(650ms, 4*RTT)) OR when an identical
+                // partial-ACK tail stalls >= 2x over >= max(1200ms, 5*RTT); skipped on GgcRaceBridge owned upstream ports.
                 if (willTriggerRtoFastFail)
                 {
                     long prevFlowRehash;
@@ -7934,7 +8228,7 @@ namespace NetPulse.Bypass
                 uint preservedHelloSeq = (isContinuation && hasPrevPending && prevPending.LastSeq != 0) ? prevPending.LastSeq : pkt.TcpSeq;
                 uint savedContSeq = hasPrevPending ? prevPending.ContSeq : 0u;
                 uint savedCont2Seq = hasPrevPending ? prevPending.Cont2Seq : 0u;
-                if (isContinuation && !isPartialAckSeg1Retransmit)
+                if (isContinuation && !isPartialAckRetransmit)
                 {
                     if (savedContSeq == 0 || savedContSeq == pkt.TcpSeq)
                         savedContSeq = pkt.TcpSeq;
@@ -7948,13 +8242,15 @@ namespace NetPulse.Bypass
                     : candidateNextSeq;
                 bool isGoogleVideoHost = PacketDesyncCodec.IsGoogleVideoOrCdnHost(effectiveSni);
                 bool isPromotedGgc = !pkt.IsIPv6 && IsGgcHappyEyeballsIp(pkt.IPv4DstAddr, nowTicks);
+                bool isKnownBlockedOrTspuHost = isGoogleVideoHost || isAutoLearned ||
+                    (!string.IsNullOrEmpty(effectiveSni) && PacketDesyncCodec.IsStrictTspuTargetHost(effectiveSni)) ||
+                    DohResolver.IsStrictTspuDestination(buf, recvLen, pkt.IsIPv6) ||
+                    (!pkt.IsIPv6 && IsKnownGoogleOrDiscordQuicIpv4(pkt.IPv4DstAddr)) ||
+                    (pkt.IsIPv6 && IsKnownGoogleOrDiscordQuicIpv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo));
                 bool activeDeadlineEligible = !isGgcRacerOwned;
                 if (activeDeadlineEligible && string.IsNullOrEmpty(effectiveSni))
                 {
-                    activeDeadlineEligible =
-                        DohResolver.IsStrictTspuDestination(buf, recvLen, pkt.IsIPv6) ||
-                        (!pkt.IsIPv6 && IsKnownGoogleOrDiscordQuicIpv4(pkt.IPv4DstAddr)) ||
-                        (pkt.IsIPv6 && IsKnownGoogleOrDiscordQuicIpv6(pkt.IPv6DstAddrHi, pkt.IPv6DstAddrLo));
+                    activeDeadlineEligible = isKnownBlockedOrTspuHost;
                 }
                 int consecDeadlines;
                 bool backedOffIp = _ecmpConsecutiveDeadlineByIp.TryGet(dstIpKey, out consecDeadlines, out _) &&
@@ -7963,7 +8259,9 @@ namespace NetPulse.Bypass
                     ? Math.Max((long)EcmpRehashActiveDeadlineBackoffMs, 8L * (long)effRttMs)
                     : ((isGoogleVideoHost && !isPromotedGgc)
                         ? Math.Max((long)EcmpRehashActiveDeadlineGgcMinMs, 5L * (long)effRttMs)
-                        : Math.Max((long)EcmpRehashActiveDeadlineMinMs, 6L * (long)effRttMs));
+                        : (isKnownBlockedOrTspuHost
+                            ? Math.Max((long)EcmpRehashActiveDeadlineMinMs, 6L * (long)effRttMs)
+                            : Math.Max((long)EcmpRehashActiveDeadlineUnblockedMinMs, 8L * (long)effRttMs)));
                 long deadlineTicks = (hasPrevPending && prevPending.DeadlineTicks > 0 && withinRetryWindow && prevPending.ActiveDeadlineEligible)
                     ? prevPending.DeadlineTicks
                     : (activeDeadlineEligible ? (firstFlowTicks + activeDeadlineMs * TimeSpan.TicksPerMillisecond) : 0L);
@@ -7993,6 +8291,10 @@ namespace NetPulse.Bypass
                     Seg2RtoCount = nextSeg2Rto,
                     LastSeg1RtoTicks = nextSeg1RtoTicks,
                     LastSeg2RtoTicks = nextSeg2RtoTicks,
+                    SawPartialAck = nextSawPartialAck,
+                    LastPartialAckSeq = nextLastPartialAckSeq,
+                    SamePartialAckCount = nextSamePartialAckCount,
+                    LastPartialAckTicks = nextLastPartialAckTicks,
                     IsUnescalatedGame = false,
                     ActiveDeadlineEligible = activeDeadlineEligible
                 };
@@ -8001,9 +8303,7 @@ namespace NetPulse.Bypass
                     ArmEcmpDeadlineTimerIfNeeded();
                 }
 
-                // PQ Seg-2 double-decoy guard: suppress continuation decoys on initial PQ Seg 2 (even when SNI is present)
-                // because Seg 1 already sent preemptive decoys covering [S0+L1..PreemptiveContEndSeq);
-                // still re-emit fresh opaque decoys on isContRetransmit or partial-ACK Seg-1 tail retransmits!
+                // PQ Seg-2 double-decoy guard & partial-ACK clean in-order passthrough
                 bool suppressContFakes = false;
                 if (isContinuation && hasSegState)
                 {
@@ -8018,12 +8318,34 @@ namespace NetPulse.Bypass
                     _multiSegHelloEnds[flowKey] = segState;
                 }
 
-                // Single Unified Phantom-Shift L4 for ALL non-domestic TLS ClientHellos (incl. isSniLessMultiSeg PQ Seg 1) & PQ continuations.
-                // RTO #1 re-emits fresh opaque non-TLS decoys with jittered dual-label cut (ZERO strategy rotation!).
+                // Decision 4: On partial-ACK retransmit (when not triggering Blade-B blackhole ECMP-Rehash),
+                // emit CLEAN UNTOUCHED IN-ORDER PASSTHROUGH (0 decoys, 0 reverse micro-splits!) so 1-packet loss on
+                // AWS/CloudFront/COS recovers in 1 RTT with zero 0x32 decode_error and zero ECMP-Rehash spam!
+                if (isPartialAckRetransmit)
+                {
+                    return false;
+                }
+
+                // Single Unified Phantom-Shift V5.1 (TCP-MD5 Option 19 + Dual-Label Reverse Split, Rot=0) for ALL non-domestic TLS.
+                // Local ISP-GGCs additionally receive AutoTTL(hops-2) lead decoy; Google-ASN EU-GGCs (hops>=13) receive 1x Google-SNI FakeTLS decoy.
+                byte autoTtlTls, measuredHopsTls;
+                LookupAutoTtlAndHops(pkt, out autoTtlTls, out measuredHopsTls);
+                bool isEuGgcTls = !pkt.IsIPv6 && IsGgcRaceEligibleIpv4(pkt.IPv4DstAddr) &&
+                    (isGoogleVideoHost || isPromotedGgc);
+                bool isLocalIspGgcTls = !isEuGgcTls && !pkt.IsIPv6 &&
+                    ((isGoogleVideoHost && !IsPrivateOrReservedIpv4(pkt.IPv4DstAddr)) ||
+                     IsLocalIspGgcIpv4(pkt.IPv4DstAddr, nowTicks));
+                if (isLocalIspGgcTls && isGoogleVideoHost && !IsPrivateOrReservedIpv4(pkt.IPv4DstAddr))
+                {
+                    // Cold-start learning: populate _localIspGgcIpv4s immediately on ClientHello #1 (even if DNS was OS-cached/DoH)
+                    RecordLocalIspGgcIpv4(pkt.IPv4DstAddr, nowTicks);
+                }
+
                 Volatile.Write(ref _lastEvaluatedStrategy, (int)KernelTlsStrategy.ExactSeqNoAckFlagSplit);
                 PacketDesyncCodec.BuildPhantomShiftTlsInto(
                     buf, recvLen, pkt, isContinuation, sniAbs, effectiveSni, _mainPool,
-                    suppressContFakes, jitterMid: isRetransmit, omitFakes: cleanSplitOnly);
+                    suppressContFakes, jitterMid: isRetransmit, omitFakes: cleanSplitOnly,
+                    measuredHops: measuredHopsTls, isLocalIspGgc: isLocalIspGgcTls, isEuGgc: isEuGgcTls);
 
                 if (_mainPool.ActionList.Count > 0)
                 {
@@ -8109,8 +8431,7 @@ namespace NetPulse.Bypass
             List<byte[]> capturedGameDecoys, long nowTicksOverride, out VoiceUdpActionKind voiceAction, ref WinDivertAddress addr)
         {
             voiceAction = VoiceUdpActionKind.PassthroughImmediate;
-            if (PolymorphicStealthCodec.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort) ||
-                TelegramWssFront.IsBypassOwnedLocalPort(pkt.SrcPort, pkt.IsIPv6 ? 0u : pkt.IPv4DstAddr, pkt.DstPort))
+            if (IsBypassOwnedFlow(pkt))
             {
                 return false;
             }
@@ -8118,18 +8439,33 @@ namespace NetPulse.Bypass
             int plen = pkt.PayloadLength;
             if (plen <= 0 || off + plen > recvLen) return false;
 
-            // 1. Verified QUIC Initial Long Header on UDP:443 for bypass targets ->
-            //    Skip ONLY on genuinely clean ISPs (IsCleanIsp == true && !DirectQuicBlocked). On any TSPU ISP,
-            //    inject batched inbound RFC 9000 QUIC Version Negotiation (0x00000000) + ICMP Port Unreachable in a
-            //    SINGLE WinDivertSendEx syscall (<0.2ms, zero redundant checksum pass) so Chrome/Yandex/msquic
-            //    switch to desynced TCP HTTP/2 immediately instead of hanging 250-600ms on QUIC Happy Eyeballs!
+            // 1. Verified QUIC Initial Long Header on UDP:443:
+            //    - Local ISP-GGCs (_localIspGgcIpv4s): unlock native HTTP/3 by prepending 1x RFC 9001 QUIC v1 Initial
+            //      with intentionally corrupted UDP checksum (UDPChecksum=false, valid IP checksum, full TTL) + real QUIC Initial untouched!
+            //    - EU-GGCs & other foreign TSPU targets: inject batched inbound RFC 9000 QUIC Version Negotiation (0x00000000)
+            //      + ICMP Port Unreachable (<0.2ms) so browsers fall back to desynced TCP immediately.
             if (pkt.DstPort == 443)
             {
                 IspTopologyProfile activeProfile = IspStrategyCore.ActiveProfile;
                 if ((activeProfile != null && activeProfile.IsCleanIsp && !activeProfile.DirectQuicBlocked) ||
                     IsExcludedDohDest(pkt) ||
-                    !PacketDesyncCodec.IsQuicInitial(buf, off, plen) ||
-                    !ShouldBlockQuicForDestination(buf, recvLen, pkt))
+                    !PacketDesyncCodec.IsQuicInitial(buf, off, plen))
+                {
+                    return false;
+                }
+
+                long quicNowTicks = nowTicksOverride > 0 ? nowTicksOverride : CurrentUtcTicks();
+                if (!pkt.IsIPv6 && IsLocalIspGgcIpv4(pkt.IPv4DstAddr, quicNowTicks))
+                {
+                    if (SendLocalIspGgcFakeQuicBadSumAndReal(buf, recvLen, pkt, ref addr))
+                    {
+                        Interlocked.Increment(ref _localGgcQuicBadSumInjectedCount);
+                        return true;
+                    }
+                    return false;
+                }
+
+                if (!ShouldBlockQuicForDestination(buf, recvLen, pkt))
                 {
                     return false;
                 }
@@ -8874,6 +9210,73 @@ namespace NetPulse.Bypass
             }
         }
 
+        internal byte[] BuildLocalGgcQuicFakeForTest(byte[] buf, int recvLen, in ParsedPacket pkt, out bool fakeAddrUdpChecksumFlag)
+        {
+            fakeAddrUdpChecksumFlag = false;
+            if (buf == null || pkt.IsIPv6 || pkt.Protocol != 17 || pkt.DstPort != 443 ||
+                !PacketDesyncCodec.IsQuicInitial(buf, pkt.PayloadOffset, pkt.PayloadLength))
+            {
+                return null;
+            }
+            byte[] fakeQuicPayload = PolymorphicStealthCodec.BuildPolymorphicQuicInitial("max.ru");
+            byte ttl = pkt.Ttl >= 32 ? pkt.Ttl : (byte)128;
+            int fakeLen = PacketDesyncCodec.BuildUdpPacketFromOriginalInto(
+                buf, pkt, fakeQuicPayload, fakeQuicPayload.Length, ttl, 1, _mainScratchPkt, corruptUdpChecksum: true);
+            if (fakeLen <= 0) return null;
+            byte[] copy = new byte[fakeLen];
+            Buffer.BlockCopy(_mainScratchPkt, 0, copy, 0, fakeLen);
+            fakeAddrUdpChecksumFlag = false; // Safeguard #3: UDPChecksum MUST be false on fakeAddr so corrupted UDP csum is preserved!
+            return copy;
+        }
+
+        private bool SendLocalIspGgcFakeQuicBadSumAndReal(byte[] origBuf, int origLen, in ParsedPacket pkt, ref WinDivertAddress baseAddr)
+        {
+            IntPtr h = _handle;
+            if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue || !_running)
+                return false;
+
+            byte[] fakeQuicPayload = PolymorphicStealthCodec.BuildPolymorphicQuicInitial("max.ru");
+            byte ttl = pkt.Ttl >= 32 ? pkt.Ttl : (byte)128;
+            int fakeLen = PacketDesyncCodec.BuildUdpPacketFromOriginalInto(
+                origBuf, pkt, fakeQuicPayload, fakeQuicPayload.Length, ttl, 1, _mainScratchPkt, corruptUdpChecksum: true);
+            if (fakeLen <= 0)
+                return false;
+
+            // Safeguard #3: Preserve the intentionally corrupted UDP checksum on the wire!
+            // IPChecksum = true (valid IPv4 checksum computed by BuildUdpPacketFromOriginalInto),
+            // UDPChecksum = false (bit 23 cleared; NO WinDivertHelperCalcChecksums call!).
+            WinDivertAddress fakeAddr = baseAddr;
+            fakeAddr.Outbound = true;
+            fakeAddr.Impostor = false;
+            fakeAddr.IPv6 = false;
+            fakeAddr.IPChecksum = true;
+            fakeAddr.TCPChecksum = false;
+            fakeAddr.UDPChecksum = false;
+
+            FlushMainPassthroughBatch();
+
+            if (origLen > 0 && fakeLen + origLen <= _mainBatchBuf.Length && _mainBatchAddrs.Length >= 2)
+            {
+                Buffer.BlockCopy(_mainScratchPkt, 0, _mainBatchBuf, 0, fakeLen);
+                Buffer.BlockCopy(origBuf, 0, _mainBatchBuf, fakeLen, origLen);
+                _mainBatchAddrs[0] = fakeAddr;
+                _mainBatchAddrs[1] = baseAddr;
+
+                uint sentBatch;
+                if (WinDivertNative.WinDivertSendEx(
+                    h, _mainBatchBuf, (uint)(fakeLen + origLen), out sentBatch, 0,
+                    _mainBatchAddrs, (uint)(2 * WinDivertNative.AddressSizeBytes), IntPtr.Zero))
+                {
+                    return true;
+                }
+            }
+
+            uint sentFake, sentReal;
+            WinDivertNative.WinDivertSend(h, _mainScratchPkt, (uint)fakeLen, out sentFake, ref fakeAddr);
+            WinDivertAddress realAddr = baseAddr;
+            return WinDivertNative.WinDivertSend(h, origBuf, (uint)origLen, out sentReal, ref realAddr);
+        }
+
         internal int BuildQuicRejectPairForTest(byte[] buf, int recvLen, in ParsedPacket pkt, out byte[] vnPacket, out byte[] icmpPacket)
         {
             vnPacket = null;
@@ -9093,6 +9496,11 @@ namespace NetPulse.Bypass
         private static bool SeqLessThan(uint a, uint b)
         {
             return (int)(a - b) < 0;
+        }
+
+        private static bool SeqGreaterThan(uint a, uint b)
+        {
+            return (int)unchecked(a - b) > 0;
         }
 
         public static string FormatWinDivertErrorForTest(int code) => DescribeWin32Error(code);

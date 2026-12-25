@@ -29,7 +29,7 @@ namespace NetPulse.Bypass
     /// </summary>
     public sealed class WintunHybridEngine : IDisposable
     {
-        public const string EngineVersion = "5.0.0";
+        public const string EngineVersion = "5.1.0";
         public static string GetEngineVersion() { return EngineVersion; }
 
         public const string AdapterName = "NetPulse Tunnel";
@@ -1362,8 +1362,10 @@ namespace NetPulse.Bypass
             if (b0 == 77 && b1 == 88) return true;
             if (b0 == 213 && b1 == 180 && b2 >= 192) return true;
             if (b0 == 5 && b1 == 255 && b2 >= 192) return true;
+            if (b0 == 37 && b1 == 9 && b2 >= 64 && b2 <= 127) return true;
             if (b0 == 87 && b1 == 250 && b2 >= 224) return true;
             if (b0 == 93 && b1 == 158 && b2 >= 128 && b2 <= 191) return true;
+            if (b0 == 141 && b1 == 8 && b2 == 134) return true;
             if (b0 == 89 && b1 == 169) return true;
             if (b0 == 130 && b1 == 193 && b2 >= 32 && b2 <= 63) return true;
             // VK / Mail.ru / Selectel RU

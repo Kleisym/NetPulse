@@ -212,6 +212,76 @@ namespace NetPulse.Bypass
             return null;
         }
 
+        /// <summary>
+        /// Extracts a partial SNI hostname prefix when a multi-segment TLS ClientHello's SNI extension (0x0000)
+        /// starts in Seg 1 and its declared host_name spans past <paramref name="offset"/> + <paramref name="len"/>.
+        /// Returns false when the SNI is complete inside Seg 1, absent, or malformed.
+        /// </summary>
+        public static bool TryExtractPartialTlsSniPrefix(byte[] buf, int offset, int len, out string prefix, out int remainingBytes)
+        {
+            prefix = null;
+            remainingBytes = 0;
+            int pos, extEnd, limit;
+            if (!TryGetExtensionsBounds(buf, offset, len, out pos, out extEnd, out limit)) return false;
+
+            int bufEnd = offset + len;
+            int recLen = ((buf[offset + 3] & 0xFF) << 8) | (buf[offset + 4] & 0xFF);
+            if (recLen < 40 || recLen > 16384) return false;
+            int declaredRecEnd = offset + 5 + recLen;
+            if (declaredRecEnd <= bufEnd) return false;
+
+            while (pos + 4 <= extEnd)
+            {
+                int extType = ((buf[pos] & 0xFF) << 8) | (buf[pos + 1] & 0xFF);
+                int extLen = ((buf[pos + 2] & 0xFF) << 8) | (buf[pos + 3] & 0xFF);
+                pos += 4;
+
+                if (extType == 0x0000)
+                {
+                    int declaredExtEnd = pos + extLen;
+                    if (declaredExtEnd > declaredRecEnd) return false;
+                    int availEnd = Math.Min(extEnd, declaredExtEnd);
+                    if (availEnd - pos < 5) return false;
+
+                    int listLen = ((buf[pos] & 0xFF) << 8) | (buf[pos + 1] & 0xFF);
+                    int p = pos + 2;
+                    int declaredListEnd = p + listLen;
+                    if (listLen < 3 || declaredListEnd > declaredExtEnd) return false;
+
+                    while (p + 3 <= availEnd)
+                    {
+                        int nameType = buf[p] & 0xFF;
+                        int nameLen = ((buf[p + 1] & 0xFF) << 8) | (buf[p + 2] & 0xFF);
+                        p += 3;
+                        if (nameType == 0 && nameLen >= 2 && nameLen <= 253 && p + nameLen <= declaredListEnd)
+                        {
+                            if (p + nameLen <= bufEnd) return false;
+                            for (int i = p; i < bufEnd; i++)
+                            {
+                                int c = buf[i] & 0xFF;
+                                bool valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                                          || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+                                if (!valid) return false;
+                            }
+                            int availBytes = bufEnd - p;
+                            prefix = availBytes > 0
+                                ? Encoding.ASCII.GetString(buf, p, availBytes).ToLowerInvariant()
+                                : string.Empty;
+                            remainingBytes = (p + nameLen) - bufEnd;
+                            return remainingBytes > 0;
+                        }
+                        if (p + nameLen > availEnd) break;
+                        p += nameLen;
+                    }
+                    return false;
+                }
+
+                if (pos + extLen > extEnd) break;
+                pos += extLen;
+            }
+            return false;
+        }
+
         private static bool IsGreaseValue(int val)
         {
             return (val & 0x0F0F) == 0x0A0A && ((val >> 8) & 0xFF) == (val & 0xFF);
