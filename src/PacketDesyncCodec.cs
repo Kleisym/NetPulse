@@ -3272,6 +3272,57 @@ namespace NetPulse.Bypass
             return true;
         }
 
+        /// <summary>
+        /// Parses an RFC 1035 DNS response header and Question #1 with full section counts and TC flag.
+        /// </summary>
+        public static bool TryInspectDnsReplyHeaderEx(byte[] buf, int offset, int len,
+            out ushort txId, out ushort flags, out int rcode, out bool truncated,
+            out ushort anCount, out ushort nsCount, out ushort arCount,
+            out string qname, out ushort qtype, out ushort qclass)
+        {
+            txId = 0;
+            flags = 0;
+            rcode = -1;
+            truncated = false;
+            anCount = 0;
+            nsCount = 0;
+            arCount = 0;
+            qname = null;
+            qtype = 0;
+            qclass = 0;
+
+            if (!TryParseDnsQuestionCore(buf, offset, len, false, out txId, out flags, out qname, out qtype, out qclass))
+                return false;
+
+            rcode = flags & 0x0F;
+            truncated = (flags & 0x0200) != 0;
+            anCount = ParsedPacket.ReadUInt16Be(buf, offset + 6);
+            nsCount = ParsedPacket.ReadUInt16Be(buf, offset + 8);
+            arCount = ParsedPacket.ReadUInt16Be(buf, offset + 10);
+            return true;
+        }
+
+        /// <summary>
+        /// Identifies bare NSDI/ISP forged NXDOMAIN replies (RCODE==3, ANCOUNT==0, NSCOUNT==0, QCLASS==IN).
+        /// Intentionally ignores ARCOUNT so EDNS0 OPT-echoed forged NXDOMAIN (ARCOUNT==1) is caught identically
+        /// while genuine authoritative NXDOMAIN replies carrying an RFC 2308 SOA (NSCOUNT&gt;=1) return false.
+        /// </summary>
+        public static bool IsBareFakeNxDomainReply(byte[] buf, int offset, int len,
+            out ushort txId, out string qname, out ushort qtype)
+        {
+            ushort flags, anCount, nsCount, arCount, qclass;
+            int rcode;
+            bool truncated;
+            if (!TryInspectDnsReplyHeaderEx(buf, offset, len,
+                out txId, out flags, out rcode, out truncated,
+                out anCount, out nsCount, out arCount,
+                out qname, out qtype, out qclass))
+            {
+                return false;
+            }
+            return rcode == 3 && anCount == 0 && nsCount == 0 && qclass == 1;
+        }
+
         private static bool TryParseDnsQuestionCore(byte[] buf, int offset, int len, bool expectQuery,
             out ushort txId, out ushort flags, out string qname, out ushort qtype, out ushort qclass)
         {

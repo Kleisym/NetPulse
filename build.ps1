@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $OutExe = Join-Path $DistDir "NetPulse.exe"
-$OutZip = Join-Path $DistDir "NetPulse-v4.0.0-Portable.zip"
+$OutZip = Join-Path $DistDir "NetPulse-v4.1.0-Portable.zip"
 $GuideTxt = Join-Path $DistDir "HOW_TO_USE_RU.txt"
 $Manifest = Join-Path $SrcDir "app.manifest"
 $AppIcon = Join-Path $SrcDir "netpulse.ico"
@@ -54,7 +54,7 @@ if (Test-Path $LegacyLockedDir) {
     }
 }
 
-foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip", "NetPulse-v6.6.0-Portable.zip", "NetPulse-v6.7.0-Portable.zip", "NetPulse-v7.0.0-Portable.zip", "NetPulse-v2.0.0-Portable.zip", "NetPulse-v2.1.0-Portable.zip", "NetPulse-v2.1.1-Portable.zip", "NetPulse-v2.1.2-Portable.zip", "NetPulse-v2.1.3-Portable.zip", "NetPulse-v2.2.1-Portable.zip", "NetPulse-v2.2.2-Portable.zip", "NetPulse-v2.3.0-Portable.zip", "NetPulse-v2.3.1-Portable.zip", "NetPulse-v2.3.2-Portable.zip", "NetPulse-v2.3.3-Portable.zip", "NetPulse-v2.3.4-Portable.zip", "NetPulse-v2.3.5-Portable.zip", "NetPulse-v2.4.0-Portable.zip", "NetPulse-v2.4.1-Portable.zip", "NetPulse-v2.5.0-Portable.zip", "NetPulse-v2.5.1-Portable.zip", "NetPulse-v2.5.2-Portable.zip", "NetPulse-v2.5.3-Portable.zip", "NetPulse-v2.5.4-Portable.zip", "NetPulse-v2.5.5-Portable.zip", "NetPulse-v2.5.6-Portable.zip", "NetPulse-v2.5.7-Portable.zip", "NetPulse-v2.5.8-Portable.zip", "NetPulse-v3.0.0-Portable.zip", "NetPulse-v3.0.1-Portable.zip", "NetPulse-v3.1.0-Portable.zip", "NetPulse-v3.2.1-Portable.zip", "NetPulse-v3.3.0-Portable.zip", "NetPulse-v3.4.0-Portable.zip", "NetPulse-v3.5.0-Portable.zip", "NetPulse-v3.5.1-Portable.zip", "NetPulse-v3.5.2-Portable.zip")) {
+foreach ($oldArtifact in @("NetBypass.exe", "NetBypass-Portable.zip", "NetBypass.stage.exe", "NetPulse.stage.exe", "NetPulse-v6.3.0-Portable.zip", "NetPulse-v6.4.0-Portable.zip", "NetPulse-v6.5.0-Portable.zip", "NetPulse-v6.5.1-Portable.zip", "NetPulse-v6.6.0-Portable.zip", "NetPulse-v6.7.0-Portable.zip", "NetPulse-v7.0.0-Portable.zip", "NetPulse-v2.0.0-Portable.zip", "NetPulse-v2.1.0-Portable.zip", "NetPulse-v2.1.1-Portable.zip", "NetPulse-v2.1.2-Portable.zip", "NetPulse-v2.1.3-Portable.zip", "NetPulse-v2.2.1-Portable.zip", "NetPulse-v2.2.2-Portable.zip", "NetPulse-v2.3.0-Portable.zip", "NetPulse-v2.3.1-Portable.zip", "NetPulse-v2.3.2-Portable.zip", "NetPulse-v2.3.3-Portable.zip", "NetPulse-v2.3.4-Portable.zip", "NetPulse-v2.3.5-Portable.zip", "NetPulse-v2.4.0-Portable.zip", "NetPulse-v2.4.1-Portable.zip", "NetPulse-v2.5.0-Portable.zip", "NetPulse-v2.5.1-Portable.zip", "NetPulse-v2.5.2-Portable.zip", "NetPulse-v2.5.3-Portable.zip", "NetPulse-v2.5.4-Portable.zip", "NetPulse-v2.5.5-Portable.zip", "NetPulse-v2.5.6-Portable.zip", "NetPulse-v2.5.7-Portable.zip", "NetPulse-v2.5.8-Portable.zip", "NetPulse-v3.0.0-Portable.zip", "NetPulse-v3.0.1-Portable.zip", "NetPulse-v3.1.0-Portable.zip", "NetPulse-v3.2.1-Portable.zip", "NetPulse-v3.3.0-Portable.zip", "NetPulse-v3.4.0-Portable.zip", "NetPulse-v3.5.0-Portable.zip", "NetPulse-v3.5.1-Portable.zip", "NetPulse-v3.5.2-Portable.zip", "NetPulse-v4.0.0-Portable.zip")) {
     $p = Join-Path $DistDir $oldArtifact
     if (Test-Path $p) {
         try {
@@ -98,6 +98,7 @@ $SrcFiles = @(
     (Join-Path $SrcDir "IspFingerprinter.cs"),
     (Join-Path $SrcDir "TlsDpiSplitter.cs"),
     (Join-Path $SrcDir "DohResolver.cs"),
+    (Join-Path $SrcDir "LocalAuthoritativeDns.cs"),
     (Join-Path $SrcDir "TelegramWssFront.cs"),
     (Join-Path $SrcDir "L3RelayManager.cs"),
     (Join-Path $SrcDir "BypassProxyEngine.cs"),
@@ -203,7 +204,7 @@ function Invoke-NetPulseCompile {
 $StageExe = Join-Path $DistDir "NetPulse.stage.exe"
 if (Test-Path $StageExe) { Remove-Item -Force $StageExe -ErrorAction SilentlyContinue }
 
-Write-Host "Compiling clean standalone single-file NetPulse.exe v4.0.0.0 (requireAdministrator, zero UPX/obfuscation)..."
+Write-Host "Compiling clean standalone single-file NetPulse.exe v4.1.0.0 (requireAdministrator, zero UPX/obfuscation)..."
 Invoke-NetPulseCompile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe" -Files $SrcFiles
 
 if (Test-Path $OutExe) {
@@ -237,20 +238,20 @@ $FileInfo = Get-Item $OutExe
 $Sha256 = Get-Sha256Hex $OutExe
 Write-Host "Successfully built: $($FileInfo.FullName) ($($FileInfo.Length) bytes, SHA256=$Sha256)"
 
-# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v4.0.0 Phantom-Shift L4
+# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v4.1.0 Phantom-Shift L4
 $GuideLines = @(
     "======================================================================",
-    "  NetPulse v4.0.0 — Phantom-Shift L4 (0ms · 100% Локальный DNS)",
+    "  NetPulse v4.1.0 — Phantom-Shift L4 (0ms · Локальный Auth NS DNS)",
     "  (1 файл .exe · YouTube · Shorts · SoundCloud · Discord · TG · Игры)",
     "======================================================================",
     "",
-    "NetPulse 4.0.0 (NetPulse.exe) — ультралёгкая утилита в одном файле для",
-    "Windows с интерактивным вращающимся 3D-кубом и единым оригинальным",
-    "протоколом ядра Phantom-Shift L4 (0 мс оверхеда, без ротации чужих",
-    "стратегий, без переподключений, без сторонних DNS/DoH-серверов и",
-    "без WARP).",
+    "NetPulse 4.1.0 (NetPulse.exe) — ультралёгкая утилита в одном файле для",
+    "Windows с интерактивным вращающимся 3D-кубом, единым оригинальным",
+    "протоколом ядра Phantom-Shift L4 (0 мс оверхеда) и встроенным",
+    "локальным авторитативным DNS-спасением без единого стороннего",
+    "DNS/DoH-сервера и без WARP.",
     "",
-    "Главное в NetPulse 4.0.0:",
+    "Главное в NetPulse 4.1.0:",
     "  • Единый протокол Phantom-Shift L4 (0ms) + ECMP-Rehash Fast-Fail:",
     "    - Полностью устранены ложные TLS Fatal Alert (0x32/0x0A), штормы",
     "      ротации стратегий и переоткрытие фильтров во время работы;",
@@ -260,18 +261,19 @@ $GuideLines = @(
     "      0 мс задержки в играх и на всех российских сервисах;",
     "    - При запуске ядерных античитов (EAC, BattlEye, Vanguard, EA AC)",
     "      автоматически переключается на Lean Wintun с возвратом после игры.",
-    "  • 100% Системный (локальный) DNS — ноль сторонних DNS/DoH:",
-    "    - NetPulse не обращается ни к каким чужим DNS/DoH-серверам и не",
-    "      перехватывает системный UDP/TCP:53;",
-    "    - Примечание: если ваш провайдер подменяет ответы DNS на уровне",
-    "      роутера (NXDOMAIN для www.youtube.com), включите встроенный",
-    "      Secure DNS в настройках браузера или Windows — NetPulse этому",
-    "      не мешает.",
+    "  • Локальный (Auth NS) DNS — ноль сторонних DNS/DoH-серверов:",
+    "    - Обычные, российские, локальные и игровые DNS-запросы проходят",
+    "      напрямую через системный DNS с задержкой 0 мс;",
+    "    - Если провайдер или НСДИ подменяет ответ на пустой поддельный",
+    "      NXDOMAIN или заглушку, NetPulse автоматически перехватывает",
+    "      подделку и получает подлинный адрес напрямую у официальных",
+    "      корневых и авторитативных NS-серверов домена (IANA Root -> TLD",
+    "      -> Auth NS) — без ручной настройки DNS в браузере или Windows.",
     "  • YouTube, Shorts, SoundCloud, Discord (текст + голос) и Telegram:",
     "    - Прозрачный мост Telegram WSS с бережным пулом и защитой от",
     "      ложных разрывов соединений;",
     "    - Полноценный обход Discord Voice UDP (0 мс на аудиопакетах SRTP).",
-    "  • Низкое потребление ресурсов в режиме 24/7 (<40 потоков, <60 МБ RAM):",
+    "  • Низкое потребление ресурсов в режиме 24/7 (<45 потоков, <65 МБ RAM):",
     "    - Минимум фоновых потоков и дескрипторов, 0.0% нагрузки UI в трее.",
     "  • Ускорение игр, локальный замер пинга и симбиоз с VPN:",
     "    - Измерение задержки до активного игрового сервера или локального",
@@ -284,7 +286,7 @@ $GuideLines = @(
     "БЫСТРЫЙ СТАРТ (3 ШАГА)",
     "----------------------------------------------------------------------",
     "1. Запустите NetPulse.exe от имени администратора.",
-    "2. Ничего настраивать не нужно — защита и ускорение включатся сами.",
+    "2. Ничего настраивать не нужно — защита, DNS и ускорение включатся сами.",
     "3. Сверните окно в системный трей возле часов:",
     "   - Левый клик — открыть окно NetPulse;",
     "   - Правый клик — тёмное меню управления (вкл/выкл, проверка связи,",
@@ -297,7 +299,7 @@ $GuideLines = @(
 [System.IO.File]::WriteAllText($GuideTxt, ($GuideLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Successfully generated guide: $GuideTxt"
 
-# Package NetPulse-v4.0.0-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
+# Package NetPulse-v4.1.0-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
 if (Test-Path $OutZip) {
     Remove-Item -Force $OutZip
 }

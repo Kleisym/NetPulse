@@ -76,7 +76,7 @@ namespace NetPulse.Bypass
         private static readonly long GgcSiblingAliveTtlTicks = TimeSpan.FromSeconds(GgcSiblingAliveTtlSeconds).Ticks;
         private static readonly long DiscordAddressTtlTicks = TimeSpan.FromMinutes(30).Ticks;
 
-        public const string LocalSystemDnsLabel = "Системный (локальный)";
+        public const string LocalSystemDnsLabel = "Локальный (Auth NS)";
         public static string LastActiveProvider => LocalSystemDnsLabel;
         public static bool RoutineNetworkChangeFlushesOsDns => false;
 
@@ -409,12 +409,30 @@ namespace NetPulse.Bypass
             }
             catch { }
 
-            if (raw == null || raw.Length == 0)
-                return new IPAddress[0];
-
             bool keepLocal = PacketDesyncCodec.IsPureDomesticDomain(clean) ||
                              PacketDesyncCodec.IsLocalOnlyHostname(clean);
-            IPAddress[] filtered = keepLocal ? raw : FilterPublicUnicastIps(raw);
+            IPAddress[] filtered = (raw != null && raw.Length > 0)
+                ? (keepLocal ? raw : FilterPublicUnicastIps(raw))
+                : new IPAddress[0];
+
+            if (filtered.Length == 0 &&
+                !keepLocal &&
+                !PacketDesyncCodec.IsAntiCheatDomain(clean) &&
+                !PacketDesyncCodec.IsNcsiOrConnectivityDomain(clean))
+            {
+                LocalAuthResult auth = LocalAuthoritativeDns.Resolve(clean, 1, 3500);
+                if (auth != null && auth.Status == LocalAuthStatus.SuccessIps &&
+                    auth.Addresses != null && auth.Addresses.Length > 0)
+                {
+                    filtered = FilterPublicUnicastIps(auth.Addresses);
+                    if (filtered.Length > 0)
+                    {
+                        StoreLocalCache(clean, filtered, ClampWireReplyTtlSeconds((int)auth.TtlSeconds));
+                        return filtered;
+                    }
+                }
+            }
+
             if (filtered.Length == 0)
                 return new IPAddress[0];
 
@@ -524,6 +542,7 @@ namespace NetPulse.Bypass
             TcpReachableRttV4.Clear();
             TcpSubnetRttV4.Clear();
             PopPenaltyCounts.Clear();
+            LocalAuthoritativeDns.ClearCaches();
         }
 
         [DllImport("dnsapi.dll", EntryPoint = "DnsFlushResolverCache", SetLastError = true)]
@@ -538,6 +557,7 @@ namespace NetPulse.Bypass
 
         internal static void PruneAllCachesPeriodic()
         {
+            try { LocalAuthoritativeDns.PruneCaches(); } catch { }
             if (Cache.IsEmpty && AddressCache.IsEmpty && DiscordAddressCache.IsEmpty)
                 return;
             try { PruneAddressCaches(NowUtcTicks()); } catch { }
@@ -1396,54 +1416,146 @@ namespace NetPulse.Bypass
 
         public static byte[] BuildDnsARecordWire(byte[] queryWire, string domain, IPAddress[] ips, uint ttlSeconds)
         {
-            if (queryWire == null || queryWire.Length < 17 || ips == null || ips.Length == 0) return null;
+            if (queryWire == null) return null;
+            return BuildDnsIpReplyWire(queryWire, 0, queryWire.Length, ips, 1, ttlSeconds);
+        }
 
-            int qEnd = 12;
-            while (qEnd < queryWire.Length)
+        public static byte[] BuildDnsIpReplyWire(byte[] queryWire, IPAddress[] ips, ushort qtype, uint ttlSeconds)
+        {
+            if (queryWire == null) return null;
+            return BuildDnsIpReplyWire(queryWire, 0, queryWire.Length, ips, qtype, ttlSeconds);
+        }
+
+        /// <summary>
+        /// Builds an RFC 1035 DNS NOERROR wire reply containing up to 8 A (qtype=1) or AAAA (qtype=28) records
+        /// using NAME=0xC00C compression pointer echoing the original Question section.
+        /// </summary>
+        public static byte[] BuildDnsIpReplyWire(
+            byte[] queryWire, int queryOffset, int queryLen,
+            IPAddress[] ips, ushort qtype, uint ttlSeconds)
+        {
+            if (queryWire == null || queryOffset < 0 || queryLen < 17 ||
+                queryOffset + queryLen > queryWire.Length || ips == null || ips.Length == 0)
+                return null;
+            if (qtype != 1 && qtype != 28)
+                return null;
+
+            int end = queryOffset + queryLen;
+            int qEnd = queryOffset + 12;
+            while (qEnd < end)
             {
                 int l = queryWire[qEnd++] & 0xFF;
                 if (l == 0) break;
-                if (l > 63 || qEnd + l > queryWire.Length) return null;
+                if (l > 63 || qEnd + l > end) return null;
                 qEnd += l;
             }
-            if (qEnd + 4 > queryWire.Length) return null;
+            if (qEnd + 4 > end) return null;
             int questionEnd = qEnd + 4;
+            int qWireLen = questionEnd - queryOffset;
 
-            var v4List = new List<byte[]>(4);
-            for (int i = 0; i < ips.Length && v4List.Count < 4; i++)
+            AddressFamily wantedFamily = (qtype == 28) ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork;
+            int expectedBytes = (qtype == 28) ? 16 : 4;
+            var selected = new List<byte[]>(8);
+            for (int i = 0; i < ips.Length && selected.Count < 8; i++)
             {
-                if (ips[i] != null && ips[i].AddressFamily == AddressFamily.InterNetwork)
-                    v4List.Add(ips[i].GetAddressBytes());
+                if (ips[i] != null && ips[i].AddressFamily == wantedFamily)
+                {
+                    byte[] raw = ips[i].GetAddressBytes();
+                    if (raw.Length == expectedBytes)
+                        selected.Add(raw);
+                }
             }
-            if (v4List.Count == 0) return null;
+            if (selected.Count == 0) return null;
 
-            using (var ms = new MemoryStream(questionEnd + v4List.Count * 16))
+            uint clampedTtl = (uint)ClampWireReplyTtlSeconds((int)ttlSeconds);
+            using (var ms = new MemoryStream(qWireLen + selected.Count * (12 + expectedBytes)))
             {
-                ms.Write(queryWire, 0, questionEnd);
+                ms.Write(queryWire, queryOffset, qWireLen);
                 byte[] buf = ms.GetBuffer();
-                buf[2] = 0x81;
-                buf[3] = 0x80;
-                buf[4] = 0x00; buf[5] = 0x01;
-                buf[6] = (byte)((v4List.Count >> 8) & 0xFF);
-                buf[7] = (byte)(v4List.Count & 0xFF);
+                buf[2] = 0x81; // QR=1, RD=1
+                buf[3] = 0x80; // RA=1, RCODE=0 (NOERROR)
+                buf[4] = 0x00; buf[5] = 0x01; // QDCOUNT=1
+                buf[6] = (byte)((selected.Count >> 8) & 0xFF);
+                buf[7] = (byte)(selected.Count & 0xFF);
                 buf[8] = 0x00; buf[9] = 0x00;
                 buf[10] = 0x00; buf[11] = 0x00;
 
-                ms.Position = questionEnd;
-                foreach (byte[] ip4 in v4List)
+                ms.Position = qWireLen;
+                for (int i = 0; i < selected.Count; i++)
                 {
+                    byte[] ipBytes = selected[i];
                     ms.WriteByte(0xC0); ms.WriteByte(0x0C);
-                    ms.WriteByte(0x00); ms.WriteByte(0x01);
-                    ms.WriteByte(0x00); ms.WriteByte(0x01);
-                    ms.WriteByte((byte)((ttlSeconds >> 24) & 0xFF));
-                    ms.WriteByte((byte)((ttlSeconds >> 16) & 0xFF));
-                    ms.WriteByte((byte)((ttlSeconds >> 8) & 0xFF));
-                    ms.WriteByte((byte)(ttlSeconds & 0xFF));
-                    ms.WriteByte(0x00); ms.WriteByte(0x04);
-                    ms.Write(ip4, 0, 4);
+                    ms.WriteByte((byte)((qtype >> 8) & 0xFF));
+                    ms.WriteByte((byte)(qtype & 0xFF));
+                    ms.WriteByte(0x00); ms.WriteByte(0x01); // CLASS=IN
+                    ms.WriteByte((byte)((clampedTtl >> 24) & 0xFF));
+                    ms.WriteByte((byte)((clampedTtl >> 16) & 0xFF));
+                    ms.WriteByte((byte)((clampedTtl >> 8) & 0xFF));
+                    ms.WriteByte((byte)(clampedTtl & 0xFF));
+                    ms.WriteByte((byte)((expectedBytes >> 8) & 0xFF));
+                    ms.WriteByte((byte)(expectedBytes & 0xFF));
+                    ms.Write(ipBytes, 0, expectedBytes);
                 }
                 return ms.ToArray();
             }
+        }
+
+        /// <summary>
+        /// Adapts a genuine authoritative negative reply (NXDOMAIN/NODATA with SOA) for inbound client delivery:
+        /// validates QDCOUNT==1, patches Transaction ID, and sets QR=1, RD=1, RA=1 while preserving RCODE &amp; Authority SOA.
+        /// Returns null if rawAuthReply is missing or malformed (caller should fall back to BuildDnsNxDomainWire / BuildEmptyNoErrorDnsWire).
+        /// </summary>
+        public static byte[] BuildDnsAuthNegativeReplyWire(byte[] rawAuthReply, ushort txId)
+        {
+            if (rawAuthReply == null || rawAuthReply.Length < 17 || rawAuthReply.Length > 1232)
+                return null;
+            int qdCount = ((rawAuthReply[4] & 0xFF) << 8) | (rawAuthReply[5] & 0xFF);
+            if (qdCount != 1)
+                return null;
+
+            byte[] copy = new byte[rawAuthReply.Length];
+            Buffer.BlockCopy(rawAuthReply, 0, copy, 0, rawAuthReply.Length);
+            copy[0] = (byte)((txId >> 8) & 0xFF);
+            copy[1] = (byte)(txId & 0xFF);
+            copy[2] = (byte)((copy[2] & 0x78) | 0x81); // QR=1, preserve Opcode, clear AA/TC, set RD=1
+            copy[3] = (byte)((copy[3] & 0x0F) | 0x80); // RA=1, preserve RCODE
+            return copy;
+        }
+
+        public static byte[] BuildDnsAuthNegativeReplyWire(
+            byte[] rawAuthReply, byte[] origQueryWire, int queryOffset, int queryLen,
+            ushort txId, bool isNxDomain)
+        {
+            if (rawAuthReply != null && origQueryWire != null)
+            {
+                ushort origTx, origQtype, origQclass;
+                string origQname;
+                ushort authTx, authFlags, authAn, authNs, authAr, authQtype, authQclass;
+                int authRcode;
+                bool authTc;
+                string authQname;
+                if (PacketDesyncCodec.TryParseDnsQuery(origQueryWire, queryOffset, queryLen, out origTx, out origQname, out origQtype, out origQclass) &&
+                    PacketDesyncCodec.TryInspectDnsReplyHeaderEx(rawAuthReply, 0, rawAuthReply.Length,
+                        out authTx, out authFlags, out authRcode, out authTc,
+                        out authAn, out authNs, out authAr,
+                        out authQname, out authQtype, out authQclass) &&
+                    authQtype == origQtype &&
+                    string.Equals(authQname, origQname, StringComparison.OrdinalIgnoreCase))
+                {
+                    byte[] adapted = BuildDnsAuthNegativeReplyWire(rawAuthReply, txId);
+                    if (adapted != null) return adapted;
+                }
+            }
+
+            byte[] fallback = isNxDomain
+                ? PacketDesyncCodec.BuildDnsNxDomainWire(origQueryWire, queryOffset, queryLen)
+                : PacketDesyncCodec.BuildEmptyNoErrorDnsWire(origQueryWire, queryOffset, queryLen);
+            if (fallback != null && fallback.Length >= 2)
+            {
+                fallback[0] = (byte)((txId >> 8) & 0xFF);
+                fallback[1] = (byte)(txId & 0xFF);
+            }
+            return fallback;
         }
 
         public static IPAddress[] ParseDnsResponseWire(byte[] msg)

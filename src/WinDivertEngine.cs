@@ -16,8 +16,8 @@ namespace NetPulse.Bypass
 {
     public enum KernelBypassMode
     {
-        Standard = 0,   // NetPulse V4.0 Phantom-Shift L4 (0ms, 0 BadAck, 0 AutoTTL, 0 MD5Sig, 100% Local DNS, TG Auto-WSS)
-        Aggressive = 1  // NetPulse V4.0 Phantom-Shift L4 (same unified zero-rotation engine)
+        Standard = 0,   // NetPulse V4.1 Phantom-Shift L4 (0ms, 0 BadAck, 0 AutoTTL, 0 MD5Sig, Local Auth NS DNS, TG Auto-WSS)
+        Aggressive = 1  // NetPulse V4.1 Phantom-Shift L4 (same unified zero-rotation engine)
     }
 
     public sealed class AutoTtlLruCache
@@ -380,6 +380,12 @@ namespace NetPulse.Bypass
             "))" +
             ")";
 
+        public const string DnsRescueFilter =
+            "!loopback and !impostor and !fragment and (" +
+            "(inbound and udp and udp.SrcPort == 53 and udp.PayloadLength >= 17) or " +
+            "(outbound and udp and udp.DstPort == 53 and udp.PayloadLength >= 17 and " +
+            "((ip and ip.TTL != 117) or (ipv6 and ipv6.HopLimit != 117))))";
+
         public const int TelegramNatIdleEvictionMinutes = 45; // >= 30 min so idle Telegram chat sockets are NEVER evicted!
         public const int TelegramNatFinGraceSeconds = 15;     // Keep half-closed NAT entries alive 15s after FIN
         internal const int EcmpRehashMinRtoCount = 2;
@@ -389,6 +395,14 @@ namespace NetPulse.Bypass
         internal const ulong KernelQueueLength = 16384;       // WinDivert 2.2.2 WINDIVERT_PARAM_QUEUE_LENGTH_MAX = 16384
         internal const ulong KernelQueueTimeMs = 250;
         internal const ulong KernelQueueSizeBytes = 8388608;  // 8 MB Main ring buffer (low kernel RAM & fast draining)
+        internal const ulong DnsQueueLength = 4096;
+        internal const ulong DnsQueueTimeMs = 250;
+        internal const ulong DnsQueueSizeBytes = 2097152;     // 2 MB Handle 3 Reactive DNS ring buffer
+        internal const int MaxPendingDnsQueries = 256;
+        internal const int PendingDnsQueryTtlMs = 5000;
+        internal const int DnsSilentDropTriggerMs = 700;
+        internal const int MaxInFlightDnsWaiters = 8;
+        internal const int MaxInFlightDnsRescues = 256;
         private const int MultiSegHelloExpirySeconds = 5;
         private const int AutoDpiLearnMinutes = 60;
         private const int AutoDpiRstWindowMs = 2500;
@@ -464,20 +478,117 @@ namespace NetPulse.Bypass
             public long EstablishedTicks;
         }
 
+        private readonly struct PendingDnsKey : IEquatable<PendingDnsKey>
+        {
+            public readonly ushort ClientPort;
+            public readonly ushort TxId;
+
+            public PendingDnsKey(ushort clientPort, ushort txId)
+            {
+                ClientPort = clientPort;
+                TxId = txId;
+            }
+
+            public bool Equals(PendingDnsKey other)
+            {
+                return ClientPort == other.ClientPort && TxId == other.TxId;
+            }
+
+            public override bool Equals(object obj) => obj is PendingDnsKey k && Equals(k);
+
+            public override int GetHashCode()
+            {
+                unchecked { return (ClientPort * 397) ^ TxId; }
+            }
+        }
+
+        private sealed class PendingDnsEntry
+        {
+            public string Qname;
+            public ushort Qtype;
+            public ushort TxId;
+            public byte[] OrigQueryPkt;
+            public ParsedPacket QueryMeta;
+            public byte[] QuestionWire;
+            public WinDivertAddress BaseAddr;
+            public IntPtr DnsHandle;
+            public long SentUtcTicks;
+            public int RescuedFlag;
+        }
+
+        private readonly struct DnsRescueKey : IEquatable<DnsRescueKey>
+        {
+            public readonly string QnameLower;
+            public readonly ushort Qtype;
+
+            public DnsRescueKey(string qnameLower, ushort qtype)
+            {
+                QnameLower = qnameLower ?? "";
+                Qtype = qtype;
+            }
+
+            public bool Equals(DnsRescueKey other)
+            {
+                return Qtype == other.Qtype && string.Equals(QnameLower, other.QnameLower, StringComparison.Ordinal);
+            }
+
+            public override bool Equals(object obj) => obj is DnsRescueKey k && Equals(k);
+
+            public override int GetHashCode()
+            {
+                unchecked { return ((QnameLower != null ? QnameLower.GetHashCode() : 0) * 397) ^ Qtype; }
+            }
+        }
+
+        private sealed class DnsRescueWaiter
+        {
+            public ushort TxId;
+            public byte[] OrigQueryPkt;
+            public ParsedPacket QueryMeta;
+            public byte[] QuestionWire;
+            public WinDivertAddress BaseAddr;
+            public IntPtr DnsHandle;
+            public bool SuppressOnFailure;
+        }
+
+        private sealed class InFlightDnsRescue
+        {
+            public readonly object Sync = new object();
+            public readonly List<DnsRescueWaiter> Waiters = new List<DnsRescueWaiter>(4);
+            public bool Completed;
+            public bool HasSuppressedWaiter;
+        }
+
         private IntPtr _handle = IntPtr.Zero;
         private IntPtr _tgHandle = IntPtr.Zero;
+        private IntPtr _dnsHandle = IntPtr.Zero;
+        private readonly object _dnsSendLock = new object();
         private Thread _workerThread;
         private Thread _tgThread;
+        private Thread _dnsThread;
         private Thread _supervisorThread;
         private volatile bool _running;
         private volatile bool _mainFatalExit;
         private volatile bool _tgFatalExit;
+        private volatile bool _dnsFatalExit;
         private volatile bool _mainNeedsSelfHeal;
         private volatile bool _tgNeedsSelfHeal;
+        private volatile bool _dnsNeedsSelfHeal;
         private long _mainProcStartTicks;
         private long _tgProcStartTicks;
+        private long _dnsProcStartTicks;
         private long _mainHeartbeatTicks;
         private long _tgHeartbeatTicks;
+        private long _dnsHeartbeatTicks;
+        private long _dnsRescuedCount;
+        private long _lastDnsRescueLogTicks;
+        private readonly ConcurrentDictionary<PendingDnsKey, PendingDnsEntry> _pendingDnsQueries =
+            new ConcurrentDictionary<PendingDnsKey, PendingDnsEntry>();
+        private readonly ConcurrentDictionary<DnsRescueKey, InFlightDnsRescue> _inFlightDnsRescues =
+            new ConcurrentDictionary<DnsRescueKey, InFlightDnsRescue>();
+        private readonly object _dnsTimerLock = new object();
+        private Timer _dnsSilentDropTimer;
+        private bool _dnsSilentDropTimerArmed;
         private int _antiCheatHandoffNotified;
         internal const int WatchdogStallThresholdMs = 4500;
         public event Action<string> OnAntiCheatHandoffRequired;
@@ -595,6 +706,8 @@ namespace NetPulse.Bypass
             _recentRstHostWindows.Clear();
             _voiceFlowStates.Clear();
             _gameUdpHandshakeStates.Clear();
+            ClearPendingDnsQueries();
+            try { LocalAuthoritativeDns.ClearCaches(); } catch { }
             Interlocked.Exchange(ref _lastSyncedDiscordVersion, 0);
             Interlocked.Exchange(ref _lastDiscordIpSyncTicks, 0);
             Interlocked.Increment(ref _vpnResumeFlushCountForTest);
@@ -651,8 +764,22 @@ namespace NetPulse.Bypass
             {
                 try { _reaperTimer?.Dispose(); } catch { }
                 _reaperTimer = null;
+                DisposeDnsSilentDropTimerAndClearPending();
                 FlushPendingLogsAndStopTimer();
             }
+        }
+
+        internal void SeedPendingDnsQueryForTest(ushort clientPort, ushort txId, string qname, ushort qtype, long sentUtcTicks)
+        {
+            _pendingDnsQueries[new PendingDnsKey(clientPort, txId)] = new PendingDnsEntry
+            {
+                Qname = qname,
+                Qtype = qtype,
+                TxId = txId,
+                SentUtcTicks = sentUtcTicks,
+                RescuedFlag = 0
+            };
+            ArmDnsSilentDropTimerIfNeeded();
         }
 
         internal void SeedStaleEntriesAndVerifyReaperForTest(
@@ -666,6 +793,13 @@ namespace NetPulse.Bypass
             _gameUdpHandshakeStates[99002] = new GameUdpFlowState { LastSeenTicks = staleTicks };
             _multiSegHelloEnds[99003] = new MultiSegHelloState { ExpiresAtTicks = staleTicks };
             _recentUnknownHellos[99004] = new PendingUnknownHello { SentTicks = staleTicks };
+            _pendingDnsQueries[new PendingDnsKey(54321, 0x1234)] = new PendingDnsEntry
+            {
+                Qname = "example.com",
+                Qtype = 1,
+                TxId = 0x1234,
+                SentUtcTicks = staleTicks
+            };
 
             _lastClientHelloSeqByFlow.Clear();
             for (int i = 0; i < MaxLastHelloSeqEntries + 10; i++)
@@ -681,7 +815,7 @@ namespace NetPulse.Bypass
             voiceAfter = _voiceFlowStates.Count;
             gameAfter = _gameUdpHandshakeStates.Count;
             segAfter = _multiSegHelloEnds.Count;
-            dnsAfter = 0;
+            dnsAfter = _pendingDnsQueries.Count;
             helloAfter = _recentUnknownHellos.Count;
         }
 
@@ -1001,6 +1135,8 @@ namespace NetPulse.Bypass
                 return false;
             if (!CompileSingleFilter(TelegramCaptureFilter, "TelegramNatFilter", out error))
                 return false;
+            if (!CompileSingleFilter(DnsRescueFilter, "DnsRescueFilter", out error))
+                return false;
             return true;
         }
 
@@ -1106,18 +1242,37 @@ namespace NetPulse.Bypass
             ConfigureHandleQueues(hData, KernelQueueLength, KernelQueueTimeMs, KernelQueueSizeBytes);
             ConfigureHandleQueues(hTg, 4096, KernelQueueTimeMs, 4194304);
 
+            IntPtr hDns = IntPtr.Zero;
+            string dnsOpenErr;
+            if (TryOpenDnsRescueHandle(out hDns, out dnsOpenErr))
+            {
+                ConfigureHandleQueues(hDns, DnsQueueLength, DnsQueueTimeMs, DnsQueueSizeBytes);
+            }
+            else
+            {
+                hDns = IntPtr.Zero;
+                Log("Предупреждение: Handle 3 (Reactive DNS Rescue) не открыт (" + dnsOpenErr + ") — Main+TG продолжат работу.");
+            }
+
             _weLoadedWinDivert = !wasServiceRunningBefore;
             _mainFatalExit = false;
             _tgFatalExit = false;
+            _dnsFatalExit = false;
             _mainNeedsSelfHeal = false;
             _tgNeedsSelfHeal = false;
+            _dnsNeedsSelfHeal = false;
             _consecutiveSelfHealFails = 0;
             Interlocked.Exchange(ref _mainProcStartTicks, 0);
             Interlocked.Exchange(ref _tgProcStartTicks, 0);
+            Interlocked.Exchange(ref _dnsProcStartTicks, 0);
             Interlocked.Exchange(ref _antiCheatHandoffNotified, 0);
             _mode = mode;
             _handle = hData;
             _tgHandle = hTg;
+            lock (_dnsSendLock)
+            {
+                _dnsHandle = hDns;
+            }
             Interlocked.Exchange(ref _lastSyncedDiscordVersion, 0);
             Interlocked.Exchange(ref _lastDiscordIpSyncTicks, 0);
             NetworkAccelerator.RefreshActiveMtu();
@@ -1146,7 +1301,8 @@ namespace NetPulse.Bypass
             };
             _supervisorThread.Start();
 
-            Log("WinDivert64 v" + NetPulseBuild.ShortVersion + " активен (Phantom-Shift L4 0ms · PQ-Safe · QUIC-VN · DNS=Системный · TG WSS :" +
+            Log("WinDivert64 v" + NetPulseBuild.ShortVersion + " активен (Phantom-Shift L4 0ms · PQ-Safe · QUIC-VN · DNS=" +
+                DohResolver.LocalSystemDnsLabel + " [H3:" + (hDns != IntPtr.Zero ? "on" : "off") + "] · TG WSS :" +
                 (tgBridgeOk ? activeTgPort.ToString() : "off") + ")");
             return true;
         }
@@ -1264,7 +1420,22 @@ namespace NetPulse.Bypass
             return true;
         }
 
-        private void StartOrRestartWorkers(bool startMain = true, bool startTg = true)
+        private bool TryOpenDnsRescueHandle(out IntPtr hDns, out string error)
+        {
+            hDns = IntPtr.Zero;
+            error = null;
+            hDns = WinDivertNative.WinDivertOpen(DnsRescueFilter, (int)WinDivertLayer.Network, 10, 0);
+            if (hDns == IntPtr.Zero || hDns == WinDivertNative.InvalidHandleValue)
+            {
+                int dnsErr = Marshal.GetLastWin32Error();
+                hDns = IntPtr.Zero;
+                error = "WinDivertOpen (DnsRescue) error " + dnsErr + " (" + DescribeWin32Error(dnsErr) + ")";
+                return false;
+            }
+            return true;
+        }
+
+        private void StartOrRestartWorkers(bool startMain = true, bool startTg = true, bool startDns = true)
         {
             if (startMain && (_workerThread == null || !_workerThread.IsAlive) &&
                 _handle != IntPtr.Zero && _handle != WinDivertNative.InvalidHandleValue)
@@ -1289,6 +1460,20 @@ namespace NetPulse.Bypass
                 };
                 _tgThread.Start();
             }
+
+            IntPtr curDns;
+            lock (_dnsSendLock) { curDns = _dnsHandle; }
+            if (startDns && (_dnsThread == null || !_dnsThread.IsAlive) &&
+                curDns != IntPtr.Zero && curDns != WinDivertNative.InvalidHandleValue)
+            {
+                _dnsThread = new Thread(DnsCaptureLoop)
+                {
+                    IsBackground = true,
+                    Priority = ThreadPriority.AboveNormal,
+                    Name = "NetPulse-WinDivert-DNS"
+                };
+                _dnsThread.Start();
+            }
         }
 
         internal bool EvaluateWatchdogSelfHealForTest(
@@ -1310,8 +1495,10 @@ namespace NetPulse.Bypass
                 _consecutiveSelfHealFails = 0;
                 _mainFatalExit = false;
                 _tgFatalExit = false;
+                _dnsFatalExit = false;
                 _mainNeedsSelfHeal = false;
                 _tgNeedsSelfHeal = false;
+                _dnsNeedsSelfHeal = false;
                 Interlocked.Increment(ref _selfHealCount);
                 Interlocked.Increment(ref _globalSelfHealCount);
                 return true;
@@ -1320,9 +1507,9 @@ namespace NetPulse.Bypass
             return false;
         }
 
-        private void PerformWatchdogSelfHeal(string reason, bool healMain, bool healTg)
+        private void PerformWatchdogSelfHeal(string reason, bool healMain, bool healTg, bool healDns = false)
         {
-            if (!_running || (!healMain && !healTg) || Interlocked.CompareExchange(ref _selfHealInFlight, 1, 0) != 0)
+            if (!_running || (!healMain && !healTg && !healDns) || Interlocked.CompareExchange(ref _selfHealInFlight, 1, 0) != 0)
                 return;
             try
             {
@@ -1337,6 +1524,7 @@ namespace NetPulse.Bypass
                     Log("Watchdog: активен античит (" + activeAc + "), отмена переоткрытия драйвера.");
                     _mainFatalExit = true;
                     _tgFatalExit = true;
+                    _dnsFatalExit = true;
                     return;
                 }
 
@@ -1344,15 +1532,33 @@ namespace NetPulse.Bypass
 
                 IntPtr oldData = healMain ? Interlocked.Exchange(ref _handle, IntPtr.Zero) : IntPtr.Zero;
                 IntPtr oldTg = healTg ? Interlocked.Exchange(ref _tgHandle, IntPtr.Zero) : IntPtr.Zero;
+                IntPtr oldDns = IntPtr.Zero;
+                if (healDns)
+                {
+                    lock (_dnsSendLock)
+                    {
+                        oldDns = _dnsHandle;
+                        _dnsHandle = IntPtr.Zero;
+                    }
+                }
 
                 if (healMain) ShutdownHandle(oldData);
                 if (healTg) ShutdownHandle(oldTg);
+                if (healDns) ShutdownHandle(oldDns);
 
                 if (healMain && _workerThread != null) { try { _workerThread.Join(500); } catch { } }
                 if (healTg && _tgThread != null) { try { _tgThread.Join(500); } catch { } }
+                if (healDns && _dnsThread != null) { try { _dnsThread.Join(500); } catch { } }
 
                 if (healMain) CloseHandle(oldData);
                 if (healTg) CloseHandle(oldTg);
+                if (healDns && oldDns != IntPtr.Zero && oldDns != WinDivertNative.InvalidHandleValue)
+                {
+                    lock (_dnsSendLock)
+                    {
+                        CloseHandle(oldDns);
+                    }
+                }
 
                 if (!_running) return;
 
@@ -1365,6 +1571,7 @@ namespace NetPulse.Bypass
                 string err = null;
                 IntPtr newData = IntPtr.Zero;
                 IntPtr newTg = IntPtr.Zero;
+                IntPtr newDns = IntPtr.Zero;
 
                 if (healMain && healTg)
                 {
@@ -1394,6 +1601,22 @@ namespace NetPulse.Bypass
                     }
                 }
 
+                if (healDns)
+                {
+                    string dnsErr;
+                    if (!TryOpenDnsRescueHandle(out newDns, out dnsErr))
+                    {
+                        newDns = IntPtr.Zero;
+                        if (!healMain && !healTg)
+                        {
+                            _consecutiveSelfHealFails++;
+                            Log("Watchdog переоткрытие Handle 3 (DNS Rescue) не удалось (" + _consecutiveSelfHealFails + "): " + dnsErr);
+                            return;
+                        }
+                        Log("Предупреждение: Watchdog не смог переоткрыть Handle 3 (DNS Rescue): " + dnsErr);
+                    }
+                }
+
                 if (healMain)
                 {
                     ConfigureHandleQueues(newData, KernelQueueLength, KernelQueueTimeMs, KernelQueueSizeBytes);
@@ -1415,6 +1638,22 @@ namespace NetPulse.Bypass
                     Interlocked.Exchange(ref _tgProcStartTicks, 0);
                 }
 
+                if (healDns)
+                {
+                    ClearPendingDnsQueries();
+                    if (newDns != IntPtr.Zero)
+                    {
+                        ConfigureHandleQueues(newDns, DnsQueueLength, DnsQueueTimeMs, DnsQueueSizeBytes);
+                    }
+                    lock (_dnsSendLock)
+                    {
+                        _dnsHandle = newDns;
+                    }
+                    _dnsFatalExit = false;
+                    _dnsNeedsSelfHeal = false;
+                    Interlocked.Exchange(ref _dnsProcStartTicks, 0);
+                }
+
                 _consecutiveSelfHealFails = 0;
                 if (_reaperTimer == null && _running)
                 {
@@ -1424,8 +1663,12 @@ namespace NetPulse.Bypass
                 long count = Interlocked.Increment(ref _selfHealCount);
                 Interlocked.Increment(ref _globalSelfHealCount);
                 NetworkAccelerator.ReassertProcessAntiThrottle(ensureHighPriority: true);
-                StartOrRestartWorkers(healMain, healTg);
-                string scope = (healMain && healTg) ? "Data+TG" : (healMain ? "Data" : "TG");
+                StartOrRestartWorkers(healMain, healTg, healDns && newDns != IntPtr.Zero);
+                var scopeParts = new List<string>(3);
+                if (healMain) scopeParts.Add("Data");
+                if (healTg) scopeParts.Add("TG");
+                if (healDns) scopeParts.Add("DNS");
+                string scope = string.Join("+", scopeParts.ToArray());
                 Log("Watchdog самовосстановление (" + scope + "): переоткрыт WinDivert без разрыва остальных сессий (" + reason + ", #" + count + ")");
             }
             catch { }
@@ -1437,6 +1680,11 @@ namespace NetPulse.Bypass
 
         internal static bool IsAnyLoopProcessingStalled(long nowTicks, long mainProcStartTicks, long tgProcStartTicks, out string stalledLoopName)
         {
+            return IsAnyLoopProcessingStalled(nowTicks, mainProcStartTicks, tgProcStartTicks, 0, out stalledLoopName);
+        }
+
+        internal static bool IsAnyLoopProcessingStalled(long nowTicks, long mainProcStartTicks, long tgProcStartTicks, long dnsProcStartTicks, out string stalledLoopName)
+        {
             stalledLoopName = null;
             long limitTicks = TimeSpan.FromMilliseconds(WatchdogStallThresholdMs).Ticks;
             if (mainProcStartTicks > 0 && (nowTicks - mainProcStartTicks) >= limitTicks)
@@ -1447,6 +1695,11 @@ namespace NetPulse.Bypass
             if (tgProcStartTicks > 0 && (nowTicks - tgProcStartTicks) >= limitTicks)
             {
                 stalledLoopName = "TelegramCaptureLoop";
+                return true;
+            }
+            if (dnsProcStartTicks > 0 && (nowTicks - dnsProcStartTicks) >= limitTicks)
+            {
+                stalledLoopName = "DnsCaptureLoop";
                 return true;
             }
             return false;
@@ -1488,23 +1741,28 @@ namespace NetPulse.Bypass
 
                     bool dataDead = _workerThread != null && !_workerThread.IsAlive;
                     bool tgDead = _tgThread != null && !_tgThread.IsAlive;
+                    bool dnsDead = _dnsThread != null && !_dnsThread.IsAlive;
 
                     long nowTicks = DateTime.UtcNow.Ticks;
                     long stallLimit = TimeSpan.FromMilliseconds(WatchdogStallThresholdMs).Ticks;
                     long mainStart = Interlocked.Read(ref _mainProcStartTicks);
                     long tgStart = Interlocked.Read(ref _tgProcStartTicks);
+                    long dnsStart = Interlocked.Read(ref _dnsProcStartTicks);
                     bool mainStalled = mainStart > 0 && (nowTicks - mainStart) >= stallLimit;
                     bool tgStalled = tgStart > 0 && (nowTicks - tgStart) >= stallLimit;
+                    bool dnsStalled = dnsStart > 0 && (nowTicks - dnsStart) >= stallLimit;
 
                     bool healMain = _mainFatalExit || _mainNeedsSelfHeal || mainStalled || (dataDead && tgDead);
                     bool healTg = _tgFatalExit || _tgNeedsSelfHeal || tgStalled || (dataDead && tgDead);
+                    bool healDns = _dnsFatalExit || _dnsNeedsSelfHeal || dnsStalled;
 
-                    if (healMain || healTg)
+                    if (healMain || healTg || healDns)
                     {
                         if (IsActiveGameAntiCheatBlockingWinDivert(out string blockingAc))
                         {
                             _mainFatalExit = true;
                             _tgFatalExit = true;
+                            _dnsFatalExit = true;
                             if (Interlocked.CompareExchange(ref _antiCheatHandoffNotified, 1, 0) == 0)
                             {
                                 Action<string> handoff = OnAntiCheatHandoffRequired;
@@ -1518,22 +1776,31 @@ namespace NetPulse.Bypass
                         string reason = mainStalled
                             ? "зависание MainCaptureLoop"
                             : (tgStalled ? "зависание TelegramCaptureLoop"
-                            : ((_mainFatalExit || _tgFatalExit) ? "сбой драйвера"
-                            : ((_mainNeedsSelfHeal || _tgNeedsSelfHeal) ? "серия ошибок" : "остановка потоков")));
-                        PerformWatchdogSelfHeal(reason, healMain, healTg);
+                            : (dnsStalled ? "зависание DnsCaptureLoop"
+                            : ((_mainFatalExit || _tgFatalExit || _dnsFatalExit) ? "сбой драйвера"
+                            : ((_mainNeedsSelfHeal || _tgNeedsSelfHeal || _dnsNeedsSelfHeal) ? "серия ошибок" : "остановка потоков"))));
+                        PerformWatchdogSelfHeal(reason, healMain, healTg, healDns);
                         continue;
                     }
 
                     if (dataDead && _handle != IntPtr.Zero && _handle != WinDivertNative.InvalidHandleValue)
                     {
                         Log("WinDivert Data worker stopped unexpectedly, restarting thread...");
-                        StartOrRestartWorkers(startMain: true, startTg: false);
+                        StartOrRestartWorkers(startMain: true, startTg: false, startDns: false);
                     }
 
                     if (tgDead && _tgHandle != IntPtr.Zero && _tgHandle != WinDivertNative.InvalidHandleValue)
                     {
                         Log("WinDivert TG worker stopped unexpectedly, restarting thread...");
-                        StartOrRestartWorkers(startMain: false, startTg: true);
+                        StartOrRestartWorkers(startMain: false, startTg: true, startDns: false);
+                    }
+
+                    IntPtr curDns;
+                    lock (_dnsSendLock) { curDns = _dnsHandle; }
+                    if (dnsDead && curDns != IntPtr.Zero && curDns != WinDivertNative.InvalidHandleValue)
+                    {
+                        Log("WinDivert DNS worker stopped unexpectedly, restarting thread...");
+                        StartOrRestartWorkers(startMain: false, startTg: false, startDns: true);
                     }
                 }
                 catch { }
@@ -1603,10 +1870,17 @@ namespace NetPulse.Bypass
             UnsubscribeNetworkEvents();
             try { if (_reaperTimer != null) _reaperTimer.Dispose(); } catch { }
             _reaperTimer = null;
+            DisposeDnsSilentDropTimerAndClearPending();
             FlushPendingLogsAndStopTimer();
-            if (!_running && _handle == IntPtr.Zero && _tgHandle == IntPtr.Zero)
+            IntPtr dnsHandleSnapshot;
+            lock (_dnsSendLock)
+            {
+                dnsHandleSnapshot = _dnsHandle;
+            }
+            if (!_running && _handle == IntPtr.Zero && _tgHandle == IntPtr.Zero && dnsHandleSnapshot == IntPtr.Zero)
             {
                 try { _tgBridge.Stop(); } catch { }
+                try { LocalAuthoritativeDns.ClearCaches(); } catch { }
                 return;
             }
             _running = false;
@@ -1617,11 +1891,20 @@ namespace NetPulse.Bypass
             }
             NetworkAccelerator.SyncTimerResolutionForActiveGameOrVoice();
 
+            IntPtr oldDns;
+            lock (_dnsSendLock)
+            {
+                oldDns = _dnsHandle;
+                _dnsHandle = IntPtr.Zero;
+            }
+
             ShutdownHandle(_handle);
             ShutdownHandle(_tgHandle);
+            ShutdownHandle(oldDns);
 
             if (_workerThread != null) { try { _workerThread.Join(1500); } catch { } }
             if (_tgThread != null) { try { _tgThread.Join(1500); } catch { } }
+            if (_dnsThread != null) { try { _dnsThread.Join(1500); } catch { } }
             if (_supervisorThread != null) { try { _supervisorThread.Join(1000); } catch { } }
 
             try
@@ -1643,8 +1926,20 @@ namespace NetPulse.Bypass
 
             CloseHandle(_handle);
             CloseHandle(_tgHandle);
+            if (oldDns != IntPtr.Zero && oldDns != WinDivertNative.InvalidHandleValue)
+            {
+                lock (_dnsSendLock)
+                {
+                    CloseHandle(oldDns);
+                }
+            }
             _handle = IntPtr.Zero;
             _tgHandle = IntPtr.Zero;
+            _dnsFatalExit = false;
+            _dnsNeedsSelfHeal = false;
+            Interlocked.Exchange(ref _dnsProcStartTicks, 0);
+            _inFlightDnsRescues.Clear();
+            try { LocalAuthoritativeDns.ClearCaches(); } catch { }
 
             if (_weLoadedWinDivert)
             {
@@ -1759,6 +2054,8 @@ namespace NetPulse.Bypass
                 _multiSegHelloEnds.Clear();
                 _lastEcmpRehashTicks.Clear();
                 _recentRstHostWindows.Clear();
+                ClearPendingDnsQueries();
+                try { LocalAuthoritativeDns.PruneCaches(); } catch { }
                 try { _reaperTimer?.Dispose(); } catch { }
                 _reaperTimer = _running ? new Timer(_ => RunBackgroundReaper(), null, 30000, 30000) : null;
                 // Preserve active Telegram NAT sessions across sleep/wake; only prune stale entries.
@@ -1831,6 +2128,8 @@ namespace NetPulse.Bypass
                 _ispGameThrottlingSetUtcTicks = 0;
                 IspGameThrottlingDetected = false;
                 GameBypassAutoTriggered = false;
+                ClearPendingDnsQueries();
+                try { LocalAuthoritativeDns.ClearCaches(); } catch { }
                 Interlocked.Exchange(ref _lastGameIspProbeTicks, 0);
                 Interlocked.Exchange(ref _gameProbeLogEmitted, 0);
                 Interlocked.Exchange(ref _lastSyncedDiscordVersion, 0);
@@ -1954,6 +2253,8 @@ namespace NetPulse.Bypass
                 _ispGameThrottlingSetUtcTicks = 0;
                 IspGameThrottlingDetected = false;
                 GameBypassAutoTriggered = false;
+                ClearPendingDnsQueries();
+                try { LocalAuthoritativeDns.ClearCaches(); } catch { }
                 IspStrategyCore.HandleNetworkChanged(currentFp);
                 Interlocked.Exchange(ref _lastGameIspProbeTicks, 0);
                 Interlocked.Exchange(ref _gameProbeLogEmitted, 0);
@@ -2140,6 +2441,887 @@ namespace NetPulse.Bypass
                 catch
                 {
                     Interlocked.Exchange(ref _tgProcStartTicks, 0);
+                    if (!_running) break;
+                    try { Thread.Sleep(1); } catch { }
+                }
+            }
+        }
+
+        // =========================================================================
+        // Handle 3 (Priority 10): Reactive-Only Zero-3rdParty Local Authoritative DNS Rescue
+        // - 0ms overhead on healthy, domestic, local, NCSI, anti-cheat & non-A/AAAA/SVCB/HTTPS DNS.
+        // - Suppresses bare fake NXDOMAIN, sinkhole/bogon, and foreign SERVFAIL/REFUSED before tcpip.sys/Dnscache.
+        // - Coalesces retries (up to 8 waiters) onto LocalAuthoritativeDns.ResolveAsync (IANA Root -> TLD -> Auth NS).
+        // - Single one-shot 700ms silent-drop timer armed ONLY while pending queries exist -> 0.0% idle CPU.
+        // =========================================================================
+
+        internal int PendingDnsQueryCountForTest => _pendingDnsQueries.Count;
+        internal long DnsRescuedCountForTest => Interlocked.Read(ref _dnsRescuedCount);
+        internal bool IsDnsSilentDropTimerArmedForTest
+        {
+            get { lock (_dnsTimerLock) { return _dnsSilentDropTimerArmed; } }
+        }
+
+        internal void ClearDnsRescueStateForTest()
+        {
+            ClearPendingDnsQueries();
+            _inFlightDnsRescues.Clear();
+            try { LocalAuthoritativeDns.ClearCaches(); } catch { }
+        }
+
+        private static bool IsInterceptableDnsQtype(ushort qtype)
+        {
+            return qtype == 1 || qtype == 28 || qtype == 64 || qtype == 65;
+        }
+
+        private static bool IsDnsRescueExcludedDomain(string qname)
+        {
+            if (string.IsNullOrEmpty(qname)) return true;
+            return PacketDesyncCodec.IsLocalOnlyHostname(qname) ||
+                   PacketDesyncCodec.IsPureDomesticDomain(qname) ||
+                   PacketDesyncCodec.IsNcsiOrConnectivityDomain(qname) ||
+                   PacketDesyncCodec.IsAntiCheatDomain(qname);
+        }
+
+        private static bool ShouldFastEmptyNoError(ushort qtype)
+        {
+            return qtype == 65 || qtype == 64 || (qtype == 28 && !DohResolver.HasGlobalIpv6Connectivity());
+        }
+
+        private bool TrySendDnsRaw(IntPtr expectedHandle, byte[] pkt, uint len, ref WinDivertAddress addr)
+        {
+            if (expectedHandle == IntPtr.Zero || expectedHandle == WinDivertNative.InvalidHandleValue || !_running)
+                return false;
+            lock (_dnsSendLock)
+            {
+                if (!_running || _dnsHandle != expectedHandle) return false;
+                uint sent;
+                return WinDivertNative.WinDivertSend(expectedHandle, pkt, len, out sent, ref addr);
+            }
+        }
+
+        private bool TryInjectInboundDnsReply(IntPtr expectedHandle, byte[] replyPkt, int replyLen, bool isIPv6, ref WinDivertAddress baseAddr)
+        {
+            if (expectedHandle == IntPtr.Zero || expectedHandle == WinDivertNative.InvalidHandleValue ||
+                !_running || replyPkt == null || replyLen <= 0)
+                return false;
+
+            WinDivertAddress inAddr = baseAddr;
+            inAddr.Outbound = false;
+            inAddr.Impostor = true;
+            inAddr.Sniffed = false;
+            inAddr.Loopback = false;
+            inAddr.IPv6 = isIPv6;
+            inAddr.IPChecksum = false;
+            inAddr.TCPChecksum = false;
+            inAddr.UDPChecksum = false;
+            WinDivertNative.WinDivertHelperCalcChecksums(replyPkt, (uint)replyLen, ref inAddr, 0);
+
+            bool ok = false;
+            int win32Err = 0;
+            lock (_dnsSendLock)
+            {
+                if (!_running || _dnsHandle != expectedHandle) return false;
+                uint sent;
+                ok = WinDivertNative.WinDivertSend(expectedHandle, replyPkt, (uint)replyLen, out sent, ref inAddr);
+                if (!ok) win32Err = Marshal.GetLastWin32Error();
+            }
+
+            if (!ok)
+            {
+                long failCount = Interlocked.Increment(ref _failedInboundInjections);
+                long nowTicks = DateTime.UtcNow.Ticks;
+                long prevLog = Interlocked.Read(ref _lastFailedInboundLogTicks);
+                if ((nowTicks - prevLog) >= TimeSpan.FromSeconds(10).Ticks &&
+                    Interlocked.CompareExchange(ref _lastFailedInboundLogTicks, nowTicks, prevLog) == prevLog)
+                {
+                    Log("WinDivert DNS inbound inject failed (ipv6=" + (isIPv6 ? "1" : "0") +
+                        ", len=" + replyLen + ", ifIdx=" + inAddr.NetworkIfIdx +
+                        ", win32=" + win32Err + ", total=" + failCount + ")");
+                }
+            }
+            return ok;
+        }
+
+        private static bool TryExtractCleanQuestionWire(byte[] dnsBuf, int offset, int len, out byte[] questionWire)
+        {
+            questionWire = null;
+            if (dnsBuf == null || offset < 0 || len < 17 || offset + len > dnsBuf.Length) return false;
+            int pos = offset + 12;
+            int end = offset + len;
+            while (pos < end)
+            {
+                int labelLen = dnsBuf[pos++] & 0xFF;
+                if (labelLen == 0) break;
+                if (labelLen > 63 || pos + labelLen > end) return false;
+                pos += labelLen;
+            }
+            if (pos + 4 > end) return false;
+            int qWireLen = (pos + 4) - offset;
+            if (qWireLen < 17) return false;
+
+            byte[] clean = new byte[qWireLen];
+            Buffer.BlockCopy(dnsBuf, offset, clean, 0, qWireLen);
+            // Normalize header to standard query (QR=0, RD=1, QDCOUNT=1, AN/NS/AR=0)
+            clean[2] = 0x01;
+            clean[3] = 0x00;
+            clean[4] = 0x00; clean[5] = 0x01;
+            clean[6] = 0x00; clean[7] = 0x00;
+            clean[8] = 0x00; clean[9] = 0x00;
+            clean[10] = 0x00; clean[11] = 0x00;
+            questionWire = clean;
+            return true;
+        }
+
+        internal static bool TryBuildSyntheticOutboundQueryFromInboundForTest(
+            byte[] inboundPkt, int inboundLen, in ParsedPacket pkt, ushort txId,
+            out byte[] origQueryPkt, out ParsedPacket queryMeta, out byte[] questionWire)
+        {
+            return TryBuildSyntheticOutboundQueryFromInbound(
+                inboundPkt, inboundLen, pkt, txId, out origQueryPkt, out queryMeta, out questionWire);
+        }
+
+        private static bool TryBuildSyntheticOutboundQueryFromInbound(
+            byte[] inboundPkt, int inboundLen, in ParsedPacket pkt, ushort txId,
+            out byte[] origQueryPkt, out ParsedPacket queryMeta, out byte[] questionWire)
+        {
+            origQueryPkt = null;
+            queryMeta = default(ParsedPacket);
+            questionWire = null;
+            if (inboundPkt == null || inboundLen <= 0 || pkt.Protocol != 17) return false;
+            if (!TryExtractCleanQuestionWire(inboundPkt, pkt.PayloadOffset, pkt.PayloadLength, out questionWire))
+                return false;
+
+            int ipHdrLen = pkt.IsIPv6 ? 40 : 20;
+            int udpLen = 8 + questionWire.Length;
+            int totalLen = ipHdrLen + udpLen;
+            if (totalLen > 65535) return false;
+            if (!pkt.IsIPv6 && inboundLen < 20) return false;
+            if (pkt.IsIPv6 && inboundLen < 40) return false;
+
+            byte[] synth = new byte[totalLen];
+            if (!pkt.IsIPv6)
+            {
+                synth[0] = 0x45;
+                synth[2] = (byte)(totalLen >> 8);
+                synth[3] = (byte)(totalLen & 0xFF);
+                synth[6] = 0x40;
+                synth[8] = 64;
+                synth[9] = 17;
+                // Swap inbound dst (client IP) -> outbound src, inbound src (DNS IP) -> outbound dst
+                Buffer.BlockCopy(inboundPkt, 16, synth, 12, 4);
+                Buffer.BlockCopy(inboundPkt, 12, synth, 16, 4);
+            }
+            else
+            {
+                synth[0] = 0x60;
+                synth[4] = (byte)(udpLen >> 8);
+                synth[5] = (byte)(udpLen & 0xFF);
+                synth[6] = 17;
+                synth[7] = 64;
+                // Swap inbound IPv6 dst (client IP) -> outbound src, inbound src (DNS IP) -> outbound dst
+                Buffer.BlockCopy(inboundPkt, 24, synth, 8, 16);
+                Buffer.BlockCopy(inboundPkt, 8, synth, 24, 16);
+            }
+
+            // Swap UDP ports: inbound dstPort (clientPort) -> outbound srcPort, inbound srcPort (53) -> outbound dstPort
+            synth[ipHdrLen] = (byte)(pkt.DstPort >> 8);
+            synth[ipHdrLen + 1] = (byte)(pkt.DstPort & 0xFF);
+            synth[ipHdrLen + 2] = (byte)(pkt.SrcPort >> 8);
+            synth[ipHdrLen + 3] = (byte)(pkt.SrcPort & 0xFF);
+            synth[ipHdrLen + 4] = (byte)(udpLen >> 8);
+            synth[ipHdrLen + 5] = (byte)(udpLen & 0xFF);
+            Buffer.BlockCopy(questionWire, 0, synth, ipHdrLen + 8, questionWire.Length);
+            synth[ipHdrLen + 8] = (byte)(txId >> 8);
+            synth[ipHdrLen + 9] = (byte)(txId & 0xFF);
+
+            if (!ParsedPacket.TryParse(synth, synth.Length, out queryMeta))
+                return false;
+
+            origQueryPkt = synth;
+            return true;
+        }
+
+        private static byte[] BuildWireReplyForAuthResult(LocalAuthResult res, byte[] questionWire, ushort qtype, ushort txId)
+        {
+            if (questionWire == null || questionWire.Length < 17) return null;
+            if (res != null)
+            {
+                if (res.Status == LocalAuthStatus.SuccessIps && res.Addresses != null && res.Addresses.Length > 0)
+                {
+                    uint ttl = res.TtlSeconds > 0 ? res.TtlSeconds : 60u;
+                    byte[] ipWire = DohResolver.BuildDnsIpReplyWire(questionWire, 0, questionWire.Length, res.Addresses, qtype, ttl);
+                    if (ipWire != null && ipWire.Length >= 12) return ipWire;
+                }
+                else if (res.Status == LocalAuthStatus.AuthoritativeNxDomain)
+                {
+                    if (res.RawWireReply != null && res.RawWireReply.Length >= 12 && res.RawWireReply.Length <= 1232)
+                    {
+                        byte[] negWire = DohResolver.BuildDnsAuthNegativeReplyWire(
+                            res.RawWireReply, questionWire, 0, questionWire.Length, txId, true);
+                        if (negWire != null && negWire.Length >= 12) return negWire;
+                    }
+                    return PacketDesyncCodec.BuildDnsNxDomainWire(questionWire, 0, questionWire.Length);
+                }
+                else if (res.Status == LocalAuthStatus.AuthoritativeNoData)
+                {
+                    if (res.RawWireReply != null && res.RawWireReply.Length >= 12 && res.RawWireReply.Length <= 1232)
+                    {
+                        byte[] negWire = DohResolver.BuildDnsAuthNegativeReplyWire(
+                            res.RawWireReply, questionWire, 0, questionWire.Length, txId, false);
+                        if (negWire != null && negWire.Length >= 12) return negWire;
+                    }
+                    return PacketDesyncCodec.BuildEmptyNoErrorDnsWire(questionWire, 0, questionWire.Length);
+                }
+            }
+            // Total rescue failure -> SERVFAIL (NEVER release bare fake NXDOMAIN!)
+            return PacketDesyncCodec.BuildDnsServFailWire(questionWire, 0, questionWire.Length);
+        }
+
+        private bool InjectWireReplyForQuery(
+            IntPtr h, byte[] origQueryPkt, in ParsedPacket queryMeta, byte[] wireReply, ushort txId,
+            ref WinDivertAddress baseAddr, byte[] replyScratch)
+        {
+            if (wireReply == null || wireReply.Length < 12) return false;
+            int needed = (queryMeta.IsIPv6 ? 40 : 20) + 8 + wireReply.Length;
+            byte[] buf = (replyScratch != null && needed <= replyScratch.Length) ? replyScratch : new byte[needed];
+            int replyLen = PacketDesyncCodec.BuildInboundDnsReplyPacketInto(origQueryPkt, queryMeta, wireReply, txId, buf);
+            if (replyLen <= 0) return false;
+            return TryInjectInboundDnsReply(h, buf, replyLen, queryMeta.IsIPv6, ref baseAddr);
+        }
+
+        private void ArmDnsSilentDropTimerIfNeeded()
+        {
+            if (!_running || _pendingDnsQueries.IsEmpty) return;
+            lock (_dnsTimerLock)
+            {
+                if (!_running || _pendingDnsQueries.IsEmpty || _dnsSilentDropTimerArmed) return;
+                _dnsSilentDropTimerArmed = true;
+                if (_dnsSilentDropTimer == null)
+                {
+                    _dnsSilentDropTimer = new Timer(_ => OnDnsSilentDropTimerFired(), null, DnsSilentDropTriggerMs, Timeout.Infinite);
+                }
+                else
+                {
+                    try { _dnsSilentDropTimer.Change(DnsSilentDropTriggerMs, Timeout.Infinite); } catch { }
+                }
+            }
+        }
+
+        private void DisarmDnsSilentDropTimerLocked()
+        {
+            _dnsSilentDropTimerArmed = false;
+            if (_dnsSilentDropTimer != null)
+            {
+                try { _dnsSilentDropTimer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+            }
+        }
+
+        private void ClearPendingDnsQueries()
+        {
+            _pendingDnsQueries.Clear();
+            lock (_dnsTimerLock)
+            {
+                DisarmDnsSilentDropTimerLocked();
+            }
+        }
+
+        private void DisposeDnsSilentDropTimerAndClearPending()
+        {
+            _pendingDnsQueries.Clear();
+            lock (_dnsTimerLock)
+            {
+                _dnsSilentDropTimerArmed = false;
+                if (_dnsSilentDropTimer != null)
+                {
+                    try { _dnsSilentDropTimer.Dispose(); } catch { }
+                    _dnsSilentDropTimer = null;
+                }
+            }
+        }
+
+        private PendingDnsEntry PopPendingDnsQuery(ushort clientPort, ushort txId)
+        {
+            PendingDnsEntry removed;
+            if (!_pendingDnsQueries.TryRemove(new PendingDnsKey(clientPort, txId), out removed))
+                return null;
+            Interlocked.Exchange(ref removed.RescuedFlag, 1);
+            if (_pendingDnsQueries.IsEmpty)
+            {
+                lock (_dnsTimerLock)
+                {
+                    if (_pendingDnsQueries.IsEmpty && _dnsSilentDropTimerArmed)
+                    {
+                        DisarmDnsSilentDropTimerLocked();
+                    }
+                }
+            }
+            return removed;
+        }
+
+        private void TrackPendingDnsQuery(
+            ushort clientPort, ushort txId, string qname, ushort qtype,
+            byte[] origQueryPkt, in ParsedPacket queryMeta, byte[] questionWire,
+            WinDivertAddress baseAddr, IntPtr hDns)
+        {
+            long nowTicks = CurrentUtcTicks();
+            if (_pendingDnsQueries.Count >= MaxPendingDnsQueries)
+            {
+                PrunePendingDnsQueries(nowTicks);
+                if (_pendingDnsQueries.Count >= MaxPendingDnsQueries)
+                {
+                    EvictOldestHalfBy(_pendingDnsQueries, e => e.SentUtcTicks, MaxPendingDnsQueries - 64);
+                }
+            }
+
+            _pendingDnsQueries[new PendingDnsKey(clientPort, txId)] = new PendingDnsEntry
+            {
+                Qname = qname,
+                Qtype = qtype,
+                TxId = txId,
+                OrigQueryPkt = origQueryPkt,
+                QueryMeta = queryMeta,
+                QuestionWire = questionWire,
+                BaseAddr = baseAddr,
+                DnsHandle = hDns,
+                SentUtcTicks = nowTicks,
+                RescuedFlag = 0
+            };
+            ArmDnsSilentDropTimerIfNeeded();
+        }
+
+        private void PrunePendingDnsQueries(long nowTicks)
+        {
+            if (_pendingDnsQueries.IsEmpty) return;
+            long ttlTicks = TimeSpan.FromMilliseconds(PendingDnsQueryTtlMs).Ticks;
+            foreach (var kv in _pendingDnsQueries)
+            {
+                if ((nowTicks - kv.Value.SentUtcTicks) >= ttlTicks)
+                {
+                    PendingDnsEntry rem;
+                    _pendingDnsQueries.TryRemove(kv.Key, out rem);
+                }
+            }
+            if (_pendingDnsQueries.Count > MaxPendingDnsQueries)
+            {
+                EvictOldestHalfBy(_pendingDnsQueries, e => e.SentUtcTicks, MaxPendingDnsQueries / 2);
+            }
+            if (_pendingDnsQueries.IsEmpty)
+            {
+                lock (_dnsTimerLock)
+                {
+                    if (_pendingDnsQueries.IsEmpty && _dnsSilentDropTimerArmed)
+                    {
+                        DisarmDnsSilentDropTimerLocked();
+                    }
+                }
+            }
+        }
+
+        private void OnDnsSilentDropTimerFired()
+        {
+            lock (_dnsTimerLock)
+            {
+                _dnsSilentDropTimerArmed = false;
+            }
+            if (!_running || _pendingDnsQueries.IsEmpty) return;
+
+            try
+            {
+                long nowTicks = CurrentUtcTicks();
+                long triggerTicks = TimeSpan.FromMilliseconds(DnsSilentDropTriggerMs).Ticks;
+                long ttlTicks = TimeSpan.FromMilliseconds(PendingDnsQueryTtlMs).Ticks;
+                long minRemainingMs = long.MaxValue;
+
+                foreach (var kv in _pendingDnsQueries)
+                {
+                    PendingDnsEntry entry = kv.Value;
+                    long age = nowTicks - entry.SentUtcTicks;
+                    if (age >= ttlTicks)
+                    {
+                        PendingDnsEntry rem;
+                        _pendingDnsQueries.TryRemove(kv.Key, out rem);
+                        continue;
+                    }
+
+                    if (age >= triggerTicks)
+                    {
+                        PendingDnsEntry rem;
+                        if (_pendingDnsQueries.TryRemove(kv.Key, out rem) &&
+                            Interlocked.CompareExchange(ref rem.RescuedFlag, 1, 0) == 0)
+                        {
+                            if (_running && !ShouldPassthroughForVpn(rem.BaseAddr.NetworkIfIdx))
+                            {
+                                TriggerDnsRescueForWaiter(
+                                    rem.Qname, rem.Qtype, rem.TxId,
+                                    rem.OrigQueryPkt, rem.QueryMeta, rem.QuestionWire,
+                                    rem.BaseAddr, rem.DnsHandle, null, suppressOnFailure: false);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        long remMs = Math.Max(50, (triggerTicks - age) / TimeSpan.TicksPerMillisecond);
+                        if (remMs < minRemainingMs) minRemainingMs = remMs;
+                    }
+                }
+
+                if (_running && !_pendingDnsQueries.IsEmpty)
+                {
+                    lock (_dnsTimerLock)
+                    {
+                        if (_running && !_pendingDnsQueries.IsEmpty && !_dnsSilentDropTimerArmed && _dnsSilentDropTimer != null)
+                        {
+                            _dnsSilentDropTimerArmed = true;
+                            int dueMs = (minRemainingMs < long.MaxValue)
+                                ? (int)Math.Min(DnsSilentDropTriggerMs, Math.Max(50, minRemainingMs))
+                                : DnsSilentDropTriggerMs;
+                            try { _dnsSilentDropTimer.Change(dueMs, Timeout.Infinite); } catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        internal static bool ShouldEmitDnsRescueReply(LocalAuthResult res, bool suppressOnFailure)
+        {
+            bool rescueFailed = (res == null || res.Status == LocalAuthStatus.Failed);
+            return !rescueFailed || suppressOnFailure;
+        }
+
+        private void TriggerDnsRescueForWaiter(
+            string qname, ushort qtype, ushort txId,
+            byte[] origQueryPkt, in ParsedPacket queryMeta, byte[] questionWire,
+            WinDivertAddress baseAddr, IntPtr hDns, byte[] replyScratch, bool suppressOnFailure)
+        {
+            if (!_running || string.IsNullOrEmpty(qname) || origQueryPkt == null || questionWire == null) return;
+
+            // Fast-path: HTTPS(65), SVCB(64), or AAAA(28) on IPv4-only -> <0.1ms empty NOERROR+SOA
+            if (ShouldFastEmptyNoError(qtype))
+            {
+                byte[] emptyWire = PacketDesyncCodec.BuildEmptyNoErrorDnsWire(questionWire, 0, questionWire.Length);
+                InjectWireReplyForQuery(hDns, origQueryPkt, queryMeta, emptyWire, txId, ref baseAddr, replyScratch);
+                return;
+            }
+
+            // Fast-path: cached rescue hit by (qname, qtype)
+            LocalAuthResult cached;
+            if (LocalAuthoritativeDns.TryGetCachedRescue(qname, qtype, out cached) && cached != null)
+            {
+                if (!ShouldEmitDnsRescueReply(cached, suppressOnFailure))
+                    return; // Silent-drop during Failed cooldown: let slow healthy ISP reply arrive undisturbed
+                byte[] wire = BuildWireReplyForAuthResult(cached, questionWire, qtype, txId);
+                InjectWireReplyForQuery(hDns, origQueryPkt, queryMeta, wire, txId, ref baseAddr, replyScratch);
+                return;
+            }
+
+            string qLower = qname.ToLowerInvariant();
+            var key = new DnsRescueKey(qLower, qtype);
+            var waiter = new DnsRescueWaiter
+            {
+                TxId = txId,
+                OrigQueryPkt = origQueryPkt,
+                QueryMeta = queryMeta,
+                QuestionWire = questionWire,
+                BaseAddr = baseAddr,
+                DnsHandle = hDns,
+                SuppressOnFailure = suppressOnFailure
+            };
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                InFlightDnsRescue existing;
+                if (_inFlightDnsRescues.TryGetValue(key, out existing))
+                {
+                    bool joined = false;
+                    lock (existing.Sync)
+                    {
+                        if (!existing.Completed)
+                        {
+                            if (suppressOnFailure) existing.HasSuppressedWaiter = true;
+                            if (existing.Waiters.Count < MaxInFlightDnsWaiters)
+                            {
+                                existing.Waiters.Add(waiter);
+                            }
+                            joined = true;
+                        }
+                    }
+                    if (joined) return;
+                    // Completed concurrently -> re-check cache immediately
+                    if (LocalAuthoritativeDns.TryGetCachedRescue(qLower, qtype, out cached) && cached != null)
+                    {
+                        if (!ShouldEmitDnsRescueReply(cached, suppressOnFailure))
+                            return;
+                        byte[] wire = BuildWireReplyForAuthResult(cached, questionWire, qtype, txId);
+                        InjectWireReplyForQuery(hDns, origQueryPkt, queryMeta, wire, txId, ref baseAddr, replyScratch);
+                        return;
+                    }
+                }
+
+                if (_inFlightDnsRescues.Count >= MaxInFlightDnsRescues)
+                {
+                    if (suppressOnFailure)
+                    {
+                        byte[] sfWire = PacketDesyncCodec.BuildDnsServFailWire(questionWire, 0, questionWire.Length);
+                        InjectWireReplyForQuery(hDns, origQueryPkt, queryMeta, sfWire, txId, ref baseAddr, replyScratch);
+                    }
+                    return;
+                }
+
+                var fresh = new InFlightDnsRescue { HasSuppressedWaiter = suppressOnFailure };
+                fresh.Waiters.Add(waiter);
+                InFlightDnsRescue actual = _inFlightDnsRescues.GetOrAdd(key, fresh);
+                if (ReferenceEquals(actual, fresh))
+                {
+                    DispatchAuthoritativeRescueAsync(key, fresh);
+                    return;
+                }
+            }
+
+            // Extremely rare double-race fallback -> inject SERVFAIL only if inbound reply was suppressed
+            if (suppressOnFailure)
+            {
+                byte[] fallbackSf = PacketDesyncCodec.BuildDnsServFailWire(questionWire, 0, questionWire.Length);
+                InjectWireReplyForQuery(hDns, origQueryPkt, queryMeta, fallbackSf, txId, ref baseAddr, replyScratch);
+            }
+        }
+
+        private void DispatchAuthoritativeRescueAsync(DnsRescueKey key, InFlightDnsRescue rescue)
+        {
+            Task.Run(async () =>
+            {
+                LocalAuthResult res = null;
+                try
+                {
+                    res = await LocalAuthoritativeDns.ResolveAsync(key.QnameLower, key.Qtype, 3500).ConfigureAwait(false);
+                }
+                catch { }
+                finally
+                {
+                    CompleteInFlightDnsRescue(key, rescue, res);
+                }
+            });
+        }
+
+        private void CompleteInFlightDnsRescue(DnsRescueKey key, InFlightDnsRescue rescue, LocalAuthResult res)
+        {
+            List<DnsRescueWaiter> waitersSnapshot;
+            lock (rescue.Sync)
+            {
+                rescue.Completed = true;
+                waitersSnapshot = new List<DnsRescueWaiter>(rescue.Waiters);
+                rescue.Waiters.Clear();
+            }
+
+            InFlightDnsRescue cur;
+            if (_inFlightDnsRescues.TryGetValue(key, out cur) && ReferenceEquals(cur, rescue))
+            {
+                _inFlightDnsRescues.TryRemove(key, out cur);
+            }
+
+            if (!_running || waitersSnapshot.Count == 0) return;
+
+            if (res != null && res.Status == LocalAuthStatus.SuccessIps && res.Addresses != null && res.Addresses.Length > 0)
+            {
+                Interlocked.Increment(ref _dnsRescuedCount);
+                long nowTicks = DateTime.UtcNow.Ticks;
+                long prevLog = Interlocked.Read(ref _lastDnsRescueLogTicks);
+                if ((nowTicks - prevLog) >= TimeSpan.FromSeconds(2).Ticks &&
+                    Interlocked.CompareExchange(ref _lastDnsRescueLogTicks, nowTicks, prevLog) == prevLog)
+                {
+                    Log("DNS Auth NS: " + key.QnameLower + " (qtype=" + key.Qtype + ") -> " + res.Addresses[0] +
+                        (res.UsedSegmentedTcp ? " [TCP-3seg]" : " [UDP]"));
+                }
+            }
+
+            byte[] replyScratch = new byte[2048];
+            for (int i = 0; i < waitersSnapshot.Count; i++)
+            {
+                if (!_running) break;
+                DnsRescueWaiter w = waitersSnapshot[i];
+                if (!ShouldEmitDnsRescueReply(res, w.SuppressOnFailure))
+                    continue; // Silent-drop waiter on Auth NS failure -> never abort slow healthy ISP reply
+                try
+                {
+                    byte[] wire = BuildWireReplyForAuthResult(res, w.QuestionWire, key.Qtype, w.TxId);
+                    WinDivertAddress bAddr = w.BaseAddr;
+                    InjectWireReplyForQuery(w.DnsHandle, w.OrigQueryPkt, w.QueryMeta, wire, w.TxId, ref bAddr, replyScratch);
+                }
+                catch { }
+            }
+        }
+
+        /// <summary>
+        /// Dedicated Reactive-Only DNS Rescue Plane loop (Handle 3, Priority 10):
+        /// Zero-3rdParty local authoritative NSDI DNS bypass via official IANA Root -> TLD -> Auth NS.
+        /// </summary>
+        private void DnsCaptureLoop()
+        {
+            int antiThrottleEpoch = -1;
+            NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
+
+            byte[] recvBuf = new byte[65536];
+            byte[] replyScratch = new byte[2048];
+            int errStreak = 0;
+            int insBufStreak = 0;
+
+            while (_running)
+            {
+                try
+                {
+                    IntPtr h;
+                    lock (_dnsSendLock) { h = _dnsHandle; }
+                    if (h == IntPtr.Zero || h == WinDivertNative.InvalidHandleValue) break;
+
+                    WinDivertAddress addr = default(WinDivertAddress);
+                    uint recvLen;
+                    if (!WinDivertNative.WinDivertRecv(h, recvBuf, (uint)recvBuf.Length, out recvLen, ref addr))
+                    {
+                        int recvErr = Marshal.GetLastWin32Error();
+                        if (!_running || IsFatalWinDivertError(recvErr))
+                        {
+                            if (_running && IsFatalWinDivertError(recvErr))
+                            {
+                                _dnsFatalExit = true;
+                                _dnsNeedsSelfHeal = true;
+                            }
+                            break;
+                        }
+                        if (recvErr == 122) // ERROR_INSUFFICIENT_BUFFER — never trigger self-heal
+                        {
+                            if (++insBufStreak > 16) Thread.Sleep(1);
+                            continue;
+                        }
+                        insBufStreak = 0;
+                        if (++errStreak >= 64)
+                        {
+                            _dnsNeedsSelfHeal = true;
+                            break;
+                        }
+                        if (errStreak > 16) Thread.Sleep(1);
+                        continue;
+                    }
+                    errStreak = 0;
+                    insBufStreak = 0;
+                    Interlocked.Exchange(ref _dnsProcStartTicks, DateTime.UtcNow.Ticks);
+                    try
+                    {
+                        NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
+                        RefreshVpnSymbiosisIfNeeded(false);
+
+                        int singleLen = (int)recvLen;
+                        if (singleLen <= 0) continue;
+
+                        if (ShouldPassthroughForVpn(addr.NetworkIfIdx))
+                        {
+                            TrySendDnsRaw(h, recvBuf, recvLen, ref addr);
+                            continue;
+                        }
+
+                        ParsedPacket pkt;
+                        if (!ParsedPacket.TryParse(recvBuf, singleLen, out pkt) || pkt.Protocol != 17)
+                        {
+                            TrySendDnsRaw(h, recvBuf, recvLen, ref addr);
+                            continue;
+                        }
+
+                        if (addr.Outbound)
+                        {
+                            // Self-loop defense-in-depth alongside kernel TTL != 117
+                            if (pkt.DstPort != 53 || LocalAuthoritativeDns.IsOwnResolverUdpPort(pkt.SrcPort))
+                            {
+                                TrySendDnsRaw(h, recvBuf, recvLen, ref addr);
+                                continue;
+                            }
+
+                            ushort txId, qtype, qclass;
+                            string qname;
+                            if (!PacketDesyncCodec.TryParseDnsQuery(recvBuf, pkt.PayloadOffset, pkt.PayloadLength,
+                                    out txId, out qname, out qtype, out qclass) ||
+                                qclass != 1 || !IsInterceptableDnsQtype(qtype) || IsDnsRescueExcludedDomain(qname))
+                            {
+                                TrySendDnsRaw(h, recvBuf, recvLen, ref addr);
+                                continue;
+                            }
+
+                            // Outbound fast-path #1: (qname, qtype) cached rescue hit (<0.1ms)
+                            // During 15s Failed cooldown, NEVER drop/SERVFAIL outbound — pass straight to ISP DNS (0ms) without re-arming silent-drop timer!
+                            bool inFailureCooldown = false;
+                            LocalAuthResult cached;
+                            if (LocalAuthoritativeDns.TryGetCachedRescue(qname, qtype, out cached) && cached != null)
+                            {
+                                if (cached.Status != LocalAuthStatus.Failed)
+                                {
+                                    byte[] qWire;
+                                    if (TryExtractCleanQuestionWire(recvBuf, pkt.PayloadOffset, pkt.PayloadLength, out qWire))
+                                    {
+                                        byte[] wire = BuildWireReplyForAuthResult(cached, qWire, qtype, txId);
+                                        if (InjectWireReplyForQuery(h, recvBuf, pkt, wire, txId, ref addr, replyScratch))
+                                            continue;
+                                    }
+                                }
+                                else
+                                {
+                                    inFailureCooldown = true;
+                                }
+                            }
+
+                            // Outbound fast-path #2: IsKnownRescuedHost shortcut for HTTPS(65)/SVCB(64) & IPv6-less AAAA(28)
+                            if (ShouldFastEmptyNoError(qtype) && LocalAuthoritativeDns.IsKnownRescuedHost(qname))
+                            {
+                                byte[] emptyWire = PacketDesyncCodec.BuildEmptyNoErrorDnsWire(recvBuf, pkt.PayloadOffset, pkt.PayloadLength);
+                                if (InjectWireReplyForQuery(h, recvBuf, pkt, emptyWire, txId, ref addr, replyScratch))
+                                    continue;
+                            }
+
+                            // Outbound fast-path #3: coalesce retries directly onto an active inbound-suppressed rescue
+                            var rescueKey = new DnsRescueKey(qname.ToLowerInvariant(), qtype);
+                            InFlightDnsRescue activeRescue;
+                            if (!inFailureCooldown && _inFlightDnsRescues.TryGetValue(rescueKey, out activeRescue))
+                            {
+                                byte[] qWire;
+                                if (TryExtractCleanQuestionWire(recvBuf, pkt.PayloadOffset, pkt.PayloadLength, out qWire))
+                                {
+                                    byte[] pktCopy = new byte[singleLen];
+                                    Buffer.BlockCopy(recvBuf, 0, pktCopy, 0, singleLen);
+                                    var waiter = new DnsRescueWaiter
+                                    {
+                                        TxId = txId,
+                                        OrigQueryPkt = pktCopy,
+                                        QueryMeta = pkt,
+                                        QuestionWire = qWire,
+                                        BaseAddr = addr,
+                                        DnsHandle = h,
+                                        SuppressOnFailure = true
+                                    };
+                                    bool joined = false;
+                                    lock (activeRescue.Sync)
+                                    {
+                                        if (!activeRescue.Completed && activeRescue.HasSuppressedWaiter)
+                                        {
+                                            if (activeRescue.Waiters.Count < MaxInFlightDnsWaiters)
+                                            {
+                                                activeRescue.Waiters.Add(waiter);
+                                            }
+                                            joined = true;
+                                        }
+                                    }
+                                    if (joined) continue;
+
+                                    if (LocalAuthoritativeDns.TryGetCachedRescue(qname, qtype, out cached) &&
+                                        cached != null && cached.Status != LocalAuthStatus.Failed)
+                                    {
+                                        byte[] wire = BuildWireReplyForAuthResult(cached, qWire, qtype, txId);
+                                        if (InjectWireReplyForQuery(h, recvBuf, pkt, wire, txId, ref addr, replyScratch))
+                                            continue;
+                                    }
+                                }
+                            }
+
+                            // Silent-drop tracking (exclude FailureCooldown & IsPassthroughGameDomain from silent-drop timer)
+                            if (!inFailureCooldown && !PacketDesyncCodec.IsPassthroughGameDomain(qname))
+                            {
+                                byte[] qWire;
+                                if (TryExtractCleanQuestionWire(recvBuf, pkt.PayloadOffset, pkt.PayloadLength, out qWire))
+                                {
+                                    byte[] pktCopy = new byte[singleLen];
+                                    Buffer.BlockCopy(recvBuf, 0, pktCopy, 0, singleLen);
+                                    TrackPendingDnsQuery(pkt.SrcPort, txId, qname, qtype, pktCopy, pkt, qWire, addr, h);
+                                }
+                            }
+
+                            // Reactive-only: pass uncached outbound query straight to system/router DNS (0ms)
+                            TrySendDnsRaw(h, recvBuf, recvLen, ref addr);
+                        }
+                        else
+                        {
+                            // INBOUND UDP:53
+                            if (pkt.SrcPort != 53 || LocalAuthoritativeDns.IsOwnResolverUdpPort(pkt.DstPort))
+                            {
+                                TrySendDnsRaw(h, recvBuf, recvLen, ref addr);
+                                continue;
+                            }
+
+                            ushort txId, flags, anCount, nsCount, arCount, qtype, qclass;
+                            int rcode;
+                            bool truncated;
+                            string qname;
+                            if (!PacketDesyncCodec.TryInspectDnsReplyHeaderEx(
+                                    recvBuf, pkt.PayloadOffset, pkt.PayloadLength,
+                                    out txId, out flags, out rcode, out truncated,
+                                    out anCount, out nsCount, out arCount,
+                                    out qname, out qtype, out qclass) ||
+                                qclass != 1)
+                            {
+                                TrySendDnsRaw(h, recvBuf, recvLen, ref addr);
+                                continue;
+                            }
+
+                            // An inbound response arrived -> cancel silent-drop tracking for this (clientPort, txId)
+                            PendingDnsEntry pending = PopPendingDnsQuery(pkt.DstPort, txId);
+
+                            if (!IsInterceptableDnsQtype(qtype) || IsDnsRescueExcludedDomain(qname))
+                            {
+                                TrySendDnsRaw(h, recvBuf, recvLen, ref addr);
+                                continue;
+                            }
+
+                            bool isBareFakeNx = PacketDesyncCodec.IsBareFakeNxDomainReply(
+                                recvBuf, pkt.PayloadOffset, pkt.PayloadLength, out _, out _, out _);
+                            bool isSinkhole = !isBareFakeNx && rcode == 0 && anCount > 0 &&
+                                PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(recvBuf, pkt.PayloadOffset, pkt.PayloadLength, qname);
+                            bool isForeignServFailOrRefused = !isBareFakeNx && !isSinkhole && (rcode == 2 || rcode == 5);
+
+                            if (!isBareFakeNx && !isSinkhole && !isForeignServFailOrRefused)
+                            {
+                                // Healthy NOERROR (non-sinkhole) or genuine NXDOMAIN (NS>=1 SOA) -> 0ms passthrough
+                                TrySendDnsRaw(h, recvBuf, recvLen, ref addr);
+                                continue;
+                            }
+
+                            // HOLD/SUPPRESS forged/poisoned/failed inbound reply before tcpip.sys/Dnscache sees it!
+                            byte[] origQueryPkt;
+                            ParsedPacket queryMeta;
+                            byte[] questionWire;
+                            if (pending != null && pending.OrigQueryPkt != null && pending.QuestionWire != null)
+                            {
+                                origQueryPkt = pending.OrigQueryPkt;
+                                queryMeta = pending.QueryMeta;
+                                questionWire = pending.QuestionWire;
+                            }
+                            else if (!TryBuildSyntheticOutboundQueryFromInbound(
+                                         recvBuf, singleLen, pkt, txId,
+                                         out origQueryPkt, out queryMeta, out questionWire))
+                            {
+                                // Malformed question -> suppress bare fake NXDOMAIN anyway (never release fake NXDOMAIN)
+                                continue;
+                            }
+
+                            TriggerDnsRescueForWaiter(
+                                qname, qtype, txId,
+                                origQueryPkt, queryMeta, questionWire,
+                                addr, h, replyScratch, suppressOnFailure: true);
+                        }
+                    }
+                    catch
+                    {
+                        try
+                        {
+                            TrySendDnsRaw(h, recvBuf, recvLen, ref addr);
+                        }
+                        catch { }
+                    }
+                    finally
+                    {
+                        long dnsDone = DateTime.UtcNow.Ticks;
+                        Interlocked.Exchange(ref _dnsProcStartTicks, 0);
+                        Interlocked.Exchange(ref _dnsHeartbeatTicks, dnsDone);
+                    }
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref _dnsProcStartTicks, 0);
                     if (!_running) break;
                     try { Thread.Sleep(1); } catch { }
                 }
@@ -2880,9 +4062,11 @@ namespace NetPulse.Bypass
                     _multiSegHelloEnds.IsEmpty && _lastClientHelloSeqByFlow.IsEmpty &&
                     _voiceFlowStates.IsEmpty && _gameUdpHandshakeStates.IsEmpty &&
                     _recentUnknownHellos.IsEmpty && _establishedTlsFlows.IsEmpty &&
-                    _lastEcmpRehashTicks.IsEmpty && _recentRstHostWindows.IsEmpty && !IspGameThrottlingDetected)
+                    _lastEcmpRehashTicks.IsEmpty && _recentRstHostWindows.IsEmpty &&
+                    _pendingDnsQueries.IsEmpty && !IspGameThrottlingDetected)
                 {
                     IspStrategyCore.PruneStaleEntries();
+                    try { LocalAuthoritativeDns.PruneCaches(); } catch { }
                     Interlocked.Increment(ref _lastReaperRunCountForTest);
                     return;
                 }
@@ -3022,8 +4206,13 @@ namespace NetPulse.Bypass
                     }
                     if (_recentRstHostWindows.Count > 1024) EvictHalf(_recentRstHostWindows);
                 }
+                if (!_pendingDnsQueries.IsEmpty)
+                {
+                    PrunePendingDnsQueries(nowTicks);
+                }
                 MaybeDecayIspGameThrottling(nowTicks);
                 IspStrategyCore.PruneStaleEntries();
+                try { LocalAuthoritativeDns.PruneCaches(); } catch { }
                 Interlocked.Increment(ref _lastReaperRunCountForTest);
             }
             catch { }

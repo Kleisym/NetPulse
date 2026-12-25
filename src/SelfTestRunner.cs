@@ -42,7 +42,7 @@ namespace NetPulse.Bypass
             {
 
             log.WriteLine("==================================================================");
-            log.WriteLine(" NetPulse 4.0.0 (Windows PC) — Automated Self-Test Suite v4.0.0");
+            log.WriteLine(" NetPulse 4.1.0 (Windows PC) — Automated Self-Test Suite v4.1.0");
             log.WriteLine("==================================================================");
 
             // 1. TLS ClientHello SNI Multi-Splitter Test (Zero-Sleep 2-Record SNI Midpoint Split + 3-Record Aggressive)
@@ -486,7 +486,7 @@ namespace NetPulse.Bypass
                 string expectedRoot = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "NetPulse", "drivers", WinDivertNative.DriverBinaryCacheDirName);
-                if (WinDivertNative.NativeCacheVersion != "v4.0.0" ||
+                if (WinDivertNative.NativeCacheVersion != "v4.1.0" ||
                     WinDivertNative.DriverBinaryCacheDirName != "windivert-2.2.2" ||
                     string.IsNullOrEmpty(activeDir) ||
                     !activeDir.StartsWith(expectedRoot, StringComparison.OrdinalIgnoreCase))
@@ -1411,6 +1411,19 @@ namespace NetPulse.Bypass
             catch (Exception ex)
             {
                 log.WriteLine("[FAIL] 75. NetPulse V4.0 (Phantom-Shift L4, ECMP-Rehash, Zero-3rdParty-DNS Scan, GamePing & Stability): " + ex.Message);
+                failed++;
+            }
+
+            // 76. NetPulse V4.1 Suite (Zero-3rdParty Local Authoritative NSDI DNS Bypass, Reactive Handle 3, Bare Fake NXDOMAIN, Parser/Framing Hardening & Live Auth NS)
+            try
+            {
+                EnsureSelfTestCacheIsolation();
+                RunV41ZeroThirdPartyAuthoritativeDnsTests(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 76. NetPulse V4.1 (Zero-3rdParty Local Authoritative NSDI DNS Bypass): " + ex.Message);
                 failed++;
             }
 
@@ -6080,17 +6093,17 @@ namespace NetPulse.Bypass
             string manualPath = Path.Combine(projRoot, "dist", "HOW_TO_USE_RU.txt");
             if (buildPs1.Contains("Stop-Process"))
                 throw new Exception("build.ps1 still contains unsafe Stop-Process");
-            if (!programCs.Contains("[assembly: AssemblyVersion(\"4.0.0.0\")]") ||
-                (!mainFormCs.Contains("NetPulse 4.0.0") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
+            if (!programCs.Contains("[assembly: AssemblyVersion(\"4.1.0.0\")]") ||
+                (!mainFormCs.Contains("NetPulse 4.1.0") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
                 mainFormCs.Contains("ShowBalloonTip") ||
-                !buildPs1.Contains("NetPulse v4.0.0"))
+                !buildPs1.Contains("NetPulse v4.1.0"))
                 throw new Exception("AssemblyVersion / MainForm title / build.ps1 / zero-ShowBalloonTip check failed");
             bool runningUnderProjectTree = AppDomain.CurrentDomain.BaseDirectory.StartsWith(projRoot, StringComparison.OrdinalIgnoreCase);
             if (runningUnderProjectTree && File.Exists(manualPath))
             {
                 string manualText = File.ReadAllText(manualPath, Encoding.UTF8);
-                if (!manualText.Contains("v4.0.0") && !manualText.Contains("4.0.0"))
-                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v4.0.0 version notes");
+                if (!manualText.Contains("v4.1.0") && !manualText.Contains("4.1.0"))
+                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v4.1.0 version notes");
             }
 
             // 6. CompactFallbackFilter Discord voice, dynamic multi-ISP GGC IP tracking (DohResolver.IsStrictTspuDestination), PPPoE/L2TP MTU<=1260
@@ -6547,11 +6560,11 @@ namespace NetPulse.Bypass
                         int n;
                         while ((n = client.Receive(rx)) > 0) ms.Write(rx, 0, n);
                         string statusResp = Encoding.UTF8.GetString(ms.ToArray());
-                        if (!statusResp.Contains("\"version\":\"4.0.0.0\"") ||
+                        if (!statusResp.Contains("\"version\":\"4.1.0.0\"") ||
                             !statusResp.Contains("\"voiceDecoyTtls\":[") ||
                             !statusResp.Contains("\"strategySummary\":") ||
                             !statusResp.Contains("\"estimatedTspuHop\":"))
-                            throw new Exception("/status JSON missing V4.0.0 telemetry fields: " + statusResp);
+                            throw new Exception("/status JSON missing V4.1.0 telemetry fields: " + statusResp);
                     }
                 }
                 finally
@@ -6560,9 +6573,9 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (Program.AppVersionString != "4.0.0.0" ||
+            if (Program.AppVersionString != "4.1.0.0" ||
                 string.IsNullOrEmpty(Program.ShutdownForUpgradeEventName))
-                throw new Exception("Program V4.0.0 upgrade constants missing");
+                throw new Exception("Program V4.1.0 upgrade constants missing");
 
             byte[] stunReq = LiveBenchmarkRunner.BuildStunBindingRequest(new byte[12]);
             if (stunReq.Length != 20 || !PacketDesyncCodec.IsStunPacket(stunReq, 0, stunReq.Length))
@@ -6922,13 +6935,13 @@ namespace NetPulse.Bypass
             }
 
             // 5. Version & Source Integrity Audit (Zero TTL=117, 3-Domain DNS Probe, >=32KB Throttle Probe, Build Manifest)
-            if (Program.AppVersionString != "4.0.0.0" ||
-                IspStrategyCore.CacheVersionString != "4.0.0" ||
-                WinDivertNative.NativeCacheVersion != "v4.0.0" ||
-                WintunNative.NativeCacheVersion != "v4.0.0" ||
-                NetPulseBuild.ShortVersion != "4.0.0" ||
-                NetPulseBuild.Version != "4.0.0.0")
-                throw new Exception("V4.0.0.0 version constant mismatch");
+            if (Program.AppVersionString != "4.1.0.0" ||
+                IspStrategyCore.CacheVersionString != "4.1.0" ||
+                WinDivertNative.NativeCacheVersion != "v4.1.0" ||
+                WintunNative.NativeCacheVersion != "v4.1.0" ||
+                NetPulseBuild.ShortVersion != "4.1.0" ||
+                NetPulseBuild.Version != "4.1.0.0")
+                throw new Exception("V4.1.0.0 version constant mismatch");
 
             string[] srcCandidates = new string[]
             {
@@ -8255,10 +8268,10 @@ namespace NetPulse.Bypass
                 try
                 {
                     EngineHealthSnapshot snap = healthProxy.GetHealthSnapshot();
-                    if (snap == null || snap.Version != "4.0.0.0" || snap.WorkingSetMb <= 0 ||
+                    if (snap == null || snap.Version != "4.1.0.0" || snap.WorkingSetMb <= 0 ||
                         !snap.YoutubeShortsReady || string.IsNullOrEmpty(snap.ActiveStrategySummary) ||
-                        !snap.ActiveStrategySummary.StartsWith("v4.0.0", StringComparison.Ordinal))
-                        throw new Exception("EngineHealthSnapshot V4.0 invariant failed: ver=" +
+                        !snap.ActiveStrategySummary.StartsWith("v4.1.0", StringComparison.Ordinal))
+                        throw new Exception("EngineHealthSnapshot V4.1 invariant failed: ver=" +
                             (snap != null ? snap.Version : "null") + ", sum=" + (snap != null ? snap.ActiveStrategySummary : "null"));
 
                     List<ServiceProbeResult> shortsRes = healthProxy.ProbeYouTubeShorts(4500, false);
@@ -8315,13 +8328,13 @@ namespace NetPulse.Bypass
 
         private static void RunV64ZeroDegradationAndUnifiedEngineTests(TextWriter log)
         {
-            // 1. Version & Driver Cache Constants (v7.0.0)
-            if (NetPulseBuild.ShortVersion != "4.0.0" ||
-                NetPulseBuild.Version != "4.0.0.0" ||
-                NetPulseBuild.SemVer != "4.0.0" ||
-                IspStrategyCore.CacheVersionString != "4.0.0" ||
-                WinDivertNative.NativeCacheVersion != "v4.0.0" ||
-                WintunNative.NativeCacheVersion != "v4.0.0")
+            // 1. Version & Driver Cache Constants (v4.1.0)
+            if (NetPulseBuild.ShortVersion != "4.1.0" ||
+                NetPulseBuild.Version != "4.1.0.0" ||
+                NetPulseBuild.SemVer != "4.1.0" ||
+                IspStrategyCore.CacheVersionString != "4.1.0" ||
+                WinDivertNative.NativeCacheVersion != "v4.1.0" ||
+                WintunNative.NativeCacheVersion != "v4.1.0")
             {
                 throw new Exception("NetPulse v2.5.0 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
                     ", ver=" + NetPulseBuild.Version + ", wd=" + WinDivertNative.NativeCacheVersion + ", wt=" + WintunNative.NativeCacheVersion);
@@ -8663,8 +8676,10 @@ namespace NetPulse.Bypass
             if (v64Root != null)
             {
                 string wdSrc = File.ReadAllText(Path.Combine(v64Root, "WinDivertEngine.cs"), Encoding.UTF8);
-                if (wdSrc.Contains("InjectServFailOrPassthrough") || wdSrc.Contains("DnsCaptureFilter"))
-                    throw new Exception("WinDivertEngine.cs still contains legacy SERVFAIL poisoning or deleted Handle 3 DnsCaptureFilter");
+                if (wdSrc.Contains("InjectServFailOrPassthrough") || wdSrc.Contains("DnsCaptureFilter") ||
+                    !wdSrc.Contains("DnsRescueFilter") || !wdSrc.Contains("ip.TTL != 117") ||
+                    wdSrc.Contains("8.8.8.8") || wdSrc.Contains("1.1.1.1"))
+                    throw new Exception("WinDivertEngine.cs failed V4.1 reactive-only DnsRescueFilter / zero-3rd-party-IP audit");
 
                 string tgSrc = File.ReadAllText(Path.Combine(v64Root, "TelegramWssFront.cs"), Encoding.UTF8);
                 if (tgSrc.Contains("NBPK") || tgSrc.Contains("NPKA"))
@@ -8681,9 +8696,9 @@ namespace NetPulse.Bypass
 
         private static void RunV65FullParityAcceleratorVpnAndP0FixTests(TextWriter log)
         {
-            // 1. Version & Build Constants (strictly 2.5.0)
+            // 1. Version & Build Constants (strictly 4.1.0)
             string sv = NetPulseBuild.ShortVersion;
-            if (sv != "4.0.0" ||
+            if (sv != "4.1.0" ||
                 NetPulseBuild.SemVer != sv ||
                 NetPulseBuild.Version != sv + ".0" ||
                 IspStrategyCore.CacheVersionString != sv ||
@@ -10064,9 +10079,9 @@ namespace NetPulse.Bypass
 
         private static void RunV67Tls13StackTest(TextWriter log)
         {
-            // Verify build version constants stay pinned to 2.5.0
+            // Verify build version constants stay pinned to 4.1.0
             string svTls = NetPulseBuild.ShortVersion;
-            if (svTls != "4.0.0" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
+            if (svTls != "4.1.0" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
                 throw new Exception("Version drift detected: " + NetPulseBuild.Version);
 
             // Verify TLS 1.3 helper: Win11/Server2022+ enables Tls13 (12288) | Tls12; Win10/Win7 safely falls back to Tls12
@@ -14237,16 +14252,16 @@ namespace NetPulse.Bypass
 
         private static void RunTest64_NetPulseV2WarpSoundCloudAndUiRedesign(TextWriter log)
         {
-            // 1. Version & branding strictly NetPulse 2.5.0 (2.5.0 / 2.5.0.0 / v2.5.0)
-            if (NetPulseBuild.ShortVersion != "4.0.0" ||
-                NetPulseBuild.Version != "4.0.0.0" ||
-                NetPulseBuild.SemVer != "4.0.0" ||
-                NetPulseBuild.DisplayName != "NetPulse 4.0.0" ||
-                WinDivertNative.NativeCacheVersion != "v4.0.0" ||
-                WintunNative.NativeCacheVersion != "v4.0.0" ||
-                WintunHybridEngine.GetEngineVersion() != "4.0.0")
+            // 1. Version & branding strictly NetPulse 4.1.0 (4.1.0 / 4.1.0.0 / v4.1.0)
+            if (NetPulseBuild.ShortVersion != "4.1.0" ||
+                NetPulseBuild.Version != "4.1.0.0" ||
+                NetPulseBuild.SemVer != "4.1.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 4.1.0" ||
+                WinDivertNative.NativeCacheVersion != "v4.1.0" ||
+                WintunNative.NativeCacheVersion != "v4.1.0" ||
+                WintunHybridEngine.GetEngineVersion() != "4.1.0")
             {
-                throw new Exception("NetPulse V4.0.0 branding/version constants mismatch: " + NetPulseBuild.DisplayName + " / " + NetPulseBuild.Version);
+                throw new Exception("NetPulse V4.1.0 branding/version constants mismatch: " + NetPulseBuild.DisplayName + " / " + NetPulseBuild.Version);
             }
 
             // 2. SoundCloud 5-domain end-to-end coverage (DoH, SVCB-strip, Desync, Wintun NRPT, Smart PAC)
@@ -14820,11 +14835,11 @@ namespace NetPulse.Bypass
 
         private static void RunTest68_NetPulseV213PureNativeUniversalBypassDohTcpWarpAndTelemetry(TextWriter log)
         {
-            // 1. v2.5.0 Pure-Native Engine (zero WARP/MASQUE runtime, version 2.5.0)
-            if (WintunHybridEngine.GetEngineVersion() != "4.0.0" ||
+            // 1. v4.1.0 Pure-Native Engine (zero WARP/MASQUE runtime, version 4.1.0)
+            if (WintunHybridEngine.GetEngineVersion() != "4.1.0" ||
                 WintunHybridEngine.WintunRingCapacity != 0x1000000)
             {
-                throw new Exception("V4.0.0 WintunHybridEngine native version or ring capacity mismatch");
+                throw new Exception("V4.1.0 WintunHybridEngine native version or ring capacity mismatch");
             }
 
             // 2. Universal exclusion-based dynamic TUN routing + MaxDynamicForeignRoutes == 8192
@@ -15193,10 +15208,10 @@ namespace NetPulse.Bypass
         private static void RunTest69_NetPulseV214CertSafeUniversalYoutubeRescueAndZeroLagGames(TextWriter log)
         {
             // 1. Version bump & PlainIntact-first / SingleRecordOnly policy invariants (v2.3.0: 120ms bank/WAF, 0ms stagger, 80ms game stagger)
-            if (NetPulseBuild.ShortVersion != "4.0.0" || NetPulseBuild.Version != "4.0.0.0" ||
-                IspStrategyCore.CacheVersionString != "4.0.0")
+            if (NetPulseBuild.ShortVersion != "4.1.0" || NetPulseBuild.Version != "4.1.0.0" ||
+                IspStrategyCore.CacheVersionString != "4.1.0")
             {
-                throw new Exception("NetPulse V4.0.0 version constants mismatch: " +
+                throw new Exception("NetPulse V4.1.0 version constants mismatch: " +
                     NetPulseBuild.ShortVersion + " / " + NetPulseBuild.Version + " / " + IspStrategyCore.CacheVersionString);
             }
             if (WintunHybridEngine.NonStrictPlainFirstTimeoutMs != 320 ||
@@ -15468,16 +15483,16 @@ namespace NetPulse.Bypass
 
         private static void RunTest70_NetPulseV220AuditFixesAndReleaseVerification(TextWriter log)
         {
-            // 1. Version bump pinned to 2.5.0 / 2.5.0.0 / v2.5.0
-            if (NetPulseBuild.ShortVersion != "4.0.0" ||
-                NetPulseBuild.Version != "4.0.0.0" ||
-                NetPulseBuild.SemVer != "4.0.0" ||
-                NetPulseBuild.DisplayName != "NetPulse 4.0.0" ||
-                IspStrategyCore.CacheVersionString != "4.0.0" ||
-                WinDivertNative.NativeCacheVersion != "v4.0.0" ||
-                WintunNative.NativeCacheVersion != "v4.0.0")
+            // 1. Version bump pinned to 4.1.0 / 4.1.0.0 / v4.1.0
+            if (NetPulseBuild.ShortVersion != "4.1.0" ||
+                NetPulseBuild.Version != "4.1.0.0" ||
+                NetPulseBuild.SemVer != "4.1.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 4.1.0" ||
+                IspStrategyCore.CacheVersionString != "4.1.0" ||
+                WinDivertNative.NativeCacheVersion != "v4.1.0" ||
+                WintunNative.NativeCacheVersion != "v4.1.0")
             {
-                throw new Exception("NetPulse V4.0.0 version constant mismatch");
+                throw new Exception("NetPulse V4.1.0 version constant mismatch");
             }
 
             // 2. TlsDpiSplitter.BuildCompact4Tcp16WireAndPlan: byte-for-byte wire equivalence, PQ ClientHello (~1800B) bulk 256B outside SNI/hdr + 16B fine inside, 0 empty chunks
@@ -15846,16 +15861,16 @@ namespace NetPulse.Bypass
 
         private static void RunTest71_NetPulseV221BackgroundStabilityAndZeroWindowFix(TextWriter log)
         {
-            // 1. Version bump strictly 2.5.0 / 2.5.0.0 / v2.5.0
-            if (NetPulseBuild.ShortVersion != "4.0.0" ||
-                NetPulseBuild.Version != "4.0.0.0" ||
-                NetPulseBuild.SemVer != "4.0.0" ||
-                NetPulseBuild.DisplayName != "NetPulse 4.0.0" ||
-                IspStrategyCore.CacheVersionString != "4.0.0" ||
-                WinDivertNative.NativeCacheVersion != "v4.0.0" ||
-                WintunNative.NativeCacheVersion != "v4.0.0")
+            // 1. Version bump strictly 4.1.0 / 4.1.0.0 / v4.1.0
+            if (NetPulseBuild.ShortVersion != "4.1.0" ||
+                NetPulseBuild.Version != "4.1.0.0" ||
+                NetPulseBuild.SemVer != "4.1.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 4.1.0" ||
+                IspStrategyCore.CacheVersionString != "4.1.0" ||
+                WinDivertNative.NativeCacheVersion != "v4.1.0" ||
+                WintunNative.NativeCacheVersion != "v4.1.0")
             {
-                throw new Exception("NetPulse V4.0.0 version constant mismatch!");
+                throw new Exception("NetPulse V4.1.0 version constant mismatch!");
             }
 
             // 2. UserspaceTcpStack: RFC 9293 1-byte zero-window probe (UnackedTx empty), alive ACK(WND=0) >30s/60s survival,
@@ -16482,17 +16497,17 @@ namespace NetPulse.Bypass
 
         private static void RunTest72_NetPulseV222YoutubeV7ParityAnd4CarrierWarp(TextWriter log)
         {
-            // 1. Version bump strictly 4.0.0 / 4.0.0.0 / v4.0.0
-            if (NetPulseBuild.ShortVersion != "4.0.0" ||
-                NetPulseBuild.Version != "4.0.0.0" ||
-                NetPulseBuild.SemVer != "4.0.0" ||
-                NetPulseBuild.DisplayName != "NetPulse 4.0.0" ||
-                IspStrategyCore.CacheVersionString != "4.0.0" ||
-                WinDivertNative.NativeCacheVersion != "v4.0.0" ||
-                WintunNative.NativeCacheVersion != "v4.0.0" ||
-                WintunHybridEngine.GetEngineVersion() != "4.0.0")
+            // 1. Version bump strictly 4.1.0 / 4.1.0.0 / v4.1.0
+            if (NetPulseBuild.ShortVersion != "4.1.0" ||
+                NetPulseBuild.Version != "4.1.0.0" ||
+                NetPulseBuild.SemVer != "4.1.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 4.1.0" ||
+                IspStrategyCore.CacheVersionString != "4.1.0" ||
+                WinDivertNative.NativeCacheVersion != "v4.1.0" ||
+                WintunNative.NativeCacheVersion != "v4.1.0" ||
+                WintunHybridEngine.GetEngineVersion() != "4.1.0")
             {
-                throw new Exception("NetPulse V4.0 version constant mismatch!");
+                throw new Exception("NetPulse V4.1 version constant mismatch!");
             }
 
             // 2. DohResolver V4.0: YouTube/Google domain classifier intact, 100% local OS DNS
@@ -18341,6 +18356,492 @@ namespace NetPulse.Bypass
             }
 
             log.WriteLine("[PASS] 75. NetPulse V4.0 Suite (Phantom-Shift L4 STD/PQ-2Seg/PQ-3Seg/576B-MTU/HTTP:80, ECMP-Rehash 2-RTO/850ms/2s-Cooldown, Zero-3rdParty-DNS Static Scan, GamePing, Telegram NAT PowerResume, Multi-Tenant SLD & UTF-8 BOM) verified");
+        }
+
+        private static byte[] EncodeDnsNameWireForTest(string domain)
+        {
+            using (var ms = new MemoryStream())
+            {
+                string[] labels = domain.TrimEnd('.').Split('.');
+                foreach (string lbl in labels)
+                {
+                    if (string.IsNullOrEmpty(lbl)) continue;
+                    byte[] b = Encoding.ASCII.GetBytes(lbl);
+                    ms.WriteByte((byte)b.Length);
+                    ms.Write(b, 0, b.Length);
+                }
+                ms.WriteByte(0);
+                return ms.ToArray();
+            }
+        }
+
+        private static void AppendBe16ForTest(MemoryStream ms, ushort v)
+        {
+            ms.WriteByte((byte)(v >> 8));
+            ms.WriteByte((byte)(v & 0xFF));
+        }
+
+        private static void AppendBe32ForTest(MemoryStream ms, uint v)
+        {
+            ms.WriteByte((byte)((v >> 24) & 0xFF));
+            ms.WriteByte((byte)((v >> 16) & 0xFF));
+            ms.WriteByte((byte)((v >> 8) & 0xFF));
+            ms.WriteByte((byte)(v & 0xFF));
+        }
+
+        private static byte[] BuildSyntheticDnsReplyWireForTest(
+            ushort txId, ushort flags, string qname, ushort qtype,
+            ushort anCount, ushort nsCount, ushort arCount,
+            byte[] answerBytes = null, byte[] authorityBytes = null, byte[] additionalBytes = null)
+        {
+            using (var ms = new MemoryStream())
+            {
+                AppendBe16ForTest(ms, txId);
+                AppendBe16ForTest(ms, flags);
+                AppendBe16ForTest(ms, 1); // QDCOUNT=1
+                AppendBe16ForTest(ms, anCount);
+                AppendBe16ForTest(ms, nsCount);
+                AppendBe16ForTest(ms, arCount);
+                byte[] qn = EncodeDnsNameWireForTest(qname);
+                ms.Write(qn, 0, qn.Length);
+                AppendBe16ForTest(ms, qtype);
+                AppendBe16ForTest(ms, 1); // QCLASS=IN
+                if (answerBytes != null && answerBytes.Length > 0) ms.Write(answerBytes, 0, answerBytes.Length);
+                if (authorityBytes != null && authorityBytes.Length > 0) ms.Write(authorityBytes, 0, authorityBytes.Length);
+                if (additionalBytes != null && additionalBytes.Length > 0) ms.Write(additionalBytes, 0, additionalBytes.Length);
+                return ms.ToArray();
+            }
+        }
+
+        private static void RunV41ZeroThirdPartyAuthoritativeDnsTests(TextWriter log)
+        {
+            // =========================================================================
+            // 1. Zero 3rd-Party DNS Source Audit + Official IANA Root Hints & Label Check
+            // =========================================================================
+            if (DohResolver.LocalSystemDnsLabel != "Локальный (Auth NS)" ||
+                DohResolver.LastActiveProvider != DohResolver.LocalSystemDnsLabel)
+                throw new Exception("DohResolver.LocalSystemDnsLabel must be 'Локальный (Auth NS)', got: " + DohResolver.LocalSystemDnsLabel);
+
+            IPAddress[] rootHints = LocalAuthoritativeDns.GetIanaRootHintsForTest();
+            if (rootHints == null || rootHints.Length != 9 ||
+                !string.Equals(rootHints[0].ToString(), "193.0.14.129", StringComparison.Ordinal))
+                throw new Exception("LocalAuthoritativeDns must ship 9 official IANA roots starting with k.root (193.0.14.129)!");
+            bool sawCurrentBRoot = false;
+            foreach (IPAddress r in rootHints)
+            {
+                string rs = r.ToString();
+                if (rs == "199.9.14.201")
+                    throw new Exception("LocalAuthoritativeDns contains legacy b.root IP 199.9.14.201 instead of 170.247.170.2!");
+                if (rs == "170.247.170.2") sawCurrentBRoot = true;
+            }
+            if (!sawCurrentBRoot)
+                throw new Exception("LocalAuthoritativeDns missing current official b.root IPv4 170.247.170.2!");
+
+            string repoRoot = FindRepoRootForStaticScanV4();
+            if (repoRoot != null)
+            {
+                string srcDir = Path.Combine(repoRoot, "src");
+                string[] auditedFiles = { "LocalAuthoritativeDns.cs", "DohResolver.cs", "WinDivertEngine.cs", "PacketDesyncCodec.cs", "MainForm.cs" };
+                string[] forbiddenV41Tokens =
+                {
+                    "8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "9.9.9.9",
+                    "77.88.8.8", "77.88.8.1", "94.140.14.14", "94.140.14.140",
+                    "2606:4700:4700::1111", "2001:4860:4860::8888",
+                    "dns-query", "cloudflare-dns", "dns.google",
+                    "ProbeDnsPoisoning", "DnsCaptureFilter", "StartBackgroundPreWarm",
+                    "prod.bhvrdbd.com", "IsFirefoxDohCanaryDomain"
+                };
+                foreach (string fn in auditedFiles)
+                {
+                    string fullPath = Path.Combine(srcDir, fn);
+                    if (!File.Exists(fullPath))
+                        throw new Exception("Expected V4.1 source file missing: src\\" + fn);
+                    string txt = File.ReadAllText(fullPath, Encoding.UTF8);
+                    foreach (string tok in forbiddenV41Tokens)
+                    {
+                        if (txt.IndexOf(tok, StringComparison.OrdinalIgnoreCase) >= 0)
+                            throw new Exception("V4.1 Zero-3rdParty-DNS audit FAILED: found '" + tok + "' in src\\" + fn);
+                    }
+                }
+                string mainFormTxt = File.ReadAllText(Path.Combine(srcDir, "MainForm.cs"), Encoding.UTF8);
+                if (!mainFormTxt.Contains("DohResolver.LocalSystemDnsLabel") || mainFormTxt.Contains("Системный (локальный)"))
+                    throw new Exception("MainForm.cs must use DohResolver.LocalSystemDnsLabel and remove legacy literal!");
+            }
+
+            // =========================================================================
+            // 2. DnsRescueFilter Compilation & Native WinDivertHelperEvalFilter Matrix
+            // =========================================================================
+            string filtErr;
+            if (!WinDivertEngine.ValidateFilterSyntax(out filtErr))
+                throw new Exception("WinDivertEngine.ValidateFilterSyntax failed for V4.1 filters: " + filtErr);
+
+            byte[] dnsQueryPayload = DohResolver.BuildDnsQueryWire("www.youtube.com", 1);
+            byte[] cliIp4 = { 192, 168, 0, 10 };
+            byte[] rtrIp4 = { 192, 168, 0, 1 };
+            byte[] pubIp4 = { 203, 0, 113, 53 };
+            byte[] cliIp6 = IPAddress.Parse("2001:db8::10").GetAddressBytes();
+            byte[] dnsIp6 = IPAddress.Parse("2001:db8::53").GetAddressBytes();
+
+            WinDivertAddress outAddr = default(WinDivertAddress);
+            outAddr.Outbound = true;
+            WinDivertAddress inAddr = default(WinDivertAddress);
+            inAddr.Outbound = false;
+            WinDivertAddress outAddr6 = default(WinDivertAddress);
+            outAddr6.Outbound = true;
+            outAddr6.IPv6 = true;
+            WinDivertAddress inAddr6 = default(WinDivertAddress);
+            inAddr6.Outbound = false;
+            inAddr6.IPv6 = true;
+
+            // Inbound UDP:53 (>=17B) IPv4 & IPv6 MUST match
+            byte[] inUdp53V4 = BuildSyntheticIpv4UdpPacket(rtrIp4, cliIp4, 53, 54321, dnsQueryPayload);
+            byte[] inUdp53V6 = BuildSyntheticIpv6UdpPacket(dnsIp6, cliIp6, 53, 54321, dnsQueryPayload);
+            if (!WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.DnsRescueFilter, inUdp53V4, (uint)inUdp53V4.Length, ref inAddr))
+                throw new Exception("DnsRescueFilter missed inbound IPv4 UDP:53 (>=17B) packet!");
+            if (!WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.DnsRescueFilter, inUdp53V6, (uint)inUdp53V6.Length, ref inAddr6))
+                throw new Exception("DnsRescueFilter missed inbound IPv6 UDP:53 (>=17B) packet!");
+
+            // Outbound UDP:53 (TTL=64 != 117) IPv4 & IPv6 MUST match
+            byte[] outUdp53V4 = BuildSyntheticIpv4UdpPacket(cliIp4, rtrIp4, 54321, 53, dnsQueryPayload);
+            byte[] outUdp53V6 = BuildSyntheticIpv6UdpPacket(cliIp6, dnsIp6, 54321, 53, dnsQueryPayload);
+            if (!WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.DnsRescueFilter, outUdp53V4, (uint)outUdp53V4.Length, ref outAddr))
+                throw new Exception("DnsRescueFilter missed outbound IPv4 UDP:53 (TTL != 117) packet!");
+            if (!WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.DnsRescueFilter, outUdp53V6, (uint)outUdp53V6.Length, ref outAddr6))
+                throw new Exception("DnsRescueFilter missed outbound IPv6 UDP:53 (HopLimit != 117) packet!");
+
+            // Outbound UDP:53 with TTL == 117 (IPv4) & HopLimit == 117 (IPv6) MUST be REJECTED (self-loop guard!)
+            byte[] outUdp53Ttl117V4 = (byte[])outUdp53V4.Clone();
+            outUdp53Ttl117V4[8] = 117;
+            PacketDesyncCodec.UpdateChecksums(outUdp53Ttl117V4, outUdp53Ttl117V4.Length);
+            byte[] outUdp53Hop117V6 = (byte[])outUdp53V6.Clone();
+            outUdp53Hop117V6[7] = 117;
+            if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.DnsRescueFilter, outUdp53Ttl117V4, (uint)outUdp53Ttl117V4.Length, ref outAddr) ||
+                WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.DnsRescueFilter, outUdp53Hop117V6, (uint)outUdp53Hop117V6.Length, ref outAddr6))
+                throw new Exception("DnsRescueFilter captured outbound UDP:53 with TTL/HopLimit == 117 (self-loop guard broken)!");
+
+            // TCP:53 & UDP:443 & tiny <17B UDP:53 MUST be REJECTED
+            byte[] outTcp53 = BuildSyntheticIpv4TcpPacket(cliIp4, pubIp4, 54322, 53, 1000, 0, PacketDesyncCodec.TcpFlagAck, 64, dnsQueryPayload);
+            byte[] inTcp53 = BuildSyntheticIpv4TcpPacket(pubIp4, cliIp4, 53, 54322, 2000, 1001, PacketDesyncCodec.TcpFlagAck, 64, dnsQueryPayload);
+            byte[] outUdp443 = BuildSyntheticIpv4UdpPacket(cliIp4, pubIp4, 54323, 443, new byte[64]);
+            byte[] inUdp443 = BuildSyntheticIpv4UdpPacket(pubIp4, cliIp4, 443, 54323, new byte[64]);
+            byte[] tinyUdp53 = BuildSyntheticIpv4UdpPacket(rtrIp4, cliIp4, 53, 54324, new byte[12]);
+            WinDivertAddress impAddr = inAddr;
+            impAddr.Impostor = true;
+            if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.DnsRescueFilter, outTcp53, (uint)outTcp53.Length, ref outAddr) ||
+                WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.DnsRescueFilter, inTcp53, (uint)inTcp53.Length, ref inAddr) ||
+                WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.DnsRescueFilter, outUdp443, (uint)outUdp443.Length, ref outAddr) ||
+                WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.DnsRescueFilter, inUdp443, (uint)inUdp443.Length, ref inAddr) ||
+                WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.DnsRescueFilter, tinyUdp53, (uint)tinyUdp53.Length, ref inAddr) ||
+                WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.DnsRescueFilter, inUdp53V4, (uint)inUdp53V4.Length, ref impAddr))
+                throw new Exception("DnsRescueFilter matched excluded traffic (TCP:53, UDP:443, <17B, or Impostor)!");
+
+            // =========================================================================
+            // 3. Bare Fake NXDOMAIN vs Genuine SOA-NXDOMAIN / NOERROR / NODATA / SERVFAIL
+            // =========================================================================
+            byte[] bareFakeNx0 = BuildSyntheticDnsReplyWireForTest(0xABCD, 0x8183, "youtube.com", 1, 0, 0, 0);
+            // EDNS0 OPT RR in Additional (NAME=0x00, TYPE=41, CLASS=1232, TTL=0, RDLEN=0)
+            byte[] optRr = { 0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+            byte[] bareFakeNxEdns = BuildSyntheticDnsReplyWireForTest(0xABCE, 0x8183, "youtube.com", 1, 0, 0, 1, null, null, optRr);
+            // Genuine NXDOMAIN with Authority SOA (NS=1) for prod.bhvrdbd.com
+            byte[] soaRr = new byte[]
+            {
+                0xC0, 0x0C, 0x00, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x2F,
+                0x02, (byte)'n', (byte)'s', 0x07, (byte)'e', (byte)'x', (byte)'a', (byte)'m', (byte)'p', (byte)'l', (byte)'e', 0x00,
+                0x05, (byte)'a', (byte)'d', (byte)'m', (byte)'i', (byte)'n', 0x07, (byte)'e', (byte)'x', (byte)'a', (byte)'m', (byte)'p', (byte)'l', (byte)'e', 0x00,
+                0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x00, 0x01, 0x2C, 0x00, 0x00, 0x00, 0x3C
+            };
+            byte[] genuineSoaNx = BuildSyntheticDnsReplyWireForTest(0xABCF, 0x8183, "prod.bhvrdbd.com", 1, 0, 1, 0, null, soaRr);
+            byte[] aAnswerRr = { 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 203, 0, 113, 10 };
+            byte[] noErrorReply = BuildSyntheticDnsReplyWireForTest(0xABD0, 0x8180, "www.youtube.com", 1, 1, 0, 0, aAnswerRr);
+            byte[] noDataReply = BuildSyntheticDnsReplyWireForTest(0xABD1, 0x8180, "www.youtube.com", 28, 0, 1, 0, null, soaRr);
+            byte[] servFailReply = BuildSyntheticDnsReplyWireForTest(0xABD2, 0x8182, "www.youtube.com", 1, 0, 0, 0);
+
+            ushort outTx, outQt;
+            string outQn;
+            if (!PacketDesyncCodec.IsBareFakeNxDomainReply(bareFakeNx0, 0, bareFakeNx0.Length, out outTx, out outQn, out outQt) ||
+                outTx != 0xABCD || outQn != "youtube.com" || outQt != 1)
+                throw new Exception("IsBareFakeNxDomainReply failed on bare NXDOMAIN (AR=0)!");
+            if (!PacketDesyncCodec.IsBareFakeNxDomainReply(bareFakeNxEdns, 0, bareFakeNxEdns.Length, out outTx, out outQn, out outQt) ||
+                outTx != 0xABCE || outQn != "youtube.com" || outQt != 1)
+                throw new Exception("IsBareFakeNxDomainReply failed on bare NXDOMAIN with EDNS0 OPT (AR=1)!");
+            if (PacketDesyncCodec.IsBareFakeNxDomainReply(genuineSoaNx, 0, genuineSoaNx.Length, out _, out _, out _))
+                throw new Exception("IsBareFakeNxDomainReply falsely flagged genuine SOA NXDOMAIN (NS=1)!");
+            if (PacketDesyncCodec.IsBareFakeNxDomainReply(noErrorReply, 0, noErrorReply.Length, out _, out _, out _) ||
+                PacketDesyncCodec.IsBareFakeNxDomainReply(noDataReply, 0, noDataReply.Length, out _, out _, out _) ||
+                PacketDesyncCodec.IsBareFakeNxDomainReply(servFailReply, 0, servFailReply.Length, out _, out _, out _))
+                throw new Exception("IsBareFakeNxDomainReply falsely flagged NOERROR/NODATA/SERVFAIL!");
+
+            // Verify inbound-to-outbound synthetic query builder roundtrip with BuildInboundDnsReplyPacketInto
+            byte[] fakeInPkt = BuildSyntheticIpv4UdpPacket(rtrIp4, cliIp4, 53, 55111, bareFakeNxEdns);
+            ParsedPacket fakeInMeta;
+            if (!ParsedPacket.TryParse(fakeInPkt, fakeInPkt.Length, out fakeInMeta))
+                throw new Exception("ParsedPacket.TryParse failed on synthetic inbound bare NXDOMAIN packet!");
+            byte[] synthOutQ, synthQWire;
+            ParsedPacket synthOutMeta;
+            if (!WinDivertEngine.TryBuildSyntheticOutboundQueryFromInboundForTest(
+                    fakeInPkt, fakeInPkt.Length, fakeInMeta, 0xABCE, out synthOutQ, out synthOutMeta, out synthQWire))
+                throw new Exception("TryBuildSyntheticOutboundQueryFromInboundForTest failed!");
+            byte[] synthIpWire = DohResolver.BuildDnsIpReplyWire(synthQWire, 0, synthQWire.Length, new[] { IPAddress.Parse("203.0.113.77") }, 1, 120);
+            byte[] roundtripIn = PacketDesyncCodec.BuildInboundDnsReplyPacket(synthOutQ, synthOutMeta, synthIpWire, 0xABCE);
+            ParsedPacket rtMeta;
+            if (roundtripIn == null || !ParsedPacket.TryParse(roundtripIn, roundtripIn.Length, out rtMeta) ||
+                rtMeta.SrcPort != 53 || rtMeta.DstPort != 55111 ||
+                rtMeta.IPv4SrcAddr != fakeInMeta.IPv4SrcAddr || rtMeta.IPv4DstAddr != fakeInMeta.IPv4DstAddr)
+                throw new Exception("Inbound->SynthOutbound->BuildInboundDnsReplyPacket IP/port roundtrip mismatch!");
+
+            // =========================================================================
+            // 4. Parser & Framing Hardening (Out-of-order CNAME+A, 0xC0 loops, 3-seg TCP, Wire Builders)
+            // =========================================================================
+            // 4a. Out-of-order [CNAME youtube-ui.l.google.com, A wide-youtube.l.google.com 173.194.220.198, CNAME wide-youtube.l.google.com]
+            byte[] oooMsg;
+            using (var ms = new MemoryStream())
+            {
+                // Header: txId=0x4141, flags=0x8400 (QR=1, AA=1, NOERROR), QD=1, AN=3, NS=0, AR=0
+                AppendBe16ForTest(ms, 0x4141);
+                AppendBe16ForTest(ms, 0x8400);
+                AppendBe16ForTest(ms, 1);
+                AppendBe16ForTest(ms, 3);
+                AppendBe16ForTest(ms, 0);
+                AppendBe16ForTest(ms, 0);
+                byte[] qStudio = EncodeDnsNameWireForTest("studio.youtube.com");
+                ms.Write(qStudio, 0, qStudio.Length);
+                AppendBe16ForTest(ms, 1); // A
+                AppendBe16ForTest(ms, 1); // IN
+
+                byte[] nUi = EncodeDnsNameWireForTest("youtube-ui.l.google.com");
+                byte[] nWide = EncodeDnsNameWireForTest("wide-youtube.l.google.com");
+
+                // RR1: studio.youtube.com CNAME youtube-ui.l.google.com
+                ms.Write(qStudio, 0, qStudio.Length);
+                AppendBe16ForTest(ms, 5); AppendBe16ForTest(ms, 1); AppendBe32ForTest(ms, 300);
+                AppendBe16ForTest(ms, (ushort)nUi.Length); ms.Write(nUi, 0, nUi.Length);
+
+                // RR2 (OUT OF ORDER!): wide-youtube.l.google.com A 173.194.220.198
+                ms.Write(nWide, 0, nWide.Length);
+                AppendBe16ForTest(ms, 1); AppendBe16ForTest(ms, 1); AppendBe32ForTest(ms, 180);
+                AppendBe16ForTest(ms, 4); ms.Write(new byte[] { 173, 194, 220, 198 }, 0, 4);
+
+                // RR3: youtube-ui.l.google.com CNAME wide-youtube.l.google.com
+                ms.Write(nUi, 0, nUi.Length);
+                AppendBe16ForTest(ms, 5); AppendBe16ForTest(ms, 1); AppendBe32ForTest(ms, 300);
+                AppendBe16ForTest(ms, (ushort)nWide.Length); ms.Write(nWide, 0, nWide.Length);
+
+                oooMsg = ms.ToArray();
+            }
+            int pRcode; bool pAa, pTc, pHasSoa; string pQname, pTermCname, pDelZone; ushort pQtype; uint pMinTtl;
+            IPAddress[] pIps, pGlueIps; string[] pRefNs;
+            if (!LocalAuthoritativeDns.ParseDnsMessageForTest(
+                    oooMsg, oooMsg.Length,
+                    out pRcode, out pAa, out pTc, out pQname, out pQtype,
+                    out pIps, out pMinTtl, out pTermCname, out pHasSoa,
+                    out pDelZone, out pRefNs, out pGlueIps) ||
+                pRcode != 0 || pIps == null || pIps.Length != 1 ||
+                !string.Equals(pIps[0].ToString(), "173.194.220.198", StringComparison.Ordinal))
+                throw new Exception("Out-of-order [CNAME, A, CNAME] bundle failed to resolve 173.194.220.198!");
+
+            // 4b. 0xC0 compression pointer self-loop, 2-node loop, forward-jump & reserved 0x40/0x80 bits MUST be rejected
+            byte[] selfLoopMsg = new byte[20];
+            selfLoopMsg[12] = 0xC0; selfLoopMsg[13] = 0x0C; // points to itself (12)
+            int off1 = 12; string badName;
+            if (LocalAuthoritativeDns.TryReadDnsName(selfLoopMsg, selfLoopMsg.Length, ref off1, out badName))
+                throw new Exception("TryReadDnsName accepted 0xC0 self-loop!");
+
+            byte[] twoNodeLoopMsg = new byte[20];
+            twoNodeLoopMsg[12] = 0xC0; twoNodeLoopMsg[13] = 0x0E; // 12 -> 14 (forward)
+            twoNodeLoopMsg[14] = 0xC0; twoNodeLoopMsg[15] = 0x0C; // 14 -> 12
+            int off2 = 12;
+            if (LocalAuthoritativeDns.TryReadDnsName(twoNodeLoopMsg, twoNodeLoopMsg.Length, ref off2, out badName))
+                throw new Exception("TryReadDnsName accepted forward-jump / 2-node 0xC0 cycle!");
+
+            byte[] fwdJumpMsg = new byte[24];
+            fwdJumpMsg[12] = 0xC0; fwdJumpMsg[13] = 0x10; // forward jump 12 -> 16
+            fwdJumpMsg[16] = 0x01; fwdJumpMsg[17] = (byte)'a'; fwdJumpMsg[18] = 0x00;
+            int off3 = 12;
+            if (LocalAuthoritativeDns.TryReadDnsName(fwdJumpMsg, fwdJumpMsg.Length, ref off3, out badName))
+                throw new Exception("TryReadDnsName accepted forward 0xC0 jump!");
+
+            byte[] reservedBitsMsg = new byte[20];
+            reservedBitsMsg[12] = 0x41; reservedBitsMsg[13] = (byte)'a'; reservedBitsMsg[14] = 0x00;
+            int off4 = 12;
+            if (LocalAuthoritativeDns.TryReadDnsName(reservedBitsMsg, reservedBitsMsg.Length, ref off4, out badName))
+                throw new Exception("TryReadDnsName accepted reserved 0x40 label bits!");
+
+            // 4c. BuildSegmentedTcpFrames 3-segment framing invariant (exact concat == [2B len][query], split strictly inside QNAME)
+            byte[] seg1, seg2, seg3;
+            if (!LocalAuthoritativeDns.BuildSegmentedTcpFrames(dnsQueryPayload, "www.youtube.com", out seg1, out seg2, out seg3) ||
+                seg1 == null || seg2 == null || seg3 == null ||
+                seg1.Length == 0 || seg2.Length == 0 || seg3.Length == 0)
+                throw new Exception("BuildSegmentedTcpFrames failed to emit 3 non-empty segments for www.youtube.com!");
+            byte[] combinedTcp = new byte[seg1.Length + seg2.Length + seg3.Length];
+            Buffer.BlockCopy(seg1, 0, combinedTcp, 0, seg1.Length);
+            Buffer.BlockCopy(seg2, 0, combinedTcp, seg1.Length, seg2.Length);
+            Buffer.BlockCopy(seg3, 0, combinedTcp, seg1.Length + seg2.Length, seg3.Length);
+            if (combinedTcp.Length != 2 + dnsQueryPayload.Length ||
+                ((combinedTcp[0] << 8) | combinedTcp[1]) != dnsQueryPayload.Length)
+                throw new Exception("BuildSegmentedTcpFrames total length or 2B prefix mismatch!");
+            for (int i = 0; i < dnsQueryPayload.Length; i++)
+            {
+                if (combinedTcp[2 + i] != dnsQueryPayload[i])
+                    throw new Exception("BuildSegmentedTcpFrames byte mismatch at query offset " + i);
+            }
+            int qnameStartInFramed = 2 + 12;
+            int qnameEndInFramed = combinedTcp.Length - 4; // exclude QTYPE(2) + QCLASS(2)
+            int splitPosInFramed = seg1.Length + seg2.Length;
+            if (seg1.Length < qnameStartInFramed || splitPosInFramed <= qnameStartInFramed || splitPosInFramed >= qnameEndInFramed)
+                throw new Exception("BuildSegmentedTcpFrames split not strictly inside QNAME: seg1=" + seg1.Length +
+                    ", split=" + splitPosInFramed + ", qname=[" + qnameStartInFramed + ".." + qnameEndInFramed + "]");
+
+            // 4d. BuildDnsIpReplyWire (multi-IP A + AAAA up to 8 RRs), BuildEmptyNoErrorDnsWire, BuildDnsServFailWire
+            var tenIpv4s = new IPAddress[10];
+            for (int i = 0; i < 10; i++) tenIpv4s[i] = IPAddress.Parse("203.0.113." + (10 + i));
+            byte[] multiAWire = DohResolver.BuildDnsIpReplyWire(dnsQueryPayload, 0, dnsQueryPayload.Length, tenIpv4s, 1, 120);
+            IPAddress[] parsedA = DohResolver.ParseDnsResponseWire(multiAWire);
+            if (parsedA == null || parsedA.Length != 8)
+                throw new Exception("BuildDnsIpReplyWire A cap/roundtrip expected 8 RRs, got " + (parsedA != null ? parsedA.Length : -1));
+
+            byte[] qAaaa = DohResolver.BuildDnsQueryWire("www.youtube.com", 28);
+            IPAddress[] sampleV6s = { IPAddress.Parse("2001:db8::1"), IPAddress.Parse("2001:db8::2"), IPAddress.Parse("2001:db8::3") };
+            byte[] multiAaaaWire = DohResolver.BuildDnsIpReplyWire(qAaaa, 0, qAaaa.Length, sampleV6s, 28, 120);
+            IPAddress[] parsedAaaa = DohResolver.ParseDnsResponseWire(multiAaaaWire);
+            if (parsedAaaa == null || parsedAaaa.Length != 3 || parsedAaaa[2].ToString() != "2001:db8::3")
+                throw new Exception("BuildDnsIpReplyWire AAAA roundtrip failed!");
+
+            byte[] emptyNoErr = PacketDesyncCodec.BuildEmptyNoErrorDnsWire(qAaaa, 0, qAaaa.Length);
+            ushort eTx, eFl, eAn, eNs, eAr, eQt, eQc; int eRc; bool eTc; string eQn;
+            if (!PacketDesyncCodec.TryInspectDnsReplyHeaderEx(emptyNoErr, 0, emptyNoErr.Length,
+                    out eTx, out eFl, out eRc, out eTc, out eAn, out eNs, out eAr, out eQn, out eQt, out eQc) ||
+                eRc != 0 || eAn != 0 || eNs != 1)
+                throw new Exception("BuildEmptyNoErrorDnsWire did not yield RFC 2308 NOERROR+SOA (NS=1)!");
+
+            byte[] sfWire = PacketDesyncCodec.BuildDnsServFailWire(dnsQueryPayload, 0, dnsQueryPayload.Length);
+            if (!PacketDesyncCodec.TryInspectDnsReplyHeaderEx(sfWire, 0, sfWire.Length,
+                    out eTx, out eFl, out eRc, out eTc, out eAn, out eNs, out eAr, out eQn, out eQt, out eQc) ||
+                eRc != 2)
+                throw new Exception("BuildDnsServFailWire did not yield RCODE=2 (SERVFAIL)!");
+
+            byte[] patchedNeg = DohResolver.BuildDnsAuthNegativeReplyWire(genuineSoaNx, 0x7788);
+            if (!PacketDesyncCodec.TryInspectDnsReplyHeaderEx(patchedNeg, 0, patchedNeg.Length,
+                    out eTx, out eFl, out eRc, out eTc, out eAn, out eNs, out eAr, out eQn, out eQt, out eQc) ||
+                eTx != 0x7788 || eRc != 3 || eNs < 1 || (eFl & 0x0080) == 0)
+                throw new Exception("BuildDnsAuthNegativeReplyWire failed to patch txId/RA=1!");
+
+            // =========================================================================
+            // 5. Live End-to-End Authoritative Resolution (IANA Root -> TLD -> Auth NS)
+            // =========================================================================
+            LocalAuthoritativeDns.ClearCaches();
+            string liveSummary = "offline-skipped";
+            if (System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable())
+            {
+                string[] liveDomains =
+                {
+                    "www.youtube.com",
+                    "studio.youtube.com",
+                    "m.youtube.com",
+                    "music.youtube.com",
+                    "www.instagram.com",
+                    "rutracker.org",
+                    "ntc.party"
+                };
+                var resolvedParts = new List<string>(liveDomains.Length + 1);
+                for (int i = 0; i < liveDomains.Length; i++)
+                {
+                    string dom = liveDomains[i];
+                    LocalAuthResult r = LocalAuthoritativeDns.Resolve(dom, 1, 5000);
+                    if (r == null || r.Status != LocalAuthStatus.SuccessIps || r.Addresses == null || r.Addresses.Length == 0)
+                        throw new Exception("Live LocalAuthoritativeDns.Resolve failed for " + dom +
+                            " (status=" + (r != null ? r.Status.ToString() : "null") + ")");
+
+                    foreach (IPAddress ip in r.Addresses)
+                    {
+                        if (ip.AddressFamily != AddressFamily.InterNetwork || !DohResolver.IsValidPublicUnicastIp(ip))
+                            throw new Exception("Live LocalAuthoritativeDns.Resolve returned non-public IPv4 for " + dom + ": " + ip);
+                        byte[] b = ip.GetAddressBytes();
+                        uint hostOrder = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+                        if (PacketDesyncCodec.IsSinkholeOrBogonIpv4(hostOrder))
+                            throw new Exception("Live LocalAuthoritativeDns.Resolve returned sinkhole/bogon IP for " + dom + ": " + ip);
+                    }
+                    resolvedParts.Add(dom + "=" + r.Addresses[0] + (r.UsedSegmentedTcp ? "(TCP)" : "(UDP)"));
+                }
+
+                // Genuine authoritative NXDOMAIN (prod.bhvrdbd.com -> AuthoritativeNxDomain with NS>=1 SOA)
+                LocalAuthResult nxRes = LocalAuthoritativeDns.Resolve("prod.bhvrdbd.com", 1, 5000);
+                if (nxRes == null || nxRes.Status != LocalAuthStatus.AuthoritativeNxDomain)
+                    throw new Exception("Live LocalAuthoritativeDns.Resolve expected AuthoritativeNxDomain for prod.bhvrdbd.com, got " +
+                        (nxRes != null ? nxRes.Status.ToString() : "null"));
+                if (nxRes.RawWireReply != null &&
+                    PacketDesyncCodec.IsBareFakeNxDomainReply(nxRes.RawWireReply, 0, nxRes.RawWireReply.Length, out _, out _, out _))
+                    throw new Exception("prod.bhvrdbd.com authoritative NXDOMAIN had bare NS=0 instead of SOA!");
+                resolvedParts.Add("prod.bhvrdbd.com=AuthNX");
+
+                // Verify (qname, qtype) cache isolation + IsKnownRescuedHost
+                LocalAuthResult cachedYtA, cachedYtAaaa;
+                if (!LocalAuthoritativeDns.TryGetCachedRescue("www.youtube.com", 1, out cachedYtA) ||
+                    cachedYtA == null || cachedYtA.Status != LocalAuthStatus.SuccessIps)
+                    throw new Exception("TryGetCachedRescue missed freshly resolved (www.youtube.com, A)!");
+                if (LocalAuthoritativeDns.TryGetCachedRescue("www.youtube.com", 28, out cachedYtAaaa))
+                    throw new Exception("TryGetCachedRescue leaked A entry into AAAA(28) key!");
+                if (!LocalAuthoritativeDns.IsKnownRescuedHost("www.youtube.com"))
+                    throw new Exception("IsKnownRescuedHost returned false for freshly rescued www.youtube.com!");
+
+                if (LocalAuthoritativeDns.ZoneNsCacheCountForTest <= 0 ||
+                    LocalAuthoritativeDns.RescuedAnswerCacheCountForTest <= 0)
+                    throw new Exception("LocalAuthoritativeDns caches stayed empty after live resolution!");
+
+                liveSummary = string.Join(", ", resolvedParts.ToArray());
+            }
+
+            // =========================================================================
+            // 6. Cache Clear, Pending Timer Idle Disarm, Watchdog & Policy Invariants
+            // =========================================================================
+            LocalAuthoritativeDns.ClearCaches();
+            if (LocalAuthoritativeDns.ZoneNsCacheCountForTest != 0 ||
+                LocalAuthoritativeDns.NsIpCacheCountForTest != 0 ||
+                LocalAuthoritativeDns.RescuedAnswerCacheCountForTest != 0)
+                throw new Exception("LocalAuthoritativeDns.ClearCaches() did not clear all caches!");
+
+            using (var wdeDns = new WinDivertEngine())
+            {
+                wdeDns.SetRunningForTest(true);
+                try
+                {
+                    if (wdeDns.IsDnsSilentDropTimerArmedForTest)
+                        throw new Exception("DNS silent-drop timer must be disarmed when idle!");
+                    wdeDns.SeedPendingDnsQueryForTest(54321, 0x1122, "www.youtube.com", 1, DateTime.UtcNow.Ticks);
+                    if (wdeDns.PendingDnsQueryCountForTest != 1 || !wdeDns.IsDnsSilentDropTimerArmedForTest)
+                        throw new Exception("DNS silent-drop timer failed to arm on pending query!");
+                    wdeDns.ClearDnsRescueStateForTest();
+                    if (wdeDns.PendingDnsQueryCountForTest != 0 || wdeDns.IsDnsSilentDropTimerArmedForTest)
+                        throw new Exception("ClearDnsRescueStateForTest failed to clear pending queries and disarm idle timer!");
+                }
+                finally
+                {
+                    wdeDns.SetRunningForTest(false);
+                }
+            }
+
+            long baseNow = DateTime.UtcNow.Ticks;
+            long staleDns = baseNow - TimeSpan.FromMilliseconds(WinDivertEngine.WatchdogStallThresholdMs + 500).Ticks;
+            string stalledName;
+            if (!WinDivertEngine.IsAnyLoopProcessingStalled(baseNow, 0, 0, staleDns, out stalledName) ||
+                stalledName != "DnsCaptureLoop")
+                throw new Exception("IsAnyLoopProcessingStalled failed to detect DnsCaptureLoop stall!");
+
+            if (DohResolver.NeedsDohOverride("www.youtube.com") ||
+                DohResolver.ShouldRescueGameDns("prod.bhvrdbd.com"))
+                throw new Exception("DohResolver.NeedsDohOverride / ShouldRescueGameDns must remain false in V4.1!");
+
+            // Verify proton.me-class Failed-cooldown / silent-drop SERVFAIL guard:
+            // Inbound-suppressed waiter emits SERVFAIL on Failed; silent-drop waiter NEVER injects SERVFAIL on Failed.
+            var failedAuthRes = new LocalAuthResult { Status = LocalAuthStatus.Failed };
+            var okAuthRes = new LocalAuthResult { Status = LocalAuthStatus.SuccessIps };
+            if (!WinDivertEngine.ShouldEmitDnsRescueReply(failedAuthRes, suppressOnFailure: true) ||
+                !WinDivertEngine.ShouldEmitDnsRescueReply(null, suppressOnFailure: true) ||
+                WinDivertEngine.ShouldEmitDnsRescueReply(failedAuthRes, suppressOnFailure: false) ||
+                WinDivertEngine.ShouldEmitDnsRescueReply(null, suppressOnFailure: false) ||
+                !WinDivertEngine.ShouldEmitDnsRescueReply(okAuthRes, suppressOnFailure: false))
+                throw new Exception("WinDivertEngine.ShouldEmitDnsRescueReply failed silent-drop vs inbound-suppress failure semantics!");
+
+            log.WriteLine("[PASS] 76. NetPulse V4.1 Zero-3rdParty Local Authoritative NSDI DNS Bypass (Audit, DnsRescueFilter/TTL!=117, Bare-vs-SOA NXDOMAIN, OOO-CNAME/0xC0/3-Seg-TCP, Idle-0%-Timer & Live: " + liveSummary + ") verified");
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)

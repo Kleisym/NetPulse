@@ -18,8 +18,8 @@ using System.Windows.Forms;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// NetPulse v4.0.0 — Matte Architectural 3D Block/DPI Cube Desktop UI for Unified Phantom-Shift L4 WinDivert (0ms),
-    /// 100% Local System DNS, and Automatic Zero-Flap Anti-Cheat Wintun Fallback.
+    /// NetPulse v4.1.0 — Matte Architectural 3D Block/DPI Cube Desktop UI for Unified Phantom-Shift L4 WinDivert (0ms),
+    /// Zero-3rdParty Local Authoritative DNS Rescue (IANA Root -> TLD -> Auth NS), and Automatic Zero-Flap Anti-Cheat Wintun Fallback.
     /// </summary>
     public sealed class MainForm : Form
     {
@@ -69,7 +69,7 @@ namespace NetPulse.Bypass
         private bool _suppressToggleEvents;
         private string _lastTelemetryTip = "";
         private string _lastStatusTooltipShown = "";
-        private string _statusMessage = "Готов к запуску · " + NetPulseBuild.DisplayName + " · Phantom-Shift L4 v4.0 (0ms)";
+        private string _statusMessage = "Готов к запуску · " + NetPulseBuild.DisplayName + " · Phantom-Shift L4 v4.1 (0ms)";
         private Color _statusColor = NetPulse7Theme.TextSecondary;
         private Color _lastDwmBorderAccent = Color.Empty;
 
@@ -79,8 +79,7 @@ namespace NetPulse.Bypass
         internal const int FastAntiCheatPollIntervalMs = 250;
         internal const int DeduplicatedAntiCheatPollIntervalMs = 5000;
 
-        private const string KernelEngineTag = "Phantom-Shift L4 v4.0 (0ms)";
-        private const string LocalSystemDnsLabel = "Системный (локальный)";
+        private const string KernelEngineTag = "Phantom-Shift L4 v4.1 (0ms)";
         private const string WintunAcEngineTag = "Wintun (Античит)";
         private const string UnifiedEngineTag = KernelEngineTag;
 
@@ -868,7 +867,7 @@ namespace NetPulse.Bypass
                 ForeColor = NetPulse7Theme.TextMuted,
                 Font = _uiRes.MonoSmallFont,
                 AutoEllipsis = true,
-                Text = NetPulseBuild.DisplayName + " · DNS: " + LocalSystemDnsLabel + " · 0 МБ · 0с"
+                Text = NetPulseBuild.DisplayName + " · DNS: " + DohResolver.LocalSystemDnsLabel + " · 0 МБ · 0с"
             };
             _advancedPanel.Controls.Add(_telemetryLabel);
 
@@ -1328,7 +1327,7 @@ namespace NetPulse.Bypass
             {
                 model.EnginePillText = "ЯДРО";
                 model.MainTitle = "Обход активен";
-                model.SubLine = GetKernelEngineTag() + " · Локальный DNS";
+                model.SubLine = GetKernelEngineTag() + " · " + DohResolver.LocalSystemDnsLabel;
                 model.PowerButtonText = "Выключить";
                 return model;
             }
@@ -1337,7 +1336,7 @@ namespace NetPulse.Bypass
             {
                 model.EnginePillText = "WINTUN";
                 model.MainTitle = "Обход активен";
-                model.SubLine = GetActiveEngineBadgeTag() + " · Локальный DNS";
+                model.SubLine = GetActiveEngineBadgeTag() + " · " + DohResolver.LocalSystemDnsLabel;
                 model.PowerButtonText = "Выключить";
                 return model;
             }
@@ -1355,7 +1354,7 @@ namespace NetPulse.Bypass
 
             model.EnginePillText = "ВЫКЛ";
             model.MainTitle = "Защита выключена";
-            model.SubLine = KernelEngineTag + " · авто-Wintun · Лок. DNS";
+            model.SubLine = KernelEngineTag + " · авто-Wintun · Auth NS";
             model.PowerButtonText = "Включить";
             return model;
         }
@@ -2565,8 +2564,8 @@ namespace NetPulse.Bypass
                 }
                 else
                 {
-                    _telemetryLabel.Text = string.Format("{0} · DNS: Системный · {1} МБ · {2}{3}",
-                        NetPulseBuild.DisplayName, wsMb, upStr, healSuffix);
+                    _telemetryLabel.Text = string.Format("{0} · DNS: {1} · {2} МБ · {3}{4}",
+                        NetPulseBuild.DisplayName, DohResolver.LocalSystemDnsLabel, wsMb, upStr, healSuffix);
                 }
 
                 if (_toolTip != null)
@@ -3779,7 +3778,7 @@ namespace NetPulse.Bypass
                     ", Games=" + _tileGames.StatusText);
                 if (snap != null)
                 {
-                    sb.AppendLine("DNS: " + LocalSystemDnsLabel +
+                    sb.AppendLine("DNS: " + DohResolver.LocalSystemDnsLabel +
                         " | RAM: " + snap.WorkingSetMb + " MB | Uptime: " + snap.UptimeSeconds + "s | TG Pool: " + snap.TgPoolReadyCount);
                     if (!string.IsNullOrEmpty(snap.ActiveStrategySummary))
                     {
@@ -4810,9 +4809,9 @@ namespace NetPulse.Bypass
             int row1Y = d.Y + S(40);
             int row2Y = row1Y + cellH + S(8);
 
-            // Card 1: Local System DNS (zero third-party DNS/DoH servers)
+            // Card 1: Zero-3rdParty Local Authoritative DNS (IANA Root -> TLD -> Auth NS)
             DrawSummaryChip(g, new Rectangle(d.X + pad, row1Y, cellW, cellH),
-                "DNS РЕЖИМ", LocalSystemDnsLabel, _bypassActive ? NetPulse7Theme.Cyan : NetPulse7Theme.TextMuted, false);
+                "DNS РЕЖИМ", DohResolver.LocalSystemDnsLabel, _bypassActive ? NetPulse7Theme.Cyan : NetPulse7Theme.TextMuted, false);
 
             // Card 2: Active Strategy / Wins
             string stratVal = _cachedStrategyWins > 0
@@ -4926,7 +4925,7 @@ namespace NetPulse.Bypass
             }
             string upStr = FormatUptimeShort(_cachedUptimeSeconds);
             string line1 = string.Format("{0} · RAM: {1} МБ · Аптайм: {2}", NetPulseBuild.DisplayName, wsMb, upStr);
-            string line2 = GetActiveEngineBadgeTag() + " · DNS: Системный · 0% idle UI";
+            string line2 = GetActiveEngineBadgeTag() + " · DNS: " + DohResolver.LocalSystemDnsLabel + " · 0% idle UI";
 
             g.DrawString(line1, _uiRes.MonoSmallFont, _uiRes.TextPrimaryBrush,
                 new RectangleF(footRect.X + S(10), footRect.Y + S(5), footRect.Width - S(20), S(16)), _uiRes.LeftMidTrimFormat);
