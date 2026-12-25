@@ -11496,7 +11496,8 @@ namespace NetPulse.Bypass
                     {
                         using (Socket acc = srv.AcceptSocket())
                         {
-                            acc.ReceiveTimeout = 2000;
+                            acc.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.OutOfBandInline, true);
+                            acc.ReceiveTimeout = 3000;
                             using (var ms = new MemoryStream())
                             {
                                 byte[] tmp = new byte[4096];
@@ -11508,14 +11509,17 @@ namespace NetPulse.Bypass
                     });
                     using (var cli = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
                     {
+                        cli.NoDelay = true;
                         cli.Connect(IPAddress.Loopback, port);
                         BypassProxyEngine.SendUserspaceStrategyPacket(
                             cli, gvHello, gvHello.Length, UserspaceDesyncStrategy.OobSniSplit,
                             "rr1---sn-xapbiu-ov1e.googlevideo.com", attempt);
                         cli.Shutdown(SocketShutdown.Send);
+                        // Keep cli open until rxTask drains every byte (incl. MSG_OOB) and observes FIN EOF,
+                        // preventing Windows TCP loopback closesocket() RST -> WSAECONNRESET under CI load.
+                        if (!rxTask.Wait(3000) || captured == null)
+                            throw new Exception("Pre-OOB loopback capture timed out (attempt=" + attempt + ")");
                     }
-                    if (!rxTask.Wait(2000) || captured == null)
-                        throw new Exception("Pre-OOB loopback capture timed out (attempt=" + attempt + ")");
                     return captured;
                 };
 
