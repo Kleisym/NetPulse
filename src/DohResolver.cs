@@ -1211,7 +1211,12 @@ namespace NetPulse.Bypass
                     IPAddress ip = ips[i];
                     if (ip == null) continue;
                     if (ip.AddressFamily == AddressFamily.InterNetwork)
-                        targetV4[ReadBigEndianIpv4(ip.GetAddressBytes())] = classExpiresAt;
+                    {
+                        uint v4 = ReadBigEndianIpv4(ip.GetAddressBytes());
+                        if (!isAc && IspStrategyCore.IsSharedAnycastCdnIpv4(v4))
+                            continue;
+                        targetV4[v4] = classExpiresAt;
+                    }
                     else if (ip.AddressFamily == AddressFamily.InterNetworkV6)
                     {
                         byte[] b = ip.GetAddressBytes();

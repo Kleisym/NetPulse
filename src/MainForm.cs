@@ -18,7 +18,7 @@ using System.Windows.Forms;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// NetPulse v4.1.0 — Matte Architectural 3D Block/DPI Cube Desktop UI for Unified Phantom-Shift L4 WinDivert (0ms),
+    /// NetPulse v4.2.0 — Matte Architectural 3D Block/DPI Cube Desktop UI for Unified Phantom-Shift L4 WinDivert (0ms),
     /// Zero-3rdParty Local Authoritative DNS Rescue (IANA Root -> TLD -> Auth NS), and Automatic Zero-Flap Anti-Cheat Wintun Fallback.
     /// </summary>
     public sealed class MainForm : Form
@@ -69,7 +69,7 @@ namespace NetPulse.Bypass
         private bool _suppressToggleEvents;
         private string _lastTelemetryTip = "";
         private string _lastStatusTooltipShown = "";
-        private string _statusMessage = "Готов к запуску · " + NetPulseBuild.DisplayName + " · Phantom-Shift L4 v4.1 (0ms)";
+        private string _statusMessage = "Готов к запуску · " + NetPulseBuild.DisplayName + " · Phantom-Shift L4 v4.2 (0ms)";
         private Color _statusColor = NetPulse7Theme.TextSecondary;
         private Color _lastDwmBorderAccent = Color.Empty;
 
@@ -79,7 +79,7 @@ namespace NetPulse.Bypass
         internal const int FastAntiCheatPollIntervalMs = 250;
         internal const int DeduplicatedAntiCheatPollIntervalMs = 5000;
 
-        private const string KernelEngineTag = "Phantom-Shift L4 v4.1 (0ms)";
+        private const string KernelEngineTag = "Phantom-Shift L4 v4.2 (0ms)";
         private const string WintunAcEngineTag = "Wintun (Античит)";
         private const string UnifiedEngineTag = KernelEngineTag;
 
@@ -3318,7 +3318,7 @@ namespace NetPulse.Bypass
                         try { _engine.Start(BypassProxyEngine.DefaultSocksPort, BypassProxyEngine.DefaultHttpPort); }
                         catch (Exception bindEx) { OnEngineLog("[ERR] Ошибка запуска локального прокси 10808/10809: " + bindEx.Message); }
                     }
-                    bool directOs = false;
+                    bool directOs = IsWinDivertRunning() || IsWintunRunning();
 
                     ManualResetEventSlim latch = new ManualResetEventSlim(false);
                     int remaining = 3;

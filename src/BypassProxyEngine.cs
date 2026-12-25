@@ -289,7 +289,7 @@ namespace NetPulse.Bypass
             {
                 int curW, curIo;
                 ThreadPool.GetMinThreads(out curW, out curIo);
-                int minWorkers = Math.Max(16, UserspaceTcpStack.TargetMinThreads);
+                int minWorkers = Math.Min(16, Math.Max(8, UserspaceTcpStack.TargetMinThreads));
                 ThreadPool.SetMinThreads(Math.Max(curW, minWorkers), Math.Max(curIo, minWorkers));
             }
             catch { }

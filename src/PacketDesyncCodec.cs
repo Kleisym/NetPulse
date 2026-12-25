@@ -829,8 +829,24 @@ namespace NetPulse.Bypass
                    h.StartsWith("crl.", StringComparison.Ordinal) ||
                    h.StartsWith("crl3.", StringComparison.Ordinal) ||
                    h.StartsWith("crl4.", StringComparison.Ordinal) ||
+                   h.StartsWith("crt.", StringComparison.Ordinal) ||
+                   h.StartsWith("aia.", StringComparison.Ordinal) ||
+                   h.StartsWith("cdp.", StringComparison.Ordinal) ||
                    h.IndexOf(".ocsp.", StringComparison.Ordinal) >= 0 ||
-                   h.IndexOf(".crl.", StringComparison.Ordinal) >= 0;
+                   h.IndexOf(".crl.", StringComparison.Ordinal) >= 0 ||
+                   MatchesDomainSuffix(h, "o.lencr.org") ||
+                   MatchesDomainSuffix(h, "c.lencr.org") ||
+                   MatchesDomainSuffix(h, "pki.goog") ||
+                   MatchesDomainSuffix(h, "digicert.com") ||
+                   MatchesDomainSuffix(h, "sectigo.com") ||
+                   MatchesDomainSuffix(h, "globalsign.com") ||
+                   MatchesDomainSuffix(h, "amazontrust.com") ||
+                   MatchesDomainSuffix(h, "usertrust.com") ||
+                   MatchesDomainSuffix(h, "entrust.net") ||
+                   MatchesDomainSuffix(h, "comodoca.com") ||
+                   MatchesDomainSuffix(h, "godaddy.com") ||
+                   MatchesDomainSuffix(h, "identrust.com") ||
+                   MatchesDomainSuffix(h, "msocsp.com");
         }
 
         /// <summary>
@@ -2024,6 +2040,50 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
+        /// Builds a 0-payload inbound TCP RST+ACK preserving the captured inbound packet's exact direction
+        /// (SrcIp, DstIp, SrcPort, DstPort, Seq=pkt.TcpSeq, Ack=pkt.TcpAck — NO src/dst swap).
+        /// Used to tear down a local socket cleanly when a forged inbound HTTP/1.1 302 block page is dropped on port 443.
+        /// </summary>
+        internal static int BuildInboundTcpRstPreserveDirectionInto(byte[] inboundBuf, in ParsedPacket pkt, byte[] outPkt)
+        {
+            if (inboundBuf == null || pkt.Protocol != 6 || outPkt == null) return 0;
+            int ipHdrLen = pkt.IsIPv6 ? 40 : 20;
+            int totalLen = ipHdrLen + 20;
+            if (inboundBuf.Length < ipHdrLen || outPkt.Length < totalLen) return 0;
+            Array.Clear(outPkt, 0, totalLen);
+
+            if (!pkt.IsIPv6)
+            {
+                outPkt[0] = 0x45;
+                WriteUInt16Be(outPkt, 2, (ushort)totalLen);
+                WriteUInt16Be(outPkt, 4, (ushort)(pkt.DstPort ^ 0x5A5D));
+                outPkt[6] = 0x40;
+                outPkt[8] = 64;
+                outPkt[9] = 6;
+                Buffer.BlockCopy(inboundBuf, 12, outPkt, 12, 4);
+                Buffer.BlockCopy(inboundBuf, 16, outPkt, 16, 4);
+            }
+            else
+            {
+                outPkt[0] = 0x60;
+                WriteUInt16Be(outPkt, 4, 20);
+                outPkt[6] = 6;
+                outPkt[7] = 64;
+                Buffer.BlockCopy(inboundBuf, 8, outPkt, 8, 16);
+                Buffer.BlockCopy(inboundBuf, 24, outPkt, 24, 16);
+            }
+
+            WriteUInt16Be(outPkt, ipHdrLen, pkt.SrcPort);
+            WriteUInt16Be(outPkt, ipHdrLen + 2, pkt.DstPort);
+            WriteUInt32Be(outPkt, ipHdrLen + 4, pkt.TcpSeq);
+            WriteUInt32Be(outPkt, ipHdrLen + 8, pkt.TcpAck);
+            outPkt[ipHdrLen + 12] = 0x50;
+            outPkt[ipHdrLen + 13] = (byte)(TcpFlagRst | TcpFlagAck);
+            UpdateChecksums(outPkt, totalLen);
+            return totalLen;
+        }
+
+        /// <summary>
         /// Builds an inbound RFC 4443 ICMPv6 Destination Unreachable (Type=1, Code=0: No route to destination)
         /// echoing the invoking outbound IPv6 TCP SYN header + TCP header, with valid IPv6 pseudo-header checksum.
         /// Used as fail-fast fallback when Windows drops or rejects inbound IPv6 TCP RST+ACK for Telegram DC SYNs.
@@ -2709,35 +2769,124 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// NetPulse V4.0 Phantom-Shift L4 Universal Protocol (public allocation-backed helper for diagnostics/tests).
+        /// NetPulse V4.2 Phantom-Shift L4 Universal Protocol (public allocation-backed helper for diagnostics/tests).
         /// Guarantees: 0 BadAck (ack == pkt.TcpAck), 0 AutoTTL (ttl == pkt.Ttl), 0 MD5Sig, 0 TLS 0x16 0x03 decoys,
-        /// and maxConsecutiveDupAck &lt;= 2 across every MTU (including 576B PPPoE) and multi-segment PQ ClientHellos.
+        /// 0 HTTP-in-443 decoys, dual-label (subMid+sldMid) split, PSH strictly on last-emitted real segment,
+        /// and maxConsecutiveDupAck &lt;= 1 across every MTU (including 576B PPPoE) and multi-segment PQ ClientHellos.
         /// </summary>
         public static List<DesyncPacketAction> BuildPhantomShiftTls(
             byte[] origBuf, int origLen, in ParsedPacket pkt,
-            bool isContinuation = false, bool jitterMid = false, bool suppressContinuationFakes = false)
+            bool isContinuation = false, bool jitterMid = false, bool suppressContinuationFakes = false,
+            bool omitFakes = false)
         {
-            var actions = new List<DesyncPacketAction>(16);
+            var actions = new List<DesyncPacketAction>(24);
             BuildPhantomShiftTlsCore(origBuf, origLen, pkt, isContinuation, null, null,
-                actions, null, suppressContinuationFakes, jitterMid);
+                actions, null, suppressContinuationFakes, jitterMid, omitFakes);
             return actions;
         }
 
         internal static void BuildPhantomShiftTlsInto(
             byte[] origBuf, int origLen, in ParsedPacket pkt,
             bool isContinuation, int[] preScannedSniAbs, string preScannedSniHost,
-            ThreadBufferPool pool, bool suppressContinuationFakes = false, bool jitterMid = false)
+            ThreadBufferPool pool, bool suppressContinuationFakes = false, bool jitterMid = false,
+            bool omitFakes = false)
         {
             pool.Reset();
             BuildPhantomShiftTlsCore(origBuf, origLen, pkt, isContinuation, preScannedSniAbs, preScannedSniHost,
-                pool.ActionList, pool, suppressContinuationFakes, jitterMid);
+                pool.ActionList, pool, suppressContinuationFakes, jitterMid, omitFakes);
+        }
+
+        private static void ComputeDualLabelSniCuts(
+            byte[] origBuf, int payloadOff, int payloadLen, int[] sni, int minCut,
+            bool jitterMid, bool isContinuation,
+            out int cutSub, out int cutSld, out bool hasDualCut)
+        {
+            cutSub = -1;
+            cutSld = -1;
+            hasDualCut = false;
+
+            if (sni != null && sni[1] > sni[0])
+            {
+                int rs = sni[0] - payloadOff;
+                int re = sni[1] - payloadOff;
+                if (rs >= 0 && re <= payloadLen && re > rs)
+                {
+                    int firstDot = -1;
+                    int lastDot = -1;
+                    for (int i = sni[0]; i < sni[1]; i++)
+                    {
+                        if (origBuf[i] == (byte)'.')
+                        {
+                            if (firstDot < 0) firstDot = i;
+                            lastDot = i;
+                        }
+                    }
+
+                    int sm = TlsDpiSplitter.FindSldMidpoint(origBuf, sni[0], sni[1]) - payloadOff;
+                    int sldCand = (sm >= minCut && sm < payloadLen) ? sm : (rs + Math.Max(1, (re - rs) / 2));
+                    if (jitterMid)
+                    {
+                        int lo = Math.Max(minCut, rs + 1);
+                        int hi = Math.Min(payloadLen - 1, Math.Max(lo, re - 1));
+                        if (lastDot > sni[0])
+                        {
+                            int prevDot = sni[0] - 1;
+                            for (int i = lastDot - 1; i >= sni[0]; i--)
+                            {
+                                if (origBuf[i] == (byte)'.') { prevDot = i; break; }
+                            }
+                            int sldLo = Math.Max(minCut, (prevDot + 1 - payloadOff) + 1);
+                            int sldHi = Math.Min(payloadLen - 1, Math.Max(sldLo, (lastDot - payloadOff) - 1));
+                            if (sldHi >= sldLo) { lo = sldLo; hi = sldHi; }
+                        }
+                        sldCand = PolymorphicStealthCodec.JitterSplitOffset(sldCand, lo, hi);
+                    }
+                    if (sldCand >= minCut && sldCand < payloadLen)
+                    {
+                        cutSld = sldCand;
+                    }
+
+                    // Dual-label split when SNI has >= 3 labels (firstDot < lastDot): cut inside first subdomain label too!
+                    if (firstDot > sni[0] && lastDot > firstDot && cutSld > minCut + 1)
+                    {
+                        int firstLabelLen = firstDot - sni[0];
+                        int subCand = rs + Math.Max(1, firstLabelLen / 2);
+                        if (jitterMid && firstLabelLen >= 3)
+                        {
+                            int subLo = Math.Max(minCut, rs + 1);
+                            int subHi = Math.Min(cutSld - 2, (firstDot - payloadOff) - 1);
+                            if (subHi >= subLo)
+                            {
+                                subCand = PolymorphicStealthCodec.JitterSplitOffset(subCand, subLo, subHi);
+                            }
+                        }
+                        if (subCand >= minCut && subCand < cutSld - 1)
+                        {
+                            cutSub = subCand;
+                            hasDualCut = true;
+                        }
+                    }
+                }
+            }
+
+            if (cutSld < minCut || cutSld >= payloadLen)
+            {
+                int baseCut = isContinuation
+                    ? Math.Min(12, Math.Max(minCut, payloadLen / 2))
+                    : Math.Max(minCut, payloadLen - 16);
+                cutSld = (jitterMid && payloadLen > minCut + 6)
+                    ? PolymorphicStealthCodec.JitterSplitOffset(baseCut, minCut, payloadLen - 1)
+                    : baseCut;
+                if (cutSld < minCut) cutSld = minCut;
+                if (cutSld >= payloadLen) cutSld = payloadLen - 1;
+            }
         }
 
         private static void BuildPhantomShiftTlsCore(
             byte[] origBuf, int origLen, in ParsedPacket pkt,
             bool isContinuation, int[] preScannedSniAbs, string preScannedSniHost,
             List<DesyncPacketAction> actions, ThreadBufferPool pool,
-            bool suppressContinuationFakes, bool jitterMid)
+            bool suppressContinuationFakes, bool jitterMid, bool omitFakes)
         {
             int payloadOff = pkt.PayloadOffset;
             int payloadLen = pkt.PayloadLength;
@@ -2758,11 +2907,23 @@ namespace NetPulse.Bypass
                 }
             }
 
+            int sniEndRel = -1;
+            if (sni != null && sni[1] > sni[0])
+            {
+                int rs = sni[0] - payloadOff;
+                int re = sni[1] - payloadOff;
+                if (rs >= 0 && re <= payloadLen && re > rs)
+                {
+                    sniEndRel = re;
+                }
+            }
+
             int maxSegPayload = Math.Min(MaxTcpSegmentPayload, EffectiveMaxTcpPayload);
             byte ackPshFlags = (byte)(TcpFlagAck | TcpFlagPsh);
             byte noAckPshFlags = TcpFlagPsh;
             int tsSmallDelta = -unchecked((int)PolymorphicStealthCodec.NextBadTcpTsDelta(false));
-            bool emitFakes = !(isContinuation && suppressContinuationFakes);
+            bool emitFakes = !omitFakes && !(isContinuation && suppressContinuationFakes);
+            int decoyTargetLen = Math.Min(maxSegPayload, Math.Max(224, sniEndRel > 0 ? sniEndRel + 16 : 224));
 
             if (emitFakes)
             {
@@ -2773,24 +2934,24 @@ namespace NetPulse.Bypass
                     actions.Add(BuildUrgOobFakeAction(origBuf, pkt, oobByte,
                         pkt.TcpSeq, pkt.TcpAck, noAckPshFlags, pkt.Ttl, 1, false, pool));
 
-                    // Decoy #2: NoAck ASCII HTTP decoy (ACK=0, valid checksum, full TTL, 0x16/0x03 free)
-                    byte[] fakeHttp1 = PolymorphicStealthCodec.BuildPolymorphicAsciiHttpPadding(maxSegPayload);
-                    actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeHttp1, 0, fakeHttp1.Length,
+                    // Decoy #2: NoAck opaque non-TLS non-HTTP decoy (ACK=0, valid checksum, full TTL, 0x16/0x03/HTTP-free)
+                    byte[] fakePad1 = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(maxSegPayload, decoyTargetLen);
+                    actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakePad1, 0, fakePad1.Length,
                         pkt.TcpSeq, pkt.TcpAck, noAckPshFlags, pkt.Ttl, false, 2, false, true, pool));
 
-                    // Decoy #3: BadSum ASCII HTTP decoy (ACK=1, corrupted TCP checksum, full TTL, 0x16/0x03 free)
-                    byte[] fakeHttp2 = PolymorphicStealthCodec.BuildPolymorphicAsciiHttpPadding(maxSegPayload);
-                    actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeHttp2, 0, fakeHttp2.Length,
+                    // Decoy #3: BadSum opaque non-TLS non-HTTP decoy (ACK=1, corrupted TCP checksum, full TTL)
+                    byte[] fakePad2 = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(maxSegPayload, decoyTargetLen);
+                    actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakePad2, 0, fakePad2.Length,
                         pkt.TcpSeq, pkt.TcpAck, ackPshFlags, pkt.Ttl, false, 3, true, true, pool));
 
-                    // Decoy #4: BadSeq+PAWS ASCII HTTP decoy (SEQ + len <= S0, valid checksum, full TTL, no MD5Sig)
-                    byte[] fakeHttp3 = PolymorphicStealthCodec.BuildPolymorphicAsciiHttpPadding(maxSegPayload);
-                    uint badSeqDelta = Math.Max(PolymorphicStealthCodec.NextBadSeqDelta(), (uint)(fakeHttp3.Length + 2048));
+                    // Decoy #4: BadSeq+PAWS opaque non-TLS non-HTTP decoy (SEQ + len <= S0, valid checksum, full TTL, no MD5Sig)
+                    byte[] fakePad3 = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(maxSegPayload, decoyTargetLen);
+                    uint badSeqDelta = Math.Max(PolymorphicStealthCodec.NextBadSeqDelta(), (uint)(fakePad3.Length + 2048));
                     uint badSeq = unchecked(pkt.TcpSeq - badSeqDelta);
-                    actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeHttp3, 0, fakeHttp3.Length,
+                    actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakePad3, 0, fakePad3.Length,
                         badSeq, pkt.TcpAck, ackPshFlags, pkt.Ttl, false, 4, false, true, pool, tsSmallDelta));
 
-                    // PQ Preemptive Continuation Decoys (NoAck + BadSum non-TLS ASCII HTTP padding at Seg 2 / Seg 3 offsets)
+                    // PQ Preemptive Continuation Decoys (NoAck + BadSum opaque non-TLS padding at Seg 2 / Seg 3 offsets)
                     if (payloadLen >= 11 &&
                         origBuf[payloadOff] == 0x16 && origBuf[payloadOff + 1] == 0x03 && origBuf[payloadOff + 5] == 0x01)
                     {
@@ -2801,8 +2962,8 @@ namespace NetPulse.Bypass
                             uint contSeq = unchecked(pkt.TcpSeq + (uint)payloadLen);
                             int remAfter1 = totalAnnounced - payloadLen;
                             int contLen = Math.Min(maxSegPayload, Math.Max(64, remAfter1));
-                            byte[] fakeCont1 = PolymorphicStealthCodec.BuildPolymorphicAsciiHttpPadding(maxSegPayload, contLen);
-                            byte[] fakeCont2 = PolymorphicStealthCodec.BuildPolymorphicAsciiHttpPadding(maxSegPayload, contLen);
+                            byte[] fakeCont1 = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(maxSegPayload, contLen);
+                            byte[] fakeCont2 = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(maxSegPayload, contLen);
                             actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont1, 0, fakeCont1.Length,
                                 contSeq, pkt.TcpAck, noAckPshFlags, pkt.Ttl, false, 5, false, true, pool));
                             actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont2, 0, fakeCont2.Length,
@@ -2813,8 +2974,8 @@ namespace NetPulse.Bypass
                             {
                                 uint cont2Seq = unchecked(contSeq + (uint)payloadLen);
                                 int cont2Len = Math.Min(maxSegPayload, Math.Max(64, remAfter2));
-                                byte[] fakeCont3 = PolymorphicStealthCodec.BuildPolymorphicAsciiHttpPadding(maxSegPayload, cont2Len);
-                                byte[] fakeCont4 = PolymorphicStealthCodec.BuildPolymorphicAsciiHttpPadding(maxSegPayload, cont2Len);
+                                byte[] fakeCont3 = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(maxSegPayload, cont2Len);
+                                byte[] fakeCont4 = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(maxSegPayload, cont2Len);
                                 actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont3, 0, fakeCont3.Length,
                                     cont2Seq, pkt.TcpAck, noAckPshFlags, pkt.Ttl, false, 7, false, true, pool));
                                 actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont4, 0, fakeCont4.Length,
@@ -2825,10 +2986,10 @@ namespace NetPulse.Bypass
                 }
                 else
                 {
-                    // PQ Continuation Decoys (NoAck + BadSum non-TLS ASCII HTTP padding)
+                    // PQ Continuation Decoys (NoAck + BadSum opaque non-TLS non-HTTP padding)
                     int contTargetLen = Math.Min(maxSegPayload, Math.Max(32, payloadLen));
-                    byte[] fakeCont1 = PolymorphicStealthCodec.BuildPolymorphicAsciiHttpPadding(maxSegPayload, contTargetLen);
-                    byte[] fakeCont2 = PolymorphicStealthCodec.BuildPolymorphicAsciiHttpPadding(maxSegPayload, contTargetLen);
+                    byte[] fakeCont1 = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(maxSegPayload, contTargetLen);
+                    byte[] fakeCont2 = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(maxSegPayload, contTargetLen);
                     actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont1, 0, fakeCont1.Length,
                         pkt.TcpSeq, pkt.TcpAck, noAckPshFlags, pkt.Ttl, false, 1, false, true, pool));
                     actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeCont2, 0, fakeCont2.Length,
@@ -2836,106 +2997,140 @@ namespace NetPulse.Bypass
                 }
             }
 
-            // Real Payload: Interleaved 2-Window MTU-Safe Micro-Disorder (URG=0, UrgPtr=0, valid checksum, maxDupAck <= 2)
+            // Real Payload: Interleaved 3-Window Dual-Label MTU-Safe Micro-Disorder
+            // Guarantees: URG=0, UrgPtr=0, valid checksum, maxConsecutiveDupAck <= 1, PSH strictly on last-emitted real segment, total actions <= 32.
             int ipId = 10;
+            int firstRealActionIdx = actions.Count;
             if (!isContinuation)
             {
                 if (payloadLen <= 5)
                 {
                     EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, 1, payloadLen - 1, ref ipId, actions, pool);
                     EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, 0, 1, ref ipId, actions, pool);
-                    return;
                 }
-
-                // Window 1: [1..5] (1 DupACK) -> [0..1] (fills [0..5], resets DupACK=0)
-                EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, 1, 4, ref ipId, actions, pool);
-                EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, 0, 1, ref ipId, actions, pool);
-
-                // Window 2: [5..payloadLen]
-                if (payloadLen == 6)
+                else
                 {
-                    EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, 5, 1, ref ipId, actions, pool);
-                    return;
-                }
+                    // Window 1: [1..5] (1 DupACK) -> [0..1] (fills [0..5], resets DupACK=0)
+                    EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, 1, 4, ref ipId, actions, pool);
+                    EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, 0, 1, ref ipId, actions, pool);
 
-                int cutMid = -1;
-                if (sni != null && sni[1] > sni[0])
-                {
-                    int rs = sni[0] - payloadOff;
-                    int re = sni[1] - payloadOff;
-                    if (rs >= 0 && re <= payloadLen && re > rs)
+                    if (payloadLen == 6)
                     {
-                        int sm = TlsDpiSplitter.FindSldMidpoint(origBuf, sni[0], sni[1]) - payloadOff;
-                        int candidate = (sm > 5 && sm < payloadLen) ? sm : (rs + Math.Max(1, (re - rs) / 2));
-                        if (jitterMid)
+                        EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, 5, 1, ref ipId, actions, pool);
+                    }
+                    else
+                    {
+                        int cutSub, cutSld;
+                        bool hasDualCut;
+                        ComputeDualLabelSniCuts(origBuf, payloadOff, payloadLen, sni, 6, jitterMid, false,
+                            out cutSub, out cutSld, out hasDualCut);
+
+                        if (hasDualCut)
                         {
-                            int lo = Math.Max(6, rs + 1);
-                            int hi = Math.Min(payloadLen - 1, Math.Max(lo, re - 1));
-                            candidate = PolymorphicStealthCodec.JitterSplitOffset(candidate, lo, hi);
+                            // Optional BadSum opaque decoy right at SEQ = S0 + cutSub to poison stateful DPI advancing past byte 5
+                            if (emitFakes && actions.Count < 24)
+                            {
+                                int subDecoyLen = Math.Min(maxSegPayload, Math.Max(64, payloadLen - cutSub));
+                                byte[] fakeSub = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(maxSegPayload, subDecoyLen);
+                                actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeSub, 0, fakeSub.Length,
+                                    unchecked(pkt.TcpSeq + (uint)cutSub), pkt.TcpAck, ackPshFlags, pkt.Ttl, false, 9, true, true, pool));
+                            }
+
+                            // Window 2a: [cutSub..midEnd] (1 DupACK) -> [5..cutSub] in-order (fills [5..midEnd], DupACK=0) -> [midEnd..cutSld]
+                            int midEnd = Math.Min(cutSld, cutSub + maxSegPayload);
+                            EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, cutSub, midEnd - cutSub, ref ipId, actions, pool);
+                            EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, 5, cutSub, maxSegPayload, ref ipId, actions, pool);
+                            EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, midEnd, cutSld, maxSegPayload, ref ipId, actions, pool);
+
+                            // Window 2b: [cutSld+2..tailEnd] (1 DupACK) -> [cutSld..cutSld+2] (fills [cutSld..tailEnd], DupACK=0) -> [tailEnd..payloadLen]
+                            if (payloadLen - cutSld >= 3)
+                            {
+                                int tailStart = cutSld + 2;
+                                int tailEnd = Math.Min(payloadLen, tailStart + maxSegPayload);
+                                EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, tailStart, tailEnd - tailStart, ref ipId, actions, pool);
+                                EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, cutSld, 2, ref ipId, actions, pool);
+                                EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, tailEnd, payloadLen, maxSegPayload, ref ipId, actions, pool);
+                            }
+                            else
+                            {
+                                EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, cutSld, payloadLen, maxSegPayload, ref ipId, actions, pool);
+                            }
                         }
-                        if (candidate > 5 && candidate < payloadLen)
-                            cutMid = candidate;
+                        else
+                        {
+                            int tailEnd = Math.Min(payloadLen, cutSld + maxSegPayload);
+                            EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, cutSld, tailEnd - cutSld, ref ipId, actions, pool);
+                            EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, 5, cutSld, maxSegPayload, ref ipId, actions, pool);
+                            EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, tailEnd, payloadLen, maxSegPayload, ref ipId, actions, pool);
+                        }
                     }
                 }
-                if (cutMid <= 5 || cutMid >= payloadLen)
-                {
-                    int baseCut = Math.Max(6, payloadLen - 16);
-                    cutMid = (jitterMid && payloadLen > 24)
-                        ? PolymorphicStealthCodec.JitterSplitOffset(baseCut, 6, payloadLen - 1)
-                        : baseCut;
-                    if (cutMid <= 5) cutMid = 6;
-                    if (cutMid >= payloadLen) cutMid = payloadLen - 1;
-                }
-
-                int tailEnd = Math.Min(payloadLen, cutMid + maxSegPayload);
-                // Emit 1 OOO chunk [cutMid..tailEnd] (<= maxSegPayload -> 1 DupACK),
-                // then [5..cutMid] in-order (fills [5..tailEnd], resets DupACK=0),
-                // then [tailEnd..payloadLen] in-order (0 DupACKs).
-                EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, cutMid, tailEnd - cutMid, ref ipId, actions, pool);
-                EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, 5, cutMid, maxSegPayload, ref ipId, actions, pool);
-                EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, tailEnd, payloadLen, maxSegPayload, ref ipId, actions, pool);
             }
             else
             {
                 if (payloadLen <= 1)
                 {
                     EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, 0, payloadLen, ref ipId, actions, pool);
-                    return;
                 }
-
-                int cutMid = -1;
-                if (sni != null && sni[1] > sni[0])
+                else
                 {
-                    int rs = sni[0] - payloadOff;
-                    int re = sni[1] - payloadOff;
-                    if (rs >= 0 && re <= payloadLen && re > rs)
+                    int cutSub, cutSld;
+                    bool hasDualCut;
+                    ComputeDualLabelSniCuts(origBuf, payloadOff, payloadLen, sni, 1, jitterMid, true,
+                        out cutSub, out cutSld, out hasDualCut);
+
+                    if (hasDualCut)
                     {
-                        int sm = TlsDpiSplitter.FindSldMidpoint(origBuf, sni[0], sni[1]) - payloadOff;
-                        int candidate = (sm > 0 && sm < payloadLen) ? sm : (rs + Math.Max(1, (re - rs) / 2));
-                        if (jitterMid)
+                        if (emitFakes && actions.Count < 24)
                         {
-                            int lo = Math.Max(1, rs + 1);
-                            int hi = Math.Min(payloadLen - 1, Math.Max(lo, re - 1));
-                            candidate = PolymorphicStealthCodec.JitterSplitOffset(candidate, lo, hi);
+                            int subDecoyLen = Math.Min(maxSegPayload, Math.Max(64, payloadLen - cutSub));
+                            byte[] fakeSub = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(maxSegPayload, subDecoyLen);
+                            actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeSub, 0, fakeSub.Length,
+                                unchecked(pkt.TcpSeq + (uint)cutSub), pkt.TcpAck, ackPshFlags, pkt.Ttl, false, 9, true, true, pool));
                         }
-                        if (candidate > 0 && candidate < payloadLen)
-                            cutMid = candidate;
+
+                        int midEnd = Math.Min(cutSld, cutSub + maxSegPayload);
+                        EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, cutSub, midEnd - cutSub, ref ipId, actions, pool);
+                        EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, 0, cutSub, maxSegPayload, ref ipId, actions, pool);
+                        EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, midEnd, cutSld, maxSegPayload, ref ipId, actions, pool);
+
+                        if (payloadLen - cutSld >= 3)
+                        {
+                            int tailStart = cutSld + 2;
+                            int tailEnd = Math.Min(payloadLen, tailStart + maxSegPayload);
+                            EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, tailStart, tailEnd - tailStart, ref ipId, actions, pool);
+                            EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, cutSld, 2, ref ipId, actions, pool);
+                            EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, tailEnd, payloadLen, maxSegPayload, ref ipId, actions, pool);
+                        }
+                        else
+                        {
+                            EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, cutSld, payloadLen, maxSegPayload, ref ipId, actions, pool);
+                        }
+                    }
+                    else
+                    {
+                        int tailEnd = Math.Min(payloadLen, cutSld + maxSegPayload);
+                        EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, cutSld, tailEnd - cutSld, ref ipId, actions, pool);
+                        EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, 0, cutSld, maxSegPayload, ref ipId, actions, pool);
+                        EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, tailEnd, payloadLen, maxSegPayload, ref ipId, actions, pool);
                     }
                 }
-                if (cutMid <= 0 || cutMid >= payloadLen)
-                {
-                    int baseCut = Math.Min(12, Math.Max(1, payloadLen / 2));
-                    cutMid = (jitterMid && payloadLen > 6)
-                        ? PolymorphicStealthCodec.JitterSplitOffset(baseCut, 1, payloadLen - 1)
-                        : baseCut;
-                    if (cutMid <= 0) cutMid = 1;
-                    if (cutMid >= payloadLen) cutMid = payloadLen - 1;
-                }
+            }
 
-                int tailEnd = Math.Min(payloadLen, cutMid + maxSegPayload);
-                EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, cutMid, tailEnd - cutMid, ref ipId, actions, pool);
-                EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, 0, cutMid, maxSegPayload, ref ipId, actions, pool);
-                EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, tailEnd, payloadLen, maxSegPayload, ref ipId, actions, pool);
+            // Preserve TcpFlagPsh strictly on the last-emitted real segment (closing the window without delayed-ACK stall)
+            if ((pkt.TcpFlags & TcpFlagPsh) != 0)
+            {
+                for (int i = actions.Count - 1; i >= firstRealActionIdx; i--)
+                {
+                    DesyncPacketAction lastReal = actions[i];
+                    if (lastReal != null && !lastReal.IsFake && lastReal.PacketBytes != null &&
+                        lastReal.L4Offset + 14 <= lastReal.PacketLength)
+                    {
+                        lastReal.PacketBytes[lastReal.L4Offset + 13] |= TcpFlagPsh;
+                        UpdateChecksums(lastReal.PacketBytes, lastReal.PacketLength);
+                        break;
+                    }
+                }
             }
         }
 
@@ -2944,10 +3139,8 @@ namespace NetPulse.Bypass
             int segStart, int take, ref int ipId, List<DesyncPacketAction> actions, ThreadBufferPool pool)
         {
             if (take <= 0) return;
-            bool isFinal = (segStart + take >= payloadLen);
-            byte segFlags = isFinal
-                ? (byte)((pkt.TcpFlags & ~TcpFlagUrg) | TcpFlagAck)
-                : (byte)((pkt.TcpFlags & ~(TcpFlagPsh | TcpFlagUrg)) | TcpFlagAck);
+            // Clear PSH & URG on all segments initially; BuildPhantomShiftTlsCore sets PSH strictly on the last-emitted real segment.
+            byte segFlags = (byte)((pkt.TcpFlags & ~(TcpFlagPsh | TcpFlagUrg)) | TcpFlagAck);
             uint segSeq = unchecked(pkt.TcpSeq + (uint)segStart);
             int ipHdrLen = pkt.IpHdrLength;
             int tcpHdrLen = pkt.L4HeaderLength;
@@ -3321,6 +3514,99 @@ namespace NetPulse.Bypass
                 return false;
             }
             return rcode == 3 && anCount == 0 && nsCount == 0 && qclass == 1;
+        }
+
+        /// <summary>
+        /// Safe bounded RFC 1035 DNS reply inspector: returns true iff the reply is a valid non-truncated
+        /// NOERROR (RCODE == 0) response containing ZERO matching IN-class address records (A: type==1, rdlen==4;
+        /// AAAA: type==28, rdlen==16) in its Answer section — covering both ANCOUNT == 0 + SOA and dangling
+        /// CNAME-only chains (e.g. tr.rbxcdn.com -> CNAME trns1.rbxcdn.com + SOA), while returning false for
+        /// valid CNAME+A answers, errors, truncated replies, or malformed/cyclic 0xC0 compression pointers.
+        /// </summary>
+        public static bool HasNoMatchingAddressRecordsInDnsReply(byte[] buf, int offset, int len, ushort expectedQtype)
+        {
+            if (buf == null || offset < 0 || len < 12 || offset + len > buf.Length) return false;
+            if (expectedQtype != 1 && expectedQtype != 28) return false;
+
+            ushort flags = ParsedPacket.ReadUInt16Be(buf, offset + 2);
+            if ((flags & 0x8000) == 0) return false; // Must be response (QR=1)
+            if ((flags & 0x0200) != 0) return false; // Ignore truncated replies (TC=1)
+            if ((flags & 0x0F) != 0) return false;   // Must be NOERROR (RCODE=0)
+
+            ushort qdCount = ParsedPacket.ReadUInt16Be(buf, offset + 4);
+            ushort anCount = ParsedPacket.ReadUInt16Be(buf, offset + 6);
+            if (qdCount == 0 || qdCount > 8 || anCount > 64) return false;
+
+            int pos = offset + 12;
+            int end = offset + len;
+            for (int q = 0; q < qdCount; q++)
+            {
+                if (!SkipDnsWireNameBounded(buf, offset, end, ref pos) || pos + 4 > end)
+                    return false;
+                pos += 4; // QTYPE + QCLASS
+            }
+
+            if (anCount == 0) return true;
+
+            int expectedRdLen = (expectedQtype == 1) ? 4 : 16;
+            for (int a = 0; a < anCount; a++)
+            {
+                if (!SkipDnsWireNameBounded(buf, offset, end, ref pos) || pos + 10 > end)
+                    return false;
+                ushort rtype = ParsedPacket.ReadUInt16Be(buf, pos);
+                ushort rclass = ParsedPacket.ReadUInt16Be(buf, pos + 2);
+                ushort rdlen = ParsedPacket.ReadUInt16Be(buf, pos + 8);
+                pos += 10;
+                if (pos + rdlen > end) return false;
+                if (rclass == 1 && rtype == expectedQtype && rdlen == expectedRdLen)
+                    return false; // Valid matching A/AAAA record present!
+                pos += rdlen;
+            }
+
+            return true;
+        }
+
+        private static bool SkipDnsWireNameBounded(byte[] buf, int msgStart, int msgEnd, ref int pos)
+        {
+            if (pos < msgStart + 12 || pos >= msgEnd) return false;
+            int cur = pos;
+            int endAfterName = -1;
+            int minPtrTarget = msgEnd;
+            int jumps = 0;
+            int labels = 0;
+
+            while (cur < msgEnd)
+            {
+                byte b = buf[cur];
+                if (b == 0)
+                {
+                    if (endAfterName < 0) endAfterName = cur + 1;
+                    pos = endAfterName;
+                    return true;
+                }
+
+                int top = b & 0xC0;
+                if (top == 0xC0)
+                {
+                    if (cur + 1 >= msgEnd) return false;
+                    int ptr = ((b & 0x3F) << 8) | (buf[cur + 1] & 0xFF);
+                    int target = msgStart + ptr;
+                    if (ptr < 12 || target >= cur || target >= minPtrTarget) return false;
+                    if (++jumps > 32) return false;
+                    if (endAfterName < 0) endAfterName = cur + 2;
+                    minPtrTarget = target;
+                    cur = target;
+                    continue;
+                }
+
+                if (top != 0) return false; // Reject reserved 0x40 / 0x80 label bits
+                int labelLen = b;
+                if (labelLen > 63 || cur + 1 + labelLen > msgEnd) return false;
+                if (++labels > 128) return false;
+                cur += 1 + labelLen;
+            }
+
+            return false;
         }
 
         private static bool TryParseDnsQuestionCore(byte[] buf, int offset, int len, bool expectQuery,

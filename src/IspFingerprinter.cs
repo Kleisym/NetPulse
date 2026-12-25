@@ -268,17 +268,6 @@ namespace NetPulse.Bypass
         {
             string fp = GetCurrentNetworkFingerprint();
 
-            // Keep ThreadPool MinThreads lean while allowing concurrent IcmpSendEcho discovery probes
-            try
-            {
-                int wMin, ioMin;
-                ThreadPool.GetMinThreads(out wMin, out ioMin);
-                int targetMin = Math.Max(32, Math.Min(40, Environment.ProcessorCount * 4));
-                if (wMin < targetMin || ioMin < targetMin)
-                    ThreadPool.SetMinThreads(Math.Max(wMin, targetMin), Math.Max(ioMin, targetMin));
-            }
-            catch { }
-
             var sw = Stopwatch.StartNew();
 
             cfHops = new IPAddress[MaxDiscoveryTtl + 1];
@@ -290,24 +279,23 @@ namespace NetPulse.Bypass
 
             const int probesPerTarget = MaxDiscoveryTtl;
             const int totalProbes = probesPerTarget * 2;
+            const int maxConcurrentWorkers = 8;
+            int workerCount = Math.Min(maxConcurrentWorkers, totalProbes);
             uint cfAddrU32 = BitConverter.ToUInt32(CloudflareProbeIp.GetAddressBytes(), 0);
             uint ggAddrU32 = BitConverter.ToUInt32(GoogleProbeIp.GetAddressBytes(), 0);
 
             byte[] payload = new byte[16];
             for (int i = 0; i < payload.Length; i++) payload[i] = (byte)(0x41 + i);
 
-            var countdown = new CountdownEvent(totalProbes);
-            int countdownRefs = totalProbes + 1;
-            for (int targetIdx = 0; targetIdx < 2; targetIdx++)
+            int nextJob = 0;
+            var countdown = new CountdownEvent(workerCount);
+            int countdownRefs = workerCount + 1;
+            for (int w = 0; w < workerCount; w++)
             {
-                uint dstU32 = (targetIdx == 0) ? cfAddrU32 : ggAddrU32;
-                for (int ttl = 1; ttl <= probesPerTarget; ttl++)
+                bool queued = false;
+                try
                 {
-                    int capturedTarget = targetIdx;
-                    int capturedTtl = ttl;
-                    uint capturedDst = dstU32;
-
-                    ThreadPool.QueueUserWorkItem(_ =>
+                    queued = ThreadPool.QueueUserWorkItem(_ =>
                     {
                         IntPtr hIcmp = IntPtr.Zero;
                         try
@@ -315,54 +303,67 @@ namespace NetPulse.Bypass
                             hIcmp = IcmpCreateFile();
                             if (hIcmp != IntPtr.Zero && hIcmp != new IntPtr(-1))
                             {
-                                var opt = new IpOptionInformation
-                                {
-                                    Ttl = (byte)capturedTtl,
-                                    Tos = 0,
-                                    Flags = 0x02, // IP_FLAG_DF
-                                    OptionsSize = 0,
-                                    OptionsData = IntPtr.Zero
-                                };
                                 byte[] replyBuf = new byte[256];
-                                uint count = IcmpSendEcho(
-                                    hIcmp,
-                                    capturedDst,
-                                    payload,
-                                    (short)payload.Length,
-                                    ref opt,
-                                    replyBuf,
-                                    replyBuf.Length,
-                                    SinglePingTimeoutMs);
-
-                                if (count > 0)
+                                while (true)
                                 {
-                                    uint status = BitConverter.ToUInt32(replyBuf, 4);
-                                    var replyIp = new IPAddress(new[] { replyBuf[0], replyBuf[1], replyBuf[2], replyBuf[3] });
-                                    if (status == IpStatusTtlExpiredTransit && !IPAddress.Any.Equals(replyIp))
+                                    if (sw.ElapsedMilliseconds >= DiscoveryWaitBudgetMs)
+                                        break;
+                                    int jobIdx = Interlocked.Increment(ref nextJob) - 1;
+                                    if (jobIdx >= totalProbes)
+                                        break;
+
+                                    int capturedTarget = jobIdx & 1;
+                                    int capturedTtl = (jobIdx >> 1) + 1;
+                                    uint capturedDst = (capturedTarget == 0) ? cfAddrU32 : ggAddrU32;
+
+                                    var opt = new IpOptionInformation
                                     {
-                                        if (capturedTarget == 0)
-                                            Volatile.Write(ref cfHopsLocal[capturedTtl], replyIp);
-                                        else
-                                            Volatile.Write(ref ggHopsLocal[capturedTtl], replyIp);
-                                    }
-                                    else if (status == IpStatusSuccess)
+                                        Ttl = (byte)capturedTtl,
+                                        Tos = 0,
+                                        Flags = 0x02, // IP_FLAG_DF
+                                        OptionsSize = 0,
+                                        OptionsData = IntPtr.Zero
+                                    };
+                                    uint count = IcmpSendEcho(
+                                        hIcmp,
+                                        capturedDst,
+                                        payload,
+                                        (short)payload.Length,
+                                        ref opt,
+                                        replyBuf,
+                                        replyBuf.Length,
+                                        SinglePingTimeoutMs);
+
+                                    if (count > 0)
                                     {
-                                        if (capturedTarget == 0)
+                                        uint status = BitConverter.ToUInt32(replyBuf, 4);
+                                        var replyIp = new IPAddress(new[] { replyBuf[0], replyBuf[1], replyBuf[2], replyBuf[3] });
+                                        if (status == IpStatusTtlExpiredTransit && !IPAddress.Any.Equals(replyIp))
                                         {
-                                            while (true)
-                                            {
-                                                int cur = Volatile.Read(ref cfSuccessHop);
-                                                if (capturedTtl >= cur) break;
-                                                if (Interlocked.CompareExchange(ref cfSuccessHop, capturedTtl, cur) == cur) break;
-                                            }
+                                            if (capturedTarget == 0)
+                                                Volatile.Write(ref cfHopsLocal[capturedTtl], replyIp);
+                                            else
+                                                Volatile.Write(ref ggHopsLocal[capturedTtl], replyIp);
                                         }
-                                        else
+                                        else if (status == IpStatusSuccess)
                                         {
-                                            while (true)
+                                            if (capturedTarget == 0)
                                             {
-                                                int cur = Volatile.Read(ref ggSuccessHop);
-                                                if (capturedTtl >= cur) break;
-                                                if (Interlocked.CompareExchange(ref ggSuccessHop, capturedTtl, cur) == cur) break;
+                                                while (true)
+                                                {
+                                                    int cur = Volatile.Read(ref cfSuccessHop);
+                                                    if (capturedTtl >= cur) break;
+                                                    if (Interlocked.CompareExchange(ref cfSuccessHop, capturedTtl, cur) == cur) break;
+                                                }
+                                            }
+                                            else
+                                            {
+                                                while (true)
+                                                {
+                                                    int cur = Volatile.Read(ref ggSuccessHop);
+                                                    if (capturedTtl >= cur) break;
+                                                    if (Interlocked.CompareExchange(ref ggSuccessHop, capturedTtl, cur) == cur) break;
+                                                }
                                             }
                                         }
                                     }
@@ -383,6 +384,15 @@ namespace NetPulse.Bypass
                             }
                         }
                     });
+                }
+                catch { }
+                if (!queued)
+                {
+                    try { countdown.Signal(); } catch { }
+                    if (Interlocked.Decrement(ref countdownRefs) == 0)
+                    {
+                        try { countdown.Dispose(); } catch { }
+                    }
                 }
             }
 
@@ -534,6 +544,17 @@ namespace NetPulse.Bypass
             byte[] payload = new byte[16];
             for (int i = 0; i < payload.Length; i++) payload[i] = (byte)(0x51 + i);
 
+            int effectiveWaitMs = Math.Max(200, Math.Min(1000, waitBudgetMs));
+            const int maxConcurrentWorkers = 8;
+            int workerCount = Math.Min(maxConcurrentWorkers, jobs.Count);
+            if (workerCount <= 0)
+            {
+                return ComputeVerifiedForwardMinHops(estimatedTspuHop, cfFull, baseCfSuccessHop, ggFull, baseGgSuccessHop, gwFull, 0);
+            }
+
+            var probeSw = Stopwatch.StartNew();
+            int nextJob = 0;
+
             var shared = new ForwardHopProbeState
             {
                 Payload = payload,
@@ -543,15 +564,12 @@ namespace NetPulse.Bypass
                 CfSuccessHop = baseCfSuccessHop > 0 ? baseCfSuccessHop : int.MaxValue,
                 GgSuccessHop = baseGgSuccessHop > 0 ? baseGgSuccessHop : int.MaxValue,
                 GwSuccessHop = int.MaxValue,
-                Countdown = new CountdownEvent(jobs.Count),
-                CountdownRefs = jobs.Count + 1
+                Countdown = new CountdownEvent(workerCount),
+                CountdownRefs = workerCount + 1
             };
 
-            for (int i = 0; i < jobs.Count; i++)
+            for (int w = 0; w < workerCount; w++)
             {
-                int targetIdx = jobs[i].Key;
-                int ttl = jobs[i].Value;
-                uint dstU32 = targetIdx == 0 ? cfAddrU32 : (targetIdx == 1 ? ggAddrU32 : gwAddrU32);
                 ForwardHopProbeState item = shared;
                 bool queued = false;
                 try
@@ -564,39 +582,51 @@ namespace NetPulse.Bypass
                             hIcmp = IcmpCreateFile();
                             if (hIcmp != IntPtr.Zero && hIcmp != new IntPtr(-1))
                             {
-                                var opt = new IpOptionInformation
-                                {
-                                    Ttl = (byte)ttl,
-                                    Tos = 0,
-                                    Flags = 0x02, // IP_FLAG_DF
-                                    OptionsSize = 0,
-                                    OptionsData = IntPtr.Zero
-                                };
                                 byte[] replyBuf = new byte[256];
-                                uint count = IcmpSendEcho(
-                                    hIcmp,
-                                    dstU32,
-                                    item.Payload,
-                                    (short)item.Payload.Length,
-                                    ref opt,
-                                    replyBuf,
-                                    replyBuf.Length,
-                                    SinglePingTimeoutMs);
-                                if (count > 0)
+                                while (true)
                                 {
-                                    uint status = BitConverter.ToUInt32(replyBuf, 4);
-                                    var replyIp = new IPAddress(new byte[] { replyBuf[0], replyBuf[1], replyBuf[2], replyBuf[3] });
-                                    if (status == IpStatusTtlExpiredTransit && !IPAddress.Any.Equals(replyIp))
+                                    if (probeSw.ElapsedMilliseconds >= effectiveWaitMs)
+                                        break;
+                                    int idx = Interlocked.Increment(ref nextJob) - 1;
+                                    if (idx >= jobs.Count)
+                                        break;
+
+                                    int targetIdx = jobs[idx].Key;
+                                    int ttl = jobs[idx].Value;
+                                    uint dstU32 = targetIdx == 0 ? cfAddrU32 : (targetIdx == 1 ? ggAddrU32 : gwAddrU32);
+                                    var opt = new IpOptionInformation
                                     {
-                                        if (targetIdx == 0) Volatile.Write(ref item.CfHops[ttl], replyIp);
-                                        else if (targetIdx == 1) Volatile.Write(ref item.GgHops[ttl], replyIp);
-                                        else Volatile.Write(ref item.GwHops[ttl], replyIp);
-                                    }
-                                    else if (status == IpStatusSuccess)
+                                        Ttl = (byte)ttl,
+                                        Tos = 0,
+                                        Flags = 0x02, // IP_FLAG_DF
+                                        OptionsSize = 0,
+                                        OptionsData = IntPtr.Zero
+                                    };
+                                    uint count = IcmpSendEcho(
+                                        hIcmp,
+                                        dstU32,
+                                        item.Payload,
+                                        (short)item.Payload.Length,
+                                        ref opt,
+                                        replyBuf,
+                                        replyBuf.Length,
+                                        SinglePingTimeoutMs);
+                                    if (count > 0)
                                     {
-                                        if (targetIdx == 0) UpdateMinHop(ref item.CfSuccessHop, ttl);
-                                        else if (targetIdx == 1) UpdateMinHop(ref item.GgSuccessHop, ttl);
-                                        else UpdateMinHop(ref item.GwSuccessHop, ttl);
+                                        uint status = BitConverter.ToUInt32(replyBuf, 4);
+                                        var replyIp = new IPAddress(new byte[] { replyBuf[0], replyBuf[1], replyBuf[2], replyBuf[3] });
+                                        if (status == IpStatusTtlExpiredTransit && !IPAddress.Any.Equals(replyIp))
+                                        {
+                                            if (targetIdx == 0) Volatile.Write(ref item.CfHops[ttl], replyIp);
+                                            else if (targetIdx == 1) Volatile.Write(ref item.GgHops[ttl], replyIp);
+                                            else Volatile.Write(ref item.GwHops[ttl], replyIp);
+                                        }
+                                        else if (status == IpStatusSuccess)
+                                        {
+                                            if (targetIdx == 0) UpdateMinHop(ref item.CfSuccessHop, ttl);
+                                            else if (targetIdx == 1) UpdateMinHop(ref item.GgSuccessHop, ttl);
+                                            else UpdateMinHop(ref item.GwSuccessHop, ttl);
+                                        }
                                     }
                                 }
                             }
@@ -627,7 +657,7 @@ namespace NetPulse.Bypass
                 }
             }
 
-            try { shared.Countdown.Wait(Math.Max(200, Math.Min(1000, waitBudgetMs))); } catch { }
+            try { shared.Countdown.Wait(effectiveWaitMs); } catch { }
             if (Interlocked.Decrement(ref shared.CountdownRefs) == 0)
             {
                 try { shared.Countdown.Dispose(); } catch { }

@@ -905,6 +905,39 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
+        /// Builds an opaque, non-TLS, non-HTTP printable padding payload strictly from [a-z0-9._-] (subset of [a-zA-Z0-9._-]).
+        /// Contains ZERO 0x16/0x03 bytes, ZERO spaces/colons/slashes/CRLF, and ZERO HTTP methods/headers
+        /// (GET/POST/HEAD/PUT/DELETE/OPTIONS/HTTP/Host:) so remote ICP/WAF/CLB firewalls (e.g. Tencent Cloud)
+        /// never inject HTTP 302 webblock responses into TCP:443 TLS connections.
+        /// </summary>
+        public static byte[] BuildPolymorphicOpaqueNonTlsPadding(int maxLen, int desiredLen = 0)
+        {
+            Interlocked.Increment(ref _continuationDecoysBuilt);
+            if (maxLen < 16) maxLen = 16;
+            int minTarget = Math.Min(maxLen, 32);
+            int target = desiredLen > 0
+                ? Math.Min(maxLen, Math.Max(minTarget, desiredLen))
+                : Math.Min(maxLen, NextInt(Math.Min(maxLen, 224), Math.Min(maxLen, 320) + 1));
+            if (target < 16) target = maxLen;
+
+            // Strictly lowercase [a-z0-9._-] (strict subset of [a-zA-Z0-9._-]): guarantees zero 0x16/0x03,
+            // zero whitespace/colon/slash/CRLF, and zero HTTP method/header tokens.
+            const string alphabet = "abcdefghijklmnopqrstuvwxyz0123456789._-";
+            byte[] buf = new byte[target];
+            int i = 0;
+            while (i < target)
+            {
+                ulong r = NextUInt64();
+                for (int k = 0; k < 8 && i < target; k++)
+                {
+                    buf[i++] = (byte)alphabet[(int)(r % (ulong)alphabet.Length)];
+                    r /= (ulong)alphabet.Length;
+                }
+            }
+            return buf;
+        }
+
+        /// <summary>
         /// Builds a genuine RFC 9001 QUIC v1 Initial packet:
         /// HKDF-SHA256 initial keys + AES-128-GCM encrypted CRYPTO/PADDING frames + AES-128-ECB header protection.
         /// Total length is randomized between 1200 and 1280 bytes with zero plaintext TLS headers on the wire.
@@ -1569,8 +1602,8 @@ namespace NetPulse.Bypass
 
         public static byte NextNonZeroOobByte()
         {
-            byte b = (byte)NextInt(0x01, 0x7F);
-            return b == 0x16 ? (byte)0x47 : b; // Never emit 0x16 (TLS Handshake content type)
+            // Printable non-whitespace ASCII [0x21..0x7E]: guaranteed non-zero, never 0x16 (TLS Handshake) or 0x03 (TLS version).
+            return (byte)NextInt(0x21, 0x7F);
         }
 
         public static uint NextBadAckDelta()

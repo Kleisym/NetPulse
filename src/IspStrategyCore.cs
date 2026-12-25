@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "4.1.0";
-        public const string Version = "4.1.0.0";
-        public const string SemVer = "4.1.0";
+        public const string ShortVersion = "4.2.0";
+        public const string Version = "4.2.0.0";
+        public const string SemVer = "4.2.0";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -88,7 +88,7 @@ namespace NetPulse.Bypass
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "4.1.0";
+        public const string CacheVersionString = "4.2.0";
         internal const int CacheSchemaVersion = 9;
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
@@ -350,12 +350,18 @@ namespace NetPulse.Bypass
                 (b0 == 184u && b1 >= 24u && b1 <= 31u))
                 return true;
             // CloudFront shared edge anycast
-            if ((b0 == 13u && (b1 == 32u || b1 == 33u || (b1 >= 224u && b1 <= 227u))) ||
-                (b0 == 18u && b1 >= 64u && b1 <= 67u) ||
-                (b0 == 52u && (b1 == 84u || b1 == 85u)) ||
-                (b0 == 54u && b1 == 230u) ||
-                (b0 == 99u && (b1 == 84u || b1 == 85u)) ||
-                (b0 == 143u && b1 == 204u))
+            if ((b0 == 3u && b1 >= 160u && b1 <= 175u) ||
+                (b0 == 13u && (b1 == 32u || b1 == 33u || (b1 >= 224u && b1 <= 227u) || b1 == 249u)) ||
+                (b0 == 18u && ((b1 >= 64u && b1 <= 67u) || b1 == 154u || b1 == 155u ||
+                    (b1 >= 160u && b1 <= 175u) || b1 == 238u || b1 == 239u || b1 == 244u || b1 == 245u)) ||
+                (b0 == 52u && (b1 == 84u || b1 == 85u || b1 == 222u)) ||
+                (b0 == 54u && (b1 == 182u || b1 == 192u || b1 == 230u)) ||
+                (b0 == 65u && (b1 == 8u || b1 == 9u)) ||
+                (b0 == 99u && (b1 == 84u || b1 == 85u || b1 == 86u)) ||
+                (b0 == 108u && (b1 == 138u || b1 == 139u || (b1 >= 156u && b1 <= 159u))) ||
+                (b0 == 130u && b1 == 176u) ||
+                (b0 == 143u && b1 == 204u) ||
+                (b0 == 205u && b1 == 251u && b2 >= 192u))
                 return true;
             // Google / GGC shared anycast & edge clusters (prevent single-host failures from poisoning bare shared IPs)
             if ((b0 == 95u && b1 == 181u && b2 == 16u) ||
