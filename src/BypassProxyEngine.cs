@@ -289,7 +289,7 @@ namespace NetPulse.Bypass
             {
                 int curW, curIo;
                 ThreadPool.GetMinThreads(out curW, out curIo);
-                int minWorkers = Math.Min(16, Math.Max(8, UserspaceTcpStack.TargetMinThreads));
+                int minWorkers = Math.Max(64, Environment.ProcessorCount * 8);
                 ThreadPool.SetMinThreads(Math.Max(curW, minWorkers), Math.Max(curIo, minWorkers));
             }
             catch { }
@@ -4034,30 +4034,33 @@ namespace NetPulse.Bypass
                             effectiveDc, isMedia, _profile, fromPool, copyInit, firstLen, null);
                         return;
                     }
-                    if (rawDc != 0 && !IsLoopbackTargetHost(targetHost))
+                    if (rawDc != 0 && !IsLoopbackTargetHost(targetHost) && !TelegramWssFront.ShouldSkipDirectMtprotoFallback(effectiveDc))
                     {
                         // Never fall through to EstablishOutboundSocket(targetHost, 80) — Telegram port 80 is TSPU-blackholed
-                        // and spawns dead SYN_SENT storms (DC1/DC5). Race port 443 cleanly (320ms cap), else fail-fast (<1ms).
+                        // and spawns dead SYN_SENT storms (DC1/DC5). Strictly verify first server reply byte <= 700ms before pumping!
                         Socket directMtSock;
                         ushort directMtPort;
                         int directPort = (targetPort == 80) ? 443 : targetPort;
                         if (TelegramWssFront.TryDialDirectMtprotoFallback(targetHost, directPort, effectiveDc, 320, out directMtSock, out directMtPort))
                         {
-                            TelegramWssFront.MarkTelegramProxyActivity();
-                            if (preConnectedRemote != null) SafeCloseOutboundSocket(preConnectedRemote);
-                            if (pooledFirstPacket != null)
-                            {
-                                ReturnPumpBuffer(pooledFirstPacket);
-                                pooledFirstPacket = null;
-                            }
                             try
                             {
                                 using (directMtSock)
                                 {
-                                    TelegramWssFront.ConfigureWssSocket(directMtSock);
-                                    TlsDpiSplitter.SendAllSocket(directMtSock, copyInit, 0, firstLen);
-                                    TelegramWssFront.PumpStreamToSocketBidirectional(clientStream, directMtSock, null, clientSocket);
-                                    return;
+                                    bool writeAttempted;
+                                    if (TelegramWssFront.TrySendAndVerifyFirstDirectReply(directMtSock, clientStream, copyInit, firstLen,
+                                        effectiveDc, TelegramWssFront.DirectFallbackFirstByteTimeoutMs, out writeAttempted))
+                                    {
+                                        TelegramWssFront.MarkTelegramProxyActivity();
+                                        if (preConnectedRemote != null) SafeCloseOutboundSocket(preConnectedRemote);
+                                        if (pooledFirstPacket != null)
+                                        {
+                                            ReturnPumpBuffer(pooledFirstPacket);
+                                            pooledFirstPacket = null;
+                                        }
+                                        TelegramWssFront.PumpStreamToSocketBidirectional(clientStream, directMtSock, null, clientSocket);
+                                        return;
+                                    }
                                 }
                             }
                             catch { }
@@ -4067,7 +4070,11 @@ namespace NetPulse.Bypass
                             }
                         }
                     }
-                    if (!IsLoopbackTargetHost(targetHost) && (targetPort == 80 || TelegramWssFront.IsDcWssDead(effectiveDc)))
+                    if (!IsLoopbackTargetHost(targetHost) &&
+                        (targetPort == 80 ||
+                         TelegramWssFront.IsDcWssDead(effectiveDc) ||
+                         TelegramWssFront.ShouldSkipDirectMtprotoFallback(effectiveDc) ||
+                         TelegramWssFront.IsDcDirectDead(effectiveDc)))
                     {
                         if (preConnectedRemote != null)
                         {
@@ -4078,6 +4085,7 @@ namespace NetPulse.Bypass
                             ReturnPumpBuffer(pooledFirstPacket);
                             pooledFirstPacket = null;
                         }
+                        try { clientSocket.LingerState = new LingerOption(true, 0); } catch { }
                         return;
                     }
                 }

@@ -312,6 +312,21 @@ namespace NetPulse.Bypass
             return BuildPolymorphicTlsClientHelloCore(sni);
         }
 
+        private static byte[] CloneStaticTlsTemplateWithRandomNonce()
+        {
+            byte[] copy = (byte[])_staticTlsFallbackTemplate.Clone();
+            // Mutate ClientRandom (32B at offset 5+4+2=11) and SessionId (32B at offset 44) so fallback never leaks a static fingerprint
+            if (copy.Length >= 43)
+            {
+                FillRandomBytes(copy, 11, 32);
+            }
+            if (copy.Length >= 76 && copy[43] == 32)
+            {
+                FillRandomBytes(copy, 44, 32);
+            }
+            return copy;
+        }
+
         private static byte[] CloneStaticQuicTemplateWithRandomNonce()
         {
             byte[] copy = (byte[])_staticQuicFallbackTemplate.Clone();
@@ -440,7 +455,7 @@ namespace NetPulse.Bypass
                     }
                 }
                 ScheduleTlsRingRefill();
-                return (byte[])_staticTlsFallbackTemplate.Clone();
+                return CloneStaticTlsTemplateWithRandomNonce();
             }
             return BuildPolymorphicTlsClientHelloCore(sni);
         }

@@ -8,34 +8,53 @@ using System.Threading.Tasks;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// Transparent local Happy-Eyeballs multi-port racer (0.0.0.0:10815) paired with WinDivertEngine Handle 4 (Priority 3):
-    /// - Activates ONLY for failing EU-GGC /32 IPs promoted into _ggcHappyEyeballsIps (RU-GGCs and clean ISPs stay 0ms direct).
-    /// - Races Wave 1 (K=4, 650ms) + Wave 2 (K=4, 1000ms) parallel TCP sockets through Handle 1 Phantom-Shift L4 (Rot=0)
-    ///   so Chrome/Yandex receive a valid TLS ServerHello in ~160ms with ZERO ERR_CONNECTION_RESET and ZERO JS backoff.
-    /// - Zero idle sockets, zero polling timers, zero .Ttl=117 markers, capped at 32 concurrent sessions with pooled 64KB buffers.
+    /// Transparent local Happy-Eyeballs multi-port racer (0.0.0.0:10815) paired with WinDivertEngine Handle 4 (Priority 3/4):
+    /// - Activates ONLY for failing googlevideo.com /24 subnets promoted into _ggcHappyEyeballsIps (RU-GGCs and clean ISPs stay 0ms direct).
+    /// - Staggered overlapping async IOCP waves: Wave 1 (K=4 @ t=0ms) + Wave 2 (K=5 @ t=280ms, overlapping) + Wave 3 (K=5 @ t=680ms, overlapping),
+    ///   hard cap 1650ms through Handle 1 Phantom-Shift L4 (Rot=0) with ZERO pinned ThreadPool threads.
+    /// - Correctly handles coalesced TLS 1.3 ClientHello + ChangeCipherSpec / 0-RTT Early Data (races ONLY [0..expected], flushes trailing bytes once to winner).
+    /// - Half-close 6s reverse-pump timeout + 180s idle timeout + OS TCP KeepAlive (15s/2s, cnt=3) -> ZERO CLOSE_WAIT / port leaks.
+    /// - Zero idle sockets, zero polling timers, zero TTL=117 markers, capped at 64 concurrent sessions with pooled 64KB buffers.
     /// </summary>
     public sealed class GgcRaceBridge : IDisposable
     {
         public const int DefaultPort = 10815;
         internal const int Wave1Sockets = 4;
-        internal const int Wave2Sockets = 4;
-        internal const int Wave1TimeoutMs = 650;
-        internal const int Wave2TimeoutMs = 1000;
-        internal const int MaxConcurrentSessions = 32;
+        internal const int Wave2Sockets = 5;
+        internal const int Wave3Sockets = 5;
+        internal const int Wave2DelayMs = 280;
+        internal const int Wave3DelayMs = 680;
+        internal const int TotalRaceCapMs = 1650;
+        internal const int Wave1TimeoutMs = Wave2DelayMs;
+        internal const int Wave2TimeoutMs = Wave3DelayMs - Wave2DelayMs;
+        internal const int MaxConcurrentSessions = 64;
         internal const int SpliceBufferSize = 65536;
         internal const int InitialRespBufferSize = 4096;
+        internal const int HalfCloseReverseTimeoutMs = 6000;
+        internal const int SpliceIdleTimeoutMs = 180000;
+        internal const int InitialPayloadReadTimeoutMs = 4000;
+        internal const int InitialPayloadFollowupTimeoutMs = 800;
         private const int SocketIoBufferBytes = 1048576;
         private const int MaxClientHelloReadBytes = 16389;
-        private const int MaxPooledSpliceBuffers = 64;
+        private const int MaxPooledSpliceBuffers = 128;
+        private const SocketOptionName TcpKeepCntOption = (SocketOptionName)16; // Windows 10 1703+ / Win11 TCP_KEEPCNT
 
+        private static readonly byte[] GgcTcpKeepAliveVals = BuildTcpKeepAliveValues(1u, 15000u, 2000u);
         private static readonly int[] PortFallbacks = new int[] { DefaultPort, 10816, 10817, 10825, 18095, 20815, 0 };
 
         /// <summary>
-        /// Active upstream ephemeral ports owned by GgcRaceBridge racing/spliced sockets.
+        /// Active upstream ephemeral ports owned by GgcRaceBridge (both racing/spliced TLS sockets and K=1 fallback).
         /// MUST stay OUT of PolymorphicStealthCodec.BypassOwnedLocalPorts so Handle 1 applies Phantom-Shift L4 (Rot=0),
-        /// while Handle 4 skips these ports (zero NAT self-loop) and Handle 1 skips ECMP-Rehash on them (Wave 1/2 owns 650ms).
+        /// while Handle 4 skips these ports (zero NAT self-loop).
         /// </summary>
         public static readonly ConcurrentDictionary<ushort, byte> OwnedUpstreamPorts =
+            new ConcurrentDictionary<ushort, byte>();
+
+        /// <summary>
+        /// Subset of OwnedUpstreamPorts actively owned by multi-port K=4+5+5 TLS racing (Handle 1 skips ECMP-Rehash on these).
+        /// Non-TLS K=1 direct fallback sockets are kept OUT of RacerActivePorts so Handle 1 ECMP-Rehash remains active on them!
+        /// </summary>
+        public static readonly ConcurrentDictionary<ushort, byte> RacerActivePorts =
             new ConcurrentDictionary<ushort, byte>();
 
         private static readonly ConcurrentBag<byte[]> SpliceBufferPool = new ConcurrentBag<byte[]>();
@@ -50,12 +69,22 @@ namespace NetPulse.Bypass
         private long _totalFallbacks;
 
         /// <summary>
-        /// Deterministic test hook: (origTargetEp, attemptIndex, ct) -> connected Socket.
-        /// When null (production), opens real IPv4 TCP socket to (origDstIp, 443).
+        /// Deterministic test hooks:
+        /// - UpstreamDialerOverrideForTest: (origTargetEp, attemptIndex, ct) -> connected Socket.
+        /// - Wave1TimeoutOverrideMsForTest / Wave2TimeoutOverrideMsForTest: override wave stagger delays &amp; race cap in tests.
+        /// - HalfCloseTimeoutOverrideMsForTest / IdleTimeoutOverrideMsForTest: override splice timeouts in tests.
         /// </summary>
         internal Func<IPEndPoint, int, CancellationToken, Task<Socket>> UpstreamDialerOverrideForTest;
         internal int Wave1TimeoutOverrideMsForTest;
         internal int Wave2TimeoutOverrideMsForTest;
+        internal int HalfCloseTimeoutOverrideMsForTest;
+        internal int IdleTimeoutOverrideMsForTest;
+
+        /// <summary>
+        /// Invoked with host-order IPv4 address whenever a multi-port race wins so WinDivertEngine can refresh
+        /// the promoted /24 sliding 60-minute TTL without extra locks or polling timers.
+        /// </summary>
+        public Action<uint> OnRaceWonForIpv4 { get; set; }
 
         public int Port { get; private set; } = DefaultPort;
         public bool IsRunning => _running;
@@ -68,6 +97,20 @@ namespace NetPulse.Bypass
         public static bool IsOwnedUpstreamPort(ushort port)
         {
             return port != 0 && !OwnedUpstreamPorts.IsEmpty && OwnedUpstreamPorts.ContainsKey(port);
+        }
+
+        public static bool IsRacerActivePort(ushort port)
+        {
+            return port != 0 && !RacerActivePorts.IsEmpty && RacerActivePorts.ContainsKey(port);
+        }
+
+        private static byte[] BuildTcpKeepAliveValues(uint onOff, uint keepAliveTimeMs, uint keepAliveIntervalMs)
+        {
+            byte[] buf = new byte[12];
+            BitConverter.GetBytes(onOff).CopyTo(buf, 0);
+            BitConverter.GetBytes(keepAliveTimeMs).CopyTo(buf, 4);
+            BitConverter.GetBytes(keepAliveIntervalMs).CopyTo(buf, 8);
+            return buf;
         }
 
         private static byte[] RentSpliceBuffer()
@@ -214,19 +257,18 @@ namespace NetPulse.Bypass
                 IPEndPoint targetEp = new IPEndPoint(remoteEp.Address, 443);
 
                 helloBuf = RentSpliceBuffer();
-                int helloLen;
-                bool isTlsClientHello;
-                if (!ReadInitialClientPayload(clientSocket, helloBuf, out helloLen, out isTlsClientHello))
+                InitialPayloadResult init = await ReadInitialClientPayloadAsync(clientSocket, helloBuf, stopToken).ConfigureAwait(false);
+                if (!init.Success || init.TotalRead <= 0 || stopToken.IsCancellationRequested)
                 {
                     CloseAbortive(clientSocket);
                     return;
                 }
 
-                if (!isTlsClientHello)
+                if (!init.IsTlsClientHello)
                 {
-                    // Non-TLS traffic on 443 -> clean K=1 direct fallback splice
+                    // Non-TLS traffic on 443 -> clean K=1 direct fallback splice (NOT added to RacerActivePorts so Handle 1 ECMP-Rehash stays active!)
                     Interlocked.Increment(ref _totalFallbacks);
-                    DialResult direct = await DialUpstreamAsync(targetEp, 0, stopToken).ConfigureAwait(false);
+                    DialResult direct = await DialUpstreamAsync(targetEp, 0, isRacer: false, ct: stopToken).ConfigureAwait(false);
                     if (direct.Socket == null)
                     {
                         CloseAbortive(clientSocket);
@@ -239,27 +281,29 @@ namespace NetPulse.Bypass
                         CloseAbortive(clientSocket);
                         return;
                     }
-                    SendAll(winnerSocket, helloBuf, 0, helloLen);
+                    await SendAllAsync(winnerSocket, helloBuf, 0, init.TotalRead).ConfigureAwait(false);
                     ReturnSpliceBuffer(helloBuf);
                     helloBuf = null;
-                    await SpliceBidirectionalAsync(clientSocket, winnerSocket).ConfigureAwait(false);
+                    await SpliceBidirectionalAsync(clientSocket, winnerSocket, stopToken).ConfigureAwait(false);
                     return;
                 }
 
-                // Copy exact ClientHello slice so pooled 64KB buffer can be returned before racing
-                byte[] clientHello = new byte[helloLen];
-                Buffer.BlockCopy(helloBuf, 0, clientHello, 0, helloLen);
+                // Race ONLY exact ClientHello record [0..ClientHelloLength]; keep any coalesced trailing bytes (CCS / 0-RTT)
+                // to flush ONCE onto winnerSocket right after receiving ServerHello!
+                int chLen = init.ClientHelloLength;
+                int trailingLen = init.TotalRead - chLen;
+                byte[] clientHello = new byte[chLen];
+                Buffer.BlockCopy(helloBuf, 0, clientHello, 0, chLen);
+                byte[] trailingBytes = null;
+                if (trailingLen > 0)
+                {
+                    trailingBytes = new byte[trailingLen];
+                    Buffer.BlockCopy(helloBuf, chLen, trailingBytes, 0, trailingLen);
+                }
                 ReturnSpliceBuffer(helloBuf);
                 helloBuf = null;
 
-                int w1Timeout = Wave1TimeoutOverrideMsForTest > 0 ? Wave1TimeoutOverrideMsForTest : Wave1TimeoutMs;
-                int w2Timeout = Wave2TimeoutOverrideMsForTest > 0 ? Wave2TimeoutOverrideMsForTest : Wave2TimeoutMs;
-
-                RaceWinner win = await RunWaveAsync(targetEp, clientHello, Wave1Sockets, 0, w1Timeout, stopToken).ConfigureAwait(false);
-                if (win == null && _running && !stopToken.IsCancellationRequested)
-                {
-                    win = await RunWaveAsync(targetEp, clientHello, Wave2Sockets, Wave1Sockets, w2Timeout, stopToken).ConfigureAwait(false);
-                }
+                RaceWinner win = await RunStaggeredOverlappingRaceAsync(targetEp, clientHello, stopToken).ConfigureAwait(false);
 
                 if (win == null || win.Socket == null || stopToken.IsCancellationRequested)
                 {
@@ -276,12 +320,27 @@ namespace NetPulse.Bypass
                 winnerPort = win.LocalPort;
                 Interlocked.Increment(ref _totalWins);
 
-                if (win.InitialBytes != null && win.InitialLength > 0)
+                // Refresh /24 sliding 60m TTL on WinDivertEngine without blocking hot path
+                Action<uint> onWon = OnRaceWonForIpv4;
+                if (onWon != null && targetEp.Address.AddressFamily == AddressFamily.InterNetwork)
                 {
-                    SendAll(clientSocket, win.InitialBytes, 0, win.InitialLength);
+                    uint ipHostOrder = PolymorphicStealthCodec.Ipv4AddressToUint(targetEp.Address);
+                    if (ipHostOrder != 0u)
+                    {
+                        try { onWon(ipHostOrder); } catch { }
+                    }
                 }
 
-                await SpliceBidirectionalAsync(clientSocket, winnerSocket).ConfigureAwait(false);
+                if (win.InitialBytes != null && win.InitialLength > 0)
+                {
+                    await SendAllAsync(clientSocket, win.InitialBytes, 0, win.InitialLength).ConfigureAwait(false);
+                }
+                if (trailingBytes != null && trailingBytes.Length > 0)
+                {
+                    await SendAllAsync(winnerSocket, trailingBytes, 0, trailingBytes.Length).ConfigureAwait(false);
+                }
+
+                await SpliceBidirectionalAsync(clientSocket, winnerSocket, stopToken).ConfigureAwait(false);
             }
             catch
             {
@@ -298,6 +357,14 @@ namespace NetPulse.Bypass
             }
         }
 
+        internal struct InitialPayloadResult
+        {
+            public bool Success;
+            public int TotalRead;
+            public int ClientHelloLength;
+            public bool IsTlsClientHello;
+        }
+
         private sealed class RaceWinner
         {
             public Socket Socket;
@@ -306,7 +373,7 @@ namespace NetPulse.Bypass
             public int InitialLength;
         }
 
-        private sealed class WaveState
+        private sealed class RaceState
         {
             public int WinnerClaimed;
             public int WorkersRemaining;
@@ -348,21 +415,114 @@ namespace NetPulse.Bypass
             public ushort LocalPort;
         }
 
-        private async Task<RaceWinner> RunWaveAsync(
-            IPEndPoint targetEp, byte[] clientHello, int count, int attemptBase, int timeoutMs, CancellationToken stopToken)
+        /// <summary>
+        /// Staggered overlapping Happy-Eyeballs race (4 + 5 + 5 = 14 sockets, 0 pinned ThreadPool threads):
+        /// - Wave 1 (K=4) starts at t=0ms.
+        /// - If no valid ServerHello by w2Delay (280ms), Wave 2 (K=5) launches OVERLAPPING Wave 1 (never kills live Wave 1!).
+        /// - If no valid ServerHello by w3Delay (680ms), Wave 3 (K=5) launches OVERLAPPING Waves 1+2 (up to 14 concurrent attempts).
+        /// - Hard total race cap = 1650ms (or scaled cleanly when test overrides Wave1TimeoutOverrideMsForTest / Wave2TimeoutOverrideMsForTest).
+        /// </summary>
+        private async Task<RaceWinner> RunStaggeredOverlappingRaceAsync(
+            IPEndPoint targetEp, byte[] clientHello, CancellationToken stopToken)
         {
-            var winnerTcs = new TaskCompletionSource<RaceWinner>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var waveCts = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
-            waveCts.CancelAfter(timeoutMs);
-            var state = new WaveState { WinnerClaimed = 0, WorkersRemaining = count, RefsRemaining = count + 1, Cts = waveCts };
-            CancellationToken ct = waveCts.Token;
-            try
+            int w2Delay = Wave1TimeoutOverrideMsForTest > 0 ? Wave1TimeoutOverrideMsForTest : Wave2DelayMs;
+            int w2Span = Wave2TimeoutOverrideMsForTest > 0 ? Wave2TimeoutOverrideMsForTest : (Wave3DelayMs - Wave2DelayMs);
+            int w3Delay = w2Delay + Math.Max(40, w2Span);
+            int totalCapMs = (Wave1TimeoutOverrideMsForTest > 0 || Wave2TimeoutOverrideMsForTest > 0)
+                ? Math.Max(w3Delay + Math.Max(150, w2Span), TotalRaceCapMs)
+                : TotalRaceCapMs;
+            if (Wave1TimeoutOverrideMsForTest > 0 && Wave2TimeoutOverrideMsForTest > 0)
             {
+                totalCapMs = w2Delay + w2Span + Math.Max(100, w2Span / 2);
+            }
+
+            var winnerTcs = new TaskCompletionSource<RaceWinner>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var raceCts = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
+            raceCts.CancelAfter(totalCapMs);
+
+            // Track total planned waves cleanly via dynamic ref-count & active-worker counter + allWavesLaunched flag
+            var state = new RaceState
+            {
+                WinnerClaimed = 0,
+                WorkersRemaining = 1, // +1 sentinel held by coordinator until all waves are launched!
+                RefsRemaining = 1,
+                Cts = raceCts
+            };
+            CancellationToken ct = raceCts.Token;
+
+            Timer w2Timer = null;
+            Timer w3Timer = null;
+            int wavesScheduled = 0;
+            int w2Done = 0;
+            int w3Done = 0;
+
+            Action<int, int> launchWave = (count, attemptBase) =>
+            {
+                if (ct.IsCancellationRequested || Volatile.Read(ref state.WinnerClaimed) != 0)
+                    return;
+                Interlocked.Add(ref state.WorkersRemaining, count);
+                Interlocked.Add(ref state.RefsRemaining, count);
                 for (int i = 0; i < count; i++)
                 {
                     int attemptIdx = attemptBase + i;
-                    Task _ = Task.Run(() => RunSingleAttemptAsync(targetEp, clientHello, attemptIdx, timeoutMs, ct, state, winnerTcs));
+                    Task _ = RunSingleAttemptAsync(targetEp, clientHello, attemptIdx, ct, state, winnerTcs);
                 }
+            };
+
+            Action finishScheduling = () =>
+            {
+                if (Interlocked.Decrement(ref state.WorkersRemaining) == 0)
+                {
+                    winnerTcs.TrySetResult(null);
+                }
+            };
+
+            try
+            {
+                // Wave 1 (K=4 @ t=0ms)
+                launchWave(Wave1Sockets, 0);
+
+                // Wave 2 (K=5 @ t=280ms, overlapping Wave 1)
+                Interlocked.Increment(ref state.RefsRemaining);
+                Interlocked.Increment(ref wavesScheduled);
+                w2Timer = new Timer(_ =>
+                {
+                    if (Interlocked.Exchange(ref w2Done, 1) != 0) return;
+                    try
+                    {
+                        launchWave(Wave2Sockets, Wave1Sockets);
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (Interlocked.Decrement(ref wavesScheduled) == 0)
+                        {
+                            finishScheduling();
+                        }
+                        state.ReleaseRef();
+                    }
+                }, null, w2Delay, Timeout.Infinite);
+
+                // Wave 3 (K=5 @ t=680ms, overlapping Waves 1 & 2)
+                Interlocked.Increment(ref state.RefsRemaining);
+                Interlocked.Increment(ref wavesScheduled);
+                w3Timer = new Timer(_ =>
+                {
+                    if (Interlocked.Exchange(ref w3Done, 1) != 0) return;
+                    try
+                    {
+                        launchWave(Wave3Sockets, Wave1Sockets + Wave2Sockets);
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (Interlocked.Decrement(ref wavesScheduled) == 0)
+                        {
+                            finishScheduling();
+                        }
+                        state.ReleaseRef();
+                    }
+                }, null, w3Delay, Timeout.Infinite);
 
                 using (ct.Register(() => winnerTcs.TrySetResult(null)))
                 {
@@ -371,14 +531,32 @@ namespace NetPulse.Bypass
             }
             finally
             {
+                try { w2Timer?.Dispose(); } catch { }
+                try { w3Timer?.Dispose(); } catch { }
+                if (Interlocked.Exchange(ref w2Done, 1) == 0)
+                {
+                    if (Interlocked.Decrement(ref wavesScheduled) == 0)
+                    {
+                        finishScheduling();
+                    }
+                    state.ReleaseRef();
+                }
+                if (Interlocked.Exchange(ref w3Done, 1) == 0)
+                {
+                    if (Interlocked.Decrement(ref wavesScheduled) == 0)
+                    {
+                        finishScheduling();
+                    }
+                    state.ReleaseRef();
+                }
                 state.SafeCancel();
                 state.ReleaseRef();
             }
         }
 
         private async Task RunSingleAttemptAsync(
-            IPEndPoint targetEp, byte[] clientHello, int attemptIdx, int waveTimeoutMs,
-            CancellationToken ct, WaveState state,
+            IPEndPoint targetEp, byte[] clientHello, int attemptIdx,
+            CancellationToken ct, RaceState state,
             TaskCompletionSource<RaceWinner> winnerTcs)
         {
             Socket sock = null;
@@ -391,7 +569,7 @@ namespace NetPulse.Bypass
                 if (ct.IsCancellationRequested || Volatile.Read(ref state.WinnerClaimed) != 0)
                     return;
 
-                DialResult dialed = await DialUpstreamAsync(targetEp, attemptIdx, ct).ConfigureAwait(false);
+                DialResult dialed = await DialUpstreamAsync(targetEp, attemptIdx, isRacer: true, ct: ct).ConfigureAwait(false);
                 sock = dialed.Socket;
                 localPort = dialed.LocalPort;
                 if (sock == null) return;
@@ -407,22 +585,19 @@ namespace NetPulse.Bypass
                     if (ct.IsCancellationRequested || Volatile.Read(ref state.WinnerClaimed) != 0)
                         return;
 
-                    SendAll(sock, clientHello, 0, clientHello.Length);
+                    await SendAllAsync(sock, clientHello, 0, clientHello.Length).ConfigureAwait(false);
 
                     byte[] respBuf = new byte[InitialRespBufferSize];
-                    sock.ReceiveTimeout = Math.Max(200, waveTimeoutMs + 400);
-                    int n = sock.Receive(respBuf, 0, respBuf.Length, SocketFlags.None);
+                    int n = await ReceiveAsync(sock, respBuf, 0, respBuf.Length).ConfigureAwait(false);
                     // Valid TLS ServerHello starts with 0x16 0x03 (ignore 0B EOF, RST, or 0x15 TLS alert!)
                     if (n >= 5 && respBuf[0] == 0x16 && respBuf[1] == 0x03)
                     {
-                        // Lock socket against cancel callback FIRST; only then claim wave winner!
+                        // Lock socket against cancel callback FIRST; only then claim race winner!
                         if (Interlocked.CompareExchange(ref closedOrWon, 1, 0) == 0)
                         {
                             if (Interlocked.CompareExchange(ref state.WinnerClaimed, 1, 0) == 0)
                             {
                                 won = true;
-                                sock.ReceiveTimeout = 0;
-                                sock.SendTimeout = 0;
                                 winnerTcs.TrySetResult(new RaceWinner
                                 {
                                     Socket = sock,
@@ -456,7 +631,7 @@ namespace NetPulse.Bypass
         }
 
         private async Task<DialResult> DialUpstreamAsync(
-            IPEndPoint targetEp, int attemptIdx, CancellationToken ct)
+            IPEndPoint targetEp, int attemptIdx, bool isRacer, CancellationToken ct)
         {
             ushort localPort = 0;
             Func<IPEndPoint, int, CancellationToken, Task<Socket>> overrideDialer = UpstreamDialerOverrideForTest;
@@ -470,7 +645,7 @@ namespace NetPulse.Bypass
                     if (lep != null && lep.Port > 0 && lep.Port <= 65535)
                     {
                         localPort = (ushort)lep.Port;
-                        OwnedUpstreamPorts[localPort] = 1;
+                        RegisterOwnedPort(localPort, isRacer);
                     }
                 }
                 return new DialResult { Socket = s, LocalPort = localPort };
@@ -485,7 +660,7 @@ namespace NetPulse.Bypass
                 sock.Bind(new IPEndPoint(IPAddress.Any, 0));
                 IPEndPoint boundEp = (IPEndPoint)sock.LocalEndPoint;
                 localPort = (ushort)boundEp.Port;
-                OwnedUpstreamPorts[localPort] = 1;
+                RegisterOwnedPort(localPort, isRacer);
 
                 using (ct.Register(() => CloseAbortive(sock)))
                 {
@@ -511,70 +686,183 @@ namespace NetPulse.Bypass
             }
         }
 
-        internal static bool ReadInitialClientPayload(Socket client, byte[] buf, out int totalRead, out bool isTlsClientHello)
+        /// <summary>
+        /// Async IOCP initial payload reader handling:
+        /// - Single-byte or fragmented 5-byte TLS record headers (loops until >= 5B if buf[0] == 0x16),
+        /// - Multi-segment PQ ClientHellos (loops until totalRead >= 5 + recLen),
+        /// - Coalesced TLS 1.3 ClientHello + ChangeCipherSpec / 0-RTT Early Data (totalRead >= expected -> ClientHelloLength = expected!).
+        /// </summary>
+        internal static async Task<InitialPayloadResult> ReadInitialClientPayloadAsync(
+            Socket client, byte[] buf, CancellationToken stopToken)
         {
-            totalRead = 0;
-            isTlsClientHello = false;
+            var res = default(InitialPayloadResult);
+            if (client == null || buf == null || buf.Length < 16) return res;
+
+            int maxRead = Math.Min(buf.Length, MaxClientHelloReadBytes);
+            int timedOut = 0;
+            Timer readTimer = null;
             try
             {
-                client.ReceiveTimeout = 4000;
-                int n = client.Receive(buf, 0, Math.Min(buf.Length, MaxClientHelloReadBytes), SocketFlags.None);
-                if (n <= 0) return false;
-                totalRead = n;
-
-                if (totalRead >= 5 && buf[0] == 0x16 && buf[1] == 0x03)
+                readTimer = new Timer(_ =>
                 {
-                    int recLen = ((buf[3] & 0xFF) << 8) | (buf[4] & 0xFF);
-                    int expected = 5 + recLen;
-                    if (recLen >= 4 && expected <= MaxClientHelloReadBytes && expected <= buf.Length)
+                    if (Interlocked.CompareExchange(ref timedOut, 1, 0) == 0)
                     {
-                        client.ReceiveTimeout = 800;
-                        while (totalRead < expected)
+                        CloseAbortive(client);
+                    }
+                }, null, InitialPayloadReadTimeoutMs, Timeout.Infinite);
+
+                int n = await ReceiveAsync(client, buf, 0, maxRead).ConfigureAwait(false);
+                if (n <= 0 || Volatile.Read(ref timedOut) != 0 || stopToken.IsCancellationRequested)
+                    return res;
+
+                int totalRead = n;
+                bool isTlsClientHello = false;
+                int chLen = totalRead;
+
+                if (buf[0] == 0x16)
+                {
+                    // Tighten deadline for follow-up record header / PQ continuation bytes
+                    try { readTimer.Change(InitialPayloadFollowupTimeoutMs, Timeout.Infinite); } catch { }
+
+                    // Ensure we have all 5 TLS record header bytes even if byte 0 arrived alone
+                    while (totalRead < 5 && totalRead < maxRead && Volatile.Read(ref timedOut) == 0 && !stopToken.IsCancellationRequested)
+                    {
+                        int r = await ReceiveAsync(client, buf, totalRead, maxRead - totalRead).ConfigureAwait(false);
+                        if (r <= 0) break;
+                        totalRead += r;
+                    }
+
+                    if (totalRead >= 5 && buf[0] == 0x16 && buf[1] == 0x03)
+                    {
+                        int recLen = ((buf[3] & 0xFF) << 8) | (buf[4] & 0xFF);
+                        int expected = 5 + recLen;
+                        if (recLen >= 4 && expected <= MaxClientHelloReadBytes && expected <= buf.Length)
                         {
-                            int r = client.Receive(buf, totalRead, expected - totalRead, SocketFlags.None);
-                            if (r <= 0) break;
-                            totalRead += r;
+                            while (totalRead < expected && Volatile.Read(ref timedOut) == 0 && !stopToken.IsCancellationRequested)
+                            {
+                                int r = await ReceiveAsync(client, buf, totalRead, Math.Min(maxRead, buf.Length) - totalRead).ConfigureAwait(false);
+                                if (r <= 0) break;
+                                totalRead += r;
+                            }
+                            if (totalRead >= expected && expected >= 6 && buf[5] == 0x01)
+                            {
+                                isTlsClientHello = true;
+                                chLen = expected;
+                            }
                         }
-                        isTlsClientHello = (totalRead == expected && totalRead >= 6 && buf[5] == 0x01);
                     }
                 }
-                client.ReceiveTimeout = 0;
-                return totalRead > 0;
+
+                if (Interlocked.CompareExchange(ref timedOut, 1, 0) != 0 || stopToken.IsCancellationRequested)
+                    return default(InitialPayloadResult);
+
+                res.Success = totalRead > 0;
+                res.TotalRead = totalRead;
+                res.ClientHelloLength = isTlsClientHello ? chLen : totalRead;
+                res.IsTlsClientHello = isTlsClientHello;
+                return res;
             }
             catch
             {
-                return false;
+                return default(InitialPayloadResult);
+            }
+            finally
+            {
+                try { readTimer?.Dispose(); } catch { }
             }
         }
 
-        private static async Task SpliceBidirectionalAsync(Socket a, Socket b)
+        // Synchronous compatibility wrapper for unit tests calling ReadInitialClientPayload directly
+        internal static bool ReadInitialClientPayload(Socket client, byte[] buf, out int totalRead, out bool isTlsClientHello)
         {
-            a.ReceiveTimeout = 0;
-            a.SendTimeout = 0;
-            b.ReceiveTimeout = 0;
-            b.SendTimeout = 0;
-
-            Task t1 = Task.Run(() => PumpOneWay(a, b));
-            Task t2 = Task.Run(() => PumpOneWay(b, a));
-            await Task.WhenAll(t1, t2).ConfigureAwait(false);
+            InitialPayloadResult r = ReadInitialClientPayloadAsync(client, buf, CancellationToken.None).GetAwaiter().GetResult();
+            totalRead = r.TotalRead;
+            isTlsClientHello = r.IsTlsClientHello;
+            return r.Success;
         }
 
-        private static void PumpOneWay(Socket src, Socket dst)
+        /// <summary>
+        /// Zero-thread async IOCP bidirectional splice with:
+        /// - 6s half-close reverse-pump timeout (prevents permanent CLOSE_WAIT / upstream leaks when peer drops),
+        /// - 180s idle timeout (reclaims orphaned sessions),
+        /// - Explicit socket close on timeout (because .NET Framework 4.8 async socket reads ignore CancellationToken!).
+        /// </summary>
+        private async Task SpliceBidirectionalAsync(Socket a, Socket b, CancellationToken stopToken)
+        {
+            int halfCloseMs = HalfCloseTimeoutOverrideMsForTest > 0 ? HalfCloseTimeoutOverrideMsForTest : HalfCloseReverseTimeoutMs;
+            int idleMs = IdleTimeoutOverrideMsForTest > 0 ? IdleTimeoutOverrideMsForTest : SpliceIdleTimeoutMs;
+
+            long lastActivityTicks = DateTime.UtcNow.Ticks;
+            int halfCloseArmed = 0;
+            int tornDown = 0;
+
+            Action abortBoth = () =>
+            {
+                if (Interlocked.CompareExchange(ref tornDown, 1, 0) == 0)
+                {
+                    CloseAbortive(a);
+                    CloseAbortive(b);
+                }
+            };
+
+            Timer halfCloseTimer = null;
+            Timer idleTimer = null;
+            try
+            {
+                Action armHalfCloseTimer = () =>
+                {
+                    if (Interlocked.CompareExchange(ref halfCloseArmed, 1, 0) == 0)
+                    {
+                        try
+                        {
+                            halfCloseTimer = new Timer(_ => abortBoth(), null, halfCloseMs, Timeout.Infinite);
+                        }
+                        catch { }
+                    }
+                };
+
+                int idlePollMs = Math.Max(250, Math.Min(15000, idleMs / 2));
+                long idleLimitTicks = TimeSpan.FromMilliseconds(idleMs).Ticks;
+                idleTimer = new Timer(_ =>
+                {
+                    long last = Interlocked.Read(ref lastActivityTicks);
+                    if ((DateTime.UtcNow.Ticks - last) >= idleLimitTicks)
+                    {
+                        abortBoth();
+                    }
+                }, null, idlePollMs, idlePollMs);
+
+                Task t1 = PumpOneWayAsync(a, b, () => Interlocked.Exchange(ref lastActivityTicks, DateTime.UtcNow.Ticks), armHalfCloseTimer, abortBoth, stopToken);
+                Task t2 = PumpOneWayAsync(b, a, () => Interlocked.Exchange(ref lastActivityTicks, DateTime.UtcNow.Ticks), armHalfCloseTimer, abortBoth, stopToken);
+                await Task.WhenAll(t1, t2).ConfigureAwait(false);
+            }
+            finally
+            {
+                try { halfCloseTimer?.Dispose(); } catch { }
+                try { idleTimer?.Dispose(); } catch { }
+            }
+        }
+
+        private static async Task PumpOneWayAsync(
+            Socket src, Socket dst, Action touchActivity, Action armHalfCloseTimer, Action abortBoth, CancellationToken stopToken)
         {
             byte[] buf = RentSpliceBuffer();
             try
             {
-                while (true)
+                while (!stopToken.IsCancellationRequested)
                 {
-                    int n = src.Receive(buf, 0, buf.Length, SocketFlags.None);
+                    int n = await ReceiveAsync(src, buf, 0, buf.Length).ConfigureAwait(false);
                     if (n <= 0) break;
-                    SendAll(dst, buf, 0, n);
+                    touchActivity();
+                    await SendAllAsync(dst, buf, 0, n).ConfigureAwait(false);
+                    touchActivity();
                 }
                 try { dst.Shutdown(SocketShutdown.Send); } catch { }
+                armHalfCloseTimer();
             }
             catch
             {
-                try { dst.Shutdown(SocketShutdown.Both); } catch { }
+                abortBoth();
             }
             finally
             {
@@ -582,12 +870,25 @@ namespace NetPulse.Bypass
             }
         }
 
-        private static void SendAll(Socket s, byte[] buf, int offset, int count)
+        private static Task<int> ReceiveAsync(Socket s, byte[] buf, int offset, int count)
+        {
+            return Task<int>.Factory.FromAsync(
+                (cb, st) => s.BeginReceive(buf, offset, count, SocketFlags.None, cb, st),
+                ar => s.EndReceive(ar),
+                null);
+        }
+
+        private static async Task SendAllAsync(Socket s, byte[] buf, int offset, int count)
         {
             int sent = 0;
             while (sent < count)
             {
-                int n = s.Send(buf, offset + sent, count - sent, SocketFlags.None);
+                int off = offset + sent;
+                int rem = count - sent;
+                int n = await Task<int>.Factory.FromAsync(
+                    (cb, st) => s.BeginSend(buf, off, rem, SocketFlags.None, cb, st),
+                    ar => s.EndSend(ar),
+                    null).ConfigureAwait(false);
                 if (n <= 0) throw new SocketException((int)SocketError.ConnectionReset);
                 sent += n;
             }
@@ -598,6 +899,18 @@ namespace NetPulse.Bypass
             try { s.NoDelay = true; } catch { }
             try { s.SendBufferSize = SocketIoBufferBytes; } catch { }
             try { s.ReceiveBufferSize = SocketIoBufferBytes; } catch { }
+            try { s.IOControl(IOControlCode.KeepAliveValues, GgcTcpKeepAliveVals, null); } catch { }
+            try { s.SetSocketOption(SocketOptionLevel.Tcp, TcpKeepCntOption, 3); } catch { }
+        }
+
+        private static void RegisterOwnedPort(ushort port, bool isRacer)
+        {
+            if (port == 0) return;
+            OwnedUpstreamPorts[port] = 1;
+            if (isRacer)
+            {
+                RacerActivePorts[port] = 1;
+            }
         }
 
         private static void UnregisterOwnedPort(ushort port)
@@ -606,6 +919,7 @@ namespace NetPulse.Bypass
             {
                 byte ignored;
                 OwnedUpstreamPorts.TryRemove(port, out ignored);
+                RacerActivePorts.TryRemove(port, out ignored);
             }
         }
 

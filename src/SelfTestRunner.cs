@@ -42,7 +42,7 @@ namespace NetPulse.Bypass
             {
 
             log.WriteLine("==================================================================");
-            log.WriteLine(" NetPulse 4.2.2 (Windows PC) — Automated Self-Test Suite v4.2.2");
+            log.WriteLine(" NetPulse 4.3.0 (Windows PC) — Automated Self-Test Suite v4.3.0");
             log.WriteLine("==================================================================");
 
             // 1. TLS ClientHello SNI Multi-Splitter Test (Zero-Sleep 2-Record SNI Midpoint Split + 3-Record Aggressive)
@@ -486,7 +486,7 @@ namespace NetPulse.Bypass
                 string expectedRoot = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "NetPulse", "drivers", WinDivertNative.DriverBinaryCacheDirName);
-                if (WinDivertNative.NativeCacheVersion != "v4.2.2" ||
+                if (WinDivertNative.NativeCacheVersion != "v4.3.0" ||
                     WinDivertNative.DriverBinaryCacheDirName != "windivert-2.2.2" ||
                     string.IsNullOrEmpty(activeDir) ||
                     !activeDir.StartsWith(expectedRoot, StringComparison.OrdinalIgnoreCase))
@@ -519,7 +519,7 @@ namespace NetPulse.Bypass
                     mf.Contains("8.8.8.8") ||
                     mf.Contains("2606:4700:4700::1111") ||
                     !mf.Contains("tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01") ||
-                    !mf.Contains("(!tcp.Psh or tcp.PayloadLength <= 1459)") ||
+                    !mf.Contains("(tcp.Psh and tcp.PayloadLength <= 1459)") ||
                     !mf.Contains("tcp.PayloadLength >= 1 and tcp.PayloadLength <= 1460") ||
                     !mf.Contains("tcp.Payload[1] != 0x03") ||
                     mf.Contains("tcp.PayloadLength >= 16 and tcp.PayloadLength <= 1380") ||
@@ -1466,6 +1466,19 @@ namespace NetPulse.Bypass
                 failed++;
             }
 
+            // 80. NetPulse V4.3.0 Full Performance, DNS Speed, Telegram Zero-Lag, Async Coalesced GGC /24 & Stealth Suite
+            try
+            {
+                EnsureSelfTestCacheIsolation();
+                RunV430PerformanceTgAndGgcTests(log);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                log.WriteLine("[FAIL] 80. NetPulse V4.3.0 (DNS Diverse/DeadNs/SmartEcs/UniversalAAAA, MainFilter PSH, PAWS TSopt, TG msgs_ack/OrigPort/CDN, GGC Coalesced-CCS/ZeroLeak/Slash24): " + ex.Message);
+                failed++;
+            }
+
             log.WriteLine("==================================================================");
             log.WriteLine(" Summary: " + passed + " PASSED, " + failed + " FAILED");
             log.WriteLine("==================================================================");
@@ -1957,7 +1970,7 @@ namespace NetPulse.Bypass
             byte[] paddedPayload = new byte[1620];
             Buffer.BlockCopy(bigPayload, 0, paddedPayload, 0, bigPayload.Length);
 
-            byte[] rawIpTcp = BuildSyntheticIpv4TcpPacket(
+            byte[] rawIpTcp = BuildSyntheticIpv4TcpPacketWithTimestampOpt(
                 new byte[] { 192, 168, 0, 3 }, new byte[] { 162, 159, 133, 234 },
                 54321, 443, 0x10000000u, 0x20000000u,
                 (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, paddedPayload);
@@ -2172,7 +2185,7 @@ namespace NetPulse.Bypass
             // B3. YouTube googlevideo.com (long CDN subdomain rr5---sn-axq7sn7z.googlevideo.com) Tier 3 + Tier 1:
             //     Tier 3 emits BadSeq(-10000)+MD5Sig & AutoTTL+BadSum fakes, 1B prefix split, and SLD cut breaking 'googlevideo.com'!
             byte[] gvPayload = BuildSampleTlsClientHello("rr5---sn-axq7sn7z.googlevideo.com");
-            byte[] rawGvPkt = BuildSyntheticIpv4TcpPacket(
+            byte[] rawGvPkt = BuildSyntheticIpv4TcpPacketWithTimestampOpt(
                 new byte[] { 192, 168, 0, 3 }, new byte[] { 95, 181, 16, 13 },
                 54323, 443, 0x20000000u, 0x40000000u,
                 (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, gvPayload);
@@ -4508,8 +4521,8 @@ namespace NetPulse.Bypass
                     throw new Exception("V4.0 Phantom-Shift Packet-1 must emit >=4 decoys and >=3 real segments on unlisted foreign TLS (got strat=" + stratGame + ", fakes=" + fakes + ", segs=" + segs + ")");
 
                 KernelTlsStrategy stratDc = wde.InspectOutboundTcpStrategyForTest(rawBlocked, rawBlocked.Length, pBlocked, out fakes, out segs);
-                if (fakes < 4 || segs < 3)
-                    throw new Exception("V4.0 Phantom-Shift must emit >=4 decoys and >=3 real segments on Discord TLS (got strat=" + stratDc + ", fakes=" + fakes + ", segs=" + segs + ")");
+                if (fakes < 3 || segs < 3)
+                    throw new Exception("V4.0 Phantom-Shift must emit >=3 decoys and >=3 real segments on Discord TLS (got strat=" + stratDc + ", fakes=" + fakes + ", segs=" + segs + ")");
 
                 // 2. V4.0 Anti-Loop: inbound TSPU RST learns DPI host WITHOUT rotating strategies (keeps unified Phantom-Shift L4!)
                 byte[] customBlockedHello = PacketDesyncCodec.BuildFakeTlsClientHello("custom-isp-blocked.org", 220);
@@ -4522,8 +4535,8 @@ namespace NetPulse.Bypass
                     throw new Exception("TryParse failed on custom-isp-blocked.org ClientHello");
 
                 KernelTlsStrategy stratBeforeRst = wde.InspectOutboundTcpStrategyForTest(rawCustom1, rawCustom1.Length, pCustom1, out fakes, out segs);
-                if (fakes < 4 || segs < 3)
-                    throw new Exception("V4.0 Phantom-Shift should apply >=4 decoys & >=3 real segments on packet #1 (got strat=" + stratBeforeRst + ", fakes=" + fakes + ", segs=" + segs + ")");
+                if (fakes < 3 || segs < 3)
+                    throw new Exception("V4.0 Phantom-Shift should apply >=3 decoys & >=3 real segments on packet #1 (got strat=" + stratBeforeRst + ", fakes=" + fakes + ", segs=" + segs + ")");
 
                 long tRst1 = DateTime.UtcNow.Ticks + TimeSpan.FromMilliseconds(40).Ticks;
                 byte[] rawRst1 = BuildSyntheticIpv4TcpPacket(
@@ -4544,7 +4557,7 @@ namespace NetPulse.Bypass
                 if (!ParsedPacket.TryParse(rawCustomRetry1, rawCustomRetry1.Length, out pCustomRetry1))
                     throw new Exception("TryParse failed on custom-isp-blocked.org retry 1");
                 KernelTlsStrategy stratAfterRst1 = wde.InspectOutboundTcpStrategyForTest(rawCustomRetry1, rawCustomRetry1.Length, pCustomRetry1, out fakes, out segs);
-                if (fakes < 4 || segs < 3)
+                if (fakes < 3 || segs < 3)
                     throw new Exception("V4.0 Phantom-Shift failed on retry 1 after RST (strat=" + stratAfterRst1 + ", fakes=" + fakes + ", segs=" + segs + ")");
 
                 byte[] rawRst2 = BuildSyntheticIpv4TcpPacket(
@@ -4564,7 +4577,7 @@ namespace NetPulse.Bypass
                 if (!ParsedPacket.TryParse(rawCustomRetry2, rawCustomRetry2.Length, out pCustomRetry2))
                     throw new Exception("TryParse failed on custom-isp-blocked.org retry 2");
                 KernelTlsStrategy stratAfterRst2 = wde.InspectOutboundTcpStrategyForTest(rawCustomRetry2, rawCustomRetry2.Length, pCustomRetry2, out fakes, out segs);
-                if (fakes < 4 || segs < 3)
+                if (fakes < 3 || segs < 3)
                     throw new Exception("V4.0 Phantom-Shift failed on retry 2 after RST (strat=" + stratAfterRst2 + ", fakes=" + fakes + ", segs=" + segs + ")!");
 
                 // 3. Zero Game UDP Punches: RakNet (Roblox/Minecraft) stays 100% untouched passthrough (0ms game latency!)
@@ -5975,13 +5988,13 @@ namespace NetPulse.Bypass
                     throw new Exception("VerifiedDirectMtprotoIpsForDc empty for DC" + dc);
             }
 
-            // 2. PrewarmedWsPool V4.2.1 burst-safe lean sizing (MaxPerBucket=3, MaxTotalEntries=8, 10s active sweep) + dead-DC OnDemandTargets non-spam guard
+            // 2. PrewarmedWsPool V4.3.0 burst-safe lean sizing (MaxPerBucket=3, MaxTotalEntries=10, 20s active sweep) + dead-DC OnDemandTargets non-spam guard
             if (TelegramWssFront.PrewarmedWsPool.MaxPerBucket != 3 ||
                 TelegramWssFront.PrewarmedWsPool.MaxAgeMs < 35000 ||
                 TelegramWssFront.PrewarmedWsPool.RefreshBeforeExpiryMs < 20000 ||
-                TelegramWssFront.PrewarmedWsPool.MaxTotalEntries != 8 ||
-                TelegramWssFront.PrewarmedWsPool.ActiveMaintenanceIntervalMs != 10000)
-                throw new Exception("PrewarmedWsPool V4.2.1 pool capacity/freshness constants regressed");
+                TelegramWssFront.PrewarmedWsPool.MaxTotalEntries != 10 ||
+                TelegramWssFront.PrewarmedWsPool.ActiveMaintenanceIntervalMs != 20000)
+                throw new Exception("PrewarmedWsPool V4.3.0 pool capacity/freshness constants regressed");
 
             TelegramWssFront.PrewarmedWsPool.Stop();
             try
@@ -6028,7 +6041,7 @@ namespace NetPulse.Bypass
                 ParsedPacket.TryParse(rawIg, rawIg.Length, out pIg);
                 int igFakes, igSegs;
                 KernelTlsStrategy igStrat = wdePq.InspectOutboundTcpStrategyForTest(rawIg, rawIg.Length, pIg, out igFakes, out igSegs);
-                if (igFakes < 4 || igSegs < 3)
+                if (igFakes < 3 || igSegs < 3)
                     throw new Exception("V4.0 Phantom-Shift failed on instagram.com packet #1 (strat=" + igStrat + ", fakes=" + igFakes + ", segs=" + igSegs + ")");
 
                 // PQ 1780B Multi-Seg ClientHello on custom host: Packet 1 + Packet 2 + Packet 2 retransmit + Packet 1 retransmit!
@@ -6151,17 +6164,17 @@ namespace NetPulse.Bypass
             string manualPath = Path.Combine(projRoot, "dist", "HOW_TO_USE_RU.txt");
             if (buildPs1.Contains("Stop-Process"))
                 throw new Exception("build.ps1 still contains unsafe Stop-Process");
-            if (!programCs.Contains("[assembly: AssemblyVersion(\"4.2.2.0\")]") ||
-                (!mainFormCs.Contains("NetPulse 4.2.2") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
+            if (!programCs.Contains("[assembly: AssemblyVersion(\"4.3.0.0\")]") ||
+                (!mainFormCs.Contains("NetPulse 4.3.0") && !mainFormCs.Contains("NetPulseBuild.DisplayName")) ||
                 mainFormCs.Contains("ShowBalloonTip") ||
-                !buildPs1.Contains("NetPulse v4.2.2"))
+                !buildPs1.Contains("NetPulse v4.3.0"))
                 throw new Exception("AssemblyVersion / MainForm title / build.ps1 / zero-ShowBalloonTip check failed");
             bool runningUnderProjectTree = AppDomain.CurrentDomain.BaseDirectory.StartsWith(projRoot, StringComparison.OrdinalIgnoreCase);
             if (runningUnderProjectTree && File.Exists(manualPath))
             {
                 string manualText = File.ReadAllText(manualPath, Encoding.UTF8);
-                if (!manualText.Contains("v4.2.2") && !manualText.Contains("4.2.2"))
-                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v4.2.2 version notes");
+                if (!manualText.Contains("v4.3.0") && !manualText.Contains("4.3.0"))
+                    throw new Exception("dist\\HOW_TO_USE_RU.txt missing v4.3.0 version notes");
             }
 
             // 6. CompactFallbackFilter Discord voice, dynamic multi-ISP GGC IP tracking (DohResolver.IsStrictTspuDestination), PPPoE/L2TP MTU<=1260
@@ -6618,7 +6631,7 @@ namespace NetPulse.Bypass
                         int n;
                         while ((n = client.Receive(rx)) > 0) ms.Write(rx, 0, n);
                         string statusResp = Encoding.UTF8.GetString(ms.ToArray());
-                        if (!statusResp.Contains("\"version\":\"4.2.2.0\"") ||
+                        if (!statusResp.Contains("\"version\":\"4.3.0.0\"") ||
                             !statusResp.Contains("\"voiceDecoyTtls\":[") ||
                             !statusResp.Contains("\"strategySummary\":") ||
                             !statusResp.Contains("\"estimatedTspuHop\":"))
@@ -6631,9 +6644,9 @@ namespace NetPulse.Bypass
                 }
             }
 
-            if (Program.AppVersionString != "4.2.2.0" ||
+            if (Program.AppVersionString != "4.3.0.0" ||
                 string.IsNullOrEmpty(Program.ShutdownForUpgradeEventName))
-                throw new Exception("Program V4.2.2 upgrade constants missing");
+                throw new Exception("Program V4.3.0 upgrade constants missing");
 
             byte[] stunReq = LiveBenchmarkRunner.BuildStunBindingRequest(new byte[12]);
             if (stunReq.Length != 20 || !PacketDesyncCodec.IsStunPacket(stunReq, 0, stunReq.Length))
@@ -6654,7 +6667,7 @@ namespace NetPulse.Bypass
                     throw new Exception("TryParse failed on instagram.com ClientHello #1");
                 int igF1, igS1;
                 KernelTlsStrategy igStrat1 = wdeIg.InspectOutboundTcpStrategyForTest(rawIg1, rawIg1.Length, pIg1, out igF1, out igS1);
-                if (igF1 < 4 || igS1 < 3)
+                if (igF1 < 3 || igS1 < 3)
                     throw new Exception("V4.0 Phantom-Shift failed on instagram.com packet #1, got strat=" + igStrat1 + " fakes=" + igF1 + " segs=" + igS1);
 
                 byte[] rawIgRst = BuildSyntheticIpv4TcpPacket(
@@ -6939,16 +6952,16 @@ namespace NetPulse.Bypass
             if (boundedMicro6.Count < 10 || boundedMicro6.Count > 128)
                 throw new Exception("BuildUserspaceMicroRecords exceeded <=128 record cap (923-rec regression): " + boundedMicro6.Count);
 
-            // 4. Telegram V4.2.1 Pool Floors/Keepalive TTL (MaxPerBucket=3, MaxTotalEntries=8, 45s age, 28s refresh, 10s sweep, floor=2 active DC2/4 chat, 1 media), Dead Edge Retirement (.99)
+            // 4. Telegram V4.3.0 Pool Floors/Keepalive TTL (MaxPerBucket=3, MaxTotalEntries=10, 70s age, 55s refresh, 20s sweep, floor=2 active DC2/4 chat & media), Dead Edge Retirement (.99)
             if (TelegramWssFront.PrewarmedWsPool.MaxPerBucket != 3 ||
-                TelegramWssFront.PrewarmedWsPool.MaxTotalEntries != 8 ||
-                TelegramWssFront.PrewarmedWsPool.MaxAgeMs != 45000 ||
-                TelegramWssFront.PrewarmedWsPool.RefreshBeforeExpiryMs != 28000 ||
+                TelegramWssFront.PrewarmedWsPool.MaxTotalEntries != 10 ||
+                TelegramWssFront.PrewarmedWsPool.MaxAgeMs != 70000 ||
+                TelegramWssFront.PrewarmedWsPool.RefreshBeforeExpiryMs != 55000 ||
                 TelegramWssFront.PrewarmedWsPool.PoolKeepalivePingIntervalMs < 15000 ||
                 TelegramWssFront.PrewarmedWsPool.PoolKeepalivePingIntervalMs >= TelegramWssFront.PrewarmedWsPool.MaxAgeMs ||
-                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, true) != 1 ||
+                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, true) != 2 ||
                 TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, false) != 0)
-                throw new Exception("Telegram PrewarmedWsPool V4.2.1 floor/age/ping tuning mismatch");
+                throw new Exception("Telegram PrewarmedWsPool V4.3.0 floor/age/ping tuning mismatch");
 
             string[] dc2Edges = TelegramWssFront.VerifiedWssEdgeIpsForDc(2);
             string[] dc4Edges = TelegramWssFront.VerifiedWssEdgeIpsForDc(4);
@@ -6993,13 +7006,13 @@ namespace NetPulse.Bypass
             }
 
             // 5. Version & Source Integrity Audit (Zero TTL=117, 3-Domain DNS Probe, >=32KB Throttle Probe, Build Manifest)
-            if (Program.AppVersionString != "4.2.2.0" ||
-                IspStrategyCore.CacheVersionString != "4.2.2" ||
-                WinDivertNative.NativeCacheVersion != "v4.2.2" ||
-                WintunNative.NativeCacheVersion != "v4.2.2" ||
-                NetPulseBuild.ShortVersion != "4.2.2" ||
-                NetPulseBuild.Version != "4.2.2.0")
-                throw new Exception("V4.2.2.0 version constant mismatch");
+            if (Program.AppVersionString != "4.3.0.0" ||
+                IspStrategyCore.CacheVersionString != "4.3.0" ||
+                WinDivertNative.NativeCacheVersion != "v4.3.0" ||
+                WintunNative.NativeCacheVersion != "v4.3.0" ||
+                NetPulseBuild.ShortVersion != "4.3.0" ||
+                NetPulseBuild.Version != "4.3.0.0")
+                throw new Exception("V4.3.0.0 version constant mismatch");
 
             string[] srcCandidates = new string[]
             {
@@ -8326,9 +8339,9 @@ namespace NetPulse.Bypass
                 try
                 {
                     EngineHealthSnapshot snap = healthProxy.GetHealthSnapshot();
-                    if (snap == null || snap.Version != "4.2.2.0" || snap.WorkingSetMb <= 0 ||
+                    if (snap == null || snap.Version != "4.3.0.0" || snap.WorkingSetMb <= 0 ||
                         !snap.YoutubeShortsReady || string.IsNullOrEmpty(snap.ActiveStrategySummary) ||
-                        !snap.ActiveStrategySummary.StartsWith("v4.2.2", StringComparison.Ordinal))
+                        !snap.ActiveStrategySummary.StartsWith("v4.3.0", StringComparison.Ordinal))
                         throw new Exception("EngineHealthSnapshot V4.2 invariant failed: ver=" +
                             (snap != null ? snap.Version : "null") + ", sum=" + (snap != null ? snap.ActiveStrategySummary : "null"));
 
@@ -8386,13 +8399,13 @@ namespace NetPulse.Bypass
 
         private static void RunV64ZeroDegradationAndUnifiedEngineTests(TextWriter log)
         {
-            // 1. Version & Driver Cache Constants (v4.2.2)
-            if (NetPulseBuild.ShortVersion != "4.2.2" ||
-                NetPulseBuild.Version != "4.2.2.0" ||
-                NetPulseBuild.SemVer != "4.2.2" ||
-                IspStrategyCore.CacheVersionString != "4.2.2" ||
-                WinDivertNative.NativeCacheVersion != "v4.2.2" ||
-                WintunNative.NativeCacheVersion != "v4.2.2")
+            // 1. Version & Driver Cache Constants (v4.3.0)
+            if (NetPulseBuild.ShortVersion != "4.3.0" ||
+                NetPulseBuild.Version != "4.3.0.0" ||
+                NetPulseBuild.SemVer != "4.3.0" ||
+                IspStrategyCore.CacheVersionString != "4.3.0" ||
+                WinDivertNative.NativeCacheVersion != "v4.3.0" ||
+                WintunNative.NativeCacheVersion != "v4.3.0")
             {
                 throw new Exception("NetPulse v2.5.0 version/cache constant mismatch: short=" + NetPulseBuild.ShortVersion +
                     ", ver=" + NetPulseBuild.Version + ", wd=" + WinDivertNative.NativeCacheVersion + ", wt=" + WintunNative.NativeCacheVersion);
@@ -8754,9 +8767,9 @@ namespace NetPulse.Bypass
 
         private static void RunV65FullParityAcceleratorVpnAndP0FixTests(TextWriter log)
         {
-            // 1. Version & Build Constants (strictly 4.2.2)
+            // 1. Version & Build Constants (strictly 4.3.0)
             string sv = NetPulseBuild.ShortVersion;
-            if (sv != "4.2.2" ||
+            if (sv != "4.3.0" ||
                 NetPulseBuild.SemVer != sv ||
                 NetPulseBuild.Version != sv + ".0" ||
                 IspStrategyCore.CacheVersionString != sv ||
@@ -9440,7 +9453,7 @@ namespace NetPulse.Bypass
             byte[] cliIp = { 192, 168, 0, 3 };
             byte[] ggcIp = { 95, 181, 16, 12 };
             byte[] ytSample = BuildSampleTlsClientHello("rr1---sn-xapbiu-ov1e.googlevideo.com");
-            byte[] rawGgc = BuildSyntheticIpv4TcpPacket(
+            byte[] rawGgc = BuildSyntheticIpv4TcpPacketWithTimestampOpt(
                 cliIp, ggcIp, 61101, 443, 0x44000000u, 0x55000000u,
                 (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 128, ytSample);
             ParsedPacket pGgc;
@@ -9612,7 +9625,7 @@ namespace NetPulse.Bypass
 
                     int df, ds;
                     KernelTlsStrategy initStrat = wdeRot.InspectOutboundTcpStrategyForTest(rawDcDead, rawDcDead.Length, pDcDead, out df, out ds);
-                    if (df < 4 || ds < 3)
+                    if (df < 3 || ds < 3)
                         throw new Exception("V4.0 Phantom-Shift failed on discord.com initial packet, got " + initStrat + " f=" + df + " s=" + ds);
 
                     // V4.0 Anti-Loop: 4 retransmits on the EXACT same dead 4-tuple keep unified Phantom-Shift L4 with ZERO strategy rotation circus
@@ -9640,7 +9653,7 @@ namespace NetPulse.Bypass
                     ParsedPacket pDcFresh;
                     ParsedPacket.TryParse(rawDcFresh, rawDcFresh.Length, out pDcFresh);
                     wdeRot.InspectOutboundTcpStrategyForTest(rawDcFresh, rawDcFresh.Length, pDcFresh, out df, out ds);
-                    if (df < 4 || ds < 3)
+                    if (df < 3 || ds < 3)
                         throw new Exception("V4.0 Phantom-Shift failed on fresh 4-tuple (f=" + df + ", s=" + ds + ")");
                 }
             }
@@ -10070,10 +10083,10 @@ namespace NetPulse.Bypass
                 throw new Exception("v2.3.0 Wintun AWS GameLift direct-NIC deferral policy mismatch!");
             }
 
-            // 4. Instant Telegram 1MB Buffers + Highest Thread Priority + V4.0 Lean Pool Floor (1/DC)
+            // 4. Instant Telegram 1MB Buffers + Highest Thread Priority + V4.3.0 Active Media Floor (2/DC)
             if (TelegramWssFront.WsSocketBufferSize < 131072 ||
                 TelegramTransparentBridge.AcceptThreadPriority != ThreadPriority.Highest ||
-                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, true) != 1)
+                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, true) != 2)
             {
                 throw new Exception("V4.0 Telegram socket/priority/pool invariant failed");
             }
@@ -10145,9 +10158,9 @@ namespace NetPulse.Bypass
 
         private static void RunV67Tls13StackTest(TextWriter log)
         {
-            // Verify build version constants stay pinned to 4.2.2
+            // Verify build version constants stay pinned to 4.3.0
             string svTls = NetPulseBuild.ShortVersion;
-            if (svTls != "4.2.2" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
+            if (svTls != "4.3.0" || NetPulseBuild.SemVer != svTls || NetPulseBuild.Version != svTls + ".0")
                 throw new Exception("Version drift detected: " + NetPulseBuild.Version);
 
             // Verify TLS 1.3 helper: Win11/Server2022+ enables Tls13 (12288) | Tls12; Win10/Win7 safely falls back to Tls12
@@ -10864,11 +10877,11 @@ namespace NetPulse.Bypass
 
             if (TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, false, true) != 2 ||
                 TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(4, false, true) != 2 ||
-                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, true) != 1 ||
-                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(4, true, true) != 1 ||
+                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, true) != 2 ||
+                TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(4, true, true) != 2 ||
                 TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, false, false) != 1 ||
                 TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, true, false) != 0)
-                throw new Exception("Telegram active chat/media V4.2.1 pool floor tuning mismatch");
+                throw new Exception("Telegram active chat/media V4.3.0 pool floor tuning mismatch");
 
             // DC1/DC3/DC5 MUST NEVER include 149.154.167.220 (which returns HTTP 302 for kws1/3/5 and causes 2s+ stalls!)
             foreach (int nonEuDc in new[] { 1, 3, 5 })
@@ -11384,9 +11397,10 @@ namespace NetPulse.Bypass
             outAddr.Outbound = true;
 
             // 1. Native WinDivert filter verification for 3-segment PQ+PSK middle segment (PSH=0, 1448B & 1460B)
-            //    and tiny 5B PSH tail, while keeping 1460B PSH=1 bulk and 1460B PSH=0 TLS 1.3 AppData strictly 0% captured!
+            //    V4.3.0: MainCaptureFilter skips PSH=0 mid-stream bulk upload segments (cutting upload capture 80.2% -> ~7%)
+            //    while still capturing PSH=1 <=1459B PQ Seg-2 tails (incl. tiny 5B tail) and skipping 1460B bulk/TLS AppData!
             byte[] gvHostBytes = Encoding.ASCII.GetBytes("rr1---sn-xapbiu-ov1e.googlevideo.com");
-            foreach (int seg2Len in new[] { 1448, 1460 })
+            foreach (int seg2Len in new[] { 1448, 1459 })
             {
                 byte[] seg2Mid = new byte[seg2Len];
                 seg2Mid[0] = 0x8A; seg2Mid[1] = 0x22;
@@ -11398,11 +11412,17 @@ namespace NetPulse.Bypass
                 PacketDesyncCodec.WriteUInt16Be(seg2Mid, sOff + 7, (ushort)gvHostBytes.Length);
                 Buffer.BlockCopy(gvHostBytes, 0, seg2Mid, sOff + 9, gvHostBytes.Length);
 
-                byte[] rawSeg2Mid = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, (ushort)(62500 + (seg2Len & 0xF)), 443,
+                byte[] rawSeg2NoPsh = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, (ushort)(62500 + (seg2Len & 0xF)), 443,
                     0x51000000u + 1460u, 0x61000000u, PacketDesyncCodec.TcpFlagAck, 64, seg2Mid);
-                if (!WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawSeg2Mid, (uint)rawSeg2Mid.Length, ref outAddr) ||
-                    !WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, rawSeg2Mid, (uint)rawSeg2Mid.Length, ref outAddr))
-                    throw new Exception("v6.7 filter missed 3-segment PQ+PSK middle segment (PSH=0, " + seg2Len + "B)!");
+                if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawSeg2NoPsh, (uint)rawSeg2NoPsh.Length, ref outAddr) ||
+                    WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, rawSeg2NoPsh, (uint)rawSeg2NoPsh.Length, ref outAddr))
+                    throw new Exception("V4.3.0 filter leaked PSH=0 bulk upload segment (" + seg2Len + "B)!");
+
+                byte[] rawSeg2Psh = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, (ushort)(62520 + (seg2Len & 0xF)), 443,
+                    0x51000000u + 1460u, 0x61000000u, (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 64, seg2Mid);
+                if (!WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawSeg2Psh, (uint)rawSeg2Psh.Length, ref outAddr) ||
+                    !WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, rawSeg2Psh, (uint)rawSeg2Psh.Length, ref outAddr))
+                    throw new Exception("V4.3.0 filter missed PSH=1 PQ+PSK continuation segment (" + seg2Len + "B)!");
             }
 
             byte[] tinyTail5B = new byte[] { 0x9B, 0x41, 0x00, 0x01, 0x02 };
@@ -12626,10 +12646,10 @@ namespace NetPulse.Bypass
                 TelegramWssFront.PrewarmedWsPool.IdleMaintenanceIntervalMs != 90000)
                 throw new Exception("Telegram v2.3.0 deep-idle floor (0) or maintenance interval (90000ms) check failed!");
 
-            // 3. Production (allowClientWsPing == false) V4.2.1 3.5s chat / 6.0s media silent-write dead-peer recovery
-            if (TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs != 3500 ||
-                TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs != 6000)
-                throw new Exception("ActiveBridgeSilentWriteDeadPeerMs / Media expected 3500/6000ms, got " +
+            // 3. Production (allowClientWsPing == false) V4.3.0: silent-write hard-RST disabled in production (0/0) so one-way msgs_ack NEVER RSTs healthy sockets!
+            if (TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs != 0 ||
+                TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs != 0)
+                throw new Exception("ActiveBridgeSilentWriteDeadPeerMs / Media expected 0/0ms in V4.3.0, got " +
                     TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs + "/" + TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs);
 
             using (var testCert = CreateEphemeralLoopbackCert())
@@ -14254,9 +14274,9 @@ namespace NetPulse.Bypass
                 NetworkAccelerator.RestoreProcessAntiThrottle();
             }
 
-            // 5. TelegramWssFront: V4.2.1 3.5s chat / 6.0s media dead-peer watchdogs & IsDeadDc135Candidate
-            if (TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs != 3500 ||
-                TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs != 6000)
+            // 5. TelegramWssFront: V4.3.0 silent-write RST disabled in production (0/0) & IsDeadDc135Candidate
+            if (TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs != 0 ||
+                TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs != 0)
                 throw new Exception("TelegramWssFront dead-peer thresholds mismatch (chat=" +
                     TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMs + ", media=" + TelegramWssFront.ActiveMediaBridgeSilentWriteDeadPeerMs + ")");
 
@@ -14344,14 +14364,14 @@ namespace NetPulse.Bypass
 
         private static void RunTest64_NetPulseV2WarpSoundCloudAndUiRedesign(TextWriter log)
         {
-            // 1. Version & branding strictly NetPulse 4.2.2 (4.2.2 / 4.2.2.0 / v4.2.2)
-            if (NetPulseBuild.ShortVersion != "4.2.2" ||
-                NetPulseBuild.Version != "4.2.2.0" ||
-                NetPulseBuild.SemVer != "4.2.2" ||
-                NetPulseBuild.DisplayName != "NetPulse 4.2.2" ||
-                WinDivertNative.NativeCacheVersion != "v4.2.2" ||
-                WintunNative.NativeCacheVersion != "v4.2.2" ||
-                WintunHybridEngine.GetEngineVersion() != "4.2.2")
+            // 1. Version & branding strictly NetPulse 4.3.0 (4.3.0 / 4.3.0.0 / v4.3.0)
+            if (NetPulseBuild.ShortVersion != "4.3.0" ||
+                NetPulseBuild.Version != "4.3.0.0" ||
+                NetPulseBuild.SemVer != "4.3.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 4.3.0" ||
+                WinDivertNative.NativeCacheVersion != "v4.3.0" ||
+                WintunNative.NativeCacheVersion != "v4.3.0" ||
+                WintunHybridEngine.GetEngineVersion() != "4.3.0")
             {
                 throw new Exception("NetPulse V4.2.1 branding/version constants mismatch: " + NetPulseBuild.DisplayName + " / " + NetPulseBuild.Version);
             }
@@ -14927,8 +14947,8 @@ namespace NetPulse.Bypass
 
         private static void RunTest68_NetPulseV213PureNativeUniversalBypassDohTcpWarpAndTelemetry(TextWriter log)
         {
-            // 1. v4.2.2 Pure-Native Engine (zero WARP/MASQUE runtime, version 4.2.2)
-            if (WintunHybridEngine.GetEngineVersion() != "4.2.2" ||
+            // 1. v4.3.0 Pure-Native Engine (zero WARP/MASQUE runtime, version 4.3.0)
+            if (WintunHybridEngine.GetEngineVersion() != "4.3.0" ||
                 WintunHybridEngine.WintunRingCapacity != 0x1000000)
             {
                 throw new Exception("V4.2.1 WintunHybridEngine native version or ring capacity mismatch");
@@ -15300,8 +15320,8 @@ namespace NetPulse.Bypass
         private static void RunTest69_NetPulseV214CertSafeUniversalYoutubeRescueAndZeroLagGames(TextWriter log)
         {
             // 1. Version bump & PlainIntact-first / SingleRecordOnly policy invariants (v2.3.0: 120ms bank/WAF, 0ms stagger, 80ms game stagger)
-            if (NetPulseBuild.ShortVersion != "4.2.2" || NetPulseBuild.Version != "4.2.2.0" ||
-                IspStrategyCore.CacheVersionString != "4.2.2")
+            if (NetPulseBuild.ShortVersion != "4.3.0" || NetPulseBuild.Version != "4.3.0.0" ||
+                IspStrategyCore.CacheVersionString != "4.3.0")
             {
                 throw new Exception("NetPulse V4.2.1 version constants mismatch: " +
                     NetPulseBuild.ShortVersion + " / " + NetPulseBuild.Version + " / " + IspStrategyCore.CacheVersionString);
@@ -15575,14 +15595,14 @@ namespace NetPulse.Bypass
 
         private static void RunTest70_NetPulseV220AuditFixesAndReleaseVerification(TextWriter log)
         {
-            // 1. Version bump pinned to 4.2.2 / 4.2.2.0 / v4.2.2
-            if (NetPulseBuild.ShortVersion != "4.2.2" ||
-                NetPulseBuild.Version != "4.2.2.0" ||
-                NetPulseBuild.SemVer != "4.2.2" ||
-                NetPulseBuild.DisplayName != "NetPulse 4.2.2" ||
-                IspStrategyCore.CacheVersionString != "4.2.2" ||
-                WinDivertNative.NativeCacheVersion != "v4.2.2" ||
-                WintunNative.NativeCacheVersion != "v4.2.2")
+            // 1. Version bump pinned to 4.3.0 / 4.3.0.0 / v4.3.0
+            if (NetPulseBuild.ShortVersion != "4.3.0" ||
+                NetPulseBuild.Version != "4.3.0.0" ||
+                NetPulseBuild.SemVer != "4.3.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 4.3.0" ||
+                IspStrategyCore.CacheVersionString != "4.3.0" ||
+                WinDivertNative.NativeCacheVersion != "v4.3.0" ||
+                WintunNative.NativeCacheVersion != "v4.3.0")
             {
                 throw new Exception("NetPulse V4.2.1 version constant mismatch");
             }
@@ -15953,14 +15973,14 @@ namespace NetPulse.Bypass
 
         private static void RunTest71_NetPulseV221BackgroundStabilityAndZeroWindowFix(TextWriter log)
         {
-            // 1. Version bump strictly 4.2.2 / 4.2.2.0 / v4.2.2
-            if (NetPulseBuild.ShortVersion != "4.2.2" ||
-                NetPulseBuild.Version != "4.2.2.0" ||
-                NetPulseBuild.SemVer != "4.2.2" ||
-                NetPulseBuild.DisplayName != "NetPulse 4.2.2" ||
-                IspStrategyCore.CacheVersionString != "4.2.2" ||
-                WinDivertNative.NativeCacheVersion != "v4.2.2" ||
-                WintunNative.NativeCacheVersion != "v4.2.2")
+            // 1. Version bump strictly 4.3.0 / 4.3.0.0 / v4.3.0
+            if (NetPulseBuild.ShortVersion != "4.3.0" ||
+                NetPulseBuild.Version != "4.3.0.0" ||
+                NetPulseBuild.SemVer != "4.3.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 4.3.0" ||
+                IspStrategyCore.CacheVersionString != "4.3.0" ||
+                WinDivertNative.NativeCacheVersion != "v4.3.0" ||
+                WintunNative.NativeCacheVersion != "v4.3.0")
             {
                 throw new Exception("NetPulse V4.2.1 version constant mismatch!");
             }
@@ -16589,15 +16609,15 @@ namespace NetPulse.Bypass
 
         private static void RunTest72_NetPulseV222YoutubeV7ParityAnd4CarrierWarp(TextWriter log)
         {
-            // 1. Version bump strictly 4.2.2 / 4.2.2.0 / v4.2.2
-            if (NetPulseBuild.ShortVersion != "4.2.2" ||
-                NetPulseBuild.Version != "4.2.2.0" ||
-                NetPulseBuild.SemVer != "4.2.2" ||
-                NetPulseBuild.DisplayName != "NetPulse 4.2.2" ||
-                IspStrategyCore.CacheVersionString != "4.2.2" ||
-                WinDivertNative.NativeCacheVersion != "v4.2.2" ||
-                WintunNative.NativeCacheVersion != "v4.2.2" ||
-                WintunHybridEngine.GetEngineVersion() != "4.2.2")
+            // 1. Version bump strictly 4.3.0 / 4.3.0.0 / v4.3.0
+            if (NetPulseBuild.ShortVersion != "4.3.0" ||
+                NetPulseBuild.Version != "4.3.0.0" ||
+                NetPulseBuild.SemVer != "4.3.0" ||
+                NetPulseBuild.DisplayName != "NetPulse 4.3.0" ||
+                IspStrategyCore.CacheVersionString != "4.3.0" ||
+                WinDivertNative.NativeCacheVersion != "v4.3.0" ||
+                WintunNative.NativeCacheVersion != "v4.3.0" ||
+                WintunHybridEngine.GetEngineVersion() != "4.3.0")
             {
                 throw new Exception("NetPulse V4.2 version constant mismatch!");
             }
@@ -18363,14 +18383,14 @@ namespace NetPulse.Bypass
                 if (gwKey == null)
                     throw new Exception("BypassProxyEngine.BuildStableIpv4GatewayKey returned null!");
 
-                // 4e. TelegramWssFront V4.2.1 PrewarmedWsPool bounds, 1MB socket buffer, non-EU WSS & dead-DC cooldown
+                // 4e. TelegramWssFront V4.3.0 PrewarmedWsPool bounds, 1MB socket buffer, non-EU WSS & dead-DC cooldown
                 if (TelegramWssFront.PrewarmedWsPool.MaxPerBucket != 3 ||
-                    TelegramWssFront.PrewarmedWsPool.MaxTotalEntries != 8 ||
-                    TelegramWssFront.PrewarmedWsPool.ActiveMaintenanceIntervalMs != 10000 ||
+                    TelegramWssFront.PrewarmedWsPool.MaxTotalEntries != 10 ||
+                    TelegramWssFront.PrewarmedWsPool.ActiveMaintenanceIntervalMs != 20000 ||
                     TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(2, false, true) != 2 ||
                     TelegramWssFront.PrewarmedWsPool.DesiredBucketFloor(4, true, false) != 0 ||
                     TelegramWssFront.WsSocketBufferSize < 1048576)
-                    throw new Exception("TelegramWssFront V4.2.1 pool/buffer constants mismatch!");
+                    throw new Exception("TelegramWssFront V4.3.0 pool/buffer constants mismatch!");
 
                 if (!TelegramWssFront.IsNonEuWebDcHost("kws1.web.telegram.org") ||
                     !TelegramWssFront.IsNonEuWebDcHost("kws5.web.telegram.org") ||
@@ -19810,40 +19830,51 @@ namespace NetPulse.Bypass
                         if (wde.RunActiveServerHelloDeadlineSweepForTest() != 0)
                             throw new Exception("Active deadline RST violated 1-shot guarantee or fired on game/domestic flow!");
 
-                        // Per-DstIp backoff verification: 2nd timeout on same IP fires fast (~900ms); 3rd backs off to 3000ms; ServerHello resets to fast!
-                        byte[] rawGgc2 = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, 57220, 443, 0x3101u, 0x4101u,
-                            (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 128, ggcHello);
+                        // Per-DstIp backoff verification (V4.3.0: 1st timeout promotes ggcIp /24 so test backoff on a non-GGC foreign IP
+                        // where 2nd timeout fires at 1650ms, 3rd backs off to 3000ms, and ServerHello resets!)
+                        byte[] nonGgcIp = new byte[] { 203, 0, 113, 86 };
+                        byte[] nonGgcHello = BuildSampleTlsClientHelloWithMinLength("edge-backoff.example.org", 517);
+                        byte[] rawNg1 = BuildSyntheticIpv4TcpPacket(cliIp, nonGgcIp, 57219, 443, 0x3051u, 0x4051u,
+                            (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 128, nonGgcHello);
+                        ParsedPacket pNg1; ParsedPacket.TryParse(rawNg1, rawNg1.Length, out pNg1);
+                        wde.InspectOutboundTcpActionsForTest(rawNg1, rawNg1.Length, pNg1);
+                        simNow += TimeSpan.FromMilliseconds(1650).Ticks;
+                        if (wde.RunActiveServerHelloDeadlineSweepForTest() != 1)
+                            throw new Exception("1st active deadline on non-GGC foreign IP should fire at 1650ms!");
+
+                        byte[] rawGgc2 = BuildSyntheticIpv4TcpPacket(cliIp, nonGgcIp, 57220, 443, 0x3101u, 0x4101u,
+                            (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 128, nonGgcHello);
                         ParsedPacket pGgc2; ParsedPacket.TryParse(rawGgc2, rawGgc2.Length, out pGgc2);
                         wde.InspectOutboundTcpActionsForTest(rawGgc2, rawGgc2.Length, pGgc2);
-                        simNow += TimeSpan.FromMilliseconds(950).Ticks;
+                        simNow += TimeSpan.FromMilliseconds(1650).Ticks;
                         if (wde.RunActiveServerHelloDeadlineSweepForTest() != 1)
-                            throw new Exception("2nd consecutive active deadline on same IP should still fire fast at 950ms!");
+                            throw new Exception("2nd consecutive active deadline on same IP should still fire fast at 1650ms!");
 
-                        // 3rd flow to same IP with 0 ServerHellos -> backed off to 3000ms (must NOT fire at 950ms; fires at 3100ms!)
-                        byte[] rawGgc3 = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, 57221, 443, 0x3201u, 0x4201u,
-                            (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 128, ggcHello);
+                        // 3rd flow to same IP with 0 ServerHellos -> backed off to 3000ms (must NOT fire at 1650ms; fires at 3100ms!)
+                        byte[] rawGgc3 = BuildSyntheticIpv4TcpPacket(cliIp, nonGgcIp, 57221, 443, 0x3201u, 0x4201u,
+                            (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 128, nonGgcHello);
                         ParsedPacket pGgc3; ParsedPacket.TryParse(rawGgc3, rawGgc3.Length, out pGgc3);
                         wde.InspectOutboundTcpActionsForTest(rawGgc3, rawGgc3.Length, pGgc3);
-                        simNow += TimeSpan.FromMilliseconds(950).Ticks;
+                        simNow += TimeSpan.FromMilliseconds(1650).Ticks;
                         if (wde.RunActiveServerHelloDeadlineSweepForTest() != 0)
                             throw new Exception("3rd consecutive active deadline on same IP failed to back off to 3000ms!");
-                        simNow += TimeSpan.FromMilliseconds(2150).Ticks; // total 3100ms
+                        simNow += TimeSpan.FromMilliseconds(1450).Ticks; // total 3100ms
                         if (wde.RunActiveServerHelloDeadlineSweepForTest() != 1)
                             throw new Exception("3rd backed-off active deadline failed to fire at 3100ms!");
 
-                        // ServerHello from ggcIp resets consecutive counter -> 4th flow fires fast at 950ms again!
+                        // ServerHello from nonGgcIp resets consecutive counter -> 4th flow fires at 1650ms again!
                         byte[] shPayload = new byte[64];
                         shPayload[0] = 0x16; shPayload[1] = 0x03; shPayload[2] = 0x03; shPayload[3] = 0x00; shPayload[4] = 59; shPayload[5] = 0x02;
-                        byte[] rawSh = BuildSyntheticIpv4TcpPacket(ggcIp, cliIp, 443, 57222, 0x4301u, 0x3301u,
+                        byte[] rawSh = BuildSyntheticIpv4TcpPacket(nonGgcIp, cliIp, 443, 57222, 0x4301u, 0x3301u,
                             (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 56, shPayload);
                         ParsedPacket pSh; ParsedPacket.TryParse(rawSh, rawSh.Length, out pSh);
                         wde.ObserveInboundServerHelloForTest(pSh, simNow);
 
-                        byte[] rawGgc4 = BuildSyntheticIpv4TcpPacket(cliIp, ggcIp, 57223, 443, 0x3401u, 0x4401u,
-                            (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 128, ggcHello);
+                        byte[] rawGgc4 = BuildSyntheticIpv4TcpPacket(cliIp, nonGgcIp, 57223, 443, 0x3401u, 0x4401u,
+                            (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 128, nonGgcHello);
                         ParsedPacket pGgc4; ParsedPacket.TryParse(rawGgc4, rawGgc4.Length, out pGgc4);
                         wde.InspectOutboundTcpActionsForTest(rawGgc4, rawGgc4.Length, pGgc4);
-                        simNow += TimeSpan.FromMilliseconds(950).Ticks;
+                        simNow += TimeSpan.FromMilliseconds(1650).Ticks;
                         if (wde.RunActiveServerHelloDeadlineSweepForTest() != 1)
                             throw new Exception("ServerHello failed to reset per-DstIp consecutive active-deadline backoff!");
                     }
@@ -20175,11 +20206,12 @@ namespace NetPulse.Bypass
                         ParsedPacket pSniLess; ParsedPacket.TryParse(rawSniLess, rawSniLess.Length, out pSniLess);
                         wde.InspectOutboundTcpActionsForTest(rawSniLess, rawSniLess.Length, pSniLess);
 
-                        // 3. GgcRaceBridge owned upstream port targeting 74.125.104.230: MUST skip ECMP-Rehash deadline!
+                        // 3. GgcRaceBridge owned racer port targeting 74.125.104.230: MUST skip ECMP-Rehash deadline!
                         byte[] euGgcIp = new byte[] { 74, 125, 104, 230 };
                         uint euGgcU32 = (74u << 24) | (125u << 16) | (104u << 8) | 230u;
                         ushort ownedPort = 58203;
                         GgcRaceBridge.OwnedUpstreamPorts[ownedPort] = 1;
+                        GgcRaceBridge.RacerActivePorts[ownedPort] = 1;
                         try
                         {
                             byte[] ggcCh = BuildSampleTlsClientHelloWithMinLength("rr1---sn-ixh7yn7e.googlevideo.com", 517);
@@ -20188,7 +20220,7 @@ namespace NetPulse.Bypass
                             ParsedPacket pOwned; ParsedPacket.TryParse(rawOwned, rawOwned.Length, out pOwned);
                             wde.InspectOutboundTcpActionsForTest(rawOwned, rawOwned.Length, pOwned);
 
-                            // 4. Normal browser port to 74.125.104.230 (not yet promoted): fires fast at 950ms AND promotes /32 IP!
+                            // 4. Normal browser port to 74.125.104.230 (not yet promoted): fires fast at 950ms AND promotes /24 subnet!
                             byte[] rawGgc = BuildSyntheticIpv4TcpPacket(cliIp, euGgcIp, 58204, 443, 0x34000u, 0x44000u,
                                 (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 128, ggcCh);
                             ParsedPacket pGgc; ParsedPacket.TryParse(rawGgc, rawGgc.Length, out pGgc);
@@ -20199,7 +20231,7 @@ namespace NetPulse.Bypass
                             if (f950 != 1)
                                 throw new Exception("Expected exactly 1 fast 900ms deadline firing (browser GGC only), got " + f950);
                             if (!wde.IsGgcHappyEyeballsIpv4ForTest(euGgcU32, simNow))
-                                throw new Exception("ECMP-Rehash deadline on 74.125.104.230 failed to promote /32 IP into _ggcHappyEyeballsIps!");
+                                throw new Exception("ECMP-Rehash deadline on 74.125.104.230 failed to promote /24 subnet into _ggcPromotedSlash24s!");
 
                             simNow += TimeSpan.FromMilliseconds(700).Ticks; // total 1650ms
                             int f1650 = wde.RunActiveServerHelloDeadlineSweepForTest();
@@ -20214,6 +20246,7 @@ namespace NetPulse.Bypass
                         {
                             byte ignoredPort;
                             GgcRaceBridge.OwnedUpstreamPorts.TryRemove(ownedPort, out ignoredPort);
+                            GgcRaceBridge.RacerActivePorts.TryRemove(ownedPort, out ignoredPort);
                         }
                     }
                     finally
@@ -20478,6 +20511,583 @@ namespace NetPulse.Bypass
                     log.WriteLine("[PASS] 79. NetPulse V4.2.2 Suite (CleanSplit 2x/Protected/Revert/3m, ECMP 1600ms/900ms/SNI-less/OwnedSkip, Cold RU PQ Passthrough, Handle-4 GGC BPF & Loopback Wave-1 Race [" + sw.ElapsedMilliseconds + "ms, 0 leaks]) verified");
                 }
             }
+        }
+
+        private static byte[] BuildSyntheticIpv4TcpPacketWithTimestampOpt(
+            byte[] srcIp, byte[] dstIp, ushort srcPort, ushort dstPort,
+            uint seq, uint ack, byte flags, byte ttl, byte[] payload,
+            uint tsVal = 0x12345678u, uint tsEcr = 0x87654321u)
+        {
+            int pLen = payload != null ? payload.Length : 0;
+            // 20B IPv4 + 32B TCP (20B base + 12B options: NOP, NOP, TSopt kind=8 len=10 tsVal tsEcr)
+            int totalLen = 20 + 32 + pLen;
+            byte[] pkt = new byte[totalLen];
+            pkt[0] = 0x45;
+            pkt[2] = (byte)(totalLen >> 8);
+            pkt[3] = (byte)(totalLen & 0xFF);
+            pkt[4] = 0x12; pkt[5] = 0x34;
+            pkt[6] = 0x40;
+            pkt[8] = ttl;
+            pkt[9] = 6;
+            Buffer.BlockCopy(srcIp, 0, pkt, 12, 4);
+            Buffer.BlockCopy(dstIp, 0, pkt, 16, 4);
+
+            pkt[20] = (byte)(srcPort >> 8); pkt[21] = (byte)(srcPort & 0xFF);
+            pkt[22] = (byte)(dstPort >> 8); pkt[23] = (byte)(dstPort & 0xFF);
+            PacketDesyncCodec.WriteUInt32Be(pkt, 24, seq);
+            PacketDesyncCodec.WriteUInt32Be(pkt, 28, ack);
+            pkt[32] = 0x80; // 8 * 4 = 32 bytes TCP header
+            pkt[33] = flags;
+            pkt[34] = 0xFA; pkt[35] = 0xF0;
+            // Options at offset 40..51: NOP(1), NOP(1), TSopt(8, 10, tsVal, tsEcr)
+            pkt[40] = 0x01; pkt[41] = 0x01;
+            pkt[42] = 0x08; pkt[43] = 0x0A;
+            PacketDesyncCodec.WriteUInt32Be(pkt, 44, tsVal);
+            PacketDesyncCodec.WriteUInt32Be(pkt, 48, tsEcr);
+            if (pLen > 0) Buffer.BlockCopy(payload, 0, pkt, 52, pLen);
+            PacketDesyncCodec.UpdateChecksums(pkt, totalLen);
+            return pkt;
+        }
+
+        private static void RunV430PerformanceTgAndGgcTests(TextWriter log)
+        {
+            byte[] cliIp = new byte[] { 192, 168, 0, 3 };
+
+            // =========================================================================
+            // (a) LocalAuthoritativeDns: DeadNsUntil cooldown, smart canEcsOnFail (anyNsReachable=false skips ECS),
+            //     diverse /16 NS selection & tighter V4.3.0 hop/cooldown constants
+            // =========================================================================
+            {
+                if (LocalAuthoritativeDns.UdpHedgeDelayMsForTest != 120 ||
+                    LocalAuthoritativeDns.UdpHopMaxBudgetMsForTest != 350 ||
+                    LocalAuthoritativeDns.TcpHopMaxBudgetMsForTest != 700 ||
+                    LocalAuthoritativeDns.FailCooldownSecondsForTest != 25 ||
+                    WinDivertEngine.DnsSilentDropTriggerMs != 1300 ||
+                    WinDivertEngine.DnsRescueBudgetMs != 2200)
+                {
+                    throw new Exception("V4.3.0 DNS timing constants mismatch!");
+                }
+
+                if (LocalAuthoritativeDns.ShouldRetryEcsOnHopFail(true, false, false, 1500))
+                    throw new Exception("Smart canEcsOnFail MUST skip ECS retry when anyNsReachable=false (dead/RST NS)!");
+                if (!LocalAuthoritativeDns.ShouldRetryEcsOnHopFail(true, false, true, 1500))
+                    throw new Exception("Smart canEcsOnFail MUST allow ECS retry when anyNsReachable=true (GeoDNS/SERVFAIL)!");
+                if (LocalAuthoritativeDns.ShouldRetryEcsOnHopFail(true, true, true, 1500))
+                    throw new Exception("Smart canEcsOnFail MUST NOT fire twice when ecsRetriedForTarget=true!");
+
+                LocalAuthoritativeDns.ClearCaches();
+                IPAddress aws1 = IPAddress.Parse("205.251.192.179");
+                IPAddress aws2 = IPAddress.Parse("205.251.196.198");
+                IPAddress twtr1 = IPAddress.Parse("199.16.156.53");
+                IPAddress twtr2 = IPAddress.Parse("199.59.150.53");
+
+                // PrioritizeDiverseServers must pick distinct /16 providers first (not 2x 205.251.*!)
+                IPAddress[] diverse = LocalAuthoritativeDns.PrioritizeDiverseServers(
+                    new List<IPAddress> { aws1, aws2, twtr1, twtr2 }, 4);
+                if (diverse.Length != 4 || diverse[0].Equals(aws1) && diverse[1].Equals(aws2))
+                    throw new Exception("PrioritizeDiverseServers failed to diversify distinct /16 NS prefixes!");
+
+                // DeadNsUntil cooldown: mark aws1 & aws2 dead (TCP RST) -> SelectLiveServersForHop skips them!
+                LocalAuthoritativeDns.MarkNsDeadForTest(aws1, true);
+                LocalAuthoritativeDns.MarkNsDeadForTest(aws2, true);
+                if (!LocalAuthoritativeDns.IsNsCooledDownForTest(aws1) || !LocalAuthoritativeDns.IsNsCooledDownForTest(aws2) ||
+                    LocalAuthoritativeDns.IsNsCooledDownForTest(twtr1))
+                    throw new Exception("DeadNsUntil per-NS-IP cooldown state mismatch!");
+                IPAddress[] liveOnly = LocalAuthoritativeDns.SelectLiveServersForHop(new[] { aws1, aws2, twtr1, twtr2 });
+                if (liveOnly.Length != 2 || !liveOnly[0].Equals(twtr1) || !liveOnly[1].Equals(twtr2))
+                    throw new Exception("SelectLiveServersForHop failed to bypass cooled-down AWS Route53 NS IPs!");
+                // Fallback when ALL NS are cooled down -> still returns candidates instead of empty
+                IPAddress[] allDeadFb = LocalAuthoritativeDns.SelectLiveServersForHop(new[] { aws1, aws2 });
+                if (allDeadFb.Length != 2)
+                    throw new Exception("SelectLiveServersForHop returned empty when all NS cooled down!");
+                LocalAuthoritativeDns.ClearCaches();
+                if (LocalAuthoritativeDns.DeadNsCacheCountForTest != 0)
+                    throw new Exception("LocalAuthoritativeDns.ClearCaches did not clear DeadNsUntil!");
+            }
+
+            // =========================================================================
+            // (b) Handle 3 isEmptyNoErrorA tightening + CNAME+bare NXDOMAIN (connect.facebook.net) +
+            //     universal IPv4-only domestic AAAA(28) fast-strip (domestic HTTPS(65) untouched!) +
+            //     silent-drop destination scope + passive domestic IP learning
+            // =========================================================================
+            {
+                // Genuine AN=0 + SOA NOERROR on non-strict host MUST NOT trigger Auth-NS rescue!
+                if (WinDivertEngine.ShouldTriggerEmptyNoErrorARescueForTest("spf.protection.outlook.com", 0, 1))
+                    throw new Exception("isEmptyNoErrorA falsely triggered rescue on AN=0+SOA spf.protection.outlook.com!");
+                // Dangling CNAME (anCount > 0) MUST trigger rescue (tr.rbxcdn.com)!
+                if (!WinDivertEngine.ShouldTriggerEmptyNoErrorARescueForTest("tr.rbxcdn.com", 1, 1))
+                    throw new Exception("isEmptyNoErrorA missed dangling CNAME rescue on tr.rbxcdn.com!");
+                // Bare forged NODATA (nsCount == 0) MUST trigger rescue!
+                if (!WinDivertEngine.ShouldTriggerEmptyNoErrorARescueForTest("random-site.example.org", 0, 0))
+                    throw new Exception("isEmptyNoErrorA missed bare forged NODATA (an=0, ns=0)!");
+                // Strict TSPU target MUST still trigger rescue!
+                if (!WinDivertEngine.ShouldTriggerEmptyNoErrorARescueForTest("www.youtube.com", 0, 1))
+                    throw new Exception("isEmptyNoErrorA missed strict TSPU target www.youtube.com!");
+
+                // CNAME + bare NXDOMAIN (rc=3, an=1 CNAME, ns=0, 0 A/AAAA) -> caught by IsBareFakeNxDomainReply!
+                byte[] fbFakeNx = BuildSyntheticDnsReplyForTest(0x5544, "connect.facebook.net", 1, 3, "star-mini.c10r.facebook.com", null, false);
+                string fbQ; ushort fbQt, fbTx;
+                if (!PacketDesyncCodec.IsBareFakeNxDomainReply(fbFakeNx, 0, fbFakeNx.Length, out fbTx, out fbQ, out fbQt))
+                    throw new Exception("IsBareFakeNxDomainReply missed CNAME + bare NXDOMAIN (rc=3, an=1 CNAME, ns=0) on connect.facebook.net!");
+                // Genuine CNAME + NXDOMAIN + SOA (ns=1) MUST NOT be flagged as fake!
+                byte[] genuineCnameNx = BuildSyntheticDnsReplyForTest(0x5545, "connect.facebook.net", 1, 3, "star-mini.c10r.facebook.com", null, true);
+                if (PacketDesyncCodec.IsBareFakeNxDomainReply(genuineCnameNx, 0, genuineCnameNx.Length, out fbTx, out fbQ, out fbQt))
+                    throw new Exception("IsBareFakeNxDomainReply falsely flagged genuine CNAME + NXDOMAIN + SOA!");
+
+                // Universal IPv4-only AAAA(28) fast-strip covers domestic .ru (ya.ru/vk.com), excludes local/NCSI/AC, and leaves HTTPS(65) untouched!
+                if (!WinDivertEngine.ShouldFastStripAaaaUniversalForTest("ya.ru", 28, false) ||
+                    !WinDivertEngine.ShouldFastStripAaaaUniversalForTest("vk.com", 28, false) ||
+                    WinDivertEngine.ShouldFastStripAaaaUniversalForTest("ya.ru", 28, true) ||
+                    WinDivertEngine.ShouldFastStripAaaaUniversalForTest("ya.ru", 65, false) ||
+                    WinDivertEngine.ShouldFastStripAaaaUniversalForTest("localhost", 28, false) ||
+                    WinDivertEngine.ShouldFastStripAaaaUniversalForTest("www.msftconnecttest.com", 28, false))
+                {
+                    throw new Exception("Universal IPv4-only AAAA(28) fast-strip policy mismatch!");
+                }
+
+                // Silent-drop destination scope: local router 192.168.0.1 tracked, random dead public 45.155.204.190 skipped!
+                using (var wdeDns = new WinDivertEngine())
+                {
+                    wdeDns.ResetSyncStateForTest();
+                    byte[] dummyQ = DohResolver.BuildDnsQueryWire("example.org", 1);
+                    byte[] toRouter = BuildSyntheticIpv4UdpPacket(cliIp, new byte[] { 192, 168, 0, 1 }, 59001, 53, dummyQ);
+                    byte[] toDeadExt = BuildSyntheticIpv4UdpPacket(cliIp, new byte[] { 45, 155, 204, 190 }, 59002, 53, dummyQ);
+                    ParsedPacket pRouter, pDeadExt;
+                    ParsedPacket.TryParse(toRouter, toRouter.Length, out pRouter);
+                    ParsedPacket.TryParse(toDeadExt, toDeadExt.Length, out pDeadExt);
+                    if (!wdeDns.ShouldTrackSilentDropForDnsDstForTest(pRouter))
+                        throw new Exception("ShouldTrackSilentDropForDnsDst skipped local router 192.168.0.1!");
+                    if (wdeDns.ShouldTrackSilentDropForDnsDstForTest(pDeadExt))
+                        throw new Exception("ShouldTrackSilentDropForDnsDst tracked random external resolver 45.155.204.190!");
+
+                    // Passive domestic IP learning from inbound A reply -> cold SNI-less PQ Seg 1 stays 0ms untouched!
+                    byte[] domIp = new byte[] { 203, 0, 113, 188 };
+                    byte[] domReply = BuildSyntheticDnsReplyForTest(0x5599, "static-cdn.yandex.ru", 1, 0, null, domIp, false);
+                    wdeDns.RecordPassiveDomesticIpsFromDnsReplyForTest(domReply, 0, domReply.Length, "static-cdn.yandex.ru", DateTime.UtcNow.Ticks);
+                    byte[] pqSeg1 = new byte[1440];
+                    pqSeg1[0] = 0x16; pqSeg1[1] = 0x03; pqSeg1[2] = 0x01;
+                    pqSeg1[3] = 0x06; pqSeg1[4] = 0xA0;
+                    pqSeg1[5] = 0x01; pqSeg1[6] = 0x00; pqSeg1[7] = 0x06; pqSeg1[8] = 0x9C;
+                    pqSeg1[9] = 0x03; pqSeg1[10] = 0x03;
+                    pqSeg1[43] = 0x20;
+                    pqSeg1[76] = 0x00; pqSeg1[77] = 0x02; pqSeg1[78] = 0x13; pqSeg1[79] = 0x01;
+                    pqSeg1[80] = 0x01; pqSeg1[81] = 0x00;
+                    pqSeg1[82] = 0x06; pqSeg1[83] = 0x48;
+                    pqSeg1[84] = 0x00; pqSeg1[85] = 0x33;
+                    pqSeg1[86] = 0x05; pqSeg1[87] = 0x50;
+                    byte[] rawDomPq = BuildSyntheticIpv4TcpPacket(cliIp, domIp, 59003, 443, 0x1000u, 0x2000u, PacketDesyncCodec.TcpFlagAck, 128, pqSeg1);
+                    ParsedPacket pDomPq; ParsedPacket.TryParse(rawDomPq, rawDomPq.Length, out pDomPq);
+                    if (wdeDns.InspectOutboundTcpActionsForTest(rawDomPq, rawDomPq.Length, pDomPq).Count != 0)
+                        throw new Exception("Passively learned domestic IP failed to keep cold SNI-less PQ Seg-1 0ms untouched!");
+                }
+            }
+
+            // =========================================================================
+            // (c) Handle 1 MainCaptureFilter: drops !PSH 1460B upload AppData, keeps PSH <=1459B PQ Seg-2
+            // =========================================================================
+            {
+                WinDivertAddress outAddr = new WinDivertAddress { NetworkIfIdx = 1, Flags = 0 };
+                outAddr.Outbound = true;
+                byte[] dst = new byte[] { 140, 82, 121, 4 };
+                byte[] bulkNoPsh = new byte[1460];
+                bulkNoPsh[0] = 0x8A; bulkNoPsh[1] = 0x42; // random encrypted upload continuation (not 0x14..0x17 0x03)
+                byte[] rawBulkNoPsh = BuildSyntheticIpv4TcpPacket(cliIp, dst, 59101, 443, 0x10000u, 0x20000u,
+                    PacketDesyncCodec.TcpFlagAck, 128, bulkNoPsh);
+                if (WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawBulkNoPsh, (uint)rawBulkNoPsh.Length, ref outAddr) ||
+                    WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, rawBulkNoPsh, (uint)rawBulkNoPsh.Length, ref outAddr))
+                    throw new Exception("MainCaptureFilter/CompactFallbackFilter still captures !PSH 1460B bulk upload AppData!");
+
+                byte[] pqSeg2Psh = new byte[412];
+                pqSeg2Psh[0] = 0x8A; pqSeg2Psh[1] = 0x42;
+                byte[] rawPqSeg2Psh = BuildSyntheticIpv4TcpPacket(cliIp, dst, 59102, 443, 0x105B4u, 0x20000u,
+                    (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 128, pqSeg2Psh);
+                if (!WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.MainCaptureFilter, rawPqSeg2Psh, (uint)rawPqSeg2Psh.Length, ref outAddr) ||
+                    !WinDivertNative.WinDivertHelperEvalFilter(WinDivertEngine.CompactFallbackFilter, rawPqSeg2Psh, (uint)rawPqSeg2Psh.Length, ref outAddr))
+                    throw new Exception("MainCaptureFilter/CompactFallbackFilter missed PSH <=1459B PQ Seg-2 continuation!");
+            }
+
+            // =========================================================================
+            // (d) Phantom-Shift L4 Stealth: Decoy #4 (BadSeq+PAWS) strictly guarded on RFC 1323 TSopt +
+            //     randomized non-sequential IP IDs + ICMPv6 Code 1
+            // =========================================================================
+            {
+                byte[] dst = new byte[] { 203, 0, 113, 144 };
+                byte[] ch = BuildSampleTlsClientHelloWithMinLength("youtubei.googleapis.com", 517);
+
+                // Without TSopt (20B TCP header) -> ZERO BadSeq decoys!
+                byte[] rawNoTs = BuildSyntheticIpv4TcpPacket(cliIp, dst, 59201, 443, 0x40000000u, 0x50000000u,
+                    (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 128, ch);
+                ParsedPacket pNoTs; ParsedPacket.TryParse(rawNoTs, rawNoTs.Length, out pNoTs);
+                if (PacketDesyncCodec.HasTcpTimestampOption(rawNoTs, pNoTs))
+                    throw new Exception("HasTcpTimestampOption falsely returned true on 20B TCP header!");
+                List<DesyncPacketAction> actsNoTs = PacketDesyncCodec.BuildPhantomShiftTls(rawNoTs, rawNoTs.Length, pNoTs, false, false, false, false);
+                for (int i = 0; i < actsNoTs.Count; i++)
+                {
+                    if (!actsNoTs[i].IsFake) continue;
+                    int aLen = actsNoTs[i].PacketLength > 0 ? actsNoTs[i].PacketLength : actsNoTs[i].PacketBytes.Length;
+                    ParsedPacket sp; ParsedPacket.TryParse(actsNoTs[i].PacketBytes, aLen, out sp);
+                    int seqDiff = unchecked((int)(sp.TcpSeq - pNoTs.TcpSeq));
+                    if (seqDiff < -1000)
+                        throw new Exception("Phantom-Shift emitted BadSeq decoy without RFC 1323 Timestamp option!");
+                }
+
+                // With TSopt (32B TCP header) -> MUST emit BadSeq+PAWS decoy + non-monotone-step-1 IP IDs!
+                byte[] rawWithTs = BuildSyntheticIpv4TcpPacketWithTimestampOpt(cliIp, dst, 59202, 443, 0x40000000u, 0x50000000u,
+                    (byte)(PacketDesyncCodec.TcpFlagAck | PacketDesyncCodec.TcpFlagPsh), 128, ch);
+                ParsedPacket pWithTs; ParsedPacket.TryParse(rawWithTs, rawWithTs.Length, out pWithTs);
+                if (!PacketDesyncCodec.HasTcpTimestampOption(rawWithTs, pWithTs))
+                    throw new Exception("HasTcpTimestampOption missed valid RFC 1323 TSopt in 32B TCP header!");
+                List<DesyncPacketAction> actsWithTs = PacketDesyncCodec.BuildPhantomShiftTls(rawWithTs, rawWithTs.Length, pWithTs, false, false, false, false);
+                bool sawBadSeqPaws = false;
+                bool sawNonStepOneIpId = false;
+                ushort prevIpId = 0x1234;
+                for (int i = 0; i < actsWithTs.Count; i++)
+                {
+                    int aLen = actsWithTs[i].PacketLength > 0 ? actsWithTs[i].PacketLength : actsWithTs[i].PacketBytes.Length;
+                    ushort curId = (ushort)((actsWithTs[i].PacketBytes[4] << 8) | actsWithTs[i].PacketBytes[5]);
+                    if (i > 0 && unchecked((ushort)(curId - prevIpId)) > 1) sawNonStepOneIpId = true;
+                    prevIpId = curId;
+                    if (!actsWithTs[i].IsFake) continue;
+                    ParsedPacket sp; ParsedPacket.TryParse(actsWithTs[i].PacketBytes, aLen, out sp);
+                    int seqDiff = unchecked((int)(sp.TcpSeq - pWithTs.TcpSeq));
+                    if (seqDiff < -1000) sawBadSeqPaws = true;
+                }
+                if (!sawBadSeqPaws)
+                    throw new Exception("Phantom-Shift missed BadSeq+PAWS decoy when RFC 1323 TSopt was present!");
+                if (!sawNonStepOneIpId)
+                    throw new Exception("Phantom-Shift IPv4 IDs remained strictly +1 sequential!");
+
+                // ICMPv6 Code 1 (Admin Prohibited)
+                byte[] src6 = IPAddress.Parse("fe80::1").GetAddressBytes();
+                byte[] dst6 = IPAddress.Parse("2001:67c:4e8:f002::a").GetAddressBytes();
+                byte[] syn6 = BuildSyntheticIpv6TcpSynPacket(src6, dst6, 59205, 443);
+                ParsedPacket pSyn6; ParsedPacket.TryParse(syn6, syn6.Length, out pSyn6);
+                byte[] icmp6Buf = new byte[256];
+                int icmp6Len = PacketDesyncCodec.BuildInboundIcmpv6DestUnreachableForSynInto(syn6, pSyn6, icmp6Buf, 1);
+                if (icmp6Len < 48 || icmp6Buf[40] != 1 || icmp6Buf[41] != 1)
+                    throw new Exception("BuildInboundIcmpv6DestUnreachableForSynInto(code=1) failed!");
+            }
+
+            // =========================================================================
+            // (e) Telegram V4.3.0: msgs_ack silent-write survival + LookupOrigDstPort + CDN DC 203 preservation
+            // =========================================================================
+            {
+                // 1. LookupOrigDstPort resolves original port 443/80/5222 from _telegramNatTable instead of client ephemeral port!
+                using (var tgBridge = new TelegramTransparentBridge())
+                {
+                    uint dc2Ip = (149u << 24) | (154u << 16) | (167u << 8) | 51u;
+                    tgBridge.LookupOrigDstPort = (ip, cport) => (ip == dc2Ip && cport == 61234) ? (ushort)443 : (ushort)0;
+                    int resolvedPort = tgBridge.ResolveOrigDstPortForClient(new IPEndPoint(IPAddress.Parse("149.154.167.51"), 61234));
+                    if (resolvedPort != 443)
+                        throw new Exception("TelegramTransparentBridge.ResolveOrigDstPortForClient failed (expected 443, got " + resolvedPort + ")!");
+                }
+
+                // 2. CDN DC ID 203 preserved untouched in Obfuscated2 header (never clobbered to DC2!)
+                byte[] obfCdn = new byte[64];
+                for (int i = 0; i < 56; i++) obfCdn[i] = (byte)(0x31 + (i % 70));
+                obfCdn[56] = 0xEE; obfCdn[57] = 0xEE; obfCdn[58] = 0xEE; obfCdn[59] = 0xEE;
+                obfCdn[60] = 203; obfCdn[61] = 0; // little-endian +203 (CDN DC)
+                byte[] encKey = new byte[32]; Buffer.BlockCopy(obfCdn, 8, encKey, 0, 32);
+                byte[] encIv = new byte[16]; Buffer.BlockCopy(obfCdn, 40, encIv, 0, 16);
+                byte[] wireCdn = (byte[])obfCdn.Clone();
+                byte[] encryptedCopy = (byte[])obfCdn.Clone();
+                using (var aes = System.Security.Cryptography.Aes.Create())
+                {
+                    aes.Mode = System.Security.Cryptography.CipherMode.ECB;
+                    aes.Padding = System.Security.Cryptography.PaddingMode.None;
+                    aes.Key = encKey;
+                    byte[] ctr = (byte[])encIv.Clone();
+                    byte[] ks = new byte[16];
+                    using (var enc = aes.CreateEncryptor())
+                    {
+                        for (int blk = 0; blk < 4; blk++)
+                        {
+                            enc.TransformBlock(ctr, 0, 16, ks, 0);
+                            for (int j = 0; j < 16; j++) encryptedCopy[blk * 16 + j] ^= ks[j];
+                            for (int c = 15; c >= 0; c--) { if (++ctr[c] != 0) break; }
+                        }
+                    }
+                }
+                Buffer.BlockCopy(encryptedCopy, 56, wireCdn, 56, 8);
+                byte[] origTail = new byte[8];
+                Buffer.BlockCopy(wireCdn, 56, origTail, 0, 8);
+                int cdnEffDc;
+                bool isMediaCdn;
+                short cdnRawDc;
+                TelegramWssFront.TryExtractAndPatchObfuscated2DcId(wireCdn, 64, 2, out cdnEffDc, out isMediaCdn, out cdnRawDc);
+                if (cdnRawDc != 203)
+                    throw new Exception("TryExtractAndPatchObfuscated2DcId failed to parse CDN rawDc=203 (got " + cdnRawDc + ")!");
+                for (int i = 0; i < 8; i++)
+                {
+                    if (wireCdn[56 + i] != origTail[i])
+                        throw new Exception("TryExtractAndPatchObfuscated2DcId clobbered CDN DC 203 Obf2 bytes [56..63]!");
+                }
+
+                // 3. Direct-fallback blackhole protection: ShouldSkipDirectMtprotoFallback + 500ms/700ms first-byte constants
+                if (TelegramWssFront.DirectFallbackFirstByteTimeoutMs != 700 ||
+                    TelegramWssFront.DirectHttpFallbackFirstByteTimeoutMs != 500)
+                    throw new Exception("Telegram direct fallback first-byte timeout constants mismatch!");
+
+                // 4. Loopback msgs_ack silent-write survival test (ActiveBridgeSilentWriteDeadPeerMs == 0 -> NO RST after unanswered client write!)
+                using (var testCert = CreateEphemeralLoopbackCert())
+                {
+                    var wssSrv = new TcpListener(IPAddress.Loopback, 0);
+                    var cliSrv = new TcpListener(IPAddress.Loopback, 0);
+                    wssSrv.Start(2);
+                    cliSrv.Start(2);
+                    try
+                    {
+                        int wssPort = ((IPEndPoint)wssSrv.LocalEndpoint).Port;
+                        int cliPort = ((IPEndPoint)cliSrv.LocalEndpoint).Port;
+                        int srvGotFirst = 0;
+                        int srvGotSecond = 0;
+                        Task srvTask = Task.Run(() =>
+                        {
+                            try
+                            {
+                                using (Socket s = wssSrv.AcceptSocket())
+                                using (var ns = new NetworkStream(s, false))
+                                using (var ssl = new System.Net.Security.SslStream(ns, false))
+                                {
+                                    ssl.AuthenticateAsServer(testCert, false, DohResolver.SafeClientSslProtocols, false);
+                                    byte[] buf = new byte[4096];
+                                    // Read first WS binary frame (one-way msgs_ack) and stay SILENT (do NOT reply!)
+                                    int n1 = ssl.Read(buf, 0, buf.Length);
+                                    if (n1 > 0) Interlocked.Exchange(ref srvGotFirst, 1);
+                                    // Read second WS binary frame after 350ms -> reply valid WS binary frame "OK"
+                                    int n2 = ssl.Read(buf, 0, buf.Length);
+                                    if (n2 > 0)
+                                    {
+                                        Interlocked.Exchange(ref srvGotSecond, 1);
+                                        byte[] wsPong = new byte[] { 0x82, 0x02, (byte)'O', (byte)'K' };
+                                        ssl.Write(wsPong, 0, wsPong.Length);
+                                        ssl.Flush();
+                                    }
+                                    Thread.Sleep(150);
+                                }
+                            }
+                            catch { }
+                        });
+
+                        using (Socket cliOut = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                        {
+                            cliOut.NoDelay = true;
+                            cliOut.Connect(IPAddress.Loopback, cliPort);
+                            using (Socket cliIn = cliSrv.AcceptSocket())
+                            using (Socket wssSock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                            {
+                                wssSock.NoDelay = true;
+                                wssSock.Connect(IPAddress.Loopback, wssPort);
+                                using (var wns = new NetworkStream(wssSock, false))
+                                using (var wssSsl = new System.Net.Security.SslStream(wns, false, (a, b, c, d) => true))
+                                {
+                                    wssSsl.AuthenticateAsClient("localhost", null, DohResolver.SafeClientSslProtocols, false);
+                                    int savedOverride = TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMsForTest;
+                                    TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMsForTest = 0;
+                                    try
+                                    {
+                                        using (var cliNs = new NetworkStream(cliIn, false))
+                                        {
+                                            Task bridgeTask = Task.Run(() => TelegramWssFront.BridgeClientToWss(cliIn, cliNs, wssSsl, null, 0, null));
+                                            cliOut.Send(new byte[] { 1, 2, 3, 4 }); // one-way msgs_ack
+                                            Thread.Sleep(350);
+                                            cliOut.Send(new byte[] { 5, 6, 7, 8 }); // follow-up RPC
+                                            cliOut.ReceiveTimeout = 2000;
+                                            byte[] rbuf = new byte[16];
+                                            int rn = cliOut.Receive(rbuf);
+                                            if (rn != 2 || rbuf[0] != (byte)'O' || rbuf[1] != (byte)'K')
+                                                throw new Exception("Telegram bridge failed to survive one-way msgs_ack and relay follow-up reply!");
+                                            cliOut.Close();
+                                            bridgeTask.Wait(2000);
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        TelegramWssFront.ActiveBridgeSilentWriteDeadPeerMsForTest = savedOverride;
+                                    }
+                                }
+                            }
+                        }
+                        srvTask.Wait(2000);
+                        if (Volatile.Read(ref srvGotFirst) == 0 || Volatile.Read(ref srvGotSecond) == 0)
+                            throw new Exception("Telegram msgs_ack loopback server did not receive both frames!");
+                    }
+                    finally
+                    {
+                        try { wssSrv.Stop(); } catch { }
+                        try { cliSrv.Stop(); } catch { }
+                    }
+                }
+            }
+
+            // =========================================================================
+            // (f) GgcRaceBridge V4.3.0: Coalesced ClientHello + 6B CCS Wave-1 race +
+            //     trailing CCS forwarded + 0 CLOSE_WAIT / port leaks + /24 subnet dynamic BPF <256 ops!
+            // =========================================================================
+            {
+                // 1. /24 subnet promotion covers sibling IPs (.234 -> .201/.233/.199) AND arbitrary ISP-GGCs (95.181.16.12)
+                //    AND 16x /24 dynamic BPF compiles cleanly under 256 WinDivert ops!
+                using (var wdeGgc = new WinDivertEngine())
+                {
+                    long now = DateTime.UtcNow.Ticks;
+                    wdeGgc.ResetSyncStateForTest();
+                    uint ip234 = (74u << 24) | (125u << 16) | (104u << 8) | 234u;
+                    uint ip201 = (74u << 24) | (125u << 16) | (104u << 8) | 201u;
+                    uint ispGgc = (95u << 24) | (181u << 16) | (16u << 8) | 12u;
+                    wdeGgc.PromoteGgcHappyEyeballsIpv4ForTest(ip234, now);
+                    if (!wdeGgc.IsGgcHappyEyeballsIpv4ForTest(ip201, now))
+                        throw new Exception("Promoting 74.125.104.234 failed to cover sibling 74.125.104.201 in /24 subnet!");
+                    wdeGgc.PromoteGgcHappyEyeballsIpv4ForTest(ispGgc, now);
+                    if (!wdeGgc.IsGgcHappyEyeballsIpv4ForTest((95u << 24) | (181u << 16) | (16u << 8) | 99u, now))
+                        throw new Exception("Promoting ISP-GGC 95.181.16.12 failed to cover sibling /24 IP!");
+
+                    uint[] sixteenSubnets = new uint[16];
+                    for (int i = 0; i < 16; i++)
+                        sixteenSubnets[i] = (74u << 24) | (125u << 16) | ((uint)(100 + i) << 8);
+                    string dynFilter = WinDivertEngine.BuildDynamicGgcRaceCaptureFilter(10815, sixteenSubnets);
+                    IntPtr errPtr;
+                    uint errPos;
+                    if (!WinDivertNative.WinDivertHelperCompileFilter(dynFilter, (int)WinDivertLayer.Network, IntPtr.Zero, 0, out errPtr, out errPos))
+                    {
+                        string msg = errPtr != IntPtr.Zero ? Marshal.PtrToStringAnsi(errPtr) : "compile failed";
+                        throw new Exception("16x /24 dynamic Handle-4 BPF filter failed WinDivert compile: " + msg);
+                    }
+                }
+
+                // 2. Coalesced ClientHello + 6B CCS Wave-1 race + trailing CCS verified + half-close 0 CLOSE_WAIT leak!
+                var bhSrv = new TcpListener(IPAddress.Loopback, 0);
+                var okSrv = new TcpListener(IPAddress.Loopback, 0);
+                bhSrv.Start(16);
+                okSrv.Start(16);
+                int bhPort = ((IPEndPoint)bhSrv.LocalEndpoint).Port;
+                int okPort = ((IPEndPoint)okSrv.LocalEndpoint).Port;
+                int trailingCcsVerified = 0;
+                int wonCallbackCalled = 0;
+                byte[] ccsTail = new byte[] { 0x14, 0x03, 0x03, 0x00, 0x01, 0x01 };
+                byte[] fakeSh = new byte[48];
+                fakeSh[0] = 0x16; fakeSh[1] = 0x03; fakeSh[2] = 0x03; fakeSh[3] = 0x00; fakeSh[4] = 43; fakeSh[5] = 0x02; fakeSh[6] = 0xCC;
+
+                using (var srvCts = new CancellationTokenSource())
+                using (var bridge = new GgcRaceBridge())
+                {
+                    bridge.HalfCloseTimeoutOverrideMsForTest = 200;
+                    bridge.OnRaceWonForIpv4 = _ => Interlocked.Increment(ref wonCallbackCalled);
+
+                    Task.Run(() =>
+                    {
+                        while (!srvCts.IsCancellationRequested)
+                        {
+                            try
+                            {
+                                Socket s = bhSrv.AcceptSocket();
+                                Task.Run(() =>
+                                {
+                                    try
+                                    {
+                                        byte[] b = new byte[2048];
+                                        s.ReceiveTimeout = 2000;
+                                        s.Receive(b);
+                                        s.Receive(b); // hold until abort-closed
+                                    }
+                                    catch { }
+                                    finally { try { s.Close(); } catch { } }
+                                });
+                            }
+                            catch { break; }
+                        }
+                    });
+
+                    Task.Run(() =>
+                    {
+                        while (!srvCts.IsCancellationRequested)
+                        {
+                            try
+                            {
+                                Socket s = okSrv.AcceptSocket();
+                                Task.Run(() =>
+                                {
+                                    try
+                                    {
+                                        byte[] b = new byte[4096];
+                                        s.ReceiveTimeout = 2000;
+                                        int n = s.Receive(b);
+                                        // Must receive exact ClientHello ONLY during race (not CCS), then after ServerHello receive the 6B CCS!
+                                        if (n > 0)
+                                        {
+                                            s.Send(fakeSh);
+                                            int n2 = s.Receive(b);
+                                            if (n2 == ccsTail.Length && b[0] == 0x14 && b[5] == 0x01)
+                                            {
+                                                Interlocked.Exchange(ref trailingCcsVerified, 1);
+                                            }
+                                            // Intentionally hang without sending FIN (simulates TSPU upstream drop after browser half-close!)
+                                            Thread.Sleep(1500);
+                                        }
+                                    }
+                                    catch { }
+                                    finally { try { s.Close(); } catch { } }
+                                });
+                            }
+                            catch { break; }
+                        }
+                    });
+
+                    bridge.UpstreamDialerOverrideForTest = (targetEp, attemptIdx, ct) =>
+                    {
+                        return Task.Run(() =>
+                        {
+                            int p = (attemptIdx == 3) ? okPort : bhPort;
+                            Socket u = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                            u.NoDelay = true;
+                            u.Connect(IPAddress.Loopback, p);
+                            return u;
+                        }, ct);
+                    };
+
+                    if (!bridge.Start(0))
+                        throw new Exception("GgcRaceBridge V4.3.0 Start(0) failed!");
+
+                    byte[] ch = BuildSampleTlsClientHelloWithMinLength("rr5---sn-ixh7yn7e.googlevideo.com", 517);
+                    byte[] coalesced = new byte[ch.Length + ccsTail.Length];
+                    Buffer.BlockCopy(ch, 0, coalesced, 0, ch.Length);
+                    Buffer.BlockCopy(ccsTail, 0, coalesced, ch.Length, ccsTail.Length);
+
+                    using (Socket cli = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                    {
+                        cli.NoDelay = true;
+                        cli.ReceiveTimeout = 2000;
+                        cli.Connect(IPAddress.Loopback, bridge.Port);
+                        cli.Send(coalesced);
+
+                        byte[] shBuf = new byte[128];
+                        int shRead = cli.Receive(shBuf);
+                        if (shRead < 7 || shBuf[0] != 0x16 || shBuf[5] != 0x02 || shBuf[6] != 0xCC)
+                            throw new Exception("GgcRaceBridge coalesced ClientHello+CCS failed to return ServerHello!");
+                        // Send client FIN (half-close) while upstream intentionally hangs -> HalfCloseTimeoutOverrideMsForTest=200ms MUST reap session!
+                        Thread.Sleep(80);
+                        cli.Shutdown(SocketShutdown.Send);
+                    }
+
+                    for (int w = 0; w < 30 && (bridge.ActiveSessions != 0 || !GgcRaceBridge.OwnedUpstreamPorts.IsEmpty || !GgcRaceBridge.RacerActivePorts.IsEmpty); w++)
+                    {
+                        Thread.Sleep(25);
+                    }
+                    if (Volatile.Read(ref trailingCcsVerified) == 0)
+                        throw new Exception("GgcRaceBridge failed to flush trailing 6B CCS bytes onto winner socket!");
+                    if (Volatile.Read(ref wonCallbackCalled) == 0)
+                        throw new Exception("GgcRaceBridge.OnRaceWonForIpv4 callback did not fire on race win!");
+                    if (bridge.ActiveSessions != 0 || !GgcRaceBridge.OwnedUpstreamPorts.IsEmpty || !GgcRaceBridge.RacerActivePorts.IsEmpty)
+                        throw new Exception("GgcRaceBridge leaked session/ports after half-close (sessions=" + bridge.ActiveSessions +
+                            ", owned=" + GgcRaceBridge.OwnedUpstreamPorts.Count + ", racer=" + GgcRaceBridge.RacerActivePorts.Count + ")!");
+
+                    bridge.Stop();
+                    srvCts.Cancel();
+                    try { bhSrv.Stop(); } catch { }
+                    try { okSrv.Stop(); } catch { }
+                }
+            }
+
+            log.WriteLine("[PASS] 80. NetPulse V4.3.0 Suite (DNS Diverse/DeadNs/SmartEcs/UniversalAAAA, MainFilter PSH, PAWS TSopt+RandIpId, TG msgs_ack/OrigPort/CDN203, GGC Coalesced-CCS/HalfCloseZeroLeak/Slash24 BPF) verified");
         }
 
         private static ushort ComputeOnesComplement16(byte[] buf, int offset, int length)

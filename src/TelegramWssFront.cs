@@ -107,8 +107,11 @@ namespace NetPulse.Bypass
         internal const int NonEuDcEdgeCooldownRepeatSec = 60;
         internal const int NonEuDcDeadCooldownSec = 20;
         internal const int DeepIdleHotFloorPerPrimaryDc = 0;
-        public const int ActiveBridgeSilentWriteDeadPeerMs = 3500;
-        public const int ActiveMediaBridgeSilentWriteDeadPeerMs = 6000;
+        public const int ActiveBridgeSilentWriteDeadPeerMs = 0;       // V4.3.0: disabled in production (never RST after one-way MTProto msgs_ack!)
+        public const int ActiveMediaBridgeSilentWriteDeadPeerMs = 0;  // V4.3.0: disabled in production (OS KeepAlive + native MTProto keepalive)
+        public const int DirectFallbackFirstByteTimeoutMs = 700;
+        public const int DirectHttpFallbackFirstByteTimeoutMs = 500;
+        public const int ActiveBridgeWatchdogPeriodMs = 2000;
 
         public static bool IsDeadDc135Candidate(int dcId)
         {
@@ -675,7 +678,13 @@ namespace NetPulse.Bypass
                     return true;
                 }
 
-                // Only patch bytes [60..61] when client sent 0 / out-of-range DC ID
+                // Preserve CDN DC IDs (e.g. 203, -203) intact without clobbering bytes [60..61]!
+                if (Math.Abs((int)rawDc) >= 200)
+                {
+                    return true;
+                }
+
+                // Only patch bytes [60..61] when client sent 0 / out-of-range non-CDN DC ID
                 short patchedDc = (short)(isMedia ? -effectiveDcId : effectiveDcId);
                 initBuf[60] = (byte)((patchedDc & 0xFF) ^ (keystream64[60] & 0xFF));
                 initBuf[61] = (byte)(((patchedDc >> 8) & 0xFF) ^ (keystream64[61] & 0xFF));
@@ -1229,139 +1238,194 @@ namespace NetPulse.Bypass
                 }
             };
 
-            {
-                CancellationToken raceToken = raceCts.Token;
-                int remaining = attemptCount;
+            CancellationToken raceToken = raceCts.Token;
+            int remaining = attemptCount;
 
-                for (int attempt = 0; attempt < attemptCount; attempt++)
+            Action<int> runAttempt = localAttempt =>
+            {
+                string ipToDial;
+                if (fastFailDc)
                 {
-                    int localAttempt = attempt;
-                    if (localAttempt > 0)
+                    ipToDial = (localAttempt == 2 && hasDistinctTertiary)
+                        ? tertiaryIp
+                        : ((localAttempt == 1 && hasDistinctSecondary) ? secondaryIp : primaryIp);
+                }
+                else
+                {
+                    ipToDial = (hasDistinctSecondary && localAttempt == 2) ? secondaryIp : primaryIp;
+                }
+                int attSynCount = IsPrimaryHealthyWssEdge(ipToDial)
+                    ? (localAttempt == 0 ? synAttempts : 2)
+                    : (fastFailDc ? NonEuDcSynAttempts : 2);
+                string spoofSni = WhitelistSpoofSnis.Length > 0
+                    ? WhitelistSpoofSnis[(Math.Abs(dcId) + localAttempt + (int)(Stopwatch.GetTimestamp() & 0xFF)) % WhitelistSpoofSnis.Length]
+                    : NextWhitelistSni();
+                string wssHost = (fastFailDc && candidateHosts.Length > 1 && localAttempt == 1 && !hasDistinctSecondary)
+                    ? candidateHosts[1]
+                    : candidateHosts[0];
+
+                Socket sock = null;
+                ushort port = 0;
+                SslStream ssl = null;
+                bool kept = false;
+                try
+                {
+                    if (winEvt.IsSet || raceToken.IsCancellationRequested) return;
+                    int httpStatus;
+                    bool tcpOk;
+                    ssl = TrySingleWssHandshake(ipToDial, wssHost, spoofSni,
+                        synTimeoutMs, attSynCount, tlsTimeoutMs,
+                        raceToken, onTrackSocket, onUntrackSocket,
+                        out sock, out port, out httpStatus, out tcpOk,
+                        secondSynStaggerMs);
+                    if (tcpOk) Interlocked.Exchange(ref tcpOkFlag, 1);
+
+                    if (ssl != null)
                     {
-                        int hedgeDelayMs = fastFailDc
-                            ? NonEuDcSynStaggerMs
-                            : (hasDistinctSecondary ? (localAttempt == 1 ? 180 : 380) : 380);
-                        try
+                        ClearEdgeCooldown(ipToDial);
+                        ClearDcWssDead(dcId);
+                        lock (lockObj)
                         {
-                            if (winEvt.Wait(hedgeDelayMs, raceToken))
+                            bool sockAlive = false;
+                            try { sockAlive = sock != null && sock.Connected; } catch { sockAlive = false; }
+                            if (winnerSsl == null && !raceToken.IsCancellationRequested && sockAlive)
                             {
-                                Interlocked.Add(ref remaining, -(attemptCount - localAttempt));
-                                break;
+                                winnerSsl = ssl;
+                                winnerSock = sock;
+                                winnerPort = port;
+                                winnerSni = spoofSni + " -> " + wssHost;
+                                winnerIp = ipToDial;
+                                kept = true;
+                                try { winEvt.Set(); } catch { }
+                                try { raceCts.Cancel(); } catch { }
                             }
                         }
-                        catch
-                        {
-                            Interlocked.Add(ref remaining, -(attemptCount - localAttempt));
-                            break;
-                        }
                     }
-
-                    Interlocked.Increment(ref sharedRefs);
-                    ThreadPool.QueueUserWorkItem(_ =>
+                    else if (!tcpOk && !raceToken.IsCancellationRequested)
                     {
-                        string ipToDial;
-                        if (fastFailDc)
+                        MarkEdgeCooldown(ipToDial, NonEuDcEdgeCooldownFirstSec);
+                    }
+                    else if (tcpOk && !raceToken.IsCancellationRequested)
+                    {
+                        if (fastFailDc && (httpStatus == 302 || httpStatus == 301 || httpStatus == 404))
                         {
-                            ipToDial = (localAttempt == 2 && hasDistinctTertiary)
-                                ? tertiaryIp
-                                : ((localAttempt == 1 && hasDistinctSecondary) ? secondaryIp : primaryIp);
+                            MarkDcWssRejected(dcId);
+                            try { winEvt.Set(); } catch { }
+                            try { raceCts.Cancel(); } catch { }
                         }
                         else
                         {
-                            ipToDial = (hasDistinctSecondary && localAttempt == 2) ? secondaryIp : primaryIp;
+                            DemoteBrokenPreferredEdge(dcId, ipToDial);
                         }
-                        int attSynCount = IsPrimaryHealthyWssEdge(ipToDial)
-                            ? (localAttempt == 0 ? synAttempts : 2)
-                            : (fastFailDc ? NonEuDcSynAttempts : 2);
-                        string spoofSni = WhitelistSpoofSnis.Length > 0
-                            ? WhitelistSpoofSnis[(Math.Abs(dcId) + localAttempt + (int)(Stopwatch.GetTimestamp() & 0xFF)) % WhitelistSpoofSnis.Length]
-                            : NextWhitelistSni();
-                        string wssHost = (fastFailDc && candidateHosts.Length > 1 && localAttempt == 1 && !hasDistinctSecondary)
-                            ? candidateHosts[1]
-                            : candidateHosts[0];
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (!kept)
+                    {
+                        try { ssl?.Dispose(); } catch { }
+                        try { sock?.Close(); } catch { }
+                        if (port != 0)
+                        {
+                            onUntrackSocket?.Invoke(port);
+                            ReleaseTrackedLocalPort(port);
+                        }
+                    }
+                    if (Interlocked.Decrement(ref remaining) <= 0)
+                    {
+                        try { winEvt.Set(); } catch { }
+                    }
+                }
+            };
 
-                        Socket sock = null;
-                        ushort port = 0;
-                        SslStream ssl = null;
-                        bool kept = false;
+            // V4.3.0 zero-starvation hedge: schedule delayed hedge waves on Timers (0 parked threads)
+            // and execute attempt 0 INLINE on the caller so a saturated ThreadPool NEVER self-deadlocks!
+            int hedgeCount = Math.Max(0, attemptCount - 1);
+            var hedgeTimers = new List<Timer>(hedgeCount);
+            int[] timerFired = new int[hedgeCount];
+            int raceDeadlineMs = Math.Min(timeoutMs, fastFailDc ? NonEuDcRaceWaitMs : 1250);
+            var raceSw = Stopwatch.StartNew();
+            int deadlineFired = 0;
+            Interlocked.Increment(ref sharedRefs);
+            Timer deadlineTimer = new Timer(_ =>
+            {
+                if (Interlocked.Exchange(ref deadlineFired, 1) != 0) return;
+                try
+                {
+                    try { winEvt.Set(); } catch { }
+                    try { raceCts.Cancel(); } catch { }
+                }
+                finally
+                {
+                    releaseRaceHandles();
+                }
+            }, null, raceDeadlineMs, Timeout.Infinite);
+            try
+            {
+                int cumulativeDelayMs = 0;
+                for (int attempt = 1; attempt < attemptCount; attempt++)
+                {
+                    int localAttempt = attempt;
+                    int timerIdx = attempt - 1;
+                    int hedgeDelayMs = fastFailDc
+                        ? NonEuDcSynStaggerMs
+                        : (hasDistinctSecondary ? (localAttempt == 1 ? 180 : 380) : 380);
+                    cumulativeDelayMs += hedgeDelayMs;
+                    Interlocked.Increment(ref sharedRefs);
+                    Timer ht = new Timer(_ =>
+                    {
+                        if (Interlocked.Exchange(ref timerFired[timerIdx], 1) != 0) return;
                         try
                         {
-                            if (winEvt.IsSet || raceToken.IsCancellationRequested) return;
-                            int httpStatus;
-                            bool tcpOk;
-                            ssl = TrySingleWssHandshake(ipToDial, wssHost, spoofSni,
-                                synTimeoutMs, attSynCount, tlsTimeoutMs,
-                                raceToken, onTrackSocket, onUntrackSocket,
-                                out sock, out port, out httpStatus, out tcpOk,
-                                secondSynStaggerMs);
-                            if (tcpOk) Interlocked.Exchange(ref tcpOkFlag, 1);
-
-                            if (ssl != null)
+                            if (!winEvt.IsSet && !raceToken.IsCancellationRequested)
                             {
-                                ClearEdgeCooldown(ipToDial);
-                                ClearDcWssDead(dcId);
-                                lock (lockObj)
-                                {
-                                    bool sockAlive = false;
-                                    try { sockAlive = sock != null && sock.Connected; } catch { sockAlive = false; }
-                                    if (winnerSsl == null && !raceToken.IsCancellationRequested && sockAlive)
-                                    {
-                                        winnerSsl = ssl;
-                                        winnerSock = sock;
-                                        winnerPort = port;
-                                        winnerSni = spoofSni + " -> " + wssHost;
-                                        winnerIp = ipToDial;
-                                        kept = true;
-                                        try { winEvt.Set(); } catch { }
-                                        try { raceCts.Cancel(); } catch { }
-                                    }
-                                }
+                                runAttempt(localAttempt);
                             }
-                            else if (!tcpOk && !raceToken.IsCancellationRequested)
-                            {
-                                MarkEdgeCooldown(ipToDial, NonEuDcEdgeCooldownFirstSec);
-                            }
-                            else if (tcpOk && !raceToken.IsCancellationRequested)
-                            {
-                                if (fastFailDc && (httpStatus == 302 || httpStatus == 301 || httpStatus == 404))
-                                {
-                                    MarkDcWssRejected(dcId);
-                                    try { winEvt.Set(); } catch { }
-                                    try { raceCts.Cancel(); } catch { }
-                                }
-                                else
-                                {
-                                    DemoteBrokenPreferredEdge(dcId, ipToDial);
-                                }
-                            }
-                        }
-                        catch { }
-                        finally
-                        {
-                            if (!kept)
-                            {
-                                try { ssl?.Dispose(); } catch { }
-                                try { sock?.Close(); } catch { }
-                                if (port != 0)
-                                {
-                                    onUntrackSocket?.Invoke(port);
-                                    ReleaseTrackedLocalPort(port);
-                                }
-                            }
-                            if (Interlocked.Decrement(ref remaining) <= 0)
+                            else if (Interlocked.Decrement(ref remaining) <= 0)
                             {
                                 try { winEvt.Set(); } catch { }
                             }
+                        }
+                        finally
+                        {
                             releaseRaceHandles();
                         }
-                    });
+                    }, null, cumulativeDelayMs, Timeout.Infinite);
+                    hedgeTimers.Add(ht);
                 }
 
-                try { winEvt.Wait(Math.Min(timeoutMs, fastFailDc ? NonEuDcRaceWaitMs : 1250), ct); } catch { }
+                // Attempt 0 runs INLINE right now — completes without waiting for ANY other ThreadPool worker!
+                runAttempt(0);
+
+                if (!winEvt.IsSet && !raceToken.IsCancellationRequested && Volatile.Read(ref remaining) > 0)
+                {
+                    int remainingWaitMs = Math.Max(0, raceDeadlineMs - (int)raceSw.ElapsedMilliseconds);
+                    if (remainingWaitMs > 0)
+                    {
+                        try { winEvt.Wait(remainingWaitMs, ct); } catch { }
+                    }
+                }
+            }
+            finally
+            {
+                try { deadlineTimer.Dispose(); } catch { }
+                if (Interlocked.Exchange(ref deadlineFired, 1) == 0)
+                {
+                    releaseRaceHandles();
+                }
                 try { winEvt.Set(); } catch { }
                 try { raceCts.Cancel(); } catch { }
+                for (int i = 0; i < hedgeTimers.Count; i++)
+                {
+                    try { hedgeTimers[i].Dispose(); } catch { }
+                    if (Interlocked.Exchange(ref timerFired[i], 1) == 0)
+                    {
+                        releaseRaceHandles();
+                    }
+                }
+                releaseRaceHandles();
             }
-            releaseRaceHandles();
 
             anyTcpConnected = (Volatile.Read(ref tcpOkFlag) != 0);
 
@@ -1385,14 +1449,14 @@ namespace NetPulse.Bypass
         /// </summary>
         public static class PrewarmedWsPool
         {
-            public const int MaxAgeMs = 45000;
-            public const int RefreshBeforeExpiryMs = 28000;
+            public const int MaxAgeMs = 70000;
+            public const int RefreshBeforeExpiryMs = 55000;
             public const int PoolKeepalivePingIntervalMs = 18000;
             public const int IdleBackoffThresholdMs = 300000;
-            public const int ActiveMaintenanceIntervalMs = 10000;
+            public const int ActiveMaintenanceIntervalMs = 20000;
             public const int IdleMaintenanceIntervalMs = 90000;
             public const int MaxPerBucket = 3;
-            public const int MaxTotalEntries = 8;
+            public const int MaxTotalEntries = 10;
             internal static readonly bool UseNonDestructivePoolMaintenance = true;
 
             private sealed class PooledWsEntry
@@ -1872,7 +1936,7 @@ namespace NetPulse.Bypass
             {
                 if (dcId != 2 && dcId != 4) return 0;
                 if (!tgRecentlyActive) return isMedia ? 0 : 1;
-                return isMedia ? 1 : 2;
+                return 2; // V4.3.0: DC2 chat=2, DC4 chat=2, DC2 media=2, DC4 media=2 (eliminates cold-dial storms!)
             }
 
             internal static int DesiredDeepIdleFloor(int dcId, bool isMedia)
@@ -2870,6 +2934,20 @@ namespace NetPulse.Bypass
             return s.Read(dst, offset, count);
         }
 
+        private static Task<int> ReadStreamWithStateAsync(Stream s, WsReadState state, byte[] dst, int offset, int count)
+        {
+            if (state != null && state.PendingInput != null && state.PendingCount > 0)
+            {
+                int take = Math.Min(count, state.PendingCount);
+                Buffer.BlockCopy(state.PendingInput, state.PendingOffset, dst, offset, take);
+                state.PendingOffset += take;
+                state.PendingCount -= take;
+                if (state.PendingCount == 0) state.PendingInput = null;
+                return Task.FromResult(take);
+            }
+            return s.ReadAsync(dst, offset, count);
+        }
+
         private static string ReadHttpLineBuffered(Stream s, byte[] rxBuf, ref int pos, ref int len)
         {
             var sb = new StringBuilder(96);
@@ -2978,9 +3056,9 @@ namespace NetPulse.Bypass
         public static void BridgeClientToWss(Socket clientSocket, Stream clientStream, SslStream wssStream,
             byte[] initialPayload, int initialLen, Action<long> onBytesTransferred)
         {
-            BridgeClientToWssCore(clientSocket, clientStream, wssStream, null, 0, 2, false,
+            BridgeClientToWssCoreAsync(clientSocket, clientStream, wssStream, null, 0, 2, false,
                 BypassProfile.SmartMultiSplit, false, false, initialPayload, initialLen,
-                PooledFirstServerByteWatchdogMs, onBytesTransferred);
+                PooledFirstServerByteWatchdogMs, onBytesTransferred).GetAwaiter().GetResult();
         }
 
         internal static void BridgeClientToWssWithFailover(Socket clientSocket, Stream clientStream,
@@ -2988,9 +3066,9 @@ namespace NetPulse.Bypass
             int dcId, bool isMedia, BypassProfile profile, bool allowOneShotFailover,
             byte[] initialPayload, int initialLen, Action<long> onBytesTransferred)
         {
-            BridgeClientToWssCore(clientSocket, clientStream, initialWss, initialWssSock, initialTrackedPort,
+            BridgeClientToWssCoreAsync(clientSocket, clientStream, initialWss, initialWssSock, initialTrackedPort,
                 dcId, isMedia, profile, allowOneShotFailover, true, initialPayload, initialLen,
-                PooledFirstServerByteWatchdogMs, onBytesTransferred);
+                PooledFirstServerByteWatchdogMs, onBytesTransferred).GetAwaiter().GetResult();
         }
 
         internal static void BridgeClientToWssWithFailover(Socket clientSocket, Stream clientStream,
@@ -2998,17 +3076,28 @@ namespace NetPulse.Bypass
             int dcId, bool isMedia, BypassProfile profile, bool allowOneShotFailover,
             byte[] initialPayload, int initialLen, int firstReplyWatchdogMs, Action<long> onBytesTransferred)
         {
-            BridgeClientToWssCore(clientSocket, clientStream, initialWss, initialWssSock, initialTrackedPort,
+            BridgeClientToWssCoreAsync(clientSocket, clientStream, initialWss, initialWssSock, initialTrackedPort,
                 dcId, isMedia, profile, allowOneShotFailover, true, initialPayload, initialLen,
-                firstReplyWatchdogMs > 0 ? firstReplyWatchdogMs : PooledFirstServerByteWatchdogMs, onBytesTransferred);
+                firstReplyWatchdogMs > 0 ? firstReplyWatchdogMs : PooledFirstServerByteWatchdogMs, onBytesTransferred).GetAwaiter().GetResult();
         }
 
-        private static void BridgeClientToWssCore(Socket clientSocket, Stream clientStream,
+        internal static Task BridgeClientToWssWithFailoverAsync(Socket clientSocket, Stream clientStream,
+            SslStream initialWss, Socket initialWssSock, ushort initialTrackedPort,
+            int dcId, bool isMedia, BypassProfile profile, bool allowOneShotFailover,
+            byte[] initialPayload, int initialLen, Action<long> onBytesTransferred)
+        {
+            return BridgeClientToWssCoreAsync(clientSocket, clientStream, initialWss, initialWssSock, initialTrackedPort,
+                dcId, isMedia, profile, allowOneShotFailover, true, initialPayload, initialLen,
+                PooledFirstServerByteWatchdogMs, onBytesTransferred);
+        }
+
+        private static async Task BridgeClientToWssCoreAsync(Socket clientSocket, Stream clientStream,
             SslStream initialWss, Socket initialWssSock, ushort initialTrackedPort,
             int dcId, bool isMedia, BypassProfile profile, bool allowOneShotFailover, bool ownsUpstreamLifetime,
             byte[] initialPayload, int initialLen, int firstReplyWatchdogMs, Action<long> onBytesTransferred)
         {
             var writeLock = new SemaphoreSlim(1, 1);
+            var failoverLock = new SemaphoreSlim(1, 1);
             var readState = new WsReadState();
             AttachPendingLeftover(initialWss, readState);
             int teardownStarted = 0;
@@ -3024,7 +3113,6 @@ namespace NetPulse.Bypass
             bool canFailover = allowOneShotFailover;
             bool clientReadEndedOrErrored = false;
             MemoryStream preServerReplay = allowOneShotFailover ? new MemoryStream(1024) : null;
-            object failoverLock = new object();
             object replayLock = new object();
             Timer pooledReplyWatchdog = null;
             int firstByteWatchdogArmed = 0;
@@ -3064,6 +3152,7 @@ namespace NetPulse.Bypass
                         if (Interlocked.Read(ref serverPayloadBytes) != 0) return;
                         if (Volatile.Read(ref teardownStarted) != 0 || clientReadEndedOrErrored) return;
                         if (!ReferenceEquals(Volatile.Read(ref activeWss), armedWss)) return;
+                        // .NET 4.8 ignores CancellationToken on ReadAsync; closing socket/stream aborts pending read immediately.
                         try { armedSock?.Close(); } catch { }
                         try { armedWss?.Close(); } catch { }
                     }
@@ -3097,18 +3186,19 @@ namespace NetPulse.Bypass
             long lastClientWriteUtcTicks = initialLen > 0 ? lastBridgeActivityUtcTicks : 0L;
             long firstUnansweredClientWriteUtcTicks = initialLen > 0 ? lastBridgeActivityUtcTicks : 0L;
 
-            Func<SslStream, bool> tryFailoverWss = (failedWss) =>
+            Func<SslStream, Task<bool>> tryFailoverWssAsync = async (failedWss) =>
             {
-                lock (failoverLock)
+                await failoverLock.WaitAsync().ConfigureAwait(false);
+                try
                 {
+                    if (!ReferenceEquals(Volatile.Read(ref activeWss), failedWss))
+                    {
+                        return Volatile.Read(ref teardownStarted) == 0 && !clientReadEndedOrErrored;
+                    }
                     if (!canFailover || Interlocked.Read(ref serverPayloadBytes) > 0 ||
                         clientReadEndedOrErrored || Volatile.Read(ref teardownStarted) != 0)
                     {
                         return false;
-                    }
-                    if (!ReferenceEquals(Volatile.Read(ref activeWss), failedWss))
-                    {
-                        return true;
                     }
                     canFailover = false;
                     disarmWatchdog();
@@ -3152,7 +3242,7 @@ namespace NetPulse.Bypass
                     AttachPendingLeftover(newWss, readState);
                     bool swapped = false;
                     bool hasExtra = false;
-                    writeLock.Wait();
+                    await writeLock.WaitAsync().ConfigureAwait(false);
                     try
                     {
                         if (Volatile.Read(ref teardownStarted) != 0 || clientReadEndedOrErrored)
@@ -3190,23 +3280,28 @@ namespace NetPulse.Bypass
                         hasExtra = extraReplay != null && extraReplay.Length > 0;
                         if (initialLen >= 64)
                         {
-                            WriteMaskedWsFrameZeroAllocUnlocked(newWss, 0x02, initialPayload, 0, 64, true,
-                                txFrameBuf, entropyPool, ref entropyPos, initialLen == 64 && !hasExtra);
+                            int encLen1 = PrepareMaskedWsFrameZeroAlloc(0x02, initialPayload, 0, 64, true, txFrameBuf, entropyPool, ref entropyPos);
+                            await newWss.WriteAsync(txFrameBuf, 0, encLen1).ConfigureAwait(false);
+                            if (initialLen == 64 && !hasExtra)
+                                await newWss.FlushAsync().ConfigureAwait(false);
                             if (initialLen > 64)
                             {
-                                WriteMaskedWsFrameZeroAllocUnlocked(newWss, 0x02, initialPayload, 64, initialLen - 64, true,
-                                    txFrameBuf, entropyPool, ref entropyPos, !hasExtra);
+                                int encLen2 = PrepareMaskedWsFrameZeroAlloc(0x02, initialPayload, 64, initialLen - 64, true, txFrameBuf, entropyPool, ref entropyPos);
+                                await newWss.WriteAsync(txFrameBuf, 0, encLen2).ConfigureAwait(false);
+                                if (!hasExtra) await newWss.FlushAsync().ConfigureAwait(false);
                             }
                         }
                         else if (initialLen > 0)
                         {
-                            WriteMaskedWsFrameZeroAllocUnlocked(newWss, 0x02, initialPayload, 0, initialLen, true,
-                                txFrameBuf, entropyPool, ref entropyPos, !hasExtra);
+                            int encLen = PrepareMaskedWsFrameZeroAlloc(0x02, initialPayload, 0, initialLen, true, txFrameBuf, entropyPool, ref entropyPos);
+                            await newWss.WriteAsync(txFrameBuf, 0, encLen).ConfigureAwait(false);
+                            if (!hasExtra) await newWss.FlushAsync().ConfigureAwait(false);
                         }
                         if (hasExtra)
                         {
-                            WriteMaskedWsFrameZeroAllocUnlocked(newWss, 0x02, extraReplay, 0, extraReplay.Length, true,
-                                txFrameBuf, entropyPool, ref entropyPos, true);
+                            int encExtra = PrepareMaskedWsFrameZeroAlloc(0x02, extraReplay, 0, extraReplay.Length, true, txFrameBuf, entropyPool, ref entropyPos);
+                            await newWss.WriteAsync(txFrameBuf, 0, encExtra).ConfigureAwait(false);
+                            await newWss.FlushAsync().ConfigureAwait(false);
                         }
                         swapped = true;
                     }
@@ -3232,6 +3327,10 @@ namespace NetPulse.Bypass
                     }
                     return false;
                 }
+                finally
+                {
+                    failoverLock.Release();
+                }
             };
 
             try
@@ -3241,27 +3340,49 @@ namespace NetPulse.Bypass
                 {
                     if (initialLen >= 64)
                     {
-                        WriteMaskedWsFrameZeroAlloc(firstWss, writeLock, 0x02, initialPayload, 0, 64, true,
-                            txFrameBuf, entropyPool, ref entropyPos, initialLen == 64);
-                        if (initialLen > 64)
+                        await writeLock.WaitAsync().ConfigureAwait(false);
+                        try
                         {
-                            WriteMaskedWsFrameZeroAlloc(firstWss, writeLock, 0x02, initialPayload, 64, initialLen - 64, true,
-                                txFrameBuf, entropyPool, ref entropyPos, true);
+                            int encLen1 = PrepareMaskedWsFrameZeroAlloc(0x02, initialPayload, 0, 64, true, txFrameBuf, entropyPool, ref entropyPos);
+                            await firstWss.WriteAsync(txFrameBuf, 0, encLen1).ConfigureAwait(false);
+                            if (initialLen == 64)
+                            {
+                                await firstWss.FlushAsync().ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                int encLen2 = PrepareMaskedWsFrameZeroAlloc(0x02, initialPayload, 64, initialLen - 64, true, txFrameBuf, entropyPool, ref entropyPos);
+                                await firstWss.WriteAsync(txFrameBuf, 0, encLen2).ConfigureAwait(false);
+                                await firstWss.FlushAsync().ConfigureAwait(false);
+                            }
+                        }
+                        finally
+                        {
+                            writeLock.Release();
                         }
                         armFirstServerByteWatchdog();
                         onBytesTransferred?.Invoke(initialLen);
                     }
                     else if (initialLen > 0)
                     {
-                        WriteMaskedWsFrameZeroAlloc(firstWss, writeLock, 0x02, initialPayload, 0, initialLen, true,
-                            txFrameBuf, entropyPool, ref entropyPos, true);
+                        await writeLock.WaitAsync().ConfigureAwait(false);
+                        try
+                        {
+                            int encLen = PrepareMaskedWsFrameZeroAlloc(0x02, initialPayload, 0, initialLen, true, txFrameBuf, entropyPool, ref entropyPos);
+                            await firstWss.WriteAsync(txFrameBuf, 0, encLen).ConfigureAwait(false);
+                            await firstWss.FlushAsync().ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            writeLock.Release();
+                        }
                         armFirstServerByteWatchdog();
                         onBytesTransferred?.Invoke(initialLen);
                     }
                 }
                 catch
                 {
-                    if (!tryFailoverWss(firstWss))
+                    if (!await tryFailoverWssAsync(firstWss).ConfigureAwait(false))
                     {
                         throw;
                     }
@@ -3298,26 +3419,24 @@ namespace NetPulse.Bypass
                     try { initialWss.Close(); } catch { }
                 }
                 try { writeLock.Dispose(); } catch { }
+                try { failoverLock.Dispose(); } catch { }
                 return;
             }
 
-            var clientUploadDone = new ManualResetEventSlim(false);
-            int sharedResourceRefs = 2; // 1 for upload worker + 1 for main read loop
             long bridgeId = Interlocked.Increment(ref _nextBridgeId);
             _activeBridgeTeardowns[bridgeId] = () => triggerTeardown(true);
 
-            bool useExtendedDeadPeerMs = isMedia || IsDeadDc135Candidate(dcId) || Volatile.Read(ref activeWssSock) == null;
-            int defaultSilentWriteDeadPeerMs = useExtendedDeadPeerMs
-                ? ActiveMediaBridgeSilentWriteDeadPeerMs
-                : ActiveBridgeSilentWriteDeadPeerMs;
+            // V4.3.0: Silent-write hard-RST is DISABLED in production (ActiveBridgeSilentWriteDeadPeerMs == 0)
+            // because MTProto clients send one-way msgs_ack packets with no server reply!
+            // Keep ActiveBridgeSilentWriteDeadPeerMsForTest hook active ONLY when a unit test explicitly sets > 0.
             int silentWriteDeadPeerMs = ActiveBridgeSilentWriteDeadPeerMsForTest > 0
                 ? ActiveBridgeSilentWriteDeadPeerMsForTest
-                : defaultSilentWriteDeadPeerMs;
+                : 0;
             int watchdogPeriodMs = ActiveBridgeWatchdogPeriodMsForTest > 0
                 ? Math.Max(40, ActiveBridgeWatchdogPeriodMsForTest)
                 : (ActiveBridgeSilentWriteDeadPeerMsForTest > 0
                     ? Math.Min(500, Math.Max(40, ActiveBridgeSilentWriteDeadPeerMsForTest / 3))
-                    : 500);
+                    : ActiveBridgeWatchdogPeriodMs);
             int pingIntervalMs = ActiveBridgePingIntervalMsForTest > 0
                 ? ActiveBridgePingIntervalMsForTest
                 : KeepalivePingIntervalMs;
@@ -3330,7 +3449,9 @@ namespace NetPulse.Bypass
             long pingIntervalTicks = TimeSpan.FromMilliseconds(pingIntervalMs).Ticks;
             long pongTimeoutTicks = TimeSpan.FromMilliseconds(pongTimeoutMs).Ticks;
             long unansweredWritePingTicks = TimeSpan.FromMilliseconds(unansweredWritePingMs).Ticks;
-            long silentWriteDeadPeerTicks = TimeSpan.FromMilliseconds(silentWriteDeadPeerMs).Ticks;
+            long silentWriteDeadPeerTicks = silentWriteDeadPeerMs > 0
+                ? TimeSpan.FromMilliseconds(silentWriteDeadPeerMs).Ticks
+                : 0L;
             long activeReplyPongTimeoutTicks = ActiveBridgePongTimeoutMsForTest > 0
                 ? pongTimeoutTicks
                 : Math.Min(pongTimeoutTicks, TimeSpan.FromSeconds(10).Ticks);
@@ -3377,7 +3498,7 @@ namespace NetPulse.Bypass
                     }
                     bool allowClientWsPing = ShouldSendClientInitiatedWsPing(ActiveBridgePingIntervalMsForTest);
 
-                    // 1. If a liveness Ping is already pending and NO server frame/Pong arrived in time -> dead upstream!
+                    // 1. If a liveness Ping is already pending (test override) and NO server frame/Pong arrived in time -> dead upstream!
                     if (pendingPingTicks != 0)
                     {
                         long limitTicks = clientWaitingForReply ? activeReplyPongTimeoutTicks : pongTimeoutTicks;
@@ -3419,11 +3540,11 @@ namespace NetPulse.Bypass
                             }
                         }
                     }
-                    // 2b. Production half-open bridge recovery (allowClientWsPing == false) for BOTH chat (3.5s) & media (6.0s):
-                    //     When Telegram client wrote payload and zero server frames arrived for >= silentWriteDeadPeerMs
-                    //     (anchored to first unanswered write so client retries never delay recovery), fast-RST the wedged
-                    //     upstream so Telegram Desktop reconnects instantaneously onto a hot pooled WSS socket.
+                    // 2b. Test-only silent-write watchdog hook (silentWriteDeadPeerTicks == 0 in production!).
+                    //     Live Telegram sessions rely on OS TCP KeepAlive (5s/1s, cnt=2), SelectError polling,
+                    //     800ms pooled first-server-byte watchdog, and Telegram's native MTProto ping_delay_disconnect.
                     else if (!allowClientWsPing &&
+                             silentWriteDeadPeerTicks > 0 &&
                              !clientReadEndedOrErrored &&
                              (Interlocked.Read(ref serverPayloadBytes) > 0 || !canFailover) &&
                              unansweredSinceTicks != 0 &&
@@ -3435,7 +3556,7 @@ namespace NetPulse.Bypass
                     }
 
                     // 3. Hard total-idle cap (30 min completely silent on both ends) prevents zombie sockets over days of uptime
-                    //    while never prematurely dropping healthy idle Telegram Desktop chat sessions every 10 minutes!
+                    //    while never prematurely dropping healthy idle Telegram Desktop chat sessions!
                     if (idleTicks >= TimeSpan.FromMinutes(30).Ticks)
                     {
                         triggerTeardown(false);
@@ -3448,14 +3569,15 @@ namespace NetPulse.Bypass
                 }
             }, null, watchdogPeriodMs, watchdogPeriodMs);
 
-            ThreadPool.QueueUserWorkItem(_ =>
+            // V4.3.0: 100% Async IOCP upload loop (0 pinned ThreadPool threads per active Telegram bridge!)
+            Func<Task> runUploadAsync = async () =>
             {
                 byte[] buf = RentWsBuffer();
                 bool uploadError = false;
                 try
                 {
                     int n;
-                    while ((n = clientStream.Read(buf, 0, buf.Length)) > 0)
+                    while ((n = await clientStream.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false)) > 0)
                     {
                         long writeNowTicks = DateTime.UtcNow.Ticks;
                         Interlocked.Exchange(ref lastBridgeActivityUtcTicks, writeNowTicks);
@@ -3471,7 +3593,7 @@ namespace NetPulse.Bypass
                         {
                             int avail = Math.Min(buf.Length - n, clientSocket.Available);
                             if (avail <= 0) break;
-                            int more = clientStream.Read(buf, n, avail);
+                            int more = await clientStream.ReadAsync(buf, n, avail).ConfigureAwait(false);
                             if (more <= 0) break;
                             n += more;
                         }
@@ -3482,7 +3604,7 @@ namespace NetPulse.Bypass
                             SslStream targetWss = null;
                             bool recordedReplay = false;
                             bool lockHeld = false;
-                            writeLock.Wait();
+                            await writeLock.WaitAsync().ConfigureAwait(false);
                             lockHeld = true;
                             try
                             {
@@ -3511,8 +3633,9 @@ namespace NetPulse.Bypass
                                         }
                                     }
                                 }
-                                WriteMaskedWsFrameZeroAllocUnlocked(targetWss, 0x02, buf, 0, n, true,
-                                    frameSnapshot, entropyPool, ref entropyPos, shouldFlush);
+                                int encLen = PrepareMaskedWsFrameZeroAlloc(0x02, buf, 0, n, true, frameSnapshot, entropyPool, ref entropyPos);
+                                await targetWss.WriteAsync(frameSnapshot, 0, encLen).ConfigureAwait(false);
+                                if (shouldFlush) await targetWss.FlushAsync().ConfigureAwait(false);
                                 armFirstServerByteWatchdog();
                                 break;
                             }
@@ -3523,13 +3646,13 @@ namespace NetPulse.Bypass
                                     writeLock.Release();
                                     lockHeld = false;
                                 }
-                                if (!tryFailoverWss(targetWss))
+                                if (!await tryFailoverWssAsync(targetWss).ConfigureAwait(false))
                                 {
                                     throw;
                                 }
                                 if (recordedReplay)
                                 {
-                                    // tryFailoverWss already replayed extraReplay including this chunk!
+                                    // tryFailoverWssAsync already replayed extraReplay including this chunk!
                                     break;
                                 }
                                 continue;
@@ -3552,7 +3675,7 @@ namespace NetPulse.Bypass
                         SslStream eofWss = Volatile.Read(ref activeWss);
                         if (eofWss != null)
                         {
-                            TryWriteMaskedWsFrameWithTimeout(eofWss, writeLock, 0x08, Array.Empty<byte>(), 0, 0, true, 500);
+                            await TryWriteMaskedWsFrameAsync(eofWss, writeLock, 0x08, Array.Empty<byte>(), 0, 0, true, 500).ConfigureAwait(false);
                         }
                     }
                     catch { }
@@ -3567,16 +3690,10 @@ namespace NetPulse.Bypass
                     ReturnWsBuffer(buf);
                     // On clean client FIN half-close, keep wssStream open so remaining server frames drain cleanly!
                     if (uploadError) triggerTeardown(false);
-                    try { clientUploadDone.Set(); } catch { }
-                    if (Interlocked.Decrement(ref sharedResourceRefs) == 0)
-                    {
-                        byte[] retBuf = Interlocked.Exchange(ref txFrameBuf, null);
-                        ReturnWsFrameBuffer(retBuf);
-                        try { clientUploadDone.Dispose(); } catch { }
-                        try { writeLock.Dispose(); } catch { }
-                    }
                 }
-            });
+            };
+
+            Task uploadTask = runUploadAsync();
 
             try
             {
@@ -3586,7 +3703,7 @@ namespace NetPulse.Bypass
                     bool ok;
                     try
                     {
-                        ok = ReadWsFrameToClient(curWss, curWss, writeLock, clientStream, readState, b =>
+                        ok = await ReadWsFrameToClientAsync(curWss, curWss, writeLock, clientStream, readState, b =>
                         {
                             long rxNowTicks = DateTime.UtcNow.Ticks;
                             Interlocked.Exchange(ref lastBridgeActivityUtcTicks, rxNowTicks);
@@ -3603,7 +3720,7 @@ namespace NetPulse.Bypass
                                 disposeReplay();
                             }
                             onBytesTransferred?.Invoke(b);
-                        });
+                        }).ConfigureAwait(false);
                     }
                     catch
                     {
@@ -3611,7 +3728,8 @@ namespace NetPulse.Bypass
                     }
 
                     if (ok) continue;
-                    if (Interlocked.Read(ref serverPayloadBytes) == 0 && tryFailoverWss(curWss))
+                    if (Interlocked.Read(ref serverPayloadBytes) == 0 &&
+                        await tryFailoverWssAsync(curWss).ConfigureAwait(false))
                     {
                         continue;
                     }
@@ -3630,7 +3748,7 @@ namespace NetPulse.Bypass
                 try { wdDone?.Dispose(); } catch { }
                 disposeReplay();
 
-                // Cleanly propagate upstream drop/close to Telegram.exe
+                // Cleanly propagate upstream drop/close to Telegram.exe (aborts pending .NET 4.8 ReadAsync!)
                 if (clientSocket != null)
                 {
                     AbortSocketQuietly(clientSocket, false);
@@ -3646,13 +3764,28 @@ namespace NetPulse.Bypass
                     try { Volatile.Read(ref activeWssSock)?.Close(); } catch { }
                     if (activeTrackedPort != 0) ReleaseTrackedLocalPort(activeTrackedPort);
                 }
-                try { clientUploadDone.Wait(1500); } catch { }
-                if (Interlocked.Decrement(ref sharedResourceRefs) == 0)
+                try
+                {
+                    await Task.WhenAny(uploadTask, Task.Delay(1500)).ConfigureAwait(false);
+                }
+                catch { }
+                if (uploadTask.IsCompleted)
                 {
                     byte[] retBuf = Interlocked.Exchange(ref txFrameBuf, null);
                     ReturnWsFrameBuffer(retBuf);
-                    try { clientUploadDone.Dispose(); } catch { }
                     try { writeLock.Dispose(); } catch { }
+                    try { failoverLock.Dispose(); } catch { }
+                }
+                else
+                {
+                    // Defer buffer/lock cleanup until uploadTask exits cleanly on socket close
+                    var deferredDispose = uploadTask.ContinueWith(_ =>
+                    {
+                        byte[] retBuf = Interlocked.Exchange(ref txFrameBuf, null);
+                        ReturnWsFrameBuffer(retBuf);
+                        try { writeLock.Dispose(); } catch { }
+                        try { failoverLock.Dispose(); } catch { }
+                    }, TaskContinuationOptions.ExecuteSynchronously);
                 }
             }
         }
@@ -3743,6 +3876,48 @@ namespace NetPulse.Bypass
                     try { writeLock.Release(); } catch { }
                 }
             }
+        }
+
+        private static async Task<bool> TryWriteMaskedWsFrameAsync(Stream wsOut, SemaphoreSlim writeLock, byte opcode,
+            byte[] payload, int offset, int length, bool fin, int lockTimeoutMs)
+        {
+            if (wsOut == null || writeLock == null) return false;
+            byte[] frame = BuildMaskedWsFrameBytes(opcode, payload, offset, length, fin);
+            bool acquired = false;
+            try
+            {
+                acquired = await writeLock.WaitAsync(lockTimeoutMs).ConfigureAwait(false);
+                if (!acquired) return false;
+                await wsOut.WriteAsync(frame, 0, frame.Length).ConfigureAwait(false);
+                await wsOut.FlushAsync().ConfigureAwait(false);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (acquired)
+                {
+                    try { writeLock.Release(); } catch { }
+                }
+            }
+        }
+
+        private static int PrepareMaskedWsFrameZeroAlloc(byte opcode, byte[] payload, int offset, int length, bool fin,
+            byte[] frameBuf, byte[] entropyPool, ref int entropyPos)
+        {
+            if (entropyPos + 4 > entropyPool.Length)
+            {
+                SharedRng.GetBytes(entropyPool);
+                entropyPos = 0;
+            }
+            byte m0 = entropyPool[entropyPos++];
+            byte m1 = entropyPool[entropyPos++];
+            byte m2 = entropyPool[entropyPos++];
+            byte m3 = entropyPool[entropyPos++];
+            return EncodeMaskedWsFrame(frameBuf, opcode, payload, offset, length, fin, m0, m1, m2, m3);
         }
 
         private static void WriteMaskedWsFrameZeroAlloc(Stream wsOut, SemaphoreSlim writeLock, byte opcode,
@@ -4033,6 +4208,194 @@ namespace NetPulse.Bypass
                 {
                     clientOut.Flush();
                 }
+            }
+            return true;
+        }
+
+        internal static async Task<bool> ReadWsFrameToClientAsync(Stream wsIn, Stream wsOut, SemaphoreSlim wsWriteLock,
+            Stream clientOut, WsReadState state, Action<long> onBytes)
+        {
+            byte[] hdr = state.HeaderScratch;
+            if (!await ReadExactIntoAsync(wsIn, hdr, 0, 2, state).ConfigureAwait(false))
+                return false;
+
+            bool fin = (hdr[0] & 0x80) != 0;
+            int opcode = hdr[0] & 0x0F;
+            bool masked = (hdr[1] & 0x80) != 0;
+            ulong len = (ulong)(hdr[1] & 0x7F);
+
+            if (len == 126)
+            {
+                if (!await ReadExactIntoAsync(wsIn, hdr, 2, 2, state).ConfigureAwait(false)) return false;
+                len = (ulong)(((hdr[2] & 0xFF) << 8) | (hdr[3] & 0xFF));
+            }
+            else if (len == 127)
+            {
+                if (!await ReadExactIntoAsync(wsIn, hdr, 2, 8, state).ConfigureAwait(false)) return false;
+                if ((hdr[2] & 0x80) != 0) return false; // RFC 6455: MSB must be 0
+                len = 0;
+                for (int i = 0; i < 8; i++)
+                {
+                    len = (len << 8) | hdr[2 + i];
+                }
+                Interlocked.Increment(ref state.Large64BitFramesRead);
+            }
+
+            byte m0 = 0, m1 = 0, m2 = 0, m3 = 0;
+            if (masked)
+            {
+                if (!await ReadExactIntoAsync(wsIn, hdr, 10, 4, state).ConfigureAwait(false)) return false;
+                m0 = hdr[10]; m1 = hdr[11]; m2 = hdr[12]; m3 = hdr[13];
+            }
+
+            Interlocked.Exchange(ref state.LastServerActivityTicks, DateTime.UtcNow.Ticks);
+            Interlocked.Exchange(ref state.PendingPingSentTicks, 0);
+
+            if (opcode == 0x08) // Close
+            {
+                if (len > 0 && len <= 125)
+                {
+                    byte[] closePayload = new byte[(int)len];
+                    await ReadExactIntoAsync(wsIn, closePayload, 0, closePayload.Length, state).ConfigureAwait(false);
+                }
+                if (wsOut != null)
+                {
+                    try
+                    {
+                        if (wsWriteLock != null)
+                            await TryWriteMaskedWsFrameAsync(wsOut, wsWriteLock, 0x08, Array.Empty<byte>(), 0, 0, true, 500).ConfigureAwait(false);
+                        else
+                        {
+                            byte[] closeFrame = BuildMaskedWsFrameBytes(0x08, Array.Empty<byte>(), 0, 0, true);
+                            await wsOut.WriteAsync(closeFrame, 0, closeFrame.Length).ConfigureAwait(false);
+                            await wsOut.FlushAsync().ConfigureAwait(false);
+                        }
+                    }
+                    catch { }
+                }
+                return false;
+            }
+
+            if (opcode == 0x09) // Ping -> Immediate Masked Pong (0x0A) with exact payload
+            {
+                int pingLen = (int)Math.Min(len, 125UL);
+                byte[] pingPayload = pingLen > 0 ? new byte[pingLen] : Array.Empty<byte>();
+                if (pingLen > 0 && !await ReadExactIntoAsync(wsIn, pingPayload, 0, pingLen, state).ConfigureAwait(false))
+                    return false;
+                if (len > (ulong)pingLen && !await SkipBytesAsync(wsIn, len - (ulong)pingLen, state.IoBuffer, state).ConfigureAwait(false))
+                    return false;
+
+                if (masked)
+                {
+                    XorMaskCopy(pingPayload, 0, pingPayload, 0, pingPayload.Length, m0, m1, m2, m3);
+                }
+
+                if (wsOut != null)
+                {
+                    if (wsWriteLock != null)
+                    {
+                        await TryWriteMaskedWsFrameAsync(wsOut, wsWriteLock, 0x0A, pingPayload, 0, pingPayload.Length, true, 1200).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        byte[] pongFrame = BuildMaskedWsFrameBytes(0x0A, pingPayload, 0, pingPayload.Length, true);
+                        await wsOut.WriteAsync(pongFrame, 0, pongFrame.Length).ConfigureAwait(false);
+                        await wsOut.FlushAsync().ConfigureAwait(false);
+                    }
+                }
+                Interlocked.Increment(ref state.PingsReplied);
+                return true;
+            }
+
+            if (opcode == 0x0A) // Pong -> Keepalive confirmed!
+            {
+                if (len > 0 && !await SkipBytesAsync(wsIn, len, state.IoBuffer, state).ConfigureAwait(false))
+                    return false;
+                Interlocked.Increment(ref state.PongsReceived);
+                return true;
+            }
+
+            bool isDataOrCont = (opcode == 0x02 || opcode == 0x01 || opcode == 0x00);
+            if (!isDataOrCont)
+            {
+                return len == 0 || await SkipBytesAsync(wsIn, len, state.IoBuffer, state).ConfigureAwait(false);
+            }
+
+            if (opcode == 0x02 || opcode == 0x01)
+            {
+                state.FragmentedOpcode = opcode;
+                state.InFragmentedMessage = !fin;
+            }
+            else if (opcode == 0x00)
+            {
+                Interlocked.Increment(ref state.ContinuationFramesRead);
+                if (fin)
+                {
+                    state.InFragmentedMessage = false;
+                }
+            }
+
+            ulong remaining = len;
+            ulong maskPos = 0;
+            byte[] ioBuf = state.IoBuffer;
+
+            while (remaining > 0)
+            {
+                int chunk = (int)Math.Min((ulong)ioBuf.Length, remaining);
+                int r = await ReadStreamWithStateAsync(wsIn, state, ioBuf, 0, chunk).ConfigureAwait(false);
+                if (r <= 0) return false;
+
+                if (masked)
+                {
+                    int rot = (int)(maskPos & 3UL);
+                    byte rm0 = rot == 0 ? m0 : (rot == 1 ? m1 : (rot == 2 ? m2 : m3));
+                    byte rm1 = rot == 0 ? m1 : (rot == 1 ? m2 : (rot == 2 ? m3 : m0));
+                    byte rm2 = rot == 0 ? m2 : (rot == 1 ? m3 : (rot == 2 ? m0 : m1));
+                    byte rm3 = rot == 0 ? m3 : (rot == 1 ? m0 : (rot == 2 ? m1 : m2));
+                    XorMaskCopy(ioBuf, 0, ioBuf, 0, r, rm0, rm1, rm2, rm3);
+                    maskPos += (ulong)r;
+                }
+
+                await clientOut.WriteAsync(ioBuf, 0, r).ConfigureAwait(false);
+                remaining -= (ulong)r;
+                Interlocked.Exchange(ref state.LastServerActivityTicks, DateTime.UtcNow.Ticks);
+                Interlocked.Exchange(ref state.PendingPingSentTicks, 0);
+                onBytes?.Invoke(r);
+            }
+
+            if (len > 0)
+            {
+                Interlocked.Exchange(ref state.LastServerActivityTicks, DateTime.UtcNow.Ticks);
+                Interlocked.Exchange(ref state.PendingPingSentTicks, 0);
+                if (!(clientOut is NetworkStream))
+                {
+                    await clientOut.FlushAsync().ConfigureAwait(false);
+                }
+            }
+            return true;
+        }
+
+        private static async Task<bool> ReadExactIntoAsync(Stream s, byte[] buf, int offset, int count, WsReadState state = null)
+        {
+            int got = 0;
+            while (got < count)
+            {
+                int r = await ReadStreamWithStateAsync(s, state, buf, offset + got, count - got).ConfigureAwait(false);
+                if (r <= 0) return false;
+                got += r;
+            }
+            return true;
+        }
+
+        private static async Task<bool> SkipBytesAsync(Stream s, ulong count, byte[] scratch, WsReadState state = null)
+        {
+            ulong rem = count;
+            while (rem > 0)
+            {
+                int chunk = (int)Math.Min((ulong)scratch.Length, rem);
+                int r = await ReadStreamWithStateAsync(s, state, scratch, 0, chunk).ConfigureAwait(false);
+                if (r <= 0) return false;
+                rem -= (ulong)r;
             }
             return true;
         }
@@ -4484,7 +4847,97 @@ namespace NetPulse.Bypass
                    string.Equals(edgeIp, "149.154.167.220", StringComparison.Ordinal);
         }
 
+        internal static bool ShouldSkipDirectMtprotoFallback(int dcId)
+        {
+            // On DC2/DC4 while primary EU WSS edge 149.154.167.220 is reachable/healthy, direct MTProto
+            // TCP completes SYN->SYN+ACK then gets silently TSPU-blackholed forever. Fail-fast RST instead!
+            if (dcId == 2 || dcId == 4)
+            {
+                return !IsEdgeOnCooldown("149.154.167.220") && !IsDcWssDead(dcId);
+            }
+            return false;
+        }
+
+        private static async Task<int> ReadWithTimeoutAsync(Stream stream, Socket sock, byte[] buf, int offset, int count, int timeoutMs)
+        {
+            if (timeoutMs <= 0)
+            {
+                return await stream.ReadAsync(buf, offset, count).ConfigureAwait(false);
+            }
+            int timedOut = 0;
+            using (var timer = new Timer(_ =>
+            {
+                if (Interlocked.Exchange(ref timedOut, 1) == 0)
+                {
+                    try { sock?.Close(); } catch { }
+                    if (sock == null)
+                    {
+                        try { stream.Close(); } catch { }
+                    }
+                }
+            }, null, timeoutMs, Timeout.Infinite))
+            {
+                try
+                {
+                    int n = await stream.ReadAsync(buf, offset, count).ConfigureAwait(false);
+                    if (Interlocked.Exchange(ref timedOut, 1) != 0)
+                    {
+                        return 0;
+                    }
+                    return n;
+                }
+                catch
+                {
+                    return 0;
+                }
+            }
+        }
+
+        internal static bool TrySendAndVerifyFirstDirectReply(Socket directSock, Stream clientStream,
+            byte[] initialPayload, int initialLen, int dcId, int firstByteTimeoutMs, out bool clientWriteAttempted)
+        {
+            clientWriteAttempted = false;
+            if (directSock == null || clientStream == null || initialPayload == null || initialLen <= 0)
+                return false;
+
+            int timeoutMs = Math.Max(150, firstByteTimeoutMs);
+            try
+            {
+                ConfigureWssSocket(directSock);
+                directSock.ReceiveTimeout = timeoutMs;
+                directSock.SendTimeout = Math.Max(1000, timeoutMs);
+                TlsDpiSplitter.SendAllSocket(directSock, initialPayload, 0, initialLen);
+
+                byte[] peek = new byte[4096];
+                int r = directSock.Receive(peek, 0, peek.Length, SocketFlags.None);
+                if (r > 0)
+                {
+                    directSock.ReceiveTimeout = 0;
+                    directSock.SendTimeout = 0;
+                    ClearDcDirectDead(dcId);
+                    clientWriteAttempted = true;
+                    clientStream.Write(peek, 0, r);
+                    clientStream.Flush();
+                    return true;
+                }
+            }
+            catch { }
+
+            if (!clientWriteAttempted && dcId > 0)
+            {
+                MarkDcDirectDead(dcId);
+            }
+            return false;
+        }
+
         internal static void HandleTransparentStream(Stream clientStream, string origDstIp, int origDstPort,
+            int initialReadTimeoutMs = 6000, Socket clientSocket = null)
+        {
+            HandleTransparentStreamAsync(clientStream, origDstIp, origDstPort, initialReadTimeoutMs, clientSocket)
+                .GetAwaiter().GetResult();
+        }
+
+        internal static async Task HandleTransparentStreamAsync(Stream clientStream, string origDstIp, int origDstPort,
             int initialReadTimeoutMs = 6000, Socket clientSocket = null)
         {
             bool sendRstOnAbort = false;
@@ -4495,26 +4948,20 @@ namespace NetPulse.Bypass
                 int fallbackDc = DetectTelegramDc(origDstIp);
                 if (fallbackDc <= 0) fallbackDc = 2;
 
-                SetStreamReadTimeout(clientStream, clientSocket, initialReadTimeoutMs);
-                int firstLen = 0;
-                try
+                int firstLen = await ReadWithTimeoutAsync(clientStream, clientSocket, firstBuf, 0, firstBuf.Length, initialReadTimeoutMs)
+                    .ConfigureAwait(false);
+                if (firstLen > 0 && firstLen < 64 &&
+                    !(firstLen >= 2 && firstBuf[0] == 0x16 && firstBuf[1] == 0x03) &&
+                    !LooksLikePlainHttpPrefix(firstBuf, firstLen))
                 {
-                    firstLen = clientStream.Read(firstBuf, 0, firstBuf.Length);
-                    if (firstLen > 0 && firstLen < 64 &&
-                        !(firstLen >= 2 && firstBuf[0] == 0x16 && firstBuf[1] == 0x03) &&
-                        !LooksLikePlainHttpPrefix(firstBuf, firstLen))
+                    while (firstLen < 64)
                     {
-                        SetStreamReadTimeout(clientStream, clientSocket, 2000);
-                        while (firstLen < 64)
-                        {
-                            int more = clientStream.Read(firstBuf, firstLen, firstBuf.Length - firstLen);
-                            if (more <= 0) break;
-                            firstLen += more;
-                        }
+                        int more = await ReadWithTimeoutAsync(clientStream, clientSocket, firstBuf, firstLen, firstBuf.Length - firstLen, 2000)
+                            .ConfigureAwait(false);
+                        if (more <= 0) break;
+                        firstLen += more;
                     }
                 }
-                catch { }
-                SetStreamReadTimeout(clientStream, clientSocket, 0);
                 if (firstLen <= 0) return;
 
                 // Case 1: Raw MTProto Obfuscated2 from Telegram Desktop / AyuGram / 64Gram
@@ -4537,30 +4984,35 @@ namespace NetPulse.Bypass
                         {
                             MarkTelegramProxyActivity();
                             closedByBridge = true;
-                            BridgeClientToWssWithFailover(clientSocket, clientStream, wss, wssSock, trackedPort,
-                                effectiveDc, isMedia, BypassProfile.SmartMultiSplit, fromPool, firstBuf, firstLen, null);
+                            await BridgeClientToWssWithFailoverAsync(clientSocket, clientStream, wss, wssSock, trackedPort,
+                                effectiveDc, isMedia, BypassProfile.SmartMultiSplit, fromPool, firstBuf, firstLen, null)
+                                .ConfigureAwait(false);
                             return;
                         }
 
-                        // If WSS edges for this DC are TSPU SYN-blocked, fall back immediately to
-                        // tracked direct MTProto TCP (only if original Obfuscated2 [60..61] wasn't rewritten/zeroed).
-                        if (rawDc != 0)
+                        // V4.3.0: NEVER fall back to direct TSPU-blackholed MTProto on DC2/DC4 while .220 WSS is healthy;
+                        // on other DCs, strictly require first server reply byte within <= 700ms before entering pump!
+                        if (rawDc != 0 && !ShouldSkipDirectMtprotoFallback(effectiveDc))
                         {
                             Socket directSock;
                             ushort directPort;
                             int directPortNum = (origDstPort == 80) ? 443 : origDstPort;
                             if (TryDialDirectMtprotoFallback(origDstIp, directPortNum, effectiveDc, 650, out directSock, out directPort))
                             {
-                                MarkTelegramProxyActivity();
                                 try
                                 {
                                     using (directSock)
                                     {
-                                        ConfigureWssSocket(directSock);
-                                        TlsDpiSplitter.SendAllSocket(directSock, firstBuf, 0, firstLen);
-                                        closedByBridge = true;
-                                        PumpStreamToSocketBidirectional(clientStream, directSock, null, clientSocket);
-                                        return;
+                                        bool writeAttempted;
+                                        if (TrySendAndVerifyFirstDirectReply(directSock, clientStream, firstBuf, firstLen,
+                                            effectiveDc, DirectFallbackFirstByteTimeoutMs, out writeAttempted))
+                                        {
+                                            MarkTelegramProxyActivity();
+                                            closedByBridge = true;
+                                            await PumpStreamToSocketBidirectionalAsync(clientStream, directSock, null, clientSocket)
+                                                .ConfigureAwait(false);
+                                            return;
+                                        }
                                     }
                                 }
                                 catch { }
@@ -4582,25 +5034,46 @@ namespace NetPulse.Bypass
                     int expectedHello = TlsDpiSplitter.ExpectedClientHelloLength(firstBuf, firstLen);
                     if (expectedHello > firstLen && expectedHello <= 16389)
                     {
-                        SetStreamReadTimeout(clientStream, clientSocket, 250);
-                        try
+                        if (clientSocket != null)
                         {
+                            // Non-destructive PQ ClientHello tail peek: NEVER close clientSocket on 250ms timeout!
+                            var peekSw = Stopwatch.StartNew();
                             while (firstLen < expectedHello)
                             {
-                                int more = clientStream.Read(firstBuf, firstLen, firstBuf.Length - firstLen);
+                                int remMs = 250 - (int)peekSw.ElapsedMilliseconds;
+                                if (remMs <= 0) break;
+                                bool ready = false;
+                                try { ready = clientSocket.Poll(remMs * 1000, SelectMode.SelectRead); }
+                                catch { break; }
+                                if (!ready) break;
+                                int more = await clientStream.ReadAsync(firstBuf, firstLen, firstBuf.Length - firstLen)
+                                    .ConfigureAwait(false);
                                 if (more <= 0) break;
                                 firstLen += more;
                             }
                         }
-                        catch { }
-                        SetStreamReadTimeout(clientStream, clientSocket, 0);
+                        else if (clientStream.CanTimeout)
+                        {
+                            SetStreamReadTimeout(clientStream, null, 250);
+                            try
+                            {
+                                while (firstLen < expectedHello)
+                                {
+                                    int more = clientStream.Read(firstBuf, firstLen, firstBuf.Length - firstLen);
+                                    if (more <= 0) break;
+                                    firstLen += more;
+                                }
+                            }
+                            catch { }
+                            SetStreamReadTimeout(clientStream, null, 0);
+                        }
                     }
 
                     MarkTelegramProxyActivity();
                     string detectedSni = TlsDpiSplitter.ExtractSniHostname(firstBuf, firstLen);
 
                     // Case 2a: Telegram FakeTLS ClientHello — NEVER split TLS records (breaks ClientRandom HMAC!).
-                    // Pass intact directly over tracked native socket.
+                    // Pass intact directly over tracked native socket with strict first-byte verification.
                     if (LooksLikeTelegramFakeTls(firstBuf, firstLen, detectedSni, origDstIp))
                     {
                         int fakePort = (origDstPort == 80 || origDstPort == 443 || origDstPort == 5222) ? origDstPort : 443;
@@ -4610,24 +5083,14 @@ namespace NetPulse.Bypass
                             Socket directSock = DialTrackedEdgeWithRetry(origDstIp, fakePort, 350, 1, out directPort);
                             if (directSock != null)
                             {
-                                ClearDcDirectDead(fallbackDc);
                                 try
                                 {
-                                    ConfigureWssSocket(directSock);
-                                    directSock.ReceiveTimeout = 1200;
-                                    directSock.SendTimeout = 1500;
-                                    TlsDpiSplitter.SendAllSocket(directSock, firstBuf, 0, firstLen);
-
-                                    byte[] fakePeek = new byte[512];
-                                    int fakeRespLen = directSock.Receive(fakePeek, 0, fakePeek.Length, SocketFlags.None);
-                                    if (fakeRespLen > 0)
+                                    bool fakeWriteAttempted;
+                                    if (TrySendAndVerifyFirstDirectReply(directSock, clientStream, firstBuf, firstLen,
+                                        fallbackDc, DirectFallbackFirstByteTimeoutMs, out fakeWriteAttempted))
                                     {
-                                        directSock.ReceiveTimeout = 0;
-                                        directSock.SendTimeout = 0;
-                                        clientStream.Write(fakePeek, 0, fakeRespLen);
-                                        clientStream.Flush();
                                         closedByBridge = true;
-                                        PumpStreamToSocketBidirectional(clientStream, directSock,
+                                        await PumpStreamToSocketBidirectionalAsync(clientStream, directSock,
                                             () =>
                                             {
                                                 if (clientSocket != null) AbortSocketQuietly(clientSocket, true);
@@ -4637,7 +5100,7 @@ namespace NetPulse.Bypass
                                                     if (abStream != null) abStream.Abort();
                                                 }
                                             },
-                                            clientSocket);
+                                            clientSocket).ConfigureAwait(false);
                                         return;
                                     }
                                 }
@@ -4692,10 +5155,10 @@ namespace NetPulse.Bypass
                                     direct220Sock.ReceiveTimeout = 0;
                                     direct220Sock.SendTimeout = 0;
                                     clientWriteAttempted = true;
-                                    clientStream.Write(peekResp, 0, directRespLen);
-                                    clientStream.Flush();
+                                    await clientStream.WriteAsync(peekResp, 0, directRespLen).ConfigureAwait(false);
+                                    await clientStream.FlushAsync().ConfigureAwait(false);
                                     closedByBridge = true;
-                                    PumpStreamToSocketBidirectional(clientStream, direct220Sock,
+                                    await PumpStreamToSocketBidirectionalAsync(clientStream, direct220Sock,
                                         delegate
                                         {
                                             if (clientSocket != null) AbortSocketQuietly(clientSocket, true);
@@ -4705,7 +5168,7 @@ namespace NetPulse.Bypass
                                                 if (abStream != null) abStream.Abort();
                                             }
                                         },
-                                        clientSocket);
+                                        clientSocket).ConfigureAwait(false);
                                     return;
                                 }
                                 direct220FailedUnsplit = true;
@@ -4782,12 +5245,12 @@ namespace NetPulse.Bypass
                                 edgeSock.ReceiveTimeout = 0;
                                 edgeSock.SendTimeout = 0;
                                 clientWriteAttempted = true;
-                                clientStream.Write(peekResp, 0, respLen);
-                                clientStream.Flush();
+                                await clientStream.WriteAsync(peekResp, 0, respLen).ConfigureAwait(false);
+                                await clientStream.FlushAsync().ConfigureAwait(false);
                                 closedByBridge = true;
-                                PumpStreamToSocketBidirectional(clientStream, edgeSock,
+                                await PumpStreamToSocketBidirectionalAsync(clientStream, edgeSock,
                                     () => { if (clientSocket != null) AbortSocketQuietly(clientSocket, true); else (clientStream as IAbortableStream)?.Abort(); },
-                                    clientSocket);
+                                    clientSocket).ConfigureAwait(false);
                                 return;
                             }
                             if (edgeCandidates.Count > 1)
@@ -4818,7 +5281,8 @@ namespace NetPulse.Bypass
                     return;
                 }
 
-                // Case 3: Plain HTTP MTProto transport (e.g. POST /api) — pass intact instead of hard-RSTing
+                // Case 3: Plain HTTP MTProto transport (e.g. POST /api) — strictly verify first reply byte <= 500ms
+                // before entering bidirectional pump (eliminates TSPU blackhole stalls; marks DC direct dead & RSTs fast!).
                 if (LooksLikePlainHttpPrefix(firstBuf, firstLen))
                 {
                     int httpPort = (origDstPort == 80 || origDstPort == 443 || origDstPort == 5222) ? origDstPort : 80;
@@ -4828,17 +5292,20 @@ namespace NetPulse.Bypass
                         Socket directSock = DialTrackedEdgeWithRetry(origDstIp, httpPort, 350, 1, out directPort);
                         if (directSock != null)
                         {
-                            ClearDcDirectDead(fallbackDc);
                             try
                             {
                                 using (directSock)
                                 {
-                                    ConfigureWssSocket(directSock);
-                                    TlsDpiSplitter.SendAllSocket(directSock, firstBuf, 0, firstLen);
-                                    MarkTelegramProxyActivity();
-                                    closedByBridge = true;
-                                    PumpStreamToSocketBidirectional(clientStream, directSock, null, clientSocket);
-                                    return;
+                                    bool httpWriteAttempted;
+                                    if (TrySendAndVerifyFirstDirectReply(directSock, clientStream, firstBuf, firstLen,
+                                        fallbackDc, DirectHttpFallbackFirstByteTimeoutMs, out httpWriteAttempted))
+                                    {
+                                        MarkTelegramProxyActivity();
+                                        closedByBridge = true;
+                                        await PumpStreamToSocketBidirectionalAsync(clientStream, directSock, null, clientSocket)
+                                            .ConfigureAwait(false);
+                                        return;
+                                    }
                                 }
                             }
                             catch { }
@@ -4898,7 +5365,7 @@ namespace NetPulse.Bypass
             _dcDirectDeadUntil.TryRemove(dcId, out ignored);
         }
 
-        private static bool IsDcDirectDead(int dcId)
+        internal static bool IsDcDirectDead(int dcId)
         {
             long until;
             if (_dcDirectDeadUntil.TryGetValue(dcId, out until))
@@ -5020,73 +5487,79 @@ namespace NetPulse.Bypass
 
         internal static void PumpStreamToSocketBidirectional(Stream clientStream, Socket remoteSock, Action abortClient = null, Socket clientSocket = null)
         {
-            var done = new ManualResetEventSlim(false);
-            int refs = 2;
+            PumpStreamToSocketBidirectionalAsync(clientStream, remoteSock, abortClient, clientSocket)
+                .GetAwaiter().GetResult();
+        }
 
-            ThreadPool.QueueUserWorkItem(_ =>
+        internal static async Task PumpStreamToSocketBidirectionalAsync(Stream clientStream, Socket remoteSock, Action abortClient = null, Socket clientSocket = null)
+        {
+            using (var remoteStream = new NetworkStream(remoteSock, false))
             {
-                byte[] buf = RentWsBuffer();
+                Func<Task> pumpC2R = async () =>
+                {
+                    byte[] buf = RentWsBuffer();
+                    try
+                    {
+                        int n;
+                        while ((n = await clientStream.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false)) > 0)
+                        {
+                            await remoteStream.WriteAsync(buf, 0, n).ConfigureAwait(false);
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        ReturnWsBuffer(buf);
+                        try { remoteSock.Shutdown(SocketShutdown.Send); } catch { }
+                    }
+                };
+
+                Task c2r = pumpC2R();
+                byte[] buf2 = RentWsBuffer();
                 try
                 {
                     int n;
-                    while ((n = clientStream.Read(buf, 0, buf.Length)) > 0)
+                    while ((n = await remoteStream.ReadAsync(buf2, 0, buf2.Length).ConfigureAwait(false)) > 0)
                     {
-                        TlsDpiSplitter.SendAllSocket(remoteSock, buf, 0, n);
+                        await clientStream.WriteAsync(buf2, 0, n).ConfigureAwait(false);
                     }
                 }
                 catch { }
                 finally
                 {
-                    ReturnWsBuffer(buf);
-                    try { remoteSock.Shutdown(SocketShutdown.Send); } catch { }
-                    try { done.Set(); } catch { }
-                    if (Interlocked.Decrement(ref refs) == 0)
+                    ReturnWsBuffer(buf2);
+                    if (clientSocket != null)
                     {
-                        try { done.Dispose(); } catch { }
+                        try { clientSocket.Shutdown(SocketShutdown.Send); } catch { }
                     }
-                }
-            });
-
-            byte[] buf2 = RentWsBuffer();
-            try
-            {
-                int n;
-                while ((n = remoteSock.Receive(buf2, 0, buf2.Length, SocketFlags.None)) > 0)
-                {
-                    clientStream.Write(buf2, 0, n);
-                }
-            }
-            catch { }
-            finally
-            {
-                ReturnWsBuffer(buf2);
-                if (clientSocket != null)
-                {
-                    try { clientSocket.Shutdown(SocketShutdown.Send); } catch { }
-                }
-                else
-                {
-                    try { clientStream.Dispose(); } catch { }
-                }
-                try { done.Wait(1500); } catch { }
-                if (Interlocked.Decrement(ref refs) == 0)
-                {
-                    try { done.Dispose(); } catch { }
+                    else
+                    {
+                        try { clientStream.Dispose(); } catch { }
+                    }
+                    try { await Task.WhenAny(c2r, Task.Delay(1500)).ConfigureAwait(false); } catch { }
                 }
             }
         }
 
         internal static void PumpStreamToStreamBidirectional(Stream clientStream, Stream remoteStream, Socket clientSocket = null, bool isMedia = false)
         {
-            var done = new ManualResetEventSlim(false);
-            int refs = 2;
+            PumpStreamToStreamBidirectionalAsync(clientStream, remoteStream, clientSocket, isMedia)
+                .GetAwaiter().GetResult();
+        }
+
+        internal static async Task PumpStreamToStreamBidirectionalAsync(Stream clientStream, Stream remoteStream, Socket clientSocket = null, bool isMedia = false)
+        {
             int teardownStarted = 0;
             long nowInit = DateTime.UtcNow.Ticks;
             long lastActivityTicks = nowInit;
             long lastSrvTicks = nowInit;
             long firstUnansweredCliTicks = 0L;
-            int silentLimitMs = ActiveMediaBridgeSilentWriteDeadPeerMs;
-            long silentLimitTicks = TimeSpan.FromMilliseconds(silentLimitMs).Ticks;
+            // V4.3.0: Disable silent-write hard-RST in production (ActiveBridgeSilentWriteDeadPeerMsForTest <= 0)
+            // so one-way MTProto msgs_ack packets NEVER kill healthy Telegram sessions!
+            int silentLimitMs = ActiveBridgeSilentWriteDeadPeerMsForTest > 0
+                ? ActiveBridgeSilentWriteDeadPeerMsForTest
+                : 0;
+            long silentLimitTicks = silentLimitMs > 0 ? TimeSpan.FromMilliseconds(silentLimitMs).Ticks : 0L;
             long idleCapTicks = TimeSpan.FromMinutes(30).Ticks;
             long bridgeId = Interlocked.Increment(ref _nextBridgeId);
 
@@ -5133,7 +5606,7 @@ namespace NetPulse.Bypass
                         Interlocked.CompareExchange(ref firstUnansweredCliTicks, 0L, unans);
                         unans = 0L;
                     }
-                    if (unans != 0 && (now - unans) >= silentLimitTicks)
+                    if (silentLimitTicks > 0 && unans != 0 && (now - unans) >= silentLimitTicks)
                     {
                         Interlocked.Increment(ref _activeBridgeDeadPeerCloses);
                         teardown(true);
@@ -5145,15 +5618,15 @@ namespace NetPulse.Bypass
                     }
                 }
                 catch { }
-            }, null, 1000, 1000);
+            }, null, ActiveBridgeWatchdogPeriodMs, ActiveBridgeWatchdogPeriodMs);
 
-            ThreadPool.QueueUserWorkItem(delegate
+            Func<Task> pumpC2R = async () =>
             {
                 byte[] buf = RentWsBuffer();
                 try
                 {
                     int n;
-                    while ((n = clientStream.Read(buf, 0, buf.Length)) > 0)
+                    while ((n = await clientStream.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false)) > 0)
                     {
                         long t = DateTime.UtcNow.Ticks;
                         Interlocked.Exchange(ref lastActivityTicks, t);
@@ -5163,8 +5636,8 @@ namespace NetPulse.Bypass
                         {
                             Interlocked.Exchange(ref _lastTelegramProxyActivityTicks, t);
                         }
-                        remoteStream.Write(buf, 0, n);
-                        remoteStream.Flush();
+                        await remoteStream.WriteAsync(buf, 0, n).ConfigureAwait(false);
+                        await remoteStream.FlushAsync().ConfigureAwait(false);
                     }
                 }
                 catch { }
@@ -5172,26 +5645,23 @@ namespace NetPulse.Bypass
                 {
                     ReturnWsBuffer(buf);
                     try { remoteStream.Close(); } catch { }
-                    try { done.Set(); } catch { }
-                    if (Interlocked.Decrement(ref refs) == 0)
-                    {
-                        try { done.Dispose(); } catch { }
-                    }
                 }
-            });
+            };
+
+            Task c2r = pumpC2R();
 
             byte[] buf2 = RentWsBuffer();
             try
             {
                 int n;
-                while ((n = remoteStream.Read(buf2, 0, buf2.Length)) > 0)
+                while ((n = await remoteStream.ReadAsync(buf2, 0, buf2.Length).ConfigureAwait(false)) > 0)
                 {
                     long t = DateTime.UtcNow.Ticks;
                     Interlocked.Exchange(ref lastActivityTicks, t);
                     Interlocked.Exchange(ref lastSrvTicks, t);
                     Interlocked.Exchange(ref firstUnansweredCliTicks, 0L);
-                    clientStream.Write(buf2, 0, n);
-                    clientStream.Flush();
+                    await clientStream.WriteAsync(buf2, 0, n).ConfigureAwait(false);
+                    await clientStream.FlushAsync().ConfigureAwait(false);
                 }
             }
             catch { }
@@ -5211,11 +5681,7 @@ namespace NetPulse.Bypass
                 {
                     try { clientStream.Dispose(); } catch { }
                 }
-                try { done.Wait(1500); } catch { }
-                if (Interlocked.Decrement(ref refs) == 0)
-                {
-                    try { done.Dispose(); } catch { }
-                }
+                try { await Task.WhenAny(c2r, Task.Delay(1500)).ConfigureAwait(false); } catch { }
             }
         }
     }
@@ -5238,6 +5704,13 @@ namespace NetPulse.Bypass
 
         public int Port { get; private set; } = DefaultTransparentPort;
         public bool IsRunning => _running;
+
+        /// <summary>
+        /// Optional callback wired by WinDivertEngine to resolve the original destination TCP port
+        /// (80 / 443 / 5222) from _telegramNatTable given (origDstIpHostOrder, clientEphemeralPort).
+        /// Without this lookup, remoteEp.Port is the NAT-rewritten client ephemeral port!
+        /// </summary>
+        public Func<uint, ushort, ushort> LookupOrigDstPort { get; set; }
 
         public event Action<string> OnLogEvent;
 
@@ -5308,7 +5781,7 @@ namespace NetPulse.Bypass
                 {
                     Socket client = _listener.AcceptSocket();
                     NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
-                    ThreadPool.QueueUserWorkItem(_ => HandleRedirectedClient(client));
+                    var ignoredTask = Task.Run(() => HandleRedirectedClientAsync(client));
                 }
                 catch
                 {
@@ -5318,18 +5791,39 @@ namespace NetPulse.Bypass
             }
         }
 
-        private void HandleRedirectedClient(Socket clientSocket)
+        internal int ResolveOrigDstPortForClient(IPEndPoint remoteEp)
+        {
+            if (remoteEp == null) return 443;
+            Func<uint, ushort, ushort> lookup = LookupOrigDstPort;
+            if (lookup != null && remoteEp.AddressFamily == AddressFamily.InterNetwork &&
+                remoteEp.Port > 0 && remoteEp.Port <= 65535)
+            {
+                try
+                {
+                    uint ipHostOrder = PolymorphicStealthCodec.Ipv4AddressToUint(remoteEp.Address);
+                    ushort mapped = lookup(ipHostOrder, (ushort)remoteEp.Port);
+                    if (mapped > 0) return mapped;
+                }
+                catch { }
+            }
+            // If NAT lookup wasn't wired (or entry not found), only treat well-known Telegram ports as valid origDstPort
+            int p = remoteEp.Port;
+            return (p == 80 || p == 443 || p == 5222) ? p : 443;
+        }
+
+        private async Task HandleRedirectedClientAsync(Socket clientSocket)
         {
             try
             {
                 TelegramWssFront.ConfigureWssSocket(clientSocket);
                 var remoteEp = clientSocket.RemoteEndPoint as IPEndPoint;
                 string origDstIp = remoteEp != null ? remoteEp.Address.ToString() : "149.154.167.50";
-                int origDstPort = remoteEp != null ? remoteEp.Port : 443;
+                int origDstPort = ResolveOrigDstPortForClient(remoteEp);
 
                 using (var clientStream = new NetworkStream(clientSocket, false))
                 {
-                    TelegramWssFront.HandleTransparentStream(clientStream, origDstIp, origDstPort, 6000, clientSocket);
+                    await TelegramWssFront.HandleTransparentStreamAsync(clientStream, origDstIp, origDstPort, 6000, clientSocket)
+                        .ConfigureAwait(false);
                 }
             }
             catch { }

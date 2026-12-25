@@ -129,13 +129,15 @@ namespace NetPulse.Bypass
         private const int MaxKnownRescuedHostEntries = 1024;
         private const int MaxZonePreferTcpEntries = 256;
         private const int MaxZonePreferEcsEntries = 128;
+        private const int MaxDeadNsEntries = 256;
         private const int MaxIterativeSteps = 18;
         private const int MaxCnameHops = 8;
         private const int MaxGluelessDepth = 4;
         private const int MaxCompressionJumps = 32;
-        private const int UdpHedgeDelayMs = 200;
-        private const int UdpHopMaxBudgetMs = 700;
-        private const int TcpHopMaxBudgetMs = 1100;
+        private const int UdpHedgeDelayMs = 120;
+        private const int UdpHopMaxBudgetMs = 350;
+        private const int TcpHopMaxBudgetMs = 700;
+        private const int TcpConnectTimeoutMaxMs = 300;
         private const short OwnSocketTtl = 117;
         private const uint RescuedSuccessMinTtlSeconds = 180u;
         private const uint RescuedSuccessMaxTtlSeconds = 600u;
@@ -144,7 +146,9 @@ namespace NetPulse.Bypass
         private static readonly long NsCacheTtlTicks = TimeSpan.FromMinutes(30).Ticks;
         private static readonly long AuthNegativeCacheTtlTicks = TimeSpan.FromSeconds(30).Ticks;
         private static readonly long AuthEcsNoDataCacheTtlTicks = TimeSpan.FromSeconds(EcsNoDataCacheTtlSeconds).Ticks;
-        private static readonly long FailCooldownTtlTicks = TimeSpan.FromSeconds(5).Ticks;
+        private static readonly long FailCooldownTtlTicks = TimeSpan.FromSeconds(25).Ticks;
+        private static readonly long DeadNsRstCooldownTicks = TimeSpan.FromSeconds(120).Ticks;
+        private static readonly long DeadNsTimeoutCooldownTicks = TimeSpan.FromSeconds(60).Ticks;
         private static readonly long PreferTcpLatchTicks = TimeSpan.FromMinutes(10).Ticks;
         private static readonly long PreferEcsLatchTicks = TimeSpan.FromMinutes(10).Ticks;
         private static readonly long OwnPortGraceTicks = TimeSpan.FromSeconds(2).Ticks;
@@ -173,6 +177,11 @@ namespace NetPulse.Bypass
 
         private static readonly ConcurrentDictionary<string, int> ZoneConsecutiveUdpTimeouts =
             new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        // Per-NS-IP negative cooldown (IPv4 host-order uint -> UTC expiry ticks):
+        // 120s on TCP:53 WSAECONNREFUSED/RST (e.g. TSPU IP-blocked Route53 NS), 60s on UDP+TCP timeout.
+        private static readonly ConcurrentDictionary<uint, long> DeadNsUntil =
+            new ConcurrentDictionary<uint, long>();
 
         private static readonly RNGCryptoServiceProvider CsRng = new RNGCryptoServiceProvider();
         private static readonly object RngLock = new object();
@@ -249,7 +258,126 @@ namespace NetPulse.Bypass
         internal static int ZoneNsCacheCountForTest => ZoneNsCache.Count;
         internal static int NsIpCacheCountForTest => NsIpCache.Count;
         internal static int RescuedAnswerCacheCountForTest => RescuedAnswerCache.Count;
+        internal static int DeadNsCacheCountForTest => DeadNsUntil.Count;
+        internal static int UdpHedgeDelayMsForTest => UdpHedgeDelayMs;
+        internal static int UdpHopMaxBudgetMsForTest => UdpHopMaxBudgetMs;
+        internal static int TcpHopMaxBudgetMsForTest => TcpHopMaxBudgetMs;
+        internal static int FailCooldownSecondsForTest => (int)(FailCooldownTtlTicks / TimeSpan.TicksPerSecond);
         internal static IPAddress[] GetIanaRootHintsForTest() => (IPAddress[])IanaRootIpv4s.Clone();
+
+        private static bool TryGetIpv4Key(IPAddress ip, out uint key)
+        {
+            key = 0u;
+            if (ip == null || ip.AddressFamily != AddressFamily.InterNetwork) return false;
+            byte[] b = ip.GetAddressBytes();
+            if (b == null || b.Length != 4) return false;
+            key = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+            return true;
+        }
+
+        private static bool IsNsCooledDown(IPAddress ip, long nowTicks)
+        {
+            uint key;
+            if (DeadNsUntil.IsEmpty || !TryGetIpv4Key(ip, out key)) return false;
+            long exp;
+            if (!DeadNsUntil.TryGetValue(key, out exp)) return false;
+            if (exp > nowTicks) return true;
+            long ignored;
+            DeadNsUntil.TryRemove(key, out ignored);
+            return false;
+        }
+
+        internal static bool IsNsCooledDownForTest(IPAddress ip) => IsNsCooledDown(ip, DateTime.UtcNow.Ticks);
+
+        internal static void MarkNsDead(IPAddress ip, bool isRst)
+        {
+            uint key;
+            if (!TryGetIpv4Key(ip, out key)) return;
+            long now = DateTime.UtcNow.Ticks;
+            long newExp = now + (isRst ? DeadNsRstCooldownTicks : DeadNsTimeoutCooldownTicks);
+            if (DeadNsUntil.Count >= MaxDeadNsEntries)
+                EvictHalf(DeadNsUntil);
+            DeadNsUntil.AddOrUpdate(key, newExp, (_, prev) => prev > newExp ? prev : newExp);
+        }
+
+        internal static void ClearNsDead(IPAddress ip)
+        {
+            uint key;
+            if (DeadNsUntil.IsEmpty || !TryGetIpv4Key(ip, out key)) return;
+            long ignored;
+            DeadNsUntil.TryRemove(key, out ignored);
+        }
+
+        internal static void MarkNsDeadForTest(IPAddress ip, bool isRst) => MarkNsDead(ip, isRst);
+
+        /// <summary>
+        /// Filters cooled-down dead NS IPs while preserving order and distinct-/16 diversity.
+        /// If EVERY server in the list is cooled down, returns all servers as a last-resort fallback.
+        /// </summary>
+        internal static IPAddress[] SelectLiveServersForHop(IPAddress[] servers)
+        {
+            if (servers == null || servers.Length == 0) return servers;
+            if (DeadNsUntil.IsEmpty) return servers;
+            long now = DateTime.UtcNow.Ticks;
+            var live = new List<IPAddress>(servers.Length);
+            for (int i = 0; i < servers.Length; i++)
+            {
+                IPAddress ip = servers[i];
+                if (ip != null && !IsNsCooledDown(ip, now))
+                    live.Add(ip);
+            }
+            return live.Count > 0 ? live.ToArray() : servers;
+        }
+
+        /// <summary>
+        /// Picks up to maxCount servers prioritizing distinct /16 prefixes so a single IP-blocked
+        /// provider subnet (e.g. AWS Route53 205.251/16) never crowds out live sibling NS providers.
+        /// </summary>
+        internal static IPAddress[] PrioritizeDiverseServers(List<IPAddress> candidates, int maxCount)
+        {
+            if (candidates == null || candidates.Count == 0) return new IPAddress[0];
+            int limit = Math.Max(1, maxCount);
+            var picked = new List<IPAddress>(Math.Min(limit, candidates.Count));
+            var usedPrefix16 = new HashSet<uint>();
+            var overflow = new List<IPAddress>(candidates.Count);
+            long now = DateTime.UtcNow.Ticks;
+
+            // Pass 1: live servers with distinct /16 prefixes
+            for (int i = 0; i < candidates.Count && picked.Count < limit; i++)
+            {
+                IPAddress ip = candidates[i];
+                uint key;
+                if (!TryGetIpv4Key(ip, out key)) continue;
+                if (IsNsCooledDown(ip, now))
+                {
+                    overflow.Add(ip);
+                    continue;
+                }
+                uint p16 = key >> 16;
+                if (usedPrefix16.Add(p16))
+                    picked.Add(ip);
+                else
+                    overflow.Add(ip);
+            }
+
+            // Pass 2: remaining live servers (same /16)
+            for (int i = 0; i < overflow.Count && picked.Count < limit; i++)
+            {
+                IPAddress ip = overflow[i];
+                if (!IsNsCooledDown(ip, now))
+                    picked.Add(ip);
+            }
+
+            // Pass 3: cooled-down fallback only if we still have room
+            for (int i = 0; i < overflow.Count && picked.Count < limit; i++)
+            {
+                IPAddress ip = overflow[i];
+                if (IsNsCooledDown(ip, now))
+                    picked.Add(ip);
+            }
+
+            return picked.ToArray();
+        }
 
         public static bool TryGetCachedRescue(string qname, ushort qtype, out LocalAuthResult result)
         {
@@ -309,6 +437,12 @@ namespace NetPulse.Bypass
 
         public static Task<LocalAuthResult> ResolveAsync(string qname, ushort qtype, int totalTimeoutMs, int failedRetryMinAgeMs)
         {
+            // Avoid double nested Task.Run: execute inline when already running on a ThreadPool worker,
+            // or offload once when called from a dedicated non-pool thread.
+            if (Thread.CurrentThread.IsThreadPoolThread)
+            {
+                return Task.FromResult(Resolve(qname, qtype, totalTimeoutMs, failedRetryMinAgeMs));
+            }
             return Task.Run(() => Resolve(qname, qtype, totalTimeoutMs, failedRetryMinAgeMs));
         }
 
@@ -364,6 +498,7 @@ namespace NetPulse.Bypass
             ZonePreferTcpUntil.Clear();
             ZonePreferEcsUntil.Clear();
             ZoneConsecutiveUdpTimeouts.Clear();
+            DeadNsUntil.Clear();
             OwnResolverUdpPorts.Clear();
         }
 
@@ -371,7 +506,7 @@ namespace NetPulse.Bypass
         {
             if (ZoneNsCache.IsEmpty && NsIpCache.IsEmpty && RescuedAnswerCache.IsEmpty &&
                 KnownRescuedHosts.IsEmpty && ZonePreferTcpUntil.IsEmpty &&
-                ZonePreferEcsUntil.IsEmpty && OwnResolverUdpPorts.IsEmpty)
+                ZonePreferEcsUntil.IsEmpty && DeadNsUntil.IsEmpty && OwnResolverUdpPorts.IsEmpty)
                 return;
             if (Interlocked.CompareExchange(ref _pruning, 1, 0) != 0)
                 return;
@@ -427,6 +562,16 @@ namespace NetPulse.Bypass
                     EvictHalf(ZonePreferEcsUntil);
                 if (ZoneConsecutiveUdpTimeouts.Count > MaxZonePreferTcpEntries)
                     EvictHalf(ZoneConsecutiveUdpTimeouts);
+                foreach (var kv in DeadNsUntil)
+                {
+                    if (kv.Value <= now)
+                    {
+                        long ignored;
+                        DeadNsUntil.TryRemove(kv.Key, out ignored);
+                    }
+                }
+                if (DeadNsUntil.Count > MaxDeadNsEntries)
+                    EvictHalf(DeadNsUntil);
 
                 PruneExpiredOwnPorts(now);
             }
@@ -545,24 +690,25 @@ namespace NetPulse.Bypass
                     byte[] rawResp;
                     ParsedDnsMessage msg;
                     bool hopUsedTcp;
+                    bool anyNsReachable;
                     if (useInitialEcs)
                     {
                         ecsRetriedForTarget = true;
                         usedEcsRetry = true;
                     }
-                    if (!QueryHopAdaptive(currentZone, servers, nextQname, nextQtype, deadlineSwTicks, useInitialEcs, out rawResp, out msg, out hopUsedTcp))
+                    if (!QueryHopAdaptive(currentZone, servers, nextQname, nextQtype, deadlineSwTicks, useInitialEcs, out rawResp, out msg, out hopUsedTcp, out anyNsReachable))
                     {
-                        // If a leaf non-domestic A query failed all non-ECS UDP+TCP attempts (e.g. GeoDNS NS dropping/SERVFAILing
-                        // Russian source IPs on UDP:53 and timing out non-ECS TCP:53, like Tencent ns-open*.qq.com for workbuddy.ai),
-                        // try 1 RFC 7871 ECS attempt before giving up!
-                        bool canEcsOnFail = nonDomesticLeafA && !ecsRetriedForTarget &&
-                            RemainingMs(deadlineSwTicks) > 120;
+                        // Smart canEcsOnFail: fire 1 RFC 7871 ECS retry ONLY when at least 1 NS was reachable
+                        // (e.g. returned SERVFAIL/REFUSED or accepted TCP:53 SYN like Tencent GeoDNS ns-open*.qq.com).
+                        // NEVER double-burn 2.1s->4.2s with ECS when 0 NS were reachable (all dropped/RST, e.g. blocked Route53)!
+                        bool canEcsOnFail = ShouldRetryEcsOnHopFail(nonDomesticLeafA, ecsRetriedForTarget, anyNsReachable, RemainingMs(deadlineSwTicks));
                         if (canEcsOnFail)
                         {
                             ecsRetriedForTarget = true;
                             usedEcsRetry = true;
                             bool ecsHopTcp;
-                            if (QueryHopAdaptive(currentZone, servers, target, qtype, deadlineSwTicks, true, out rawResp, out msg, out ecsHopTcp))
+                            bool ignoredReachable;
+                            if (QueryHopAdaptive(currentZone, servers, target, qtype, deadlineSwTicks, true, out rawResp, out msg, out ecsHopTcp, out ignoredReachable))
                             {
                                 hopUsedTcp = hopUsedTcp || ecsHopTcp;
                                 if (msg.Rcode == 0 && msg.AnCount > 0)
@@ -708,7 +854,8 @@ namespace NetPulse.Bypass
                             byte[] ecsRaw;
                             ParsedDnsMessage ecsMsg;
                             bool ecsTcp;
-                            if (QueryHopAdaptive(currentZone, servers, target, qtype, deadlineSwTicks, true, out ecsRaw, out ecsMsg, out ecsTcp))
+                            bool ignoredEcsReachable;
+                            if (QueryHopAdaptive(currentZone, servers, target, qtype, deadlineSwTicks, true, out ecsRaw, out ecsMsg, out ecsTcp, out ignoredEcsReachable))
                             {
                                 if (ecsTcp) usedSegmentedTcp = true;
                                 if (ecsMsg.Rcode == 0 && ecsMsg.AnCount > 0)
@@ -890,7 +1037,7 @@ namespace NetPulse.Bypass
             delegatedZone = !string.IsNullOrEmpty(msg.DelegatedZone) ? msg.DelegatedZone : currentZone;
             nextServers = null;
 
-            var collected = new List<IPAddress>(8);
+            var collected = new List<IPAddress>(12);
             var seenIps = new HashSet<IPAddress>();
             long now = DateTime.UtcNow.Ticks;
 
@@ -923,25 +1070,17 @@ namespace NetPulse.Bypass
                 }
             }
 
-            // 2. Glueless referral (e.g. .org -> Cloudflare NS, .ai -> ns-open*.qq.com): resolve up to 2 NS hostnames until >= 2 IPs collected
-            if (collected.Count < 2 && recursionDepth < MaxGluelessDepth)
+            // 2. Glueless referral: only resolve glueless NS when glue/cache did NOT already yield >= 2 distinct
+            //    live /16 providers (e.g. if glue already gave both Route53 205.251.* AND UltraDNS 204.74.*, skip
+            //    redundant glueless walks!). Otherwise select up to 4 diverse NS hostnames (preferring distinct
+            //    registrable domains & subdomain groups like *.r06.twtrdns.net + a.u06.twtrdns.net) in PARALLEL.
+            int livePrefixCount = CountDistinctLivePrefix16(collected, now);
+            if ((collected.Count < 2 || livePrefixCount < 2) && recursionDepth < MaxGluelessDepth && RemainingMs(deadlineSwTicks) > 100)
             {
-                int tried = 0;
-                for (int i = 0; i < msg.ReferralNsNames.Count && tried < 2 && collected.Count < 2; i++)
+                List<string> toResolve = PickDiverseGluelessNsCandidates(msg.ReferralNsNames, delegatedZone, target, now, 3);
+                if (toResolve.Count == 1)
                 {
-                    if (RemainingMs(deadlineSwTicks) <= 100) break;
-                    string nsName = msg.ReferralNsNames[i];
-                    if (string.IsNullOrEmpty(nsName)) continue;
-                    // Guard against in-bailiwick glueless cycle (NS under the zone we're trying to delegate to!)
-                    if (string.Equals(nsName, target, StringComparison.OrdinalIgnoreCase) ||
-                        (!string.IsNullOrEmpty(delegatedZone) &&
-                         (string.Equals(nsName, delegatedZone, StringComparison.OrdinalIgnoreCase) ||
-                          nsName.EndsWith("." + delegatedZone, StringComparison.OrdinalIgnoreCase))))
-                    {
-                        continue;
-                    }
-
-                    tried++;
+                    string nsName = toResolve[0];
                     LocalAuthResult sub = ResolveIterative(nsName, 1, deadlineSwTicks, recursionDepth + 1, activeResolutions, ref usedSegmentedTcp);
                     if (sub != null && sub.Status == LocalAuthStatus.SuccessIps && sub.Addresses != null && sub.Addresses.Length > 0)
                     {
@@ -956,16 +1095,214 @@ namespace NetPulse.Bypass
                         }
                     }
                 }
+                else if (toResolve.Count > 1)
+                {
+                    var activeSnapshot = new string[activeResolutions.Count];
+                    activeResolutions.CopyTo(activeSnapshot);
+                    var tasks = new Task<GluelessSubResult>[toResolve.Count];
+                    for (int i = 0; i < toResolve.Count; i++)
+                    {
+                        string nsName = toResolve[i];
+                        tasks[i] = Task.Run(() =>
+                        {
+                            bool subTcp = false;
+                            var subActive = new HashSet<string>(activeSnapshot, StringComparer.OrdinalIgnoreCase);
+                            LocalAuthResult subRes = ResolveIterative(nsName, 1, deadlineSwTicks, recursionDepth + 1, subActive, ref subTcp);
+                            return new GluelessSubResult
+                            {
+                                NsName = nsName,
+                                Result = subRes,
+                                UsedTcp = subTcp
+                            };
+                        });
+                    }
+
+                    int waitMs = Math.Max(80, Math.Min(RemainingMs(deadlineSwTicks), 1200));
+                    long gluelessDeadlineSw = Stopwatch.GetTimestamp() +
+                        (long)(waitMs * (Stopwatch.Frequency / 1000.0));
+                    var pending = new List<Task<GluelessSubResult>>(tasks);
+                    bool gotAnyValidNs = false;
+                    try
+                    {
+                        while (pending.Count > 0)
+                        {
+                            int remWaitMs = Math.Min(RemainingMs(gluelessDeadlineSw), RemainingMs(deadlineSwTicks));
+                            if (remWaitMs <= 0) break;
+
+                            int doneIdx = Task.WaitAny(pending.ToArray(), remWaitMs);
+                            if (doneIdx < 0) break;
+
+                            Task<GluelessSubResult> finished = pending[doneIdx];
+                            pending.RemoveAt(doneIdx);
+
+                            if (finished.Status == TaskStatus.RanToCompletion)
+                            {
+                                GluelessSubResult sr = finished.Result;
+                                if (sr.Result != null && sr.Result.Status == LocalAuthStatus.SuccessIps &&
+                                    sr.Result.Addresses != null && sr.Result.Addresses.Length > 0 &&
+                                    FilterValidPublicIps(sr.Result.Addresses).Length > 0)
+                                {
+                                    gotAnyValidNs = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (gotAnyValidNs && pending.Count > 0)
+                        {
+                            // At least 1 glueless NS succeeded with valid public IPs; grant remaining siblings
+                            // a short 220ms grace window so distinct-provider NS finish in parallel without
+                            // letting a fast-failing 4ms RST sibling truncate live siblings!
+                            int graceMs = Math.Min(220, Math.Max(0, RemainingMs(deadlineSwTicks) - 80));
+                            if (graceMs >= 20)
+                            {
+                                try { Task.WaitAll(pending.ToArray(), graceMs); } catch { }
+                            }
+                        }
+                    }
+                    catch { }
+
+                    long resolvedNow = DateTime.UtcNow.Ticks;
+                    for (int i = 0; i < tasks.Length; i++)
+                    {
+                        if (tasks[i].Status != TaskStatus.RanToCompletion) continue;
+                        GluelessSubResult sr = tasks[i].Result;
+                        if (sr.UsedTcp) usedSegmentedTcp = true;
+                        if (sr.Result != null && sr.Result.Status == LocalAuthStatus.SuccessIps &&
+                            sr.Result.Addresses != null && sr.Result.Addresses.Length > 0)
+                        {
+                            IPAddress[] validNs = FilterValidPublicIps(sr.Result.Addresses);
+                            if (validNs.Length > 0)
+                            {
+                                StoreNsMap(NsIpCache, MaxNsIpCacheEntries, sr.NsName, validNs, resolvedNow);
+                                for (int k = 0; k < validNs.Length; k++)
+                                {
+                                    if (seenIps.Add(validNs[k])) collected.Add(validNs[k]);
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             if (collected.Count == 0) return false;
 
-            nextServers = collected.ToArray();
+            int maxServers = (!string.IsNullOrEmpty(delegatedZone) && delegatedZone.IndexOf('.') < 0) ? 6 : 4;
+            nextServers = PrioritizeDiverseServers(collected, maxServers);
             if (!string.IsNullOrEmpty(delegatedZone) && !string.Equals(delegatedZone, ".", StringComparison.Ordinal))
             {
                 StoreNsMap(ZoneNsCache, MaxZoneNsCacheEntries, delegatedZone, nextServers, DateTime.UtcNow.Ticks);
             }
             return true;
+        }
+
+        private struct GluelessSubResult
+        {
+            public string NsName;
+            public LocalAuthResult Result;
+            public bool UsedTcp;
+        }
+
+        private static int CountDistinctLivePrefix16(List<IPAddress> ips, long nowTicks)
+        {
+            if (ips == null || ips.Count == 0) return 0;
+            var set = new HashSet<uint>();
+            for (int i = 0; i < ips.Count; i++)
+            {
+                uint key;
+                if (TryGetIpv4Key(ips[i], out key) && !IsNsCooledDown(ips[i], nowTicks))
+                    set.Add(key >> 16);
+            }
+            return set.Count;
+        }
+
+        private static string GetParentDomainKey(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return string.Empty;
+            int dot = host.IndexOf('.');
+            if (dot > 0 && dot + 1 < host.Length)
+                return host.Substring(dot + 1);
+            return host;
+        }
+
+        private static string GetRegistrableDomainKey(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return string.Empty;
+            string[] parts = host.Split('.');
+            if (parts.Length < 2) return host;
+            return parts[parts.Length - 2] + "." + parts[parts.Length - 1];
+        }
+
+        private static List<string> PickDiverseGluelessNsCandidates(
+            List<string> nsNames, string delegatedZone, string target, long nowTicks, int maxCandidates)
+        {
+            var eligible = new List<string>(nsNames.Count);
+            for (int i = 0; i < nsNames.Count; i++)
+            {
+                string nsName = nsNames[i];
+                if (string.IsNullOrEmpty(nsName)) continue;
+                // Guard against in-bailiwick glueless cycle (NS under the zone we're trying to delegate to!)
+                if (string.Equals(nsName, target, StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrEmpty(delegatedZone) &&
+                     (string.Equals(nsName, delegatedZone, StringComparison.OrdinalIgnoreCase) ||
+                      nsName.EndsWith("." + delegatedZone, StringComparison.OrdinalIgnoreCase))))
+                {
+                    continue;
+                }
+
+                IPAddress[] alreadyCached;
+                if (TryGetNsMap(NsIpCache, nsName, nowTicks, out alreadyCached))
+                    continue;
+
+                eligible.Add(nsName);
+            }
+
+            // Sort lexicographically so primary hosts (e.g. "a.u06.twtrdns.net" before "b.u06.twtrdns.net")
+            // are selected deterministically when picking per-group representatives.
+            eligible.Sort(StringComparer.OrdinalIgnoreCase);
+
+            var picked = new List<string>(maxCandidates);
+            var pickedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenReg = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenParent = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // Pass 1: distinct registrable domains (e.g. awsdns-54.org + awsdns-23.co.uk + cloudflare.com)
+            for (int i = 0; i < eligible.Count && picked.Count < maxCandidates; i++)
+            {
+                string nsName = eligible[i];
+                if (seenReg.Add(GetRegistrableDomainKey(nsName)))
+                {
+                    seenParent.Add(GetParentDomainKey(nsName));
+                    picked.Add(nsName);
+                    pickedSet.Add(nsName);
+                }
+            }
+
+            // Pass 2: distinct parent/subdomain groups (e.g. *.r06.twtrdns.net AND *.u06.twtrdns.net!)
+            for (int i = 0; i < eligible.Count && picked.Count < maxCandidates; i++)
+            {
+                string nsName = eligible[i];
+                if (pickedSet.Contains(nsName)) continue;
+                if (seenParent.Add(GetParentDomainKey(nsName)))
+                {
+                    picked.Add(nsName);
+                    pickedSet.Add(nsName);
+                }
+            }
+
+            // Pass 3: fill remaining slots
+            for (int i = 0; i < eligible.Count && picked.Count < maxCandidates; i++)
+            {
+                string nsName = eligible[i];
+                if (pickedSet.Add(nsName))
+                    picked.Add(nsName);
+            }
+            return picked;
+        }
+
+        internal static bool ShouldRetryEcsOnHopFail(bool nonDomesticLeafA, bool ecsRetriedForTarget, bool anyNsReachable, int remainingMs)
+        {
+            return nonDomesticLeafA && !ecsRetriedForTarget && anyNsReachable && remainingMs > 120;
         }
 
         private static IPAddress[] FindDeepestCachedZone(string domain, out string zone)
@@ -987,22 +1324,51 @@ namespace NetPulse.Bypass
         }
 
         // =========================================================================
-        // Adaptive Transport: 200ms 2-NS Hedged UDP:53 + 3-Seg 0ms TCP:53 Fallback
+        // Adaptive Transport: 120ms 2-NS Hedged UDP:53 + Parallel 3-Seg 0ms TCP:53 Fallback
         // =========================================================================
+
+        private static bool HasNewPrefix16BeyondPair(IPAddress[] servers)
+        {
+            if (servers == null || servers.Length <= 2) return false;
+            uint k0, k1;
+            bool has0 = TryGetIpv4Key(servers[0], out k0);
+            bool has1 = TryGetIpv4Key(servers[1], out k1);
+            uint p0 = has0 ? (k0 >> 16) : 0u;
+            uint p1 = has1 ? (k1 >> 16) : 0u;
+            int limit = Math.Min(4, servers.Length);
+            for (int i = 2; i < limit; i++)
+            {
+                uint ki;
+                if (!TryGetIpv4Key(servers[i], out ki)) continue;
+                uint pi = ki >> 16;
+                if ((!has0 || pi != p0) && (!has1 || pi != p1))
+                    return true;
+            }
+            return false;
+        }
 
         private static bool QueryHopAdaptive(
             string zone, IPAddress[] servers, string qname, ushort qtype, long deadlineSwTicks, bool useEcs,
-            out byte[] rawResp, out ParsedDnsMessage parsed, out bool usedTcp)
+            out byte[] rawResp, out ParsedDnsMessage parsed, out bool usedTcp, out bool anyNsReachable)
         {
             rawResp = null;
             parsed = null;
             usedTcp = false;
+            anyNsReachable = false;
+            // When a referral already has >=2 servers from distinct /16 providers, prefer ordering a non-dead
+            // provider first; and after any UDP success from a hedged server (e.g. srv2), mark srv1 dead if
+            // srv1 never replied? No (srv1 may simply be slower than srv2). Instead, if srv1 failed BOTH UDP
+            // and TCP:53, MarkNsDead cools srv1 down for 60s/120s so all future queries hit live srv2 in 1 RTT!
             if (servers == null || servers.Length == 0) return false;
+
+            IPAddress[] activeServers = SelectLiveServersForHop(servers);
+            if (activeServers == null || activeServers.Length == 0) return false;
 
             bool preferTcp = !useEcs && IsZonePreferringTcp(zone);
             bool udpPoisoned = false;
             bool udpTimedOut = false;
             bool udpTruncated = false;
+            bool udpAnyReachable = false;
 
             if (!preferTcp)
             {
@@ -1010,9 +1376,10 @@ namespace NetPulse.Bypass
                 if (rem <= 50) return false;
                 int udpBudget = Math.Min(UdpHopMaxBudgetMs, rem);
 
-                if (QueryUdpHedged(servers, qname, qtype, udpBudget, useEcs,
-                    out rawResp, out parsed, out udpTruncated, out udpPoisoned))
+                if (QueryUdpHedged(activeServers, qname, qtype, udpBudget, useEcs,
+                    out rawResp, out parsed, out udpTruncated, out udpPoisoned, out udpAnyReachable))
                 {
+                    anyNsReachable = true;
                     if (!useEcs && !string.IsNullOrEmpty(zone))
                     {
                         int ignoredCnt;
@@ -1020,19 +1387,47 @@ namespace NetPulse.Bypass
                     }
                     return true;
                 }
+                if (udpAnyReachable) anyNsReachable = true;
+                // If activeServers[2..3] introduces a NEW /16 prefix not already tried in activeServers[0..1]
+                // (e.g. 2 dead /16s followed by a 3rd provider), try one fast hedged UDP pair before TCP:53.
+                // Skip when all servers share the same 1-2 /16s (e.g. nic.ai 199.115/16) to save 350ms!
+                if (!udpTruncated && !udpPoisoned && HasNewPrefix16BeyondPair(activeServers) && RemainingMs(deadlineSwTicks) > 180)
+                {
+                    int extraLen = Math.Min(2, activeServers.Length - 2);
+                    IPAddress[] secondPair = new IPAddress[extraLen];
+                    Array.Copy(activeServers, 2, secondPair, 0, extraLen);
+                    bool extraTrunc, extraPois, extraReach;
+                    int extraBudget = Math.Min(UdpHopMaxBudgetMs, RemainingMs(deadlineSwTicks));
+                    if (QueryUdpHedged(secondPair, qname, qtype, extraBudget, useEcs,
+                        out rawResp, out parsed, out extraTrunc, out extraPois, out extraReach))
+                    {
+                        anyNsReachable = true;
+                        if (!useEcs && !string.IsNullOrEmpty(zone))
+                        {
+                            int ignoredCnt;
+                            ZoneConsecutiveUdpTimeouts.TryRemove(zone, out ignoredCnt);
+                        }
+                        return true;
+                    }
+                    if (extraReach) anyNsReachable = true;
+                    if (extraTrunc) udpTruncated = true;
+                    if (extraPois) udpPoisoned = true;
+                }
                 if (!udpTruncated && !udpPoisoned)
                 {
                     udpTimedOut = true;
                 }
             }
 
-            // Fallback to 3-segment 0ms TCP:53 on TC=1, UDP poisoning, UDP timeout, or active per-zone TCP latch
+            // Fallback to parallel 3-segment 0ms TCP:53 on TC=1, UDP poisoning, UDP timeout, or active per-zone TCP latch
             int tcpRem = RemainingMs(deadlineSwTicks);
             if (tcpRem <= 80) return false;
 
-            if (QueryTcpSegmented(servers, qname, qtype, deadlineSwTicks, useEcs, out rawResp, out parsed))
+            bool tcpAnyReachable;
+            if (QueryTcpSegmented(activeServers, qname, qtype, deadlineSwTicks, useEcs, out rawResp, out parsed, out tcpAnyReachable))
             {
                 usedTcp = true;
+                anyNsReachable = true;
                 bool isGeoBogonReply = !useEcs && IsAuthoritativeTcpGeoBogonForEcs(parsed, qname, qtype);
                 if (!useEcs && !isGeoBogonReply && !string.IsNullOrEmpty(zone) &&
                     !string.Equals(zone, ".", StringComparison.Ordinal) && zone.IndexOf('.') >= 0)
@@ -1053,6 +1448,7 @@ namespace NetPulse.Bypass
                 return true;
             }
 
+            if (tcpAnyReachable) anyNsReachable = true;
             return false;
         }
 
@@ -1068,12 +1464,13 @@ namespace NetPulse.Bypass
         private static bool QueryUdpHedged(
             IPAddress[] servers, string qname, ushort qtype, int budgetMs, bool useEcs,
             out byte[] rawResp, out ParsedDnsMessage parsed,
-            out bool wasTruncated, out bool wasPoisoned)
+            out bool wasTruncated, out bool wasPoisoned, out bool anyNsReachable)
         {
             rawResp = null;
             parsed = null;
             wasTruncated = false;
             wasPoisoned = false;
+            anyNsReachable = false;
 
             bool isDomestic = PacketDesyncCodec.IsPureDomesticDomain(qname) ||
                               PacketDesyncCodec.IsLocalOnlyHostname(qname);
@@ -1109,8 +1506,8 @@ namespace NetPulse.Bypass
                     long nowSw = Stopwatch.GetTimestamp();
                     if (nowSw >= endSw) break;
 
-                    // Fire hedged 2nd NS query after 200ms (or immediately if 1st NS returned FORMERR/SERVFAIL/REFUSED)
-                    if (sock2 == null && srv2 != null && (sock1Rejected || nowSw >= hedgeSw) && (endSw - nowSw) > (long)(60 * swTicksPerMs))
+                    // Fire hedged 2nd NS query after 120ms (or immediately if 1st NS returned FORMERR/SERVFAIL/REFUSED)
+                    if (sock2 == null && srv2 != null && (sock1Rejected || nowSw >= hedgeSw) && (endSw - nowSw) > (long)(50 * swTicksPerMs))
                     {
                         try
                         {
@@ -1130,7 +1527,7 @@ namespace NetPulse.Bypass
 
                     long nextWakeSw = (sock2 == null && srv2 != null && hedgeSw < endSw) ? hedgeSw : endSw;
                     int waitMs = Math.Max(1, (int)((nextWakeSw - nowSw) / swTicksPerMs));
-                    int waitMicros = Math.Min(waitMs, 500) * 1000;
+                    int waitMicros = Math.Min(waitMs, 350) * 1000;
 
                     readList.Clear();
                     if (!sock1Rejected && sock1 != null) readList.Add(sock1);
@@ -1178,6 +1575,7 @@ namespace NetPulse.Bypass
 
                         if (msg.IsTruncated)
                         {
+                            anyNsReachable = true;
                             wasTruncated = true;
                             return false;
                         }
@@ -1185,6 +1583,7 @@ namespace NetPulse.Bypass
                         // Skip FORMERR(1)/SERVFAIL(2)/REFUSED(5) (and NOTIMP(4) on ECS retry) to try sibling NS
                         if (msg.Rcode == 1 || msg.Rcode == 2 || msg.Rcode == 5 || (useEcs && msg.Rcode == 4))
                         {
+                            anyNsReachable = true;
                             if (isSock1) sock1Rejected = true;
                             else sock2Rejected = true;
                             continue;
@@ -1198,6 +1597,8 @@ namespace NetPulse.Bypass
                             return false;
                         }
 
+                        ClearNsDead(expectedIp);
+                        anyNsReachable = true;
                         byte[] copy = new byte[got];
                         Buffer.BlockCopy(recvBuf, 0, copy, 0, got);
                         rawResp = copy;
@@ -1255,108 +1656,400 @@ namespace NetPulse.Bypass
 
         private static bool QueryTcpSegmented(
             IPAddress[] servers, string qname, ushort qtype, long deadlineSwTicks, bool useEcs,
+            out byte[] rawResp, out ParsedDnsMessage parsed, out bool anyNsReachable)
+        {
+            rawResp = null;
+            parsed = null;
+            anyNsReachable = false;
+            bool isDomestic = PacketDesyncCodec.IsPureDomesticDomain(qname) ||
+                              PacketDesyncCodec.IsLocalOnlyHostname(qname);
+
+            // Attempt up to 4 servers in parallel pairs using direct Socket.BeginConnect + WaitHandle.WaitAny:
+            // zero Task.Run / ThreadPool starvation risk, and 4ms TCP RSTs never stall serially!
+            int total = Math.Min(4, servers.Length);
+            bool anySilentTimeout = false;
+            for (int startIdx = 0; startIdx < total; startIdx += 2)
+            {
+                int rem = RemainingMs(deadlineSwTicks);
+                if (rem <= 80) break;
+                int batchCount = Math.Min(2, total - startIdx);
+                int batchBudgetMs = Math.Min(TcpHopMaxBudgetMs, rem);
+                bool batchReachable, batchSilentTimeout;
+                if (QueryTcpSegmentedPair(
+                    servers, startIdx, batchCount, qname, qtype, deadlineSwTicks,
+                    batchBudgetMs, TcpConnectTimeoutMaxMs, useEcs, isDomestic,
+                    out rawResp, out parsed, out batchReachable, out batchSilentTimeout))
+                {
+                    anyNsReachable = true;
+                    return true;
+                }
+                if (batchReachable) anyNsReachable = true;
+                if (batchSilentTimeout) anySilentTimeout = true;
+            }
+
+            // If every NS timed out silently (0 active RSTs) and the caller has generous budget
+            // (>=2400ms, i.e. 5s/7s rescues — never eating into Handle 3's tight 2200ms multi-hop budget),
+            // do one parallel fallback connect on the top 2 servers with an extended connect window (<=650ms).
+            int retryRem = RemainingMs(deadlineSwTicks);
+            if (anySilentTimeout && !anyNsReachable && retryRem >= 2400 && total > 0)
+            {
+                int retryCount = Math.Min(2, total);
+                int retryConnectMs = Math.Min(650, retryRem / 2);
+                int retryBudgetMs = Math.Min(1100, retryRem);
+                bool retryReachable, ignoredTimeout;
+                if (QueryTcpSegmentedPair(
+                    servers, 0, retryCount, qname, qtype, deadlineSwTicks,
+                    retryBudgetMs, retryConnectMs, useEcs, isDomestic,
+                    out rawResp, out parsed, out retryReachable, out ignoredTimeout))
+                {
+                    anyNsReachable = true;
+                    return true;
+                }
+                if (retryReachable) anyNsReachable = true;
+            }
+
+            return false;
+        }
+
+        private sealed class TcpPairSlot
+        {
+            public IPAddress Ip;
+            public Socket Sock;
+            public int State;    // 0 = pending, 1 = connected, 2 = failed-rst, 3 = failed-other
+            public int Closed;   // 0 = open, 1 = closed (atomic single-close guard)
+            public bool Consumed;
+        }
+
+        private sealed class TcpPairRaceState
+        {
+            public readonly TcpPairSlot[] Slots;
+            public readonly SemaphoreSlim Signal;
+            public int Refs;         // 1 (caller) + active BeginConnect callbacks
+            public int CallerExited; // 0 = active, 1 = exited/abandoned
+
+            public TcpPairRaceState(int count)
+            {
+                Slots = new TcpPairSlot[count];
+                Signal = new SemaphoreSlim(0, Math.Max(1, count));
+                Refs = 1;
+            }
+
+            public void ReleaseRef()
+            {
+                if (Interlocked.Decrement(ref Refs) == 0)
+                {
+                    try { Signal.Dispose(); } catch { }
+                }
+            }
+        }
+
+        private static void CloseTcpPairSlotSocket(TcpPairSlot slot)
+        {
+            if (slot == null) return;
+            if (Interlocked.Exchange(ref slot.Closed, 1) == 0)
+            {
+                Socket s = slot.Sock;
+                if (s != null)
+                {
+                    try { s.Close(); } catch { }
+                }
+            }
+        }
+
+        private static bool QueryTcpSegmentedPair(
+            IPAddress[] servers, int startIdx, int count, string qname, ushort qtype, long deadlineSwTicks,
+            int batchBudgetMs, int connectCapMs, bool useEcs, bool isDomestic,
+            out byte[] rawResp, out ParsedDnsMessage parsed,
+            out bool anyNsReachable, out bool anySilentTimeout)
+        {
+            rawResp = null;
+            parsed = null;
+            anyNsReachable = false;
+            anySilentTimeout = false;
+            if (count <= 0) return false;
+
+            int availAtStart = Math.Min(batchBudgetMs, RemainingMs(deadlineSwTicks));
+            if (availAtStart <= 80) return false;
+
+            double swTicksPerMs = Stopwatch.Frequency / 1000.0;
+            long nowSw = Stopwatch.GetTimestamp();
+            int connectWindowMs = Math.Max(120, Math.Min(connectCapMs, availAtStart));
+            bool hadFullConnectWindow = availAtStart >= connectCapMs;
+            long connectDeadlineSw = nowSw + (long)(connectWindowMs * swTicksPerMs);
+            long batchDeadlineSw = nowSw + (long)(availAtStart * swTicksPerMs);
+
+            var race = new TcpPairRaceState(count);
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    IPAddress ip = servers[startIdx + i];
+                    var slot = new TcpPairSlot { Ip = ip };
+                    race.Slots[i] = slot;
+                    if (ip == null)
+                    {
+                        slot.State = 3;
+                        slot.Consumed = true;
+                        continue;
+                    }
+
+                    Socket s = null;
+                    try
+                    {
+                        s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                        s.NoDelay = true;
+                        s.Ttl = OwnSocketTtl;
+                        slot.Sock = s;
+
+                        // Ref-counted AsyncCallback: never touches iar.AsyncWaitHandle (zero premature close race
+                        // on .NET 4.8 ConnectOverlappedAsyncResult, zero OS Event handle leaks, zero Task.Run).
+                        Interlocked.Increment(ref race.Refs);
+                        try
+                        {
+                            TcpPairSlot capSlot = slot;
+                            Socket capSock = s;
+                            s.BeginConnect(new IPEndPoint(ip, 53), ar =>
+                            {
+                                int finalState = 3;
+                                try
+                                {
+                                    try
+                                    {
+                                        capSock.EndConnect(ar);
+                                        if (capSock.Connected && Volatile.Read(ref race.CallerExited) == 0)
+                                        {
+                                            finalState = 1;
+                                        }
+                                        else
+                                        {
+                                            CloseTcpPairSlotSocket(capSlot);
+                                            finalState = 3;
+                                        }
+                                    }
+                                    catch (SocketException ex)
+                                    {
+                                        bool isRst = ex.SocketErrorCode == SocketError.ConnectionRefused ||
+                                                     ex.SocketErrorCode == SocketError.ConnectionReset;
+                                        finalState = isRst ? 2 : 3;
+                                        CloseTcpPairSlotSocket(capSlot);
+                                    }
+                                    catch
+                                    {
+                                        finalState = 3;
+                                        CloseTcpPairSlotSocket(capSlot);
+                                    }
+
+                                    Volatile.Write(ref capSlot.State, finalState);
+                                    if (finalState == 1 && Volatile.Read(ref race.CallerExited) != 0)
+                                    {
+                                        CloseTcpPairSlotSocket(capSlot);
+                                    }
+                                    else if (Volatile.Read(ref race.CallerExited) == 0)
+                                    {
+                                        try { race.Signal.Release(); } catch { }
+                                    }
+                                }
+                                finally
+                                {
+                                    race.ReleaseRef();
+                                }
+                            }, null);
+                        }
+                        catch
+                        {
+                            race.ReleaseRef();
+                            throw;
+                        }
+                    }
+                    catch (SocketException ex)
+                    {
+                        bool isRst = ex.SocketErrorCode == SocketError.ConnectionRefused ||
+                                     ex.SocketErrorCode == SocketError.ConnectionReset;
+                        slot.State = isRst ? 2 : 3;
+                        slot.Consumed = true;
+                        if (isRst) MarkNsDead(ip, true);
+                        else anySilentTimeout = true;
+                        CloseTcpPairSlotSocket(slot);
+                    }
+                    catch
+                    {
+                        slot.State = 3;
+                        slot.Consumed = true;
+                        anySilentTimeout = true;
+                        CloseTcpPairSlotSocket(slot);
+                    }
+                }
+
+                // Loop terminates in <= 2*count+1 iterations (at most count slots consumed + count semaphore tokens)
+                while (true)
+                {
+                    // Check if any unconsumed slot already completed (including while processing a previous slot)
+                    int readySlot = -1;
+                    bool anyPending = false;
+                    for (int i = 0; i < count; i++)
+                    {
+                        TcpPairSlot sl = race.Slots[i];
+                        if (sl == null || sl.Consumed) continue;
+                        if (Volatile.Read(ref sl.State) != 0)
+                        {
+                            readySlot = i;
+                            break;
+                        }
+                        anyPending = true;
+                    }
+
+                    if (readySlot >= 0)
+                    {
+                        try { race.Signal.Wait(0); } catch { }
+                    }
+                    else
+                    {
+                        if (!anyPending) break;
+
+                        int remConnMs = RemainingMs(connectDeadlineSw);
+                        int remTotalMs = RemainingMs(deadlineSwTicks);
+                        int waitMs = Math.Min(remConnMs, remTotalMs);
+                        bool signaled = waitMs > 0 && race.Signal.Wait(waitMs);
+                        if (!signaled)
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                TcpPairSlot sl = race.Slots[i];
+                                if (sl != null && !sl.Consumed && Volatile.Read(ref sl.State) == 0 && sl.Ip != null)
+                                {
+                                    anySilentTimeout = true;
+                                    if (hadFullConnectWindow) MarkNsDead(sl.Ip, false);
+                                }
+                            }
+                            break;
+                        }
+
+                        for (int i = 0; i < count; i++)
+                        {
+                            TcpPairSlot sl = race.Slots[i];
+                            if (sl != null && !sl.Consumed && Volatile.Read(ref sl.State) != 0)
+                            {
+                                readySlot = i;
+                                break;
+                            }
+                        }
+                        if (readySlot < 0) continue;
+                    }
+
+                    TcpPairSlot ready = race.Slots[readySlot];
+                    ready.Consumed = true;
+                    int st = Volatile.Read(ref ready.State);
+
+                    if (st != 1)
+                    {
+                        bool isRst = (st == 2);
+                        if (ready.Ip != null) MarkNsDead(ready.Ip, isRst);
+                        if (!isRst) anySilentTimeout = true;
+                        CloseTcpPairSlotSocket(ready);
+                        continue;
+                    }
+
+                    anyNsReachable = true;
+                    int ioMs = Math.Max(150, Math.Min(RemainingMs(batchDeadlineSw), RemainingMs(deadlineSwTicks)));
+                    if (TryExecuteTcpQueryOnConnectedSocket(ready.Sock, qname, qtype, ioMs, useEcs, isDomestic, out rawResp, out parsed))
+                    {
+                        ClearNsDead(ready.Ip);
+                        return true;
+                    }
+
+                    CloseTcpPairSlotSocket(ready);
+                    if (RemainingMs(batchDeadlineSw) <= 60 || RemainingMs(deadlineSwTicks) <= 60)
+                        break;
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref race.CallerExited, 1);
+                for (int i = 0; i < count; i++)
+                {
+                    CloseTcpPairSlotSocket(race.Slots[i]);
+                }
+                race.ReleaseRef();
+            }
+
+            return false;
+        }
+
+        private static bool TryExecuteTcpQueryOnConnectedSocket(
+            Socket sock, string qname, ushort qtype, int ioMs, bool useEcs, bool isDomestic,
             out byte[] rawResp, out ParsedDnsMessage parsed)
         {
             rawResp = null;
             parsed = null;
-            bool isDomestic = PacketDesyncCodec.IsPureDomesticDomain(qname) ||
-                              PacketDesyncCodec.IsLocalOnlyHostname(qname);
 
-            int maxAttempts = Math.Min(3, servers.Length);
-            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            ushort txId = NextCsprngTxId();
+            byte[] queryWire = useEcs ? BuildIterativeQueryWireWithEcs(qname, qtype, txId) : BuildIterativeQueryWire(qname, qtype, txId);
+            byte[] seg1, seg2, seg3;
+            if (!BuildSegmentedTcpFrames(queryWire, qname, out seg1, out seg2, out seg3))
+                return false;
+
+            try
             {
-                int rem = RemainingMs(deadlineSwTicks);
-                if (rem <= 80) break;
-                int perTryMs = Math.Min(TcpHopMaxBudgetMs, rem);
+                sock.SendTimeout = ioMs;
+                sock.ReceiveTimeout = ioMs;
 
-                IPAddress srvIp = servers[attempt];
-                ushort txId = NextCsprngTxId();
-                byte[] queryWire = useEcs ? BuildIterativeQueryWireWithEcs(qname, qtype, txId) : BuildIterativeQueryWire(qname, qtype, txId);
-                byte[] seg1, seg2, seg3;
-                if (!BuildSegmentedTcpFrames(queryWire, qname, out seg1, out seg2, out seg3))
-                    continue;
+                // 3-segment 0ms RFC 1035 TCP byte-stream QNAME split (zero MSG_OOB, zero delays)
+                if (!SendAll(sock, seg1)) return false;
+                if (!SendAll(sock, seg2)) return false;
+                if (seg3 != null && seg3.Length > 0 && !SendAll(sock, seg3)) return false;
 
-                Socket sock = null;
-                try
+                byte[] lenHdr = new byte[2];
+                if (!ReadExact(sock, lenHdr, 2)) return false;
+
+                int respLen = ((lenHdr[0] & 0xFF) << 8) | (lenHdr[1] & 0xFF);
+                if (respLen < 12 || respLen > 65535) return false;
+
+                byte[] respBuf = new byte[respLen];
+                if (!ReadExact(sock, respBuf, respLen)) return false;
+
+                ParsedDnsMessage msg;
+                if (!TryParseDnsMessage(respBuf, respLen, out msg) ||
+                    !msg.IsResponse ||
+                    msg.TxId != txId ||
+                    msg.Qtype != qtype ||
+                    !string.Equals(msg.Qname, qname, StringComparison.OrdinalIgnoreCase))
                 {
-                    sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-                    sock.NoDelay = true;
-                    sock.Ttl = OwnSocketTtl;
-
-                    int connectMs = Math.Max(150, Math.Min(750, perTryMs / 2 + 150));
-                    if (!ConnectWithTimeout(sock, srvIp, 53, connectMs))
-                        continue;
-
-                    int ioMs = Math.Max(150, Math.Min(perTryMs, RemainingMs(deadlineSwTicks)));
-                    sock.SendTimeout = ioMs;
-                    sock.ReceiveTimeout = ioMs;
-
-                    // 3-segment 0ms RFC 1035 TCP byte-stream QNAME split (zero MSG_OOB, zero delays)
-                    if (!SendAll(sock, seg1)) continue;
-                    if (!SendAll(sock, seg2)) continue;
-                    if (seg3 != null && seg3.Length > 0 && !SendAll(sock, seg3)) continue;
-
-                    byte[] lenHdr = new byte[2];
-                    if (!ReadExact(sock, lenHdr, 2)) continue;
-
-                    int respLen = ((lenHdr[0] & 0xFF) << 8) | (lenHdr[1] & 0xFF);
-                    if (respLen < 12 || respLen > 65535) continue;
-
-                    byte[] respBuf = new byte[respLen];
-                    if (!ReadExact(sock, respBuf, respLen)) continue;
-
-                    ParsedDnsMessage msg;
-                    if (!TryParseDnsMessage(respBuf, respLen, out msg) ||
-                        !msg.IsResponse ||
-                        msg.TxId != txId ||
-                        msg.Qtype != qtype ||
-                        !string.Equals(msg.Qname, qname, StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-
-                    // Skip FORMERR(1)/SERVFAIL(2)/REFUSED(5) (and NOTIMP(4) on ECS retry) to try sibling NS
-                    if (msg.Rcode == 1 || msg.Rcode == 2 || msg.Rcode == 5 || (useEcs && msg.Rcode == 4))
-                    {
-                        continue;
-                    }
-
-                    if (msg.IsBareFakeNxDomain)
-                    {
-                        continue;
-                    }
-
-                    if (!isDomestic && msg.AnCount > 0 && PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(respBuf, 0, respLen, qname))
-                    {
-                        // Over authentic 3-seg TCP:53 (TSPU-spoof-safe), accept non-ECS AA=1 RCODE=0 bogon answers
-                        // containing ZERO valid public IPs and ZERO CNAME (e.g. Tencent GeoDNS A: 0.0.0.1 for workbuddy.ai)
-                        // so ResolveIterative triggers RFC 7871 ECS retry. Still reject when useEcs == true!
-                        if (!useEcs && IsAuthoritativeTcpGeoBogonForEcs(msg, qname, qtype))
-                        {
-                            rawResp = respBuf;
-                            parsed = msg;
-                            return true;
-                        }
-                        continue;
-                    }
-
-                    rawResp = respBuf;
-                    parsed = msg;
-                    return true;
+                    return false;
                 }
-                catch
+
+                // Skip FORMERR(1)/SERVFAIL(2)/REFUSED(5) (and NOTIMP(4) on ECS retry) to try sibling NS
+                if (msg.Rcode == 1 || msg.Rcode == 2 || msg.Rcode == 5 || (useEcs && msg.Rcode == 4))
                 {
+                    return false;
                 }
-                finally
+
+                if (msg.IsBareFakeNxDomain)
                 {
-                    if (sock != null)
-                    {
-                        try { sock.Close(); } catch { }
-                    }
+                    return false;
                 }
+
+                if (!isDomestic && msg.AnCount > 0 && PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(respBuf, 0, respLen, qname))
+                {
+                    // Over authentic 3-seg TCP:53 (TSPU-spoof-safe), accept non-ECS AA=1 RCODE=0 bogon answers
+                    // containing ZERO valid public IPs and ZERO CNAME (e.g. Tencent GeoDNS A: 0.0.0.1 for workbuddy.ai)
+                    // so ResolveIterative triggers RFC 7871 ECS retry. Still reject when useEcs == true!
+                    if (!useEcs && IsAuthoritativeTcpGeoBogonForEcs(msg, qname, qtype))
+                    {
+                        rawResp = respBuf;
+                        parsed = msg;
+                        return true;
+                    }
+                    return false;
+                }
+
+                rawResp = respBuf;
+                parsed = msg;
+                return true;
             }
-
-            return false;
+            catch
+            {
+                return false;
+            }
         }
 
         internal static bool ShouldAcceptTcpGeoBogonForEcsForTest(byte[] respBuf, int respLen, string qname, ushort qtype, bool useEcs)
@@ -1381,38 +2074,6 @@ namespace NetPulse.Bypass
             if (!string.IsNullOrEmpty(cname)) return false;
             if (ips == null || ips.Length == 0) return false;
             return FilterValidPublicIps(ips).Length == 0;
-        }
-
-        private static bool ConnectWithTimeout(Socket sock, IPAddress ip, int port, int timeoutMs)
-        {
-            sock.Blocking = false;
-            try
-            {
-                sock.Connect(new IPEndPoint(ip, port));
-                sock.Blocking = true;
-                return true;
-            }
-            catch (SocketException ex)
-            {
-                if (ex.SocketErrorCode != SocketError.WouldBlock &&
-                    ex.SocketErrorCode != SocketError.InProgress)
-                {
-                    return false;
-                }
-            }
-
-            var writeList = new List<Socket>(1) { sock };
-            var errorList = new List<Socket>(1) { sock };
-            Socket.Select(null, writeList, errorList, Math.Max(1, timeoutMs) * 1000);
-            if (errorList.Count > 0 || writeList.Count == 0)
-                return false;
-
-            int sockErr = (int)sock.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error);
-            if (sockErr != 0)
-                return false;
-
-            sock.Blocking = true;
-            return true;
         }
 
         private static bool SendAll(Socket sock, byte[] data)
