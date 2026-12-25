@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "5.1.0";
-        public const string Version = "5.1.0.0";
-        public const string SemVer = "5.1.0";
+        public const string ShortVersion = "5.2.0";
+        public const string Version = "5.2.0.0";
+        public const string SemVer = "5.2.0";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -54,6 +54,7 @@ namespace NetPulse.Bypass
         public bool HasDnsPoisoning { get; set; }
         public bool IsCleanIsp { get; set; }
         public int PreferredIspStrategy { get; set; }
+        public uint[] QuicAliveGgcSlash24s { get; set; }
         public long UpdatedAtUtcTicks { get; set; }
 
         public IspTopologyProfile()
@@ -62,10 +63,14 @@ namespace NetPulse.Bypass
             ActiveMtu = 1500;
             DirectQuicBlocked = true;
             PreferredIspStrategy = -1;
+            QuicAliveGgcSlash24s = new uint[0];
         }
 
         public IspTopologyProfile Clone()
         {
+            uint[] h3Copy = (this.QuicAliveGgcSlash24s != null && this.QuicAliveGgcSlash24s.Length > 0)
+                ? (uint[])this.QuicAliveGgcSlash24s.Clone()
+                : new uint[0];
             return new IspTopologyProfile
             {
                 NetworkFingerprint = this.NetworkFingerprint ?? "default",
@@ -78,6 +83,7 @@ namespace NetPulse.Bypass
                 HasDnsPoisoning = this.HasDnsPoisoning,
                 IsCleanIsp = this.IsCleanIsp,
                 PreferredIspStrategy = this.PreferredIspStrategy,
+                QuicAliveGgcSlash24s = h3Copy,
                 UpdatedAtUtcTicks = this.UpdatedAtUtcTicks
             };
         }
@@ -88,11 +94,13 @@ namespace NetPulse.Bypass
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "5.1.0";
-        internal const int CacheSchemaVersion = 9;
+        public const string CacheVersionString = "5.2.0";
+        internal const int CacheSchemaVersion = 12;
         internal static Func<long> WinDivertServerHelloLocksProvider;
+        // Legacy retired v5.1.0 providers retained only for backward test compilation (v5.2.0 retired :10815 GGC race).
         internal static Func<long> WinDivertGgcWinsProvider;
         internal static Func<long> WinDivertGgcSilenceAbortsProvider;
+        public const int MaxPersistedQuicAliveGgcSlash24s = 32;
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
 
@@ -271,6 +279,8 @@ namespace NetPulse.Bypass
             new ConcurrentDictionary<string, StrategySnapshot>(StringComparer.Ordinal);
         private static readonly ConcurrentDictionary<uint, long> _persistedDead443GlobalGgcIps =
             new ConcurrentDictionary<uint, long>();
+        private static readonly List<uint> _persistedQuicAliveGgcSlash24s =
+            new List<uint>(MaxPersistedQuicAliveGgcSlash24s);
         private static int _pendingAsyncSave;
         private static int _asyncSaveDirty;
         private struct BlackholedTcp443Key : IEquatable<BlackholedTcp443Key>
@@ -401,6 +411,7 @@ namespace NetPulse.Bypass
                 HasDnsPoisoning = false,
                 IsCleanIsp = false,
                 PreferredIspStrategy = -1,
+                QuicAliveGgcSlash24s = new uint[0],
                 UpdatedAtUtcTicks = 0
             };
         }
@@ -435,6 +446,7 @@ namespace NetPulse.Bypass
                 ? src.PreferredIspStrategy
                 : -1;
             long ticks = (src != null && src.UpdatedAtUtcTicks > 0) ? src.UpdatedAtUtcTicks : DateTime.UtcNow.Ticks;
+            uint[] h3Slash24s = SanitizeQuicAliveGgcSlash24s(src != null ? src.QuicAliveGgcSlash24s : null);
 
             return new IspTopologyProfile
             {
@@ -448,6 +460,7 @@ namespace NetPulse.Bypass
                 HasDnsPoisoning = src != null && src.HasDnsPoisoning,
                 IsCleanIsp = src != null && src.IsCleanIsp,
                 PreferredIspStrategy = prefStrategy,
+                QuicAliveGgcSlash24s = h3Slash24s,
                 UpdatedAtUtcTicks = ticks
             };
         }
@@ -549,6 +562,19 @@ namespace NetPulse.Bypass
             {
                 IspTopologyProfile current = _activeProfile;
                 IspTopologyProfile sanitized = SanitizeProfile(profile, current != null ? current.NetworkFingerprint : "default");
+                if (sanitized.QuicAliveGgcSlash24s == null || sanitized.QuicAliveGgcSlash24s.Length == 0)
+                {
+                    if (_persistedQuicAliveGgcSlash24s.Count > 0)
+                        sanitized.QuicAliveGgcSlash24s = _persistedQuicAliveGgcSlash24s.ToArray();
+                }
+                else
+                {
+                    for (int i = sanitized.QuicAliveGgcSlash24s.Length - 1; i >= 0; i--)
+                    {
+                        UpsertQuicAliveGgcSlash24Locked(sanitized.QuicAliveGgcSlash24s[i]);
+                    }
+                    sanitized.QuicAliveGgcSlash24s = _persistedQuicAliveGgcSlash24s.ToArray();
+                }
                 _activeProfile = sanitized;
                 _voiceTtlTable = BuildVoiceTtlTable(sanitized.EstimatedTspuHop);
                 if (sanitized.ActiveMtu >= 576 && sanitized.ActiveMtu < 1500)
@@ -949,6 +975,94 @@ namespace NetPulse.Bypass
                 list.Add(kv);
             }
             return list.ToArray();
+        }
+
+        internal static bool IsPersistablePublicSlash24(uint slash24HostOrder)
+        {
+            uint masked = slash24HostOrder & 0xFFFFFF00u;
+            uint b0 = (masked >> 24) & 0xFFu;
+            uint b1 = (masked >> 16) & 0xFFu;
+            if (b0 == 0u || b0 == 10u || b0 == 127u || b0 >= 224u) return false;
+            if (b0 == 100u && b1 >= 64u && b1 <= 127u) return false;
+            if (b0 == 169u && b1 == 254u) return false;
+            if (b0 == 172u && b1 >= 16u && b1 <= 31u) return false;
+            if (b0 == 192u && b1 == 168u) return false;
+            if (b0 == 198u && (b1 == 18u || b1 == 19u)) return false;
+            if (b0 == 25u || b0 == 26u) return false;
+            return true;
+        }
+
+        private static uint[] SanitizeQuicAliveGgcSlash24s(uint[] input)
+        {
+            if (input == null || input.Length == 0) return new uint[0];
+            var list = new List<uint>(Math.Min(input.Length, MaxPersistedQuicAliveGgcSlash24s));
+            for (int i = 0; i < input.Length && list.Count < MaxPersistedQuicAliveGgcSlash24s; i++)
+            {
+                uint s24 = input[i] & 0xFFFFFF00u;
+                if (!IsPersistablePublicSlash24(s24)) continue;
+                if (!list.Contains(s24))
+                    list.Add(s24);
+            }
+            return list.ToArray();
+        }
+
+        private static bool UpsertQuicAliveGgcSlash24Locked(uint slash24HostOrder)
+        {
+            uint s24 = slash24HostOrder & 0xFFFFFF00u;
+            if (!IsPersistablePublicSlash24(s24)) return false;
+            int existingIdx = _persistedQuicAliveGgcSlash24s.IndexOf(s24);
+            if (existingIdx == 0) return false;
+            if (existingIdx > 0)
+            {
+                _persistedQuicAliveGgcSlash24s.RemoveAt(existingIdx);
+                _persistedQuicAliveGgcSlash24s.Insert(0, s24);
+                return false;
+            }
+            _persistedQuicAliveGgcSlash24s.Insert(0, s24);
+            while (_persistedQuicAliveGgcSlash24s.Count > MaxPersistedQuicAliveGgcSlash24s)
+            {
+                _persistedQuicAliveGgcSlash24s.RemoveAt(_persistedQuicAliveGgcSlash24s.Count - 1);
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Returns persisted QUIC/HTTP3-alive GGC /24 prefixes (host-order, masked 0xFFFFFF00) for the active network.
+        /// Cleared ONLY on genuine network adapter/gateway fingerprint change — never on Refresh or PowerResume.
+        /// </summary>
+        public static uint[] GetPersistedQuicAliveGgcSlash24s()
+        {
+            lock (SyncLock)
+            {
+                return _persistedQuicAliveGgcSlash24s.Count > 0
+                    ? _persistedQuicAliveGgcSlash24s.ToArray()
+                    : new uint[0];
+            }
+        }
+
+        /// <summary>
+        /// Persists a dynamically learned QUIC/HTTP3-alive GGC /24 prefix (max 32, deduped, async debounced save).
+        /// </summary>
+        public static void RecordPersistedQuicAliveGgcSlash24(uint slash24HostOrder)
+        {
+            uint s24 = slash24HostOrder & 0xFFFFFF00u;
+            if (!IsPersistablePublicSlash24(s24)) return;
+            bool added;
+            lock (SyncLock)
+            {
+                added = UpsertQuicAliveGgcSlash24Locked(s24);
+                if (added && _activeProfile != null)
+                {
+                    IspTopologyProfile updated = _activeProfile.Clone();
+                    updated.QuicAliveGgcSlash24s = _persistedQuicAliveGgcSlash24s.ToArray();
+                    updated.UpdatedAtUtcTicks = NowUtcTicks();
+                    _activeProfile = updated;
+                }
+            }
+            if (added)
+            {
+                ScheduleAsyncCacheSave();
+            }
         }
 
         public static void ClearBlackholedTcp443Ip(uint ipHostOrder)
@@ -2272,22 +2386,21 @@ namespace NetPulse.Bypass
             }
 
             long wdShLocks = 0;
-            long wdGgcWins = 0;
-            long wdGgcSilence = 0;
+            int h3AliveCount;
+            lock (SyncLock)
+            {
+                h3AliveCount = _persistedQuicAliveGgcSlash24s.Count;
+            }
             try
             {
                 var shProv = WinDivertServerHelloLocksProvider;
                 if (shProv != null) wdShLocks = shProv();
-                var ggcWProv = WinDivertGgcWinsProvider;
-                if (ggcWProv != null) wdGgcWins = ggcWProv();
-                var ggcSProv = WinDivertGgcSilenceAbortsProvider;
-                if (ggcSProv != null) wdGgcSilence = ggcSProv();
             }
             catch { }
 
             long effectiveWins = wdShLocks > locks ? wdShLocks : locks;
-            string wdSuffix = (wdShLocks > 0 || wdGgcWins > 0 || wdGgcSilence > 0)
-                ? string.Format(CultureInfo.InvariantCulture, " WdSh={0} GgcW={1} GgcSil={2}", wdShLocks, wdGgcWins, wdGgcSilence)
+            string wdSuffix = (wdShLocks > 0 || h3AliveCount > 0)
+                ? string.Format(CultureInfo.InvariantCulture, " WdSh={0} H3Alive={1}", wdShLocks, h3AliveCount)
                 : "";
 
             return string.Format(
@@ -2383,12 +2496,21 @@ namespace NetPulse.Bypass
                 _targets.Clear();
                 _hotSnapshots.Clear();
                 _persistedDead443GlobalGgcIps.Clear();
+                _persistedQuicAliveGgcSlash24s.Clear();
                 ClearBlackholedTcp443Ips();
                 long now = NowUtcTicks();
                 NetworkCacheRecord match;
                 if (allRecords != null && allRecords.TryGetValue(fp, out match) && match != null)
                 {
                     IspTopologyProfile sanitized = SanitizeProfile(match.Profile, fp);
+                    if (sanitized.QuicAliveGgcSlash24s != null && sanitized.QuicAliveGgcSlash24s.Length > 0)
+                    {
+                        for (int i = sanitized.QuicAliveGgcSlash24s.Length - 1; i >= 0; i--)
+                        {
+                            UpsertQuicAliveGgcSlash24Locked(sanitized.QuicAliveGgcSlash24s[i]);
+                        }
+                        sanitized.QuicAliveGgcSlash24s = _persistedQuicAliveGgcSlash24s.ToArray();
+                    }
                     _activeProfile = sanitized;
                     _voiceTtlTable = BuildVoiceTtlTable(sanitized.EstimatedTspuHop);
                     if (match.Targets != null)
@@ -2483,6 +2605,9 @@ namespace NetPulse.Bypass
                             _activeProfile = updatedProf;
                         }
                         snapProfile = _activeProfile.Clone();
+                        snapProfile.QuicAliveGgcSlash24s = _persistedQuicAliveGgcSlash24s.Count > 0
+                            ? _persistedQuicAliveGgcSlash24s.ToArray()
+                            : new uint[0];
                         fp = string.IsNullOrWhiteSpace(snapProfile.NetworkFingerprint) ? "default" : snapProfile.NetworkFingerprint;
                         snapProfile.NetworkFingerprint = fp;
 
@@ -2670,6 +2795,7 @@ namespace NetPulse.Bypass
                     _targets.Clear();
                     _hotSnapshots.Clear();
                     _persistedDead443GlobalGgcIps.Clear();
+                    _persistedQuicAliveGgcSlash24s.Clear();
                     _totalRotations = 0;
                     _totalLocks = 0;
                     System.Threading.Volatile.Write(ref _midStreamThrottlesDetected, 0);
@@ -2710,7 +2836,20 @@ namespace NetPulse.Bypass
                 sb.Append(", \"hasDnsPoisoning\": ").Append(p.HasDnsPoisoning ? "true" : "false");
                 sb.Append(", \"isCleanIsp\": ").Append(p.IsCleanIsp ? "true" : "false");
                 sb.Append(", \"preferredIspStrategy\": ").Append(p.PreferredIspStrategy.ToString(CultureInfo.InvariantCulture));
-                sb.Append(", \"updatedAtUtcTicks\": ").Append(p.UpdatedAtUtcTicks.ToString(CultureInfo.InvariantCulture));
+                sb.Append(", \"quicAliveGgcSlash24s\": [");
+                if (p.QuicAliveGgcSlash24s != null && p.QuicAliveGgcSlash24s.Length > 0)
+                {
+                    bool firstH3 = true;
+                    for (int hi = 0; hi < p.QuicAliveGgcSlash24s.Length && hi < MaxPersistedQuicAliveGgcSlash24s; hi++)
+                    {
+                        uint s24 = p.QuicAliveGgcSlash24s[hi] & 0xFFFFFF00u;
+                        if (!IsPersistablePublicSlash24(s24)) continue;
+                        if (!firstH3) sb.Append(", ");
+                        firstH3 = false;
+                        sb.Append("\"").Append(FormatIpv4HostOrder(s24)).Append("\"");
+                    }
+                }
+                sb.Append("], \"updatedAtUtcTicks\": ").Append(p.UpdatedAtUtcTicks.ToString(CultureInfo.InvariantCulture));
                 sb.Append("},\n      \"targets\": [");
 
                 if (netKv.Value.Targets != null)
@@ -2825,6 +2964,42 @@ namespace NetPulse.Bypass
                     p.IsCleanIsp = GetJsonBool(pDict, "isCleanIsp", false);
                     int loadedPref = migratePreV7 ? -1 : (int)GetJsonLong(pDict, "preferredIspStrategy", -1);
                     p.PreferredIspStrategy = (loadedPref >= 0 && loadedPref < StrategyCount) ? loadedPref : -1;
+                    object h3Obj;
+                    if (!migratePreV8 && pDict.TryGetValue("quicAliveGgcSlash24s", out h3Obj) && h3Obj is List<object>)
+                    {
+                        var h3List = (List<object>)h3Obj;
+                        var parsedH3 = new List<uint>(Math.Min(h3List.Count, MaxPersistedQuicAliveGgcSlash24s));
+                        for (int hi = 0; hi < h3List.Count && parsedH3.Count < MaxPersistedQuicAliveGgcSlash24s; hi++)
+                        {
+                            uint parsedS24 = 0u;
+                            bool okS24 = false;
+                            if (h3List[hi] is string)
+                            {
+                                okS24 = TryParseIpv4HostOrder((string)h3List[hi], out parsedS24);
+                            }
+                            else if (h3List[hi] is double)
+                            {
+                                double dv = (double)h3List[hi];
+                                if (dv > 0 && dv <= uint.MaxValue) { parsedS24 = (uint)dv; okS24 = true; }
+                            }
+                            else if (h3List[hi] is long)
+                            {
+                                long lv = (long)h3List[hi];
+                                if (lv > 0 && lv <= uint.MaxValue) { parsedS24 = (uint)lv; okS24 = true; }
+                            }
+                            if (okS24)
+                            {
+                                parsedS24 &= 0xFFFFFF00u;
+                                if (IsPersistablePublicSlash24(parsedS24) && !parsedH3.Contains(parsedS24))
+                                    parsedH3.Add(parsedS24);
+                            }
+                        }
+                        p.QuicAliveGgcSlash24s = parsedH3.ToArray();
+                    }
+                    else
+                    {
+                        p.QuicAliveGgcSlash24s = new uint[0];
+                    }
                     p.UpdatedAtUtcTicks = GetJsonLong(pDict, "updatedAtUtcTicks", 0);
                 }
 

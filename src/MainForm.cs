@@ -18,8 +18,8 @@ using System.Windows.Forms;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// NetPulse v5.0.0 — Matte Architectural 3D Block/DPI Cube Desktop UI for Unified Phantom-Shift V5 WinDivert (0ms),
-    /// Zero-3rdParty Local Authoritative DNS Rescue (IANA Root -> TLD -> Auth NS), and Automatic Zero-Flap Anti-Cheat Wintun Fallback.
+    /// NetPulse v5.2.0 — Matte Architectural 3D Block/DPI Cube Desktop UI for Unified Phantom-Shift V5.2.0 WinDivert (0ms),
+    /// Adaptive GGC HTTP/3, Zero-3rdParty Local Authoritative DNS Rescue (IANA Root -> TLD -> Auth NS), and Automatic Zero-Flap Anti-Cheat Wintun Fallback.
     /// </summary>
     public sealed class MainForm : Form
     {
@@ -244,8 +244,6 @@ namespace NetPulse.Bypass
             if (_winDivert != null)
             {
                 IspStrategyCore.WinDivertServerHelloLocksProvider = () => _winDivert.ServerHelloLockedCount;
-                IspStrategyCore.WinDivertGgcWinsProvider = () => _winDivert.GgcRaceWins;
-                IspStrategyCore.WinDivertGgcSilenceAbortsProvider = () => _winDivert.GgcSilenceAborts;
             }
 
             _serviceTableRows = new TelemetryTileData[]
@@ -3796,8 +3794,7 @@ namespace NetPulse.Bypass
                 {
                     sb.AppendLine("Network: Mode=WinDivert (0ms) | StrategyWins=" + _cachedStrategyWins +
                         " | ShLocked=" + (_winDivert != null ? _winDivert.ServerHelloLockedCount : 0L) +
-                        " | GgcRaceWins=" + (_winDivert != null ? _winDivert.GgcRaceWins : 0L) +
-                        " | GgcSilenceAborts=" + (_winDivert != null ? _winDivert.GgcSilenceAborts : 0L) +
+                        " | H3Alive=" + IspStrategyCore.GetPersistedQuicAliveGgcSlash24s().Length +
                         " | Heals=" + _cachedSelfHealCount);
                 }
                 else if (_wintun != null && _wintun.IsRunning)

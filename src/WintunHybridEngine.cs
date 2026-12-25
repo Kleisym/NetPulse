@@ -29,7 +29,7 @@ namespace NetPulse.Bypass
     /// </summary>
     public sealed class WintunHybridEngine : IDisposable
     {
-        public const string EngineVersion = "5.1.0";
+        public const string EngineVersion = "5.2.0";
         public static string GetEngineVersion() { return EngineVersion; }
 
         public const string AdapterName = "NetPulse Tunnel";

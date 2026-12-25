@@ -140,7 +140,8 @@ namespace NetPulse.Bypass
         private const int TcpConnectTimeoutMaxMs = 300;
         private const short OwnSocketTtl = 117;
         private const uint RescuedSuccessMinTtlSeconds = 180u;
-        private const uint RescuedSuccessMaxTtlSeconds = 600u;
+        private const uint RescuedSuccessMaxTtlSeconds = 1800u;
+        private const uint GgcRescuedSuccessMaxTtlSeconds = 600u;
         private const uint EcsNoDataCacheTtlSeconds = 300u;
 
         private static readonly long NsCacheTtlTicks = TimeSpan.FromMinutes(30).Ticks;
@@ -605,7 +606,10 @@ namespace NetPulse.Bypass
             if (res.Status == LocalAuthStatus.SuccessIps && res.Addresses != null && res.Addresses.Length > 0)
             {
                 uint rawTtl = res.TtlSeconds == 0 ? RescuedSuccessMinTtlSeconds : res.TtlSeconds;
-                uint flooredTtl = Math.Max(RescuedSuccessMinTtlSeconds, Math.Min(RescuedSuccessMaxTtlSeconds, rawTtl));
+                uint maxTtl = PacketDesyncCodec.IsGoogleVideoOrCdnHost(cleanHost)
+                    ? GgcRescuedSuccessMaxTtlSeconds
+                    : RescuedSuccessMaxTtlSeconds;
+                uint flooredTtl = Math.Max(RescuedSuccessMinTtlSeconds, Math.Min(maxTtl, rawTtl));
                 res.TtlSeconds = flooredTtl;
                 ttlTicks = TimeSpan.FromSeconds(flooredTtl).Ticks;
 
@@ -772,7 +776,10 @@ namespace NetPulse.Bypass
                             if (filtered.Length > 0)
                             {
                                 uint rawTtl = minTtl == 0 ? RescuedSuccessMinTtlSeconds : minTtl;
-                                uint boundedTtl = Math.Max(RescuedSuccessMinTtlSeconds, Math.Min(RescuedSuccessMaxTtlSeconds, rawTtl));
+                                uint maxTtl = PacketDesyncCodec.IsGoogleVideoOrCdnHost(initialTarget)
+                                    ? GgcRescuedSuccessMaxTtlSeconds
+                                    : RescuedSuccessMaxTtlSeconds;
+                                uint boundedTtl = Math.Max(RescuedSuccessMinTtlSeconds, Math.Min(maxTtl, rawTtl));
                                 return new LocalAuthResult
                                 {
                                     Status = LocalAuthStatus.SuccessIps,
@@ -871,7 +878,10 @@ namespace NetPulse.Bypass
                                         {
                                             if (isAuthGeoBogon) LatchPreferEcs(currentZone);
                                             uint rawEcsTtl = ecsTtl == 0 ? RescuedSuccessMinTtlSeconds : ecsTtl;
-                                            uint boundedEcsTtl = Math.Max(RescuedSuccessMinTtlSeconds, Math.Min(RescuedSuccessMaxTtlSeconds, rawEcsTtl));
+                                            uint maxEcsTtl = PacketDesyncCodec.IsGoogleVideoOrCdnHost(initialTarget)
+                                                ? GgcRescuedSuccessMaxTtlSeconds
+                                                : RescuedSuccessMaxTtlSeconds;
+                                            uint boundedEcsTtl = Math.Max(RescuedSuccessMinTtlSeconds, Math.Min(maxEcsTtl, rawEcsTtl));
                                             return new LocalAuthResult
                                             {
                                                 Status = LocalAuthStatus.SuccessIps,

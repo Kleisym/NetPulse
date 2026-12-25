@@ -3137,25 +3137,29 @@ namespace NetPulse.Bypass
                         pkt.TcpSeq, leadAck, ackPshFlags, pkt.Ttl, canMd5, ipId, false, true, pool));
                     ipId += NextPhantomIpIdStep();
 
-                    // Local ISP-GGC TCP fallback: 1x AutoTTL(measuredHops - 2) opaque lead decoy (expires at TSPU before local GGC)
+                    // Local ISP-GGC TCP fallback: 1x AutoTTL(measuredHops - 2) opaque lead decoy with Option 19 TCP-MD5
+                    // (belt-and-suspenders: expires before local GGC AND safely dropped on asymmetric routes!)
                     if (isLocalIspGgc && !isEuGgc && measuredHops >= 6 && measuredHops <= 14)
                     {
                         byte localTtl = (byte)(measuredHops - 2);
-                        int localLen = Math.Min(maxSegPayload, Math.Max(224, sniEndRel > 0 ? sniEndRel + 16 : 224));
+                        int localLen = Math.Min(decoyMaxPayload, Math.Max(224, sniEndRel > 0 ? sniEndRel + 16 : 224));
+                        uint localAck = canMd5 ? pkt.TcpAck : unchecked(pkt.TcpAck + NextV5FutureBadAckDelta());
                         byte[] fakeLocal = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(
-                            maxSegPayload, JitterDecoyLength(localLen, maxSegPayload));
+                            decoyMaxPayload, JitterDecoyLength(localLen, decoyMaxPayload));
                         actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeLocal, 0, fakeLocal.Length,
-                            pkt.TcpSeq, pkt.TcpAck, ackPshFlags, localTtl, false, ipId, false, true, pool));
+                            pkt.TcpSeq, localAck, ackPshFlags, localTtl, canMd5, ipId, false, true, pool));
                         ipId += NextPhantomIpIdStep();
                     }
-                    // Google-ASN EU-GGC TCP: 1x AutoTTL(clamp(measuredHops - 4, 8, 11)) Google-SNI FakeTLS decoy (NEVER max.ru!)
+                    // Google-ASN EU-GGC TCP: 1x Google-SNI FakeTLS decoy with Option 19 TCP-MD5 + full TTL (NEVER max.ru!);
+                    // falls back to AutoTTL(clamp(measuredHops - 4, 8, 11)) only when TCP header lacks space for Option 19.
                     else if (isEuGgc && measuredHops >= 13)
                     {
-                        byte euTtl = (byte)Math.Max(8, Math.Min(11, measuredHops - 4));
+                        byte euTtl = canMd5 ? pkt.Ttl : (byte)Math.Max(8, Math.Min(11, measuredHops - 4));
+                        uint euAck = canMd5 ? pkt.TcpAck : unchecked(pkt.TcpAck + NextV5FutureBadAckDelta());
                         byte[] fakeGoogleTls = PolymorphicStealthCodec.BuildPolymorphicTlsClientHello("www.google.com");
-                        int fakeGoogleLen = Math.Min(fakeGoogleTls.Length, maxSegPayload);
+                        int fakeGoogleLen = Math.Min(fakeGoogleTls.Length, decoyMaxPayload);
                         actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeGoogleTls, 0, fakeGoogleLen,
-                            pkt.TcpSeq, pkt.TcpAck, ackPshFlags, euTtl, false, ipId, false, true, pool));
+                            pkt.TcpSeq, euAck, ackPshFlags, euTtl, canMd5, ipId, false, true, pool));
                         ipId += NextPhantomIpIdStep();
                     }
 
