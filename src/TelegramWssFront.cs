@@ -60,7 +60,7 @@ namespace NetPulse.Bypass
         internal static Func<int, bool, BypassProfile, Tuple<SslStream, Socket, ushort>> FailoverDialOverrideForTest;
         internal static Action<Socket> OnDialSocketCreatedForTest;
 
-        public const int PooledFirstServerByteWatchdogMs = 1200;
+        public const int PooledFirstServerByteWatchdogMs = 800;
 
         public static readonly string[] WhitelistSpoofSnis = PolymorphicStealthCodec.WhitelistBenignSnis;
 
@@ -95,20 +95,20 @@ namespace NetPulse.Bypass
             new ConcurrentDictionary<long, Action>();
 
         private static readonly RNGCryptoServiceProvider SharedRng = new RNGCryptoServiceProvider();
-        private static readonly byte[] WssTcpKeepAliveVals = BuildWssTcpKeepAliveValues(1u, 10000u, 1500u);
+        private static readonly byte[] WssTcpKeepAliveVals = BuildWssTcpKeepAliveValues(1u, 5000u, 1000u);
         private const SocketOptionName TcpKeepCntOption = (SocketOptionName)16; // Windows 10 1703+ / Win11 TCP_KEEPCNT
 
         internal const int NonEuDcSynAttempts = 2;
         internal const int NonEuDcSynStaggerMs = 35;
-        internal const int NonEuDcSynTimeoutMs = 650;
+        internal const int NonEuDcSynTimeoutMs = 400;
         internal const int NonEuDcTlsTimeoutMs = 900;
-        internal const int NonEuDcRaceWaitMs = 1100;
+        internal const int NonEuDcRaceWaitMs = 600;
         internal const int NonEuDcEdgeCooldownFirstSec = 20;
         internal const int NonEuDcEdgeCooldownRepeatSec = 60;
         internal const int NonEuDcDeadCooldownSec = 20;
         internal const int DeepIdleHotFloorPerPrimaryDc = 0;
-        public const int ActiveBridgeSilentWriteDeadPeerMs = 12000;
-        public const int ActiveMediaBridgeSilentWriteDeadPeerMs = 20000;
+        public const int ActiveBridgeSilentWriteDeadPeerMs = 3500;
+        public const int ActiveMediaBridgeSilentWriteDeadPeerMs = 6000;
 
         public static bool IsDeadDc135Candidate(int dcId)
         {
@@ -265,7 +265,7 @@ namespace NetPulse.Bypass
             try { sock.SendBufferSize = WsSocketBufferSize; } catch { }
             try { sock.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
             try { sock.IOControl(IOControlCode.KeepAliveValues, WssTcpKeepAliveVals, null); } catch { }
-            try { sock.SetSocketOption(SocketOptionLevel.Tcp, TcpKeepCntOption, 3); } catch { }
+            try { sock.SetSocketOption(SocketOptionLevel.Tcp, TcpKeepCntOption, 2); } catch { }
         }
 
         /// <summary>
@@ -1386,13 +1386,13 @@ namespace NetPulse.Bypass
         public static class PrewarmedWsPool
         {
             public const int MaxAgeMs = 45000;
-            public const int RefreshBeforeExpiryMs = 34000;
+            public const int RefreshBeforeExpiryMs = 28000;
             public const int PoolKeepalivePingIntervalMs = 18000;
             public const int IdleBackoffThresholdMs = 300000;
-            public const int ActiveMaintenanceIntervalMs = 15000;
+            public const int ActiveMaintenanceIntervalMs = 10000;
             public const int IdleMaintenanceIntervalMs = 90000;
-            public const int MaxPerBucket = 2;
-            public const int MaxTotalEntries = 6;
+            public const int MaxPerBucket = 3;
+            public const int MaxTotalEntries = 8;
             internal static readonly bool UseNonDestructivePoolMaintenance = true;
 
             private sealed class PooledWsEntry
@@ -1872,7 +1872,7 @@ namespace NetPulse.Bypass
             {
                 if (dcId != 2 && dcId != 4) return 0;
                 if (!tgRecentlyActive) return isMedia ? 0 : 1;
-                return 1;
+                return isMedia ? 1 : 2;
             }
 
             internal static int DesiredDeepIdleFloor(int dcId, bool isMedia)
@@ -3316,8 +3316,8 @@ namespace NetPulse.Bypass
             int watchdogPeriodMs = ActiveBridgeWatchdogPeriodMsForTest > 0
                 ? Math.Max(40, ActiveBridgeWatchdogPeriodMsForTest)
                 : (ActiveBridgeSilentWriteDeadPeerMsForTest > 0
-                    ? Math.Min(1000, Math.Max(40, ActiveBridgeSilentWriteDeadPeerMsForTest / 3))
-                    : 1000);
+                    ? Math.Min(500, Math.Max(40, ActiveBridgeSilentWriteDeadPeerMsForTest / 3))
+                    : 500);
             int pingIntervalMs = ActiveBridgePingIntervalMsForTest > 0
                 ? ActiveBridgePingIntervalMsForTest
                 : KeepalivePingIntervalMs;
@@ -4607,9 +4607,10 @@ namespace NetPulse.Bypass
                         if (!IsDcDirectDead(fallbackDc) && IsValidPublicTelegramEdgeIpv4(origDstIp))
                         {
                             ushort directPort = 0;
-                            Socket directSock = DialTrackedEdgeWithRetry(origDstIp, fakePort, 650, 1, out directPort);
+                            Socket directSock = DialTrackedEdgeWithRetry(origDstIp, fakePort, 350, 1, out directPort);
                             if (directSock != null)
                             {
+                                ClearDcDirectDead(fallbackDc);
                                 try
                                 {
                                     ConfigureWssSocket(directSock);
@@ -4646,6 +4647,10 @@ namespace NetPulse.Bypass
                                     try { directSock.Close(); } catch { }
                                     if (directPort != 0) ReleaseTrackedLocalPort(directPort);
                                 }
+                            }
+                            else
+                            {
+                                MarkDcDirectDead(fallbackDc);
                             }
                         }
 
@@ -4820,9 +4825,10 @@ namespace NetPulse.Bypass
                     if (!IsDcDirectDead(fallbackDc) && IsValidPublicTelegramEdgeIpv4(origDstIp))
                     {
                         ushort directPort = 0;
-                        Socket directSock = DialTrackedEdgeWithRetry(origDstIp, httpPort, 650, 1, out directPort);
+                        Socket directSock = DialTrackedEdgeWithRetry(origDstIp, httpPort, 350, 1, out directPort);
                         if (directSock != null)
                         {
+                            ClearDcDirectDead(fallbackDc);
                             try
                             {
                                 using (directSock)
@@ -4840,6 +4846,10 @@ namespace NetPulse.Bypass
                             {
                                 if (directPort != 0) ReleaseTrackedLocalPort(directPort);
                             }
+                        }
+                        else
+                        {
+                            MarkDcDirectDead(fallbackDc);
                         }
                     }
                 }
@@ -4874,6 +4884,18 @@ namespace NetPulse.Bypass
                     catch { }
                 }
             }
+        }
+
+        internal static void MarkDcDirectDead(int dcId, int seconds = 120)
+        {
+            if (dcId <= 0) return;
+            _dcDirectDeadUntil[dcId] = DateTime.UtcNow.AddSeconds(Math.Max(10, seconds)).Ticks;
+        }
+
+        internal static void ClearDcDirectDead(int dcId)
+        {
+            long ignored;
+            _dcDirectDeadUntil.TryRemove(dcId, out ignored);
         }
 
         private static bool IsDcDirectDead(int dcId)

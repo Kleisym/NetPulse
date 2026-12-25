@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $OutExe = Join-Path $DistDir "NetPulse.exe"
-$OutZip = Join-Path $DistDir "NetPulse-v4.2.0-Portable.zip"
+$OutZip = Join-Path $DistDir "NetPulse-v4.2.1-Portable.zip"
 $GuideTxt = Join-Path $DistDir "HOW_TO_USE_RU.txt"
 $Manifest = Join-Path $SrcDir "app.manifest"
 $AppIcon = Join-Path $SrcDir "netpulse.ico"
@@ -204,7 +204,7 @@ function Invoke-NetPulseCompile {
 $StageExe = Join-Path $DistDir "NetPulse.stage.exe"
 if (Test-Path $StageExe) { Remove-Item -Force $StageExe -ErrorAction SilentlyContinue }
 
-Write-Host "Compiling clean standalone single-file NetPulse.exe v4.2.0.0 (requireAdministrator, zero UPX/obfuscation)..."
+Write-Host "Compiling clean standalone single-file NetPulse.exe v4.2.1.0 (requireAdministrator, zero UPX/obfuscation)..."
 Invoke-NetPulseCompile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe" -Files $SrcFiles
 
 if (Test-Path $OutExe) {
@@ -238,20 +238,20 @@ $FileInfo = Get-Item $OutExe
 $Sha256 = Get-Sha256Hex $OutExe
 Write-Host "Successfully built: $($FileInfo.FullName) ($($FileInfo.Length) bytes, SHA256=$Sha256)"
 
-# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v4.2.0 Phantom-Shift L4
+# Generate clean UTF-8 dist\HOW_TO_USE_RU.txt for NetPulse v4.2.1 Phantom-Shift L4
 $GuideLines = @(
     "======================================================================",
-    "  NetPulse v4.2.0 — Phantom-Shift L4 (0ms · Локальный Auth NS DNS)",
+    "  NetPulse v4.2.1 — Phantom-Shift L4 (0ms · Локальный Auth NS DNS)",
     "  (1 файл .exe · YouTube · Shorts · SoundCloud · Discord · TG · Игры)",
     "======================================================================",
     "",
-    "NetPulse 4.2.0 (NetPulse.exe) — ультралёгкая утилита в одном файле для",
+    "NetPulse 4.2.1 (NetPulse.exe) — ультралёгкая утилита в одном файле для",
     "Windows с интерактивным вращающимся 3D-кубом, единым оригинальным",
     "протоколом ядра Phantom-Shift L4 (0 мс оверхеда) и встроенным",
     "локальным авторитативным DNS-спасением без единого стороннего",
     "DNS/DoH-сервера и без WARP.",
     "",
-    "Главное в NetPulse 4.2.0:",
+    "Главное в NetPulse 4.2.1:",
     "  • Единый протокол Phantom-Shift L4 (0ms) + ECMP-Rehash Fast-Fail:",
     "    - Полностью устранены ложные TLS Fatal Alert (0x32/0x0A), штормы",
     "      ротации стратегий и переоткрытие фильтров во время работы;",
@@ -299,7 +299,7 @@ $GuideLines = @(
 [System.IO.File]::WriteAllText($GuideTxt, ($GuideLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Successfully generated guide: $GuideTxt"
 
-# Package NetPulse-v4.2.0-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
+# Package NetPulse-v4.2.1-Portable.zip with ONLY NetPulse.exe + HOW_TO_USE_RU.txt
 if (Test-Path $OutZip) {
     Remove-Item -Force $OutZip
 }

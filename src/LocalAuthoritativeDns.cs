@@ -128,6 +128,7 @@ namespace NetPulse.Bypass
         private const int MaxRescuedCacheEntries = 1024;
         private const int MaxKnownRescuedHostEntries = 1024;
         private const int MaxZonePreferTcpEntries = 256;
+        private const int MaxZonePreferEcsEntries = 128;
         private const int MaxIterativeSteps = 18;
         private const int MaxCnameHops = 8;
         private const int MaxGluelessDepth = 4;
@@ -145,6 +146,7 @@ namespace NetPulse.Bypass
         private static readonly long AuthEcsNoDataCacheTtlTicks = TimeSpan.FromSeconds(EcsNoDataCacheTtlSeconds).Ticks;
         private static readonly long FailCooldownTtlTicks = TimeSpan.FromSeconds(5).Ticks;
         private static readonly long PreferTcpLatchTicks = TimeSpan.FromMinutes(10).Ticks;
+        private static readonly long PreferEcsLatchTicks = TimeSpan.FromMinutes(10).Ticks;
         private static readonly long OwnPortGraceTicks = TimeSpan.FromSeconds(2).Ticks;
 
         // Value: 0 while socket is open; UTC expiry ticks during 2s post-close grace window.
@@ -164,6 +166,9 @@ namespace NetPulse.Bypass
             new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
         private static readonly ConcurrentDictionary<string, long> ZonePreferTcpUntil =
+            new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly ConcurrentDictionary<string, long> ZonePreferEcsUntil =
             new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
         private static readonly ConcurrentDictionary<string, int> ZoneConsecutiveUdpTimeouts =
@@ -211,6 +216,34 @@ namespace NetPulse.Bypass
             long ignored;
             ZonePreferTcpUntil.TryRemove(zone, out ignored);
             return false;
+        }
+
+        internal static bool IsZonePreferringTcpForTest(string zone) => IsZonePreferringTcp(zone);
+
+        internal static bool IsZonePreferringEcs(string zone)
+        {
+            if (string.IsNullOrEmpty(zone) || string.Equals(zone, ".", StringComparison.Ordinal) || zone.IndexOf('.') < 0)
+                return false;
+            if (ZonePreferEcsUntil.IsEmpty) return false;
+            long exp;
+            if (!ZonePreferEcsUntil.TryGetValue(zone, out exp)) return false;
+            if (exp > DateTime.UtcNow.Ticks) return true;
+            long ignored;
+            ZonePreferEcsUntil.TryRemove(zone, out ignored);
+            return false;
+        }
+
+        internal static void LatchPreferEcs(string zone)
+        {
+            if (string.IsNullOrEmpty(zone) || string.Equals(zone, ".", StringComparison.Ordinal) || zone.IndexOf('.') < 0)
+                return;
+            if (PacketDesyncCodec.IsPureDomesticDomain(zone) ||
+                PacketDesyncCodec.IsLocalOnlyHostname(zone) ||
+                PacketDesyncCodec.IsAntiCheatDomain(zone))
+                return;
+            if (ZonePreferEcsUntil.Count >= MaxZonePreferEcsEntries)
+                EvictHalf(ZonePreferEcsUntil);
+            ZonePreferEcsUntil[zone] = DateTime.UtcNow.Ticks + PreferEcsLatchTicks;
         }
 
         internal static int ZoneNsCacheCountForTest => ZoneNsCache.Count;
@@ -329,6 +362,7 @@ namespace NetPulse.Bypass
             RescuedAnswerCache.Clear();
             KnownRescuedHosts.Clear();
             ZonePreferTcpUntil.Clear();
+            ZonePreferEcsUntil.Clear();
             ZoneConsecutiveUdpTimeouts.Clear();
             OwnResolverUdpPorts.Clear();
         }
@@ -336,7 +370,8 @@ namespace NetPulse.Bypass
         public static void PruneCaches()
         {
             if (ZoneNsCache.IsEmpty && NsIpCache.IsEmpty && RescuedAnswerCache.IsEmpty &&
-                KnownRescuedHosts.IsEmpty && ZonePreferTcpUntil.IsEmpty && OwnResolverUdpPorts.IsEmpty)
+                KnownRescuedHosts.IsEmpty && ZonePreferTcpUntil.IsEmpty &&
+                ZonePreferEcsUntil.IsEmpty && OwnResolverUdpPorts.IsEmpty)
                 return;
             if (Interlocked.CompareExchange(ref _pruning, 1, 0) != 0)
                 return;
@@ -380,6 +415,16 @@ namespace NetPulse.Bypass
                 }
                 if (ZonePreferTcpUntil.Count > MaxZonePreferTcpEntries)
                     EvictHalf(ZonePreferTcpUntil);
+                foreach (var kv in ZonePreferEcsUntil)
+                {
+                    if (kv.Value <= now)
+                    {
+                        long ignored;
+                        ZonePreferEcsUntil.TryRemove(kv.Key, out ignored);
+                    }
+                }
+                if (ZonePreferEcsUntil.Count > MaxZonePreferEcsEntries)
+                    EvictHalf(ZonePreferEcsUntil);
                 if (ZoneConsecutiveUdpTimeouts.Count > MaxZonePreferTcpEntries)
                     EvictHalf(ZoneConsecutiveUdpTimeouts);
 
@@ -488,12 +533,52 @@ namespace NetPulse.Bypass
                     ushort nextQtype;
                     SelectNextQuery(target, qtype, currentZone, disableQminForTarget, out nextQname, out nextQtype);
 
+                    bool isLeafQuery = string.Equals(nextQname, target, StringComparison.OrdinalIgnoreCase);
+                    bool nonDomesticLeafA = isLeafQuery && qtype == 1 &&
+                        !string.Equals(currentZone, ".", StringComparison.Ordinal) &&
+                        currentZone.IndexOf('.') >= 0 &&
+                        !PacketDesyncCodec.IsPureDomesticDomain(initialTarget) &&
+                        !PacketDesyncCodec.IsLocalOnlyHostname(initialTarget) &&
+                        !PacketDesyncCodec.IsAntiCheatDomain(initialTarget);
+                    bool useInitialEcs = nonDomesticLeafA && !ecsRetriedForTarget && IsZonePreferringEcs(currentZone);
+
                     byte[] rawResp;
                     ParsedDnsMessage msg;
                     bool hopUsedTcp;
-                    if (!QueryHopAdaptive(currentZone, servers, nextQname, nextQtype, deadlineSwTicks, false, out rawResp, out msg, out hopUsedTcp))
+                    if (useInitialEcs)
                     {
-                        return new LocalAuthResult { Status = LocalAuthStatus.Failed, UsedSegmentedTcp = usedSegmentedTcp || hopUsedTcp, UsedEcsRetry = usedEcsRetry };
+                        ecsRetriedForTarget = true;
+                        usedEcsRetry = true;
+                    }
+                    if (!QueryHopAdaptive(currentZone, servers, nextQname, nextQtype, deadlineSwTicks, useInitialEcs, out rawResp, out msg, out hopUsedTcp))
+                    {
+                        // If a leaf non-domestic A query failed all non-ECS UDP+TCP attempts (e.g. GeoDNS NS dropping/SERVFAILing
+                        // Russian source IPs on UDP:53 and timing out non-ECS TCP:53, like Tencent ns-open*.qq.com for workbuddy.ai),
+                        // try 1 RFC 7871 ECS attempt before giving up!
+                        bool canEcsOnFail = nonDomesticLeafA && !ecsRetriedForTarget &&
+                            RemainingMs(deadlineSwTicks) > 120;
+                        if (canEcsOnFail)
+                        {
+                            ecsRetriedForTarget = true;
+                            usedEcsRetry = true;
+                            bool ecsHopTcp;
+                            if (QueryHopAdaptive(currentZone, servers, target, qtype, deadlineSwTicks, true, out rawResp, out msg, out ecsHopTcp))
+                            {
+                                hopUsedTcp = hopUsedTcp || ecsHopTcp;
+                                if (msg.Rcode == 0 && msg.AnCount > 0)
+                                {
+                                    LatchPreferEcs(currentZone);
+                                }
+                            }
+                            else
+                            {
+                                return new LocalAuthResult { Status = LocalAuthStatus.Failed, UsedSegmentedTcp = usedSegmentedTcp || hopUsedTcp || ecsHopTcp, UsedEcsRetry = true };
+                            }
+                        }
+                        else
+                        {
+                            return new LocalAuthResult { Status = LocalAuthStatus.Failed, UsedSegmentedTcp = usedSegmentedTcp || hopUsedTcp, UsedEcsRetry = usedEcsRetry };
+                        }
                     }
                     if (hopUsedTcp) usedSegmentedTcp = true;
 
@@ -524,6 +609,7 @@ namespace NetPulse.Bypass
                         continue;
                     }
 
+                    bool isAuthGeoBogon = false;
                     // Final target query (nextQname == target)
                     if (msg.AnCount > 0)
                     {
@@ -550,6 +636,10 @@ namespace NetPulse.Bypass
                                     UsedSegmentedTcp = usedSegmentedTcp,
                                     UsedEcsRetry = usedEcsRetry
                                 };
+                            }
+                            if (!keepLocal && msg.Rcode == 0 && msg.IsAuthoritative && string.IsNullOrEmpty(terminalCname))
+                            {
+                                isAuthGeoBogon = true;
                             }
                         }
 
@@ -601,10 +691,12 @@ namespace NetPulse.Bypass
                     }
 
                     // Genuine authoritative NODATA (e.g. AAAA on IPv4-only host, or GeoDNS-suppressed A with SOA)
-                    if (msg.Rcode == 0 && msg.IsAuthoritative && msg.AnCount == 0 &&
-                        (msg.HasSoa || msg.ReferralNsNames.Count == 0))
+                    // OR authoritative GeoDNS bogon/sinkhole (e.g. AA=1 RCODE=0 A: 0.0.0.1 verified over TCP:53)
+                    bool isAuthNoData = msg.Rcode == 0 && msg.IsAuthoritative && msg.AnCount == 0 &&
+                        (msg.HasSoa || msg.ReferralNsNames.Count == 0);
+                    if (isAuthNoData || isAuthGeoBogon)
                     {
-                        // Universal RFC 7871 ECS retry (1 attempt) for non-domestic/non-AC A queries hitting GeoDNS AA NODATA
+                        // Universal RFC 7871 ECS retry (1 attempt) for non-domestic/non-AC A queries hitting GeoDNS AA NODATA or AA bogon
                         if (qtype == 1 && !ecsRetriedForTarget &&
                             !PacketDesyncCodec.IsPureDomesticDomain(initialTarget) &&
                             !PacketDesyncCodec.IsLocalOnlyHostname(initialTarget) &&
@@ -630,6 +722,7 @@ namespace NetPulse.Bypass
                                         IPAddress[] filteredEcs = FilterValidPublicIps(ecsIps);
                                         if (filteredEcs.Length > 0)
                                         {
+                                            if (isAuthGeoBogon) LatchPreferEcs(currentZone);
                                             uint rawEcsTtl = ecsTtl == 0 ? RescuedSuccessMinTtlSeconds : ecsTtl;
                                             uint boundedEcsTtl = Math.Max(RescuedSuccessMinTtlSeconds, Math.Min(RescuedSuccessMaxTtlSeconds, rawEcsTtl));
                                             return new LocalAuthResult
@@ -646,6 +739,7 @@ namespace NetPulse.Bypass
                                     if (!string.IsNullOrEmpty(ecsCname) &&
                                         !string.Equals(ecsCname, target, StringComparison.OrdinalIgnoreCase))
                                     {
+                                        if (isAuthGeoBogon) LatchPreferEcs(currentZone);
                                         if (++cnameHops > MaxCnameHops || !cnameVisited.Add(ecsCname))
                                         {
                                             return new LocalAuthResult
@@ -653,7 +747,7 @@ namespace NetPulse.Bypass
                                                 Status = LocalAuthStatus.AuthoritativeNoData,
                                                 Addresses = new IPAddress[0],
                                                 TtlSeconds = EcsNoDataCacheTtlSeconds,
-                                                RawWireReply = rawResp,
+                                                RawWireReply = isAuthGeoBogon ? null : rawResp,
                                                 UsedSegmentedTcp = usedSegmentedTcp,
                                                 UsedEcsRetry = true
                                             };
@@ -686,7 +780,7 @@ namespace NetPulse.Bypass
                                 Status = LocalAuthStatus.AuthoritativeNoData,
                                 Addresses = new IPAddress[0],
                                 TtlSeconds = EcsNoDataCacheTtlSeconds,
-                                RawWireReply = rawResp,
+                                RawWireReply = isAuthGeoBogon ? null : rawResp,
                                 UsedSegmentedTcp = usedSegmentedTcp,
                                 UsedEcsRetry = true
                             };
@@ -697,7 +791,7 @@ namespace NetPulse.Bypass
                             Status = LocalAuthStatus.AuthoritativeNoData,
                             Addresses = new IPAddress[0],
                             TtlSeconds = usedEcsRetry ? EcsNoDataCacheTtlSeconds : 30u,
-                            RawWireReply = rawResp,
+                            RawWireReply = isAuthGeoBogon ? null : rawResp,
                             UsedSegmentedTcp = usedSegmentedTcp,
                             UsedEcsRetry = usedEcsRetry
                         };
@@ -753,7 +847,7 @@ namespace NetPulse.Bypass
                 if (tLabels.Length > 1)
                 {
                     nextQname = tLabels[tLabels.Length - 1];
-                    nextQtype = 1; // RFC 9156 QNAME minimization intermediate query uses A
+                    nextQtype = 2; // RFC 9156 / TLD-safe NS referral query (avoids ISP/TSPU UDP:53 A-query hijacks on TLD/2LD hops)
                     return;
                 }
                 nextQname = target;
@@ -766,7 +860,7 @@ namespace NetPulse.Bypass
             {
                 int take = zLabels.Length + 1;
                 nextQname = string.Join(".", tLabels, tLabels.Length - take, take);
-                nextQtype = 1;
+                nextQtype = 2; // NS referral query avoids ISP/TSPU transparent UDP:53 interception on intermediate A queries (e.g. qq.com, dnse2.com, workbuddy.ai)
                 return;
             }
 
@@ -829,11 +923,11 @@ namespace NetPulse.Bypass
                 }
             }
 
-            // 2. Glueless referral (e.g. .org -> Cloudflare NS, .party -> DnsOwl NS): resolve up to 2 NS hostnames recursively
-            if (collected.Count == 0 && recursionDepth < MaxGluelessDepth)
+            // 2. Glueless referral (e.g. .org -> Cloudflare NS, .ai -> ns-open*.qq.com): resolve up to 2 NS hostnames until >= 2 IPs collected
+            if (collected.Count < 2 && recursionDepth < MaxGluelessDepth)
             {
                 int tried = 0;
-                for (int i = 0; i < msg.ReferralNsNames.Count && tried < 2; i++)
+                for (int i = 0; i < msg.ReferralNsNames.Count && tried < 2 && collected.Count < 2; i++)
                 {
                     if (RemainingMs(deadlineSwTicks) <= 100) break;
                     string nsName = msg.ReferralNsNames[i];
@@ -859,7 +953,6 @@ namespace NetPulse.Bypass
                             {
                                 if (seenIps.Add(validNs[k])) collected.Add(validNs[k]);
                             }
-                            break;
                         }
                     }
                 }
@@ -940,7 +1033,9 @@ namespace NetPulse.Bypass
             if (QueryTcpSegmented(servers, qname, qtype, deadlineSwTicks, useEcs, out rawResp, out parsed))
             {
                 usedTcp = true;
-                if (!useEcs && !string.IsNullOrEmpty(zone) && !string.Equals(zone, ".", StringComparison.Ordinal) && zone.IndexOf('.') >= 0)
+                bool isGeoBogonReply = !useEcs && IsAuthoritativeTcpGeoBogonForEcs(parsed, qname, qtype);
+                if (!useEcs && !isGeoBogonReply && !string.IsNullOrEmpty(zone) &&
+                    !string.Equals(zone, ".", StringComparison.Ordinal) && zone.IndexOf('.') >= 0)
                 {
                     if (udpPoisoned)
                     {
@@ -1226,9 +1321,22 @@ namespace NetPulse.Bypass
                         continue;
                     }
 
-                    if (msg.IsBareFakeNxDomain ||
-                        (!isDomestic && msg.AnCount > 0 && PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(respBuf, 0, respLen, qname)))
+                    if (msg.IsBareFakeNxDomain)
                     {
+                        continue;
+                    }
+
+                    if (!isDomestic && msg.AnCount > 0 && PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(respBuf, 0, respLen, qname))
+                    {
+                        // Over authentic 3-seg TCP:53 (TSPU-spoof-safe), accept non-ECS AA=1 RCODE=0 bogon answers
+                        // containing ZERO valid public IPs and ZERO CNAME (e.g. Tencent GeoDNS A: 0.0.0.1 for workbuddy.ai)
+                        // so ResolveIterative triggers RFC 7871 ECS retry. Still reject when useEcs == true!
+                        if (!useEcs && IsAuthoritativeTcpGeoBogonForEcs(msg, qname, qtype))
+                        {
+                            rawResp = respBuf;
+                            parsed = msg;
+                            return true;
+                        }
                         continue;
                     }
 
@@ -1249,6 +1357,30 @@ namespace NetPulse.Bypass
             }
 
             return false;
+        }
+
+        internal static bool ShouldAcceptTcpGeoBogonForEcsForTest(byte[] respBuf, int respLen, string qname, ushort qtype, bool useEcs)
+        {
+            if (useEcs || respBuf == null || respLen < 12) return false;
+            ParsedDnsMessage msg;
+            if (!TryParseDnsMessage(respBuf, respLen, out msg) || !msg.IsResponse || msg.IsBareFakeNxDomain)
+                return false;
+            if (!PacketDesyncCodec.HasSinkholeOrBogonDnsAnswer(respBuf, 0, respLen, qname))
+                return false;
+            return IsAuthoritativeTcpGeoBogonForEcs(msg, qname, qtype);
+        }
+
+        private static bool IsAuthoritativeTcpGeoBogonForEcs(ParsedDnsMessage msg, string qname, ushort qtype)
+        {
+            if (msg == null || !msg.IsAuthoritative || msg.Rcode != 0 || msg.AnCount <= 0)
+                return false;
+            IPAddress[] ips;
+            uint ttl;
+            string cname;
+            ResolveAnswerChain(msg, qname, qtype, out ips, out ttl, out cname);
+            if (!string.IsNullOrEmpty(cname)) return false;
+            if (ips == null || ips.Length == 0) return false;
+            return FilterValidPublicIps(ips).Length == 0;
         }
 
         private static bool ConnectWithTimeout(Socket sock, IPAddress ip, int port, int timeoutMs)

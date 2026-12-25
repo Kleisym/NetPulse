@@ -2040,6 +2040,63 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
+        /// Builds a 40B IPv4 / 60B IPv6 inbound TCP RST|ACK directly from a tracked flow tuple and sequence numbers
+        /// (SrcIp=remote, DstIp=local, SrcPort=remotePort, DstPort=localPort, Seq=serverNextSeq, Ack=clientNextSeq, Window=0, TTL=64)
+        /// for active timer-driven 1-shot ServerHello deadline ECMP-Rehash on silent TSPU ECMP blades.
+        /// </summary>
+        internal static int BuildInboundTcpRstFromTupleInto(
+            bool isIPv6,
+            uint localIpv4HostOrder, uint remoteIpv4HostOrder,
+            ulong localIpv6Hi, ulong localIpv6Lo,
+            ulong remoteIpv6Hi, ulong remoteIpv6Lo,
+            ushort localPort, ushort remotePort,
+            uint serverNextSeq, uint clientNextSeq,
+            byte[] rst)
+        {
+            if (rst == null) return 0;
+            int ipHdrLen = isIPv6 ? 40 : 20;
+            int totalLen = ipHdrLen + 20;
+            if (rst.Length < totalLen) return 0;
+            Array.Clear(rst, 0, totalLen);
+
+            if (!isIPv6)
+            {
+                rst[0] = 0x45;
+                WriteUInt16Be(rst, 2, (ushort)totalLen);
+                WriteUInt16Be(rst, 4, (ushort)(localPort ^ 0x5A5F));
+                rst[6] = 0x40;
+                rst[8] = 64;
+                rst[9] = 6;
+                WriteUInt32Be(rst, 12, remoteIpv4HostOrder);
+                WriteUInt32Be(rst, 16, localIpv4HostOrder);
+            }
+            else
+            {
+                rst[0] = 0x60;
+                WriteUInt16Be(rst, 4, 20);
+                rst[6] = 6;
+                rst[7] = 64;
+                WriteUInt32Be(rst, 8, (uint)(remoteIpv6Hi >> 32));
+                WriteUInt32Be(rst, 12, (uint)(remoteIpv6Hi & 0xFFFFFFFFu));
+                WriteUInt32Be(rst, 16, (uint)(remoteIpv6Lo >> 32));
+                WriteUInt32Be(rst, 20, (uint)(remoteIpv6Lo & 0xFFFFFFFFu));
+                WriteUInt32Be(rst, 24, (uint)(localIpv6Hi >> 32));
+                WriteUInt32Be(rst, 28, (uint)(localIpv6Hi & 0xFFFFFFFFu));
+                WriteUInt32Be(rst, 32, (uint)(localIpv6Lo >> 32));
+                WriteUInt32Be(rst, 36, (uint)(localIpv6Lo & 0xFFFFFFFFu));
+            }
+
+            WriteUInt16Be(rst, ipHdrLen, remotePort);
+            WriteUInt16Be(rst, ipHdrLen + 2, localPort);
+            WriteUInt32Be(rst, ipHdrLen + 4, serverNextSeq);
+            WriteUInt32Be(rst, ipHdrLen + 8, clientNextSeq);
+            rst[ipHdrLen + 12] = 0x50;
+            rst[ipHdrLen + 13] = (byte)(TcpFlagRst | TcpFlagAck);
+            UpdateChecksums(rst, totalLen);
+            return totalLen;
+        }
+
+        /// <summary>
         /// Builds a 0-payload inbound TCP RST+ACK preserving the captured inbound packet's exact direction
         /// (SrcIp, DstIp, SrcPort, DstPort, Seq=pkt.TcpSeq, Ack=pkt.TcpAck — NO src/dst swap).
         /// Used to tear down a local socket cleanly when a forged inbound HTTP/1.1 302 block page is dropped on port 443.
@@ -2923,7 +2980,17 @@ namespace NetPulse.Bypass
             byte noAckPshFlags = TcpFlagPsh;
             int tsSmallDelta = -unchecked((int)PolymorphicStealthCodec.NextBadTcpTsDelta(false));
             bool emitFakes = !omitFakes && !(isContinuation && suppressContinuationFakes);
+            bool emitLightContFakes = !omitFakes && isContinuation && suppressContinuationFakes;
             int decoyTargetLen = Math.Min(maxSegPayload, Math.Max(224, sniEndRel > 0 ? sniEndRel + 16 : 224));
+
+            if (emitLightContFakes)
+            {
+                // PQ Seg-2 lightweight decoy (when heavy full-length lead decoys are suppressed):
+                // 1-byte NoAck+URG (UrgPtr=1, valid checksum, non-TLS byte) at pkt.TcpSeq to desync DPI tracking Seg 2 SNI.
+                byte oobByteCont = PolymorphicStealthCodec.NextNonZeroOobByte();
+                actions.Add(BuildUrgOobFakeAction(origBuf, pkt, oobByteCont,
+                    pkt.TcpSeq, pkt.TcpAck, noAckPshFlags, pkt.Ttl, 1, false, pool));
+            }
 
             if (emitFakes)
             {
@@ -3081,7 +3148,7 @@ namespace NetPulse.Bypass
 
                     if (hasDualCut)
                     {
-                        if (emitFakes && actions.Count < 24)
+                        if ((emitFakes || emitLightContFakes) && actions.Count < 24)
                         {
                             int subDecoyLen = Math.Min(maxSegPayload, Math.Max(64, payloadLen - cutSub));
                             byte[] fakeSub = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(maxSegPayload, subDecoyLen);
@@ -3109,6 +3176,13 @@ namespace NetPulse.Bypass
                     }
                     else
                     {
+                        if (emitLightContFakes && actions.Count < 24)
+                        {
+                            int sldDecoyLen = Math.Min(maxSegPayload, Math.Max(64, payloadLen - cutSld));
+                            byte[] fakeSld = PolymorphicStealthCodec.BuildPolymorphicOpaqueNonTlsPadding(maxSegPayload, sldDecoyLen);
+                            actions.Add(BuildTcpSegmentAction(origBuf, pkt, fakeSld, 0, fakeSld.Length,
+                                unchecked(pkt.TcpSeq + (uint)cutSld), pkt.TcpAck, ackPshFlags, pkt.Ttl, false, 9, true, true, pool));
+                        }
                         int tailEnd = Math.Min(payloadLen, cutSld + maxSegPayload);
                         EmitPhantomShiftRealSegment(origBuf, pkt, payloadOff, payloadLen, cutSld, tailEnd - cutSld, ref ipId, actions, pool);
                         EmitPhantomShiftRealRangeInOrder(origBuf, pkt, payloadOff, payloadLen, 0, cutSld, maxSegPayload, ref ipId, actions, pool);
