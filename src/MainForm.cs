@@ -18,7 +18,7 @@ using System.Windows.Forms;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// NetPulse v4.2.1 — Matte Architectural 3D Block/DPI Cube Desktop UI for Unified Phantom-Shift L4 WinDivert (0ms),
+    /// NetPulse v4.2.2 — Matte Architectural 3D Block/DPI Cube Desktop UI for Unified Phantom-Shift L4 WinDivert (0ms),
     /// Zero-3rdParty Local Authoritative DNS Rescue (IANA Root -> TLD -> Auth NS), and Automatic Zero-Flap Anti-Cheat Wintun Fallback.
     /// </summary>
     public sealed class MainForm : Form
