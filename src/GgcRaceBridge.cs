@@ -8,32 +8,46 @@ using System.Threading.Tasks;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// Transparent local Happy-Eyeballs multi-port racer (0.0.0.0:10815) paired with WinDivertEngine Handle 4 (Priority 3/4):
-    /// - Activates ONLY for failing googlevideo.com /24 subnets promoted into _ggcHappyEyeballsIps (RU-GGCs and clean ISPs stay 0ms direct).
-    /// - Staggered overlapping async IOCP waves: Wave 1 (K=4 @ t=0ms) + Wave 2 (K=5 @ t=280ms, overlapping) + Wave 3 (K=5 @ t=680ms, overlapping),
-    ///   hard cap 1650ms through Handle 1 Phantom-Shift L4 (Rot=0) with ZERO pinned ThreadPool threads.
-    /// - Correctly handles coalesced TLS 1.3 ClientHello + ChangeCipherSpec / 0-RTT Early Data (races ONLY [0..expected], flushes trailing bytes once to winner).
-    /// - Half-close 6s reverse-pump timeout + 180s idle timeout + OS TCP KeepAlive (15s/2s, cnt=3) -> ZERO CLOSE_WAIT / port leaks.
-    /// - Zero idle sockets, zero polling timers, zero TTL=117 markers, capped at 64 concurrent sessions with pooled 64KB buffers.
+    /// Transparent local Happy-Eyeballs multi-port racer &amp; silence-watchdog bridge (0.0.0.0:10815) paired with WinDivertEngine Handle 4 (Priority 3/4):
+    /// - Activates ONLY for promoted googlevideo.com / c.youtube.com /24 subnets (clean/warm local GGCs stay 0ms direct).
+    /// - Race Mode: staggered overlapping async IOCP waves — Wave 1 (K=6 @ t=0ms) + Wave 2 (K=4 @ t=240ms) + Wave 3 (K=4 @ t=580ms),
+    ///   hard cap 1550ms through Handle 1 Phantom-Shift V5 (Rot=0) with ZERO pinned ThreadPool threads.
+    /// - Watchdog-Only Mode (K=1): for slow/cold local GGCs promoted via OUT-FIN stall detection (zero wasted 6-socket race on 5ms local GGC)
+    ///   while still protecting every request with the 1500ms Post-Request Silence Watchdog (and 0ms fast-RST when degraded).
+    /// - Post-Request Silence Watchdog inside SpliceBidirectionalAsync: arms only when >= 256B outbound request data is written (never on idle
+    ///   keep-alives), guards against ~250B TLS 1.3 NewSessionTicket / ~40B H2 SETTINGS false-disarm (requires >= 512B reply when flight >= 1024B),
+    ///   and abort-closes both sockets with RST at 1500ms (WatchdogOnly) / 2200ms (RaceMode) so YouTube switches to its healthy fallback quickly.
+    /// - Client-abort rapid-swipe race cancellation (100ms non-consuming Poll(0, SelectRead) && Available == 0) kills zombie races within <= 100ms.
+    /// - Half-close 1.2s reverse-pump timeout + 180s idle timeout + OS TCP KeepAlive (15s/2s, cnt=3) -> ZERO CLOSE_WAIT / port leaks.
+    /// - Zero idle sockets, zero polling timers, zero TTL=117 markers, capped at 192 concurrent sessions with pooled 64KB buffers.
     /// </summary>
     public sealed class GgcRaceBridge : IDisposable
     {
         public const int DefaultPort = 10815;
-        internal const int Wave1Sockets = 4;
-        internal const int Wave2Sockets = 5;
-        internal const int Wave3Sockets = 5;
-        internal const int Wave2DelayMs = 280;
-        internal const int Wave3DelayMs = 680;
-        internal const int TotalRaceCapMs = 1650;
+        public const int PostRequestSilenceTimeoutMs = 1500;
+        public const int RaceModePostRequestSilenceTimeoutMs = 2200;
+        internal const int Wave1Sockets = 6;
+        internal const int Wave2Sockets = 4;
+        internal const int Wave3Sockets = 4;
+        internal const int Wave2DelayMs = 240;
+        internal const int Wave3DelayMs = 580;
+        internal const int TotalRaceCapMs = 1550;
         internal const int Wave1TimeoutMs = Wave2DelayMs;
         internal const int Wave2TimeoutMs = Wave3DelayMs - Wave2DelayMs;
-        internal const int MaxConcurrentSessions = 64;
+        internal const int MaxConcurrentSessions = 192;
         internal const int SpliceBufferSize = 65536;
         internal const int InitialRespBufferSize = 4096;
-        internal const int HalfCloseReverseTimeoutMs = 6000;
+        internal const int HalfCloseReverseTimeoutMs = 1200;
+        internal const int RaceClientAbortPollIntervalMs = 100;
         internal const int SpliceIdleTimeoutMs = 180000;
         internal const int InitialPayloadReadTimeoutMs = 4000;
         internal const int InitialPayloadFollowupTimeoutMs = 800;
+        private const int SilenceArmMinChunkBytes = 96;
+        private const int SilenceArmMinFlightBytes = 256;
+        private const int SilenceLargeFlightThresholdBytes = 1024;
+        private const int SilenceLargeFlightDisarmBytes = 512;
+        private const int HealthyReplyThresholdBytes = 16384;
+        private const int WatchdogPollIntervalMs = 200;
         private const int SocketIoBufferBytes = 1048576;
         private const int MaxClientHelloReadBytes = 16389;
         private const int MaxPooledSpliceBuffers = 128;
@@ -43,16 +57,16 @@ namespace NetPulse.Bypass
         private static readonly int[] PortFallbacks = new int[] { DefaultPort, 10816, 10817, 10825, 18095, 20815, 0 };
 
         /// <summary>
-        /// Active upstream ephemeral ports owned by GgcRaceBridge (both racing/spliced TLS sockets and K=1 fallback).
-        /// MUST stay OUT of PolymorphicStealthCodec.BypassOwnedLocalPorts so Handle 1 applies Phantom-Shift L4 (Rot=0),
+        /// Active upstream ephemeral ports owned by GgcRaceBridge (both racing/spliced TLS sockets and K=1 direct/watchdog-only sockets).
+        /// MUST stay OUT of PolymorphicStealthCodec.BypassOwnedLocalPorts so Handle 1 applies Phantom-Shift V5 (Rot=0),
         /// while Handle 4 skips these ports (zero NAT self-loop).
         /// </summary>
         public static readonly ConcurrentDictionary<ushort, byte> OwnedUpstreamPorts =
             new ConcurrentDictionary<ushort, byte>();
 
         /// <summary>
-        /// Subset of OwnedUpstreamPorts actively owned by multi-port K=4+5+5 TLS racing (Handle 1 skips ECMP-Rehash on these).
-        /// Non-TLS K=1 direct fallback sockets are kept OUT of RacerActivePorts so Handle 1 ECMP-Rehash remains active on them!
+        /// Subset of OwnedUpstreamPorts actively owned by multi-port K=6+4+4 TLS racing (Handle 1 skips ECMP-Rehash on these).
+        /// Watchdog-only K=1 and non-TLS K=1 direct fallback sockets are kept OUT of RacerActivePorts so Handle 1 ECMP-Rehash remains active on them!
         /// </summary>
         public static readonly ConcurrentDictionary<ushort, byte> RacerActivePorts =
             new ConcurrentDictionary<ushort, byte>();
@@ -67,30 +81,55 @@ namespace NetPulse.Bypass
         private int _activeSessions;
         private long _totalWins;
         private long _totalFallbacks;
+        private long _totalSilenceAborts;
 
         /// <summary>
         /// Deterministic test hooks:
         /// - UpstreamDialerOverrideForTest: (origTargetEp, attemptIndex, ct) -> connected Socket.
         /// - Wave1TimeoutOverrideMsForTest / Wave2TimeoutOverrideMsForTest: override wave stagger delays &amp; race cap in tests.
-        /// - HalfCloseTimeoutOverrideMsForTest / IdleTimeoutOverrideMsForTest: override splice timeouts in tests.
+        /// - HalfCloseTimeoutOverrideMsForTest / IdleTimeoutOverrideMsForTest / PostRequestSilenceTimeoutOverrideMsForTest: override splice timeouts in tests.
         /// </summary>
         internal Func<IPEndPoint, int, CancellationToken, Task<Socket>> UpstreamDialerOverrideForTest;
         internal int Wave1TimeoutOverrideMsForTest;
         internal int Wave2TimeoutOverrideMsForTest;
         internal int HalfCloseTimeoutOverrideMsForTest;
         internal int IdleTimeoutOverrideMsForTest;
+        internal int PostRequestSilenceTimeoutOverrideMsForTest;
 
         /// <summary>
-        /// Invoked with host-order IPv4 address whenever a multi-port race wins so WinDivertEngine can refresh
+        /// Invoked with host-order IPv4 address whenever a race/watchdog upstream succeeds so WinDivertEngine can refresh
         /// the promoted /24 sliding 60-minute TTL without extra locks or polling timers.
         /// </summary>
         public Action<uint> OnRaceWonForIpv4 { get; set; }
+
+        /// <summary>
+        /// When returning true for host-order IPv4 target, runs Watchdog-Only K=1 direct dial + splice (no 6-socket wave race)
+        /// while keeping the full 1500ms Post-Request Silence Watchdog active.
+        /// </summary>
+        public Func<uint, bool> IsWatchdogOnlyIpv4 { get; set; }
+
+        /// <summary>
+        /// When returning true for host-order IPv4 target, immediately abort-closes the accepted client socket (0ms RST)
+        /// BEFORE dialing upstream so YouTube switches to its healthy fallback GGC in 1-10ms.
+        /// </summary>
+        public Func<uint, bool> IsDegradedFastRstIpv4 { get; set; }
+
+        /// <summary>
+        /// Invoked with host-order IPv4 address when the Post-Request Silence Watchdog aborts a stalled upstream socket.
+        /// </summary>
+        public Action<uint> OnSilenceAbortForIpv4 { get; set; }
+
+        /// <summary>
+        /// Invoked with host-order IPv4 address when upstream delivers >= 16384 bytes after a request (resets degraded silence streak).
+        /// </summary>
+        public Action<uint> OnHealthyReplyForIpv4 { get; set; }
 
         public int Port { get; private set; } = DefaultPort;
         public bool IsRunning => _running;
         public int ActiveSessions => Volatile.Read(ref _activeSessions);
         public long TotalWins => Interlocked.Read(ref _totalWins);
         public long TotalFallbacks => Interlocked.Read(ref _totalFallbacks);
+        public long TotalSilenceAborts => Interlocked.Read(ref _totalSilenceAborts);
 
         public event Action<string> OnLogEvent;
 
@@ -255,6 +294,32 @@ namespace NetPulse.Bypass
                     return;
                 }
                 IPEndPoint targetEp = new IPEndPoint(remoteEp.Address, 443);
+                uint targetIpHostOrder = 0u;
+                if (targetEp.Address.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    targetIpHostOrder = PolymorphicStealthCodec.Ipv4AddressToUint(targetEp.Address);
+                }
+
+                // Degraded local-GGC fast-RST: abort-close client socket (0ms RST) BEFORE dialing upstream
+                // so YouTube immediately switches to its healthy fallback GGC in 1-10ms!
+                Func<uint, bool> isDegradedFastRst = IsDegradedFastRstIpv4;
+                if (targetIpHostOrder != 0u && isDegradedFastRst != null)
+                {
+                    bool fastRst = false;
+                    try { fastRst = isDegradedFastRst(targetIpHostOrder); } catch { }
+                    if (fastRst)
+                    {
+                        CloseAbortive(clientSocket);
+                        return;
+                    }
+                }
+
+                bool watchdogOnly = false;
+                Func<uint, bool> isWatchdogOnly = IsWatchdogOnlyIpv4;
+                if (targetIpHostOrder != 0u && isWatchdogOnly != null)
+                {
+                    try { watchdogOnly = isWatchdogOnly(targetIpHostOrder); } catch { }
+                }
 
                 helloBuf = RentSpliceBuffer();
                 InitialPayloadResult init = await ReadInitialClientPayloadAsync(clientSocket, helloBuf, stopToken).ConfigureAwait(false);
@@ -264,10 +329,14 @@ namespace NetPulse.Bypass
                     return;
                 }
 
-                if (!init.IsTlsClientHello)
+                if (!init.IsTlsClientHello || watchdogOnly)
                 {
-                    // Non-TLS traffic on 443 -> clean K=1 direct fallback splice (NOT added to RacerActivePorts so Handle 1 ECMP-Rehash stays active!)
-                    Interlocked.Increment(ref _totalFallbacks);
+                    // Watchdog-Only K=1 (for cold local GGCs) OR non-TLS traffic on 443:
+                    // Clean K=1 direct upstream dial (registered in OwnedUpstreamPorts, NOT RacerActivePorts) + full Silence Watchdog splice!
+                    if (!init.IsTlsClientHello)
+                    {
+                        Interlocked.Increment(ref _totalFallbacks);
+                    }
                     DialResult direct = await DialUpstreamAsync(targetEp, 0, isRacer: false, ct: stopToken).ConfigureAwait(false);
                     if (direct.Socket == null)
                     {
@@ -284,7 +353,17 @@ namespace NetPulse.Bypass
                     await SendAllAsync(winnerSocket, helloBuf, 0, init.TotalRead).ConfigureAwait(false);
                     ReturnSpliceBuffer(helloBuf);
                     helloBuf = null;
-                    await SpliceBidirectionalAsync(clientSocket, winnerSocket, stopToken).ConfigureAwait(false);
+
+                    if (watchdogOnly && targetIpHostOrder != 0u)
+                    {
+                        Action<uint> onWonWatchdog = OnRaceWonForIpv4;
+                        if (onWonWatchdog != null)
+                        {
+                            try { onWonWatchdog(targetIpHostOrder); } catch { }
+                        }
+                    }
+
+                    await SpliceBidirectionalAsync(clientSocket, winnerSocket, targetIpHostOrder, initialArmedFlightBytes: init.TotalRead, watchdogOnly: watchdogOnly, stopToken: stopToken).ConfigureAwait(false);
                     return;
                 }
 
@@ -303,7 +382,7 @@ namespace NetPulse.Bypass
                 ReturnSpliceBuffer(helloBuf);
                 helloBuf = null;
 
-                RaceWinner win = await RunStaggeredOverlappingRaceAsync(targetEp, clientHello, stopToken).ConfigureAwait(false);
+                RaceWinner win = await RunStaggeredOverlappingRaceAsync(clientSocket, targetEp, clientHello, stopToken).ConfigureAwait(false);
 
                 if (win == null || win.Socket == null || stopToken.IsCancellationRequested)
                 {
@@ -322,25 +401,23 @@ namespace NetPulse.Bypass
 
                 // Refresh /24 sliding 60m TTL on WinDivertEngine without blocking hot path
                 Action<uint> onWon = OnRaceWonForIpv4;
-                if (onWon != null && targetEp.Address.AddressFamily == AddressFamily.InterNetwork)
+                if (onWon != null && targetIpHostOrder != 0u)
                 {
-                    uint ipHostOrder = PolymorphicStealthCodec.Ipv4AddressToUint(targetEp.Address);
-                    if (ipHostOrder != 0u)
-                    {
-                        try { onWon(ipHostOrder); } catch { }
-                    }
+                    try { onWon(targetIpHostOrder); } catch { }
                 }
 
                 if (win.InitialBytes != null && win.InitialLength > 0)
                 {
                     await SendAllAsync(clientSocket, win.InitialBytes, 0, win.InitialLength).ConfigureAwait(false);
                 }
+                int initialTrailingFlight = 0;
                 if (trailingBytes != null && trailingBytes.Length > 0)
                 {
                     await SendAllAsync(winnerSocket, trailingBytes, 0, trailingBytes.Length).ConfigureAwait(false);
+                    initialTrailingFlight = trailingBytes.Length;
                 }
 
-                await SpliceBidirectionalAsync(clientSocket, winnerSocket, stopToken).ConfigureAwait(false);
+                await SpliceBidirectionalAsync(clientSocket, winnerSocket, targetIpHostOrder, initialArmedFlightBytes: initialTrailingFlight, watchdogOnly: false, stopToken: stopToken).ConfigureAwait(false);
             }
             catch
             {
@@ -416,14 +493,14 @@ namespace NetPulse.Bypass
         }
 
         /// <summary>
-        /// Staggered overlapping Happy-Eyeballs race (4 + 5 + 5 = 14 sockets, 0 pinned ThreadPool threads):
-        /// - Wave 1 (K=4) starts at t=0ms.
-        /// - If no valid ServerHello by w2Delay (280ms), Wave 2 (K=5) launches OVERLAPPING Wave 1 (never kills live Wave 1!).
-        /// - If no valid ServerHello by w3Delay (680ms), Wave 3 (K=5) launches OVERLAPPING Waves 1+2 (up to 14 concurrent attempts).
-        /// - Hard total race cap = 1650ms (or scaled cleanly when test overrides Wave1TimeoutOverrideMsForTest / Wave2TimeoutOverrideMsForTest).
+        /// Staggered overlapping Happy-Eyeballs race (6 + 4 + 4 = 14 sockets, 0 pinned ThreadPool threads):
+        /// - Wave 1 (K=6) starts at t=0ms.
+        /// - If no valid ServerHello by w2Delay (240ms), Wave 2 (K=4) launches OVERLAPPING Wave 1 (never kills live Wave 1!).
+        /// - If no valid ServerHello by w3Delay (580ms), Wave 3 (K=4) launches OVERLAPPING Waves 1+2 (up to 14 concurrent attempts).
+        /// - Hard total race cap = 1550ms (or scaled cleanly when test overrides Wave1TimeoutOverrideMsForTest / Wave2TimeoutOverrideMsForTest).
         /// </summary>
         private async Task<RaceWinner> RunStaggeredOverlappingRaceAsync(
-            IPEndPoint targetEp, byte[] clientHello, CancellationToken stopToken)
+            Socket clientSocket, IPEndPoint targetEp, byte[] clientHello, CancellationToken stopToken)
         {
             int w2Delay = Wave1TimeoutOverrideMsForTest > 0 ? Wave1TimeoutOverrideMsForTest : Wave2DelayMs;
             int w2Span = Wave2TimeoutOverrideMsForTest > 0 ? Wave2TimeoutOverrideMsForTest : (Wave3DelayMs - Wave2DelayMs);
@@ -452,6 +529,7 @@ namespace NetPulse.Bypass
 
             Timer w2Timer = null;
             Timer w3Timer = null;
+            Timer clientAbortTimer = null;
             int wavesScheduled = 0;
             int w2Done = 0;
             int w3Done = 0;
@@ -479,10 +557,34 @@ namespace NetPulse.Bypass
 
             try
             {
-                // Wave 1 (K=4 @ t=0ms)
+                // Wave 1 (K=6 @ t=0ms)
                 launchWave(Wave1Sockets, 0);
 
-                // Wave 2 (K=5 @ t=280ms, overlapping Wave 1)
+                // Non-consuming client-abort monitor (100ms): detects rapid-swipe FIN/RST without touching buffered bytes
+                if (clientSocket != null)
+                {
+                    clientAbortTimer = new Timer(_ =>
+                    {
+                        if (Volatile.Read(ref state.WinnerClaimed) != 0) return;
+                        try
+                        {
+                            if (clientSocket.Poll(0, SelectMode.SelectRead) && clientSocket.Available == 0)
+                            {
+                                state.SafeCancel();
+                            }
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            state.SafeCancel();
+                        }
+                        catch (SocketException)
+                        {
+                            state.SafeCancel();
+                        }
+                    }, null, RaceClientAbortPollIntervalMs, RaceClientAbortPollIntervalMs);
+                }
+
+                // Wave 2 (K=4 @ t=240ms, overlapping Wave 1)
                 Interlocked.Increment(ref state.RefsRemaining);
                 Interlocked.Increment(ref wavesScheduled);
                 w2Timer = new Timer(_ =>
@@ -503,7 +605,7 @@ namespace NetPulse.Bypass
                     }
                 }, null, w2Delay, Timeout.Infinite);
 
-                // Wave 3 (K=5 @ t=680ms, overlapping Waves 1 & 2)
+                // Wave 3 (K=4 @ t=580ms, overlapping Waves 1 & 2)
                 Interlocked.Increment(ref state.RefsRemaining);
                 Interlocked.Increment(ref wavesScheduled);
                 w3Timer = new Timer(_ =>
@@ -531,6 +633,7 @@ namespace NetPulse.Bypass
             }
             finally
             {
+                try { clientAbortTimer?.Dispose(); } catch { }
                 try { w2Timer?.Dispose(); } catch { }
                 try { w3Timer?.Dispose(); } catch { }
                 if (Interlocked.Exchange(ref w2Done, 1) == 0)
@@ -783,16 +886,32 @@ namespace NetPulse.Bypass
 
         /// <summary>
         /// Zero-thread async IOCP bidirectional splice with:
+        /// - Hardened 1500ms Post-Request Silence Watchdog (atomic wdLock around ~10ns counter updates, never across await;
+        ///   ignores tiny < 96B H2 WINDOW_UPDATE/SETTINGS ACK/PING control frames; resets reqFlightBytes on any upstream data
+        ///   while disarmed; arms only when >= 256B outbound request data is written, never on idle keep-alives;
+        ///   anti-disarm threshold >= 512B when reqFlightBytes >= 1024B against ~250B TLS 1.3 NewSessionTicket / ~40B H2 SETTINGS,
+        ///   >= 1B for small < 1024B OPTIONS/204/HEAD requests; polls inside existing idleTimer every <= 200ms -> zero extra timers!),
         /// - 6s half-close reverse-pump timeout (prevents permanent CLOSE_WAIT / upstream leaks when peer drops),
         /// - 180s idle timeout (reclaims orphaned sessions),
-        /// - Explicit socket close on timeout (because .NET Framework 4.8 async socket reads ignore CancellationToken!).
+        /// - Explicit abortive socket close on timeout (because .NET Framework 4.8 async socket reads ignore CancellationToken!).
         /// </summary>
-        private async Task SpliceBidirectionalAsync(Socket a, Socket b, CancellationToken stopToken)
+        private async Task SpliceBidirectionalAsync(
+            Socket client, Socket upstream, uint targetIpHostOrder,
+            int initialArmedFlightBytes, bool watchdogOnly, CancellationToken stopToken)
         {
             int halfCloseMs = HalfCloseTimeoutOverrideMsForTest > 0 ? HalfCloseTimeoutOverrideMsForTest : HalfCloseReverseTimeoutMs;
             int idleMs = IdleTimeoutOverrideMsForTest > 0 ? IdleTimeoutOverrideMsForTest : SpliceIdleTimeoutMs;
+            int defaultSilenceMs = watchdogOnly ? PostRequestSilenceTimeoutMs : RaceModePostRequestSilenceTimeoutMs;
+            int silenceMs = PostRequestSilenceTimeoutOverrideMsForTest > 0 ? PostRequestSilenceTimeoutOverrideMsForTest : defaultSilenceMs;
 
-            long lastActivityTicks = DateTime.UtcNow.Ticks;
+            object wdLock = new object();
+            long initialNow = DateTime.UtcNow.Ticks;
+            long lastActivityTicks = initialNow;
+            long reqFlightBytes = initialArmedFlightBytes >= SilenceArmMinChunkBytes ? initialArmedFlightBytes : 0;
+            long pendingReqTicks = (reqFlightBytes >= SilenceArmMinFlightBytes) ? initialNow : 0;
+            long respBytesSinceReq = 0;
+            long burstRxSinceReq = 0;
+            bool healthyNotified = false;
             int halfCloseArmed = 0;
             int tornDown = 0;
 
@@ -800,8 +919,70 @@ namespace NetPulse.Bypass
             {
                 if (Interlocked.CompareExchange(ref tornDown, 1, 0) == 0)
                 {
-                    CloseAbortive(a);
-                    CloseAbortive(b);
+                    CloseAbortive(client);
+                    CloseAbortive(upstream);
+                }
+            };
+
+            Action<int> onClientSentToUpstream = n =>
+            {
+                if (n <= 0) return;
+                long now = DateTime.UtcNow.Ticks;
+                Interlocked.Exchange(ref lastActivityTicks, now);
+                if (n < SilenceArmMinChunkBytes) return;
+                lock (wdLock)
+                {
+                    reqFlightBytes += n;
+                    if (pendingReqTicks == 0 && reqFlightBytes >= SilenceArmMinFlightBytes)
+                    {
+                        pendingReqTicks = now;
+                        respBytesSinceReq = 0;
+                        burstRxSinceReq = 0;
+                        healthyNotified = false;
+                    }
+                }
+            };
+
+            Action<int> onUpstreamSentToClient = n =>
+            {
+                if (n <= 0) return;
+                Interlocked.Exchange(ref lastActivityTicks, DateTime.UtcNow.Ticks);
+                bool notifyHealthy = false;
+                lock (wdLock)
+                {
+                    if (pendingReqTicks != 0)
+                    {
+                        respBytesSinceReq += n;
+                        long disarmThreshold = (reqFlightBytes >= SilenceLargeFlightThresholdBytes)
+                            ? SilenceLargeFlightDisarmBytes
+                            : 1;
+                        if (respBytesSinceReq >= disarmThreshold)
+                        {
+                            pendingReqTicks = 0;
+                            reqFlightBytes = 0;
+                            respBytesSinceReq = 0;
+                        }
+                    }
+                    else
+                    {
+                        reqFlightBytes = 0;
+                    }
+
+                    burstRxSinceReq += n;
+                    if (!healthyNotified && burstRxSinceReq >= HealthyReplyThresholdBytes && targetIpHostOrder != 0u)
+                    {
+                        healthyNotified = true;
+                        notifyHealthy = true;
+                    }
+                }
+
+                if (notifyHealthy)
+                {
+                    Action<uint> onHealthy = OnHealthyReplyForIpv4;
+                    if (onHealthy != null)
+                    {
+                        try { onHealthy(targetIpHostOrder); } catch { }
+                    }
                 }
             };
 
@@ -821,19 +1002,48 @@ namespace NetPulse.Bypass
                     }
                 };
 
-                int idlePollMs = Math.Max(250, Math.Min(15000, idleMs / 2));
+                int pollMs = Math.Max(25, Math.Min(WatchdogPollIntervalMs, Math.Min(Math.Max(25, silenceMs / 3), Math.Max(25, idleMs / 2))));
                 long idleLimitTicks = TimeSpan.FromMilliseconds(idleMs).Ticks;
+                long silenceLimitTicks = TimeSpan.FromMilliseconds(silenceMs).Ticks;
                 idleTimer = new Timer(_ =>
                 {
+                    long now = DateTime.UtcNow.Ticks;
+                    long pTicks;
+                    lock (wdLock)
+                    {
+                        pTicks = pendingReqTicks;
+                    }
+                    if (pTicks != 0 && (now - pTicks) >= silenceLimitTicks)
+                    {
+                        if (Interlocked.CompareExchange(ref tornDown, 1, 0) == 0)
+                        {
+                            Interlocked.Increment(ref _totalSilenceAborts);
+                            if (targetIpHostOrder != 0u)
+                            {
+                                Action<uint> onAbort = OnSilenceAbortForIpv4;
+                                if (onAbort != null)
+                                {
+                                    try { onAbort(targetIpHostOrder); } catch { }
+                                }
+                            }
+                            CloseAbortive(client);
+                            CloseAbortive(upstream);
+                        }
+                        return;
+                    }
+
                     long last = Interlocked.Read(ref lastActivityTicks);
-                    if ((DateTime.UtcNow.Ticks - last) >= idleLimitTicks)
+                    if ((now - last) >= idleLimitTicks)
                     {
                         abortBoth();
                     }
-                }, null, idlePollMs, idlePollMs);
+                }, null, pollMs, pollMs);
 
-                Task t1 = PumpOneWayAsync(a, b, () => Interlocked.Exchange(ref lastActivityTicks, DateTime.UtcNow.Ticks), armHalfCloseTimer, abortBoth, stopToken);
-                Task t2 = PumpOneWayAsync(b, a, () => Interlocked.Exchange(ref lastActivityTicks, DateTime.UtcNow.Ticks), armHalfCloseTimer, abortBoth, stopToken);
+                Action<int> touchOnly = _ => Interlocked.Exchange(ref lastActivityTicks, DateTime.UtcNow.Ticks);
+                // Arm silence watchdog BEFORE SendAllAsync so a sub-ms reply on loopback or fast local GGC
+                // can NEVER disarm before pendingReqTicks is armed!
+                Task t1 = PumpOneWayAsync(client, upstream, onClientSentToUpstream, touchOnly, armHalfCloseTimer, abortBoth, stopToken);
+                Task t2 = PumpOneWayAsync(upstream, client, onUpstreamSentToClient, touchOnly, armHalfCloseTimer, abortBoth, stopToken);
                 await Task.WhenAll(t1, t2).ConfigureAwait(false);
             }
             finally
@@ -844,7 +1054,9 @@ namespace NetPulse.Bypass
         }
 
         private static async Task PumpOneWayAsync(
-            Socket src, Socket dst, Action touchActivity, Action armHalfCloseTimer, Action abortBoth, CancellationToken stopToken)
+            Socket src, Socket dst,
+            Action<int> onReceived, Action<int> onSent,
+            Action armHalfCloseTimer, Action abortBoth, CancellationToken stopToken)
         {
             byte[] buf = RentSpliceBuffer();
             try
@@ -853,9 +1065,9 @@ namespace NetPulse.Bypass
                 {
                     int n = await ReceiveAsync(src, buf, 0, buf.Length).ConfigureAwait(false);
                     if (n <= 0) break;
-                    touchActivity();
+                    onReceived?.Invoke(n);
                     await SendAllAsync(dst, buf, 0, n).ConfigureAwait(false);
-                    touchActivity();
+                    onSent?.Invoke(n);
                 }
                 try { dst.Shutdown(SocketShutdown.Send); } catch { }
                 armHalfCloseTimer();

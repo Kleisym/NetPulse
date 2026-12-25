@@ -16,8 +16,8 @@ namespace NetPulse.Bypass
 {
     public enum KernelBypassMode
     {
-        Standard = 0,   // NetPulse V4.2 Phantom-Shift L4 (0ms, 0 BadAck, 0 AutoTTL, 0 MD5Sig, Local Auth NS DNS, TG Auto-WSS)
-        Aggressive = 1  // NetPulse V4.2 Phantom-Shift L4 (same unified zero-rotation engine)
+        Standard = 0,   // NetPulse V5.0 Phantom-Shift V5 (0ms, pure BadAck, 0 AutoTTL, 0 MD5Sig, Local Auth NS DNS, TG Auto-WSS)
+        Aggressive = 1  // NetPulse V5.0 Phantom-Shift V5 (same unified zero-rotation engine)
     }
 
     public sealed class AutoTtlLruCache
@@ -308,10 +308,10 @@ namespace NetPulse.Bypass
         private const string PublicIpv6SrcFilter =
             "(ipv6.SrcAddr >= 2000:: and ipv6.SrcAddr <= 3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff)";
 
-        // v6.7 Universal Zero-Slowdown Kernel Capture Filter:
-        // Captures genuine TLS ClientHello (0x16 0x03 ... 0x01) on HTTPS ports, FULL 2-segment & 3-segment PQ ML-KEM + TLS 1.3 PSK
-        // continuations (including 0x16 0x03 handshakes up to 1460B, !PSH 1..1460B, and PSH 1..1459B excluding TLS 0x14/0x15/0x17 0x03 records ->
-        // preserves 0% TLS 1.3 AppData/WSS heartbeats & 0% 1460B PSH bulk uploads!),
+        // v5.0 Universal Zero-Scramble FIFO Kernel Capture Filter:
+        // Captures ALL outbound HTTPS TCP packets with payload (>= 1B) plus SYN and FIN so 2-seg & 3-seg PQ ClientHellos
+        // (including PSH=0 1400/1448/1460B Seg 2), POST /videoplayback bursts, and direct GGC OUT FIN arrive strictly in-order
+        // (0% split-plane reordering, 0% pure ACKs PayloadLength==0, 0% inbound 0x17 video downloads!),
         // HTTP:80/8080/8880, QUIC Initial UDP:443, inbound SYN+ACK/RST/ServerHello/FatalAlert, and universal IPv4+IPv6 Discord Voice / WebRTC /
         // Telegram Call / TURN IP Discovery (74B) + RFC 5389 STUN (20..256B) + DTLS (17..512B) across all non-game ports >= 1024 (0% SRTP & 0% game UDP!).
         // Uses WinDivert Payload16/Payload32 (word/dword-indexed, network byte order) on UDP magic bytes to stay well under the 256-op BPF limit
@@ -330,10 +330,8 @@ namespace NetPulse.Bypass
              "(udp.Payload16[0] == 0x16FE and (udp.Payload[2] == 0xFD or udp.Payload[2] == 0xFF))))" +
             " or " +
             "(outbound and ((ip and ip.TTL != 117 and " + PublicIpv4DstFilter + ") or (ipv6 and ipv6.HopLimit != 117 and " + PublicIpv6DstFilter + ")) and (" +
-             "(tcp and (tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) and (" +
-              "(tcp.Syn and !tcp.Ack) or " +
-              "(tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01) or " +
-              "(tcp.PayloadLength >= 1 and tcp.PayloadLength <= 1460 and ((tcp.PayloadLength >= 6 and tcp.Payload16[0] == 0x1603 and tcp.Payload[5] != 0x02) or ((tcp.Psh and tcp.PayloadLength <= 1459) and (tcp.Payload[0] < 0x14 or tcp.Payload[0] > 0x17 or tcp.Payload[1] != 0x03)))))) or " +
+             "(tcp and (tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) and " +
+              "((tcp.Syn and !tcp.Ack) or tcp.Fin or tcp.PayloadLength >= 1)) or " +
              "(tcp and (tcp.DstPort == 80 or tcp.DstPort == 8080 or tcp.DstPort == 8880) and (" +
               "(tcp.PayloadLength >= 16 and (tcp.Payload[0] == 0x47 or tcp.Payload[0] == 0x50 or tcp.Payload[0] == 0x48 or tcp.Payload[0] == 0x4F or tcp.Payload[0] == 0x44)) or " +
               "(tcp.DstPort != 80 and tcp.PayloadLength >= 11 and tcp.Payload16[0] == 0x1603 and tcp.Payload[5] == 0x01))) or " +
@@ -354,7 +352,7 @@ namespace NetPulse.Bypass
              "(udp.PayloadLength >= 20 and udp.PayloadLength <= 256 and udp.Payload[0] < 0x40 and udp.Payload32[1] == 0x2112A442) or " +
              "(udp.Payload16[0] == 0x16FE and (udp.Payload[2] == 0xFD or udp.Payload[2] == 0xFF)))) or " +
             "(outbound and ((ip and ip.TTL != 117 and " + PublicIpv4DstFilter + ") or (ipv6 and ipv6.HopLimit != 117 and " + PublicIpv6DstFilter + ")) and (" +
-             "(tcp and (tcp.DstPort == 443 or tcp.DstPort == 8443) and ((tcp.Syn and !tcp.Ack) or (tcp.PayloadLength >= 11 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01) or (tcp.PayloadLength >= 1 and tcp.PayloadLength <= 1460 and ((tcp.PayloadLength >= 6 and tcp.Payload16[0] == 0x1603 and tcp.Payload[5] != 0x02) or ((tcp.Psh and tcp.PayloadLength <= 1459) and (tcp.Payload[0] < 0x14 or tcp.Payload[0] > 0x17 or tcp.Payload[1] != 0x03)))))) or " +
+             "(tcp and (tcp.DstPort == 443 or tcp.DstPort == 8443) and ((tcp.Syn and !tcp.Ack) or tcp.Fin or tcp.PayloadLength >= 1)) or " +
              "(tcp and (tcp.DstPort == 80 or tcp.DstPort == 8080 or tcp.DstPort == 8880) and tcp.PayloadLength >= 16) or " +
              "(udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and udp.Payload[0] >= 0x80) or " +
              "(udp and udp.PayloadLength >= 17 and udp.PayloadLength <= 512 and udp.Payload[0] < 0x80 and " + NonGameUdpDstPortFilter + " and (" +
@@ -407,15 +405,23 @@ namespace NetPulse.Bypass
         internal const int MaxPromotedGgcSlash24Subnets = 16;
         internal const int EcmpRehashMinRtoCount = 2;
         internal const int EcmpRehashMinElapsedMs = 650;
-        internal const int EcmpRehashActiveDeadlineMinMs = 1600;
-        internal const int EcmpRehashActiveDeadlineGgcMinMs = 900;
+        internal const int EcmpRehashActiveDeadlineMinMs = 2400;
+        internal const int EcmpRehashActiveDeadlineGgcMinMs = 850;
         internal const int EcmpRehashActiveDeadlineBackoffMs = 3000;
         internal const int EcmpRehashActiveDeadlineFastAttemptsPerIp = 2;
         internal const int EcmpRehashDefaultRttMs = 120;
         internal const int EcmpRehashDeadlineTickMs = 100;
         internal const int EcmpRehashPerIpWindowMs = 1000;
         internal const int EcmpRehashMaxPerIpPerWindow = 8;
-        private const int MaxInboundNatTcpPayload = 1440;     // MTU-safe LSOv2 segmentation bound for inbound NAT injection
+        internal const int MaxInboundNatTcpPayload = 1460;    // Standard Ethernet MSS (zero 1448B -> 1440+8B localhost split)
+        internal const int DirectGgcPostStallMinMs = 4000;
+        internal const uint DirectGgcStallMaxAckAdvanceBytes = 512u; // Tolerates ~40-300B TLS 1.3 NewSessionTicket / H2 SETTINGS
+        internal const int DirectGgcTrackedFlowMaxCount = 256;
+        internal const int DirectGgcTrackedFlowExpiryMinutes = 10;
+        internal const int SeenHealthyGgcSlash24ExpiryMinutes = 15;
+        internal const int GgcDegradedFastRstMinutes = 10;
+        internal const int GgcSilenceStreakWindowMinutes = 3;
+        internal const int GgcSilenceStreakThreshold = 2;
         internal const ulong KernelQueueLength = 16384;       // WinDivert 2.2.2 WINDIVERT_PARAM_QUEUE_LENGTH_MAX = 16384
         internal const ulong KernelQueueTimeMs = 1500;
         internal const ulong KernelQueueSizeBytes = 8388608;  // 8 MB Main ring buffer (low kernel RAM & fast draining)
@@ -428,6 +434,11 @@ namespace NetPulse.Bypass
         internal const int DnsRescueBudgetMs = 2200;
         internal const int MaxInFlightDnsWaiters = 8;
         internal const int MaxInFlightDnsRescues = 256;
+        internal const int MaxConcurrentDnsRescues = 16;
+        internal const int DnsRescueQueueWaitTimeoutMs = 1500;
+        internal const int LsoSingleRecvRecoveryPackets = 32;
+        internal const ulong GgcQueueLength = KernelQueueLength;
+        internal const ulong GgcQueueSizeBytes = KernelQueueSizeBytes;
         private const int MultiSegHelloExpirySeconds = 10;
         internal const int CleanSplitOnlyMinutes = 3;
         internal const int CleanSplitAlertConfirmWindowSeconds = 15;
@@ -525,6 +536,21 @@ namespace NetPulse.Bypass
             public long EstablishedTicks;
         }
 
+        private sealed class TrackedDirectGgcFlow
+        {
+            public string Host;
+            public uint DstIpHostOrder;
+            public long EstablishedTicks;
+            public long PendingPostTicks;
+            public uint PendingPostAck;
+        }
+
+        private sealed class GgcSilenceStreakState
+        {
+            public long WindowStartTicks;
+            public int ConsecutiveCount;
+        }
+
         private readonly struct PendingDnsKey : IEquatable<PendingDnsKey>
         {
             public readonly ushort ClientPort;
@@ -620,7 +646,17 @@ namespace NetPulse.Bypass
         private short _ggcHandleNextPriority = 3;
         private int _ggcSwapInFlight;
         private int _ggcSwapDirty;
+        private int _hotMapInsertTick;
+        private readonly ConcurrentDictionary<IntPtr, Thread> _drainingGgcHandles = new ConcurrentDictionary<IntPtr, Thread>();
+        private readonly SemaphoreSlim _dnsRescueConcurrency = new SemaphoreSlim(MaxConcurrentDnsRescues, MaxConcurrentDnsRescues);
+        private CancellationTokenSource _stopCts = new CancellationTokenSource();
         private readonly ConcurrentDictionary<uint, long> _ggcPromotedSlash24s = new ConcurrentDictionary<uint, long>();
+        private readonly ConcurrentDictionary<uint, long> _ggcWatchdogOnlySlash24s = new ConcurrentDictionary<uint, long>();
+        private readonly ConcurrentDictionary<uint, long> _ggcRaceRequiredSlash24s = new ConcurrentDictionary<uint, long>();
+        private readonly ConcurrentDictionary<uint, long> _seenHealthyGgcSlash24s = new ConcurrentDictionary<uint, long>();
+        private readonly ConcurrentDictionary<uint, long> _ggcDegradedFastRstSlash24s = new ConcurrentDictionary<uint, long>();
+        private readonly ConcurrentDictionary<uint, GgcSilenceStreakState> _ggcSilenceStreakBySlash24 = new ConcurrentDictionary<uint, GgcSilenceStreakState>();
+        private readonly ConcurrentDictionary<ulong, TrackedDirectGgcFlow> _trackedDirectGgcFlows = new ConcurrentDictionary<ulong, TrackedDirectGgcFlow>();
         private volatile uint[] _activeOsDnsIpv4s = new uint[0];
         private volatile IpAddrKey[] _activeOsDnsIpv6s = new IpAddrKey[0];
         private Thread _workerThread;
@@ -684,8 +720,8 @@ namespace NetPulse.Bypass
         private Timer _logFlushTimer;
         private int _logTimerArmed;
         private readonly object _logTimerLock = new object();
-        private readonly byte[] _mainPassBuf = new byte[65536];
-        private readonly byte[] _mainPassFallbackScratch = new byte[65536];
+        private readonly byte[] _mainPassBuf = new byte[131072];
+        private readonly byte[] _mainPassFallbackScratch = new byte[131072];
         private readonly WinDivertAddress[] _mainPassAddrs = new WinDivertAddress[32];
         private int _mainPassBytes;
         private int _mainPassCount;
@@ -781,7 +817,7 @@ namespace NetPulse.Bypass
             _cleanSplitOnlyHosts.Clear();
             _cleanSplitAlertTrack.Clear();
             _ggcHappyEyeballsIps.Clear();
-            _ggcPromotedSlash24s.Clear();
+            ClearAllGgcPromotionState();
             _ggcNatTable.Clear();
             CloseGgcHandleLocked();
             RefreshActiveOsDnsServersSnapshot();
@@ -1101,6 +1137,8 @@ namespace NetPulse.Bypass
         public int AutoLearnedDpiCount => Volatile.Read(ref _autoLearnedDpiCount);
         public long SelfHealCount => Interlocked.Read(ref _selfHealCount);
         public long ServerHelloLockedCount => Interlocked.Read(ref _serverHelloLockedCount);
+        public long GgcRaceWins => _ggcBridge.TotalWins;
+        public long GgcSilenceAborts => _ggcBridge.TotalSilenceAborts;
         public long StrategyRotationsCount => Interlocked.Read(ref _strategyRotationsCount);
         public long QuicFastFallbacksCount => Interlocked.Read(ref _quicFastFallbacksCount);
         public long VoiceSilentRepunchCount => Interlocked.Read(ref _voiceSilentRepunchCount);
@@ -1228,6 +1266,22 @@ namespace NetPulse.Bypass
             _ggcBridge.OnRaceWonForIpv4 = delegate(uint dstIpHostOrder)
             {
                 RefreshPromotedGgcSubnetTtl(dstIpHostOrder);
+            };
+            _ggcBridge.IsWatchdogOnlyIpv4 = delegate(uint dstIpHostOrder)
+            {
+                return IsGgcWatchdogOnlyIpv4(dstIpHostOrder, CurrentUtcTicks());
+            };
+            _ggcBridge.IsDegradedFastRstIpv4 = delegate(uint dstIpHostOrder)
+            {
+                return IsGgcDegradedFastRstIpv4(dstIpHostOrder, CurrentUtcTicks());
+            };
+            _ggcBridge.OnSilenceAbortForIpv4 = delegate(uint dstIpHostOrder)
+            {
+                RecordGgcSilenceAbortForIpv4(dstIpHostOrder, CurrentUtcTicks());
+            };
+            _ggcBridge.OnHealthyReplyForIpv4 = delegate(uint dstIpHostOrder)
+            {
+                RecordGgcHealthyReplyForIpv4(dstIpHostOrder, CurrentUtcTicks());
             };
         }
 
@@ -1370,7 +1424,7 @@ namespace NetPulse.Bypass
             {
                 int curW, curIo;
                 ThreadPool.GetMinThreads(out curW, out curIo);
-                int minWorkers = Math.Max(64, Environment.ProcessorCount * 8);
+                int minWorkers = Math.Max(128, Environment.ProcessorCount * 12);
                 ThreadPool.SetMinThreads(Math.Max(curW, minWorkers), Math.Max(curIo, minWorkers));
             }
             catch { }
@@ -1433,9 +1487,9 @@ namespace NetPulse.Bypass
             {
                 EnsureBridgeFirewallRule(activeGgcPort, "NetPulse GGC Race Bridge", GgcRaceBridge.DefaultPort);
             }
-            // Lazy Handle 4 (V4.3.0): opens dynamically ONLY after the first failing googlevideo.com /24 is promoted
+            // Lazy Handle 4 (V5.0.0): opens dynamically ONLY after the first failing googlevideo.com / c.youtube.com /24 is promoted
             // (0% idle Handle 4 capture overhead on healthy google.com/youtube.com traffic!).
-            _ggcPromotedSlash24s.Clear();
+            ClearAllGgcPromotionState();
             RefreshActiveOsDnsServersSnapshot();
 
             _weLoadedWinDivert = !wasServiceRunningBefore;
@@ -1473,6 +1527,13 @@ namespace NetPulse.Bypass
             _lastNetworkFingerprint = DohResolver.GetActiveNetworkFingerprint();
             _lastStableIpv4GatewayKey = BuildStableIpv4GatewayKey();
             GameBypassAutoTriggered = IspGameThrottlingDetected;
+            CancellationTokenSource freshStopCts = new CancellationTokenSource();
+            CancellationTokenSource prevStopCts = Interlocked.Exchange(ref _stopCts, freshStopCts);
+            if (prevStopCts != null)
+            {
+                try { prevStopCts.Cancel(); } catch { }
+                try { prevStopCts.Dispose(); } catch { }
+            }
             _running = true;
             if (Interlocked.CompareExchange(ref _instanceCountedRunning, 1, 0) == 0)
             {
@@ -1691,6 +1752,8 @@ namespace NetPulse.Bypass
 
         private void EnsureOrSwapGgcHandleLocked()
         {
+            IntPtr detachedOldH = IntPtr.Zero;
+            Thread detachedOldThread = null;
             lock (_ggcHandleSwapLock)
             {
                 if (!_running || !_ggcBridge.IsRunning) return;
@@ -1705,7 +1768,7 @@ namespace NetPulse.Bypass
                     Log("Предупреждение: не удалось открыть/обновить Handle 4 (GGC Race): " + openErr);
                     return;
                 }
-                ConfigureHandleQueues(newH, 4096, KernelQueueTimeMs, 4194304);
+                ConfigureHandleQueues(newH, GgcQueueLength, KernelQueueTimeMs, GgcQueueSizeBytes);
                 _ggcHandleNextPriority = (short)(nextPrio == 3 ? 4 : 3);
 
                 IntPtr oldH = _ggcHandle;
@@ -1729,13 +1792,37 @@ namespace NetPulse.Bypass
 
                 if (oldH != IntPtr.Zero && oldH != WinDivertNative.InvalidHandleValue)
                 {
-                    ShutdownHandle(oldH);
-                    if (oldThread != null && oldThread.IsAlive)
-                    {
-                        try { oldThread.Join(500); } catch { }
-                    }
-                    CloseHandle(oldH);
+                    ShutdownHandleRecvOnly(oldH);
+                    _drainingGgcHandles[oldH] = oldThread;
+                    detachedOldH = oldH;
+                    detachedOldThread = oldThread;
                 }
+            }
+
+            // Detached non-blocking cleanup outside _ggcHandleSwapLock (<5ms swap latency instead of blocking 500ms);
+            // Stop() -> CloseGgcHandleLocked() synchronously drains any entry still in _drainingGgcHandles.
+            if (detachedOldH != IntPtr.Zero)
+            {
+                IntPtr hToClose = detachedOldH;
+                Thread tToJoin = detachedOldThread;
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try
+                    {
+                        if (tToJoin != null && tToJoin.IsAlive)
+                        {
+                            try { tToJoin.Join(500); } catch { }
+                        }
+                    }
+                    finally
+                    {
+                        Thread ignored;
+                        if (_drainingGgcHandles.TryRemove(hToClose, out ignored))
+                        {
+                            CloseHandle(hToClose);
+                        }
+                    }
+                });
             }
         }
 
@@ -1748,12 +1835,27 @@ namespace NetPulse.Bypass
                 _ggcThread = null;
                 if (oldH != IntPtr.Zero && oldH != WinDivertNative.InvalidHandleValue)
                 {
-                    ShutdownHandle(oldH);
+                    ShutdownHandleRecvOnly(oldH);
                     if (oldThread != null && oldThread.IsAlive)
                     {
                         try { oldThread.Join(500); } catch { }
                     }
                     CloseHandle(oldH);
+                }
+
+                // Synchronously drain and close any detached swap handles so WinDivert unload NEVER leaks an open handle!
+                foreach (KeyValuePair<IntPtr, Thread> kv in _drainingGgcHandles)
+                {
+                    Thread drainingThread;
+                    if (_drainingGgcHandles.TryRemove(kv.Key, out drainingThread))
+                    {
+                        ShutdownHandleRecvOnly(kv.Key);
+                        if (drainingThread != null && drainingThread.IsAlive)
+                        {
+                            try { drainingThread.Join(500); } catch { }
+                        }
+                        CloseHandle(kv.Key);
+                    }
                 }
             }
         }
@@ -2002,7 +2104,7 @@ namespace NetPulse.Bypass
                             else
                             {
                                 _ggcHandleNextPriority = (short)(prio == 3 ? 4 : 3);
-                                ConfigureHandleQueues(newGgc, 4096, KernelQueueTimeMs, 4194304);
+                                ConfigureHandleQueues(newGgc, GgcQueueLength, KernelQueueTimeMs, GgcQueueSizeBytes);
                             }
                         }
                         _ggcHandle = newGgc;
@@ -2307,6 +2409,11 @@ namespace NetPulse.Bypass
                 return;
             }
             _running = false;
+            CancellationTokenSource stopCtsSnap = Volatile.Read(ref _stopCts);
+            if (stopCtsSnap != null)
+            {
+                try { stopCtsSnap.Cancel(); } catch { }
+            }
             try { _tgBridge.Stop(); } catch { }
             try { _ggcBridge.Stop(); } catch { }
             if (Interlocked.Exchange(ref _instanceCountedRunning, 0) == 1)
@@ -2376,7 +2483,7 @@ namespace NetPulse.Bypass
             _ggcFatalExit = false;
             _ggcNeedsSelfHeal = false;
             Interlocked.Exchange(ref _ggcProcStartTicks, 0);
-            _ggcPromotedSlash24s.Clear();
+            ClearAllGgcPromotionState();
             _dnsFatalExit = false;
             _dnsNeedsSelfHeal = false;
             Interlocked.Exchange(ref _dnsProcStartTicks, 0);
@@ -2419,7 +2526,7 @@ namespace NetPulse.Bypass
             _ecmpRehashedFlows.Clear();
             _ecmpConsecutiveDeadlineByIp.Clear();
             _ggcHappyEyeballsIps.Clear();
-            _ggcPromotedSlash24s.Clear();
+            ClearAllGgcPromotionState();
             _ggcNatTable.Clear();
             CloseGgcHandleLocked();
             RefreshActiveOsDnsServersSnapshot();
@@ -2517,7 +2624,7 @@ namespace NetPulse.Bypass
                 _ecmpRehashedFlows.Clear();
                 _ecmpConsecutiveDeadlineByIp.Clear();
                 _ggcHappyEyeballsIps.Clear();
-                _ggcPromotedSlash24s.Clear();
+                ClearAllGgcPromotionState();
                 _ggcNatTable.Clear();
                 CloseGgcHandleLocked();
                 RefreshActiveOsDnsServersSnapshot();
@@ -2595,7 +2702,7 @@ namespace NetPulse.Bypass
                 _ecmpRehashedFlows.Clear();
                 _ecmpConsecutiveDeadlineByIp.Clear();
                 _ggcHappyEyeballsIps.Clear();
-                _ggcPromotedSlash24s.Clear();
+                ClearAllGgcPromotionState();
                 _ggcNatTable.Clear();
                 CloseGgcHandleLocked();
                 RefreshActiveOsDnsServersSnapshot();
@@ -2735,7 +2842,7 @@ namespace NetPulse.Bypass
                 _ecmpRehashedFlows.Clear();
                 _ecmpConsecutiveDeadlineByIp.Clear();
                 _ggcHappyEyeballsIps.Clear();
-                _ggcPromotedSlash24s.Clear();
+                ClearAllGgcPromotionState();
                 _ggcNatTable.Clear();
                 CloseGgcHandleLocked();
                 RefreshActiveOsDnsServersSnapshot();
@@ -2775,6 +2882,14 @@ namespace NetPulse.Bypass
             if (h != IntPtr.Zero && h != WinDivertNative.InvalidHandleValue)
             {
                 try { WinDivertNative.WinDivertShutdown(h, (int)WinDivertShutdownHow.Both); } catch { }
+            }
+        }
+
+        private static void ShutdownHandleRecvOnly(IntPtr h)
+        {
+            if (h != IntPtr.Zero && h != WinDivertNative.InvalidHandleValue)
+            {
+                try { WinDivertNative.WinDivertShutdown(h, (int)WinDivertShutdownHow.Recv); } catch { }
             }
         }
 
@@ -3118,6 +3233,71 @@ namespace NetPulse.Bypass
             return false;
         }
 
+        internal static bool ShouldProactivelyPrePromoteGgcDnsReply(string qname, uint ipHostOrder)
+        {
+            if (ipHostOrder == 0u || string.IsNullOrEmpty(qname) || IsPrivateOrReservedIpv4(ipHostOrder))
+                return false;
+            return PacketDesyncCodec.IsGoogleVideoOrCdnHost(qname) && IsGgcRaceEligibleIpv4(ipHostOrder);
+        }
+
+        private void TryProactivelyPrePromoteGgcFromDnsReply(byte[] dnsBuf, int offset, int len, string qname, long nowTicks)
+        {
+            if (dnsBuf == null || offset < 0 || len < 17 || offset + len > dnsBuf.Length ||
+                !PacketDesyncCodec.IsGoogleVideoOrCdnHost(qname))
+                return;
+
+            int qdCount = ((dnsBuf[offset + 4] & 0xFF) << 8) | (dnsBuf[offset + 5] & 0xFF);
+            int anCount = ((dnsBuf[offset + 6] & 0xFF) << 8) | (dnsBuf[offset + 7] & 0xFF);
+            if (qdCount != 1 || anCount <= 0) return;
+
+            int end = offset + len;
+            int pos = offset + 12;
+            if (!TrySkipDnsWireNameSafe(dnsBuf, ref pos, end)) return;
+            pos += 4; // QTYPE + QCLASS
+            if (pos > end) return;
+
+            for (int i = 0; i < anCount && pos < end; i++)
+            {
+                if (!TrySkipDnsWireNameSafe(dnsBuf, ref pos, end)) break;
+                if (pos + 10 > end) break;
+                ushort rrType = (ushort)(((dnsBuf[pos] & 0xFF) << 8) | (dnsBuf[pos + 1] & 0xFF));
+                ushort rrClass = (ushort)(((dnsBuf[pos + 2] & 0xFF) << 8) | (dnsBuf[pos + 3] & 0xFF));
+                ushort rdLen = (ushort)(((dnsBuf[pos + 8] & 0xFF) << 8) | (dnsBuf[pos + 9] & 0xFF));
+                pos += 10;
+                if (pos + rdLen > end) break;
+                if (rrClass == 1 && rrType == 1 && rdLen == 4)
+                {
+                    uint ip4 = ((uint)dnsBuf[pos] << 24) | ((uint)dnsBuf[pos + 1] << 16) |
+                               ((uint)dnsBuf[pos + 2] << 8) | dnsBuf[pos + 3];
+                    if (ShouldProactivelyPrePromoteGgcDnsReply(qname, ip4))
+                    {
+                        PromoteGgcHappyEyeballsIpIfEligible(
+                            qname, IpAddrKey.FromIPv4(ip4), nowTicks,
+                            watchdogOnly: false, synchronousSwap: false);
+                    }
+                }
+                pos += rdLen;
+            }
+        }
+
+        private void TryProactivelyPrePromoteGgcFromAuthAddresses(string qname, IPAddress[] addresses, long nowTicks)
+        {
+            if (addresses == null || addresses.Length == 0 || !PacketDesyncCodec.IsGoogleVideoOrCdnHost(qname))
+                return;
+            for (int i = 0; i < addresses.Length; i++)
+            {
+                IPAddress ip = addresses[i];
+                if (ip == null || ip.AddressFamily != AddressFamily.InterNetwork) continue;
+                uint ip4 = PolymorphicStealthCodec.Ipv4AddressToUint(ip);
+                if (ShouldProactivelyPrePromoteGgcDnsReply(qname, ip4))
+                {
+                    PromoteGgcHappyEyeballsIpIfEligible(
+                        qname, IpAddrKey.FromIPv4(ip4), nowTicks,
+                        watchdogOnly: false, synchronousSwap: false);
+                }
+            }
+        }
+
         private void RecordPassiveDomesticIpsFromDnsReply(byte[] dnsBuf, int offset, int len, string qname, long nowTicks)
         {
             if (dnsBuf == null || offset < 0 || len < 17 || offset + len > dnsBuf.Length ||
@@ -3445,7 +3625,7 @@ namespace NetPulse.Bypass
             WinDivertAddress baseAddr, IntPtr hDns)
         {
             long nowTicks = CurrentUtcTicks();
-            if (_pendingDnsQueries.Count >= MaxPendingDnsQueries)
+            if ((Interlocked.Increment(ref _hotMapInsertTick) & 63) == 0 && _pendingDnsQueries.Count >= MaxPendingDnsQueries)
             {
                 PrunePendingDnsQueries(nowTicks);
                 if (_pendingDnsQueries.Count >= MaxPendingDnsQueries)
@@ -3694,7 +3874,7 @@ namespace NetPulse.Bypass
                     }
                 }
 
-                if (_inFlightDnsRescues.Count >= MaxInFlightDnsRescues)
+                if ((Interlocked.Increment(ref _hotMapInsertTick) & 63) == 0 && _inFlightDnsRescues.Count >= MaxInFlightDnsRescues)
                 {
                     EmitDnsFailureFallbackForWaiter(waiter, replyScratch);
                     return;
@@ -3721,20 +3901,33 @@ namespace NetPulse.Bypass
 
         private void DispatchAuthoritativeRescueAsync(DnsRescueKey key, InFlightDnsRescue rescue)
         {
-            ThreadPool.QueueUserWorkItem(_ =>
+            CancellationTokenSource stopCtsSnap = Volatile.Read(ref _stopCts);
+            CancellationToken stopToken = stopCtsSnap != null ? stopCtsSnap.Token : CancellationToken.None;
+            Task _ = RunAuthoritativeRescueBoundedAsync(key, rescue, stopToken);
+        }
+
+        private async Task RunAuthoritativeRescueBoundedAsync(DnsRescueKey key, InFlightDnsRescue rescue, CancellationToken stopToken)
+        {
+            bool acquired = false;
+            LocalAuthResult res = null;
+            try
             {
-                LocalAuthResult res = null;
-                try
+                acquired = await _dnsRescueConcurrency.WaitAsync(DnsRescueQueueWaitTimeoutMs, stopToken).ConfigureAwait(false);
+                if (!acquired || !_running || stopToken.IsCancellationRequested)
+                    return;
+                res = await Task.Run(() =>
+                    LocalAuthoritativeDns.Resolve(
+                        key.QnameLower, key.Qtype, DnsRescueBudgetMs, rescue.FailedRetryMinAgeMs)).ConfigureAwait(false);
+            }
+            catch { }
+            finally
+            {
+                if (acquired)
                 {
-                    res = LocalAuthoritativeDns.Resolve(
-                        key.QnameLower, key.Qtype, DnsRescueBudgetMs, rescue.FailedRetryMinAgeMs);
+                    try { _dnsRescueConcurrency.Release(); } catch { }
                 }
-                catch { }
-                finally
-                {
-                    CompleteInFlightDnsRescue(key, rescue, res);
-                }
-            });
+                CompleteInFlightDnsRescue(key, rescue, res);
+            }
         }
 
         private void CompleteInFlightDnsRescue(DnsRescueKey key, InFlightDnsRescue rescue, LocalAuthResult res)
@@ -3759,6 +3952,10 @@ namespace NetPulse.Bypass
             {
                 Interlocked.Increment(ref _dnsRescuedCount);
                 long nowTicks = DateTime.UtcNow.Ticks;
+                if (key.Qtype == 1 && PacketDesyncCodec.IsGoogleVideoOrCdnHost(key.QnameLower))
+                {
+                    TryProactivelyPrePromoteGgcFromAuthAddresses(key.QnameLower, res.Addresses, nowTicks);
+                }
                 long prevLog = Interlocked.Read(ref _lastDnsRescueLogTicks);
                 if ((nowTicks - prevLog) >= TimeSpan.FromSeconds(2).Ticks &&
                     Interlocked.CompareExchange(ref _lastDnsRescueLogTicks, nowTicks, prevLog) == prevLog)
@@ -4056,6 +4253,11 @@ namespace NetPulse.Bypass
 
                             if (!isBareFakeNx && !isSinkhole && !isForeignServFailOrRefused && !isEmptyNoErrorA)
                             {
+                                // Proactively pre-promote EU/Google-ASN GGC /24s BEFORE Chrome's first SYN (local ISP-GGCs stay 0ms direct!)
+                                if (qtype == 1 && rcode == 0 && anCount > 0 && PacketDesyncCodec.IsGoogleVideoOrCdnHost(qname))
+                                {
+                                    TryProactivelyPrePromoteGgcFromDnsReply(recvBuf, pkt.PayloadOffset, pkt.PayloadLength, qname, CurrentUtcTicks());
+                                }
                                 // Healthy NOERROR (with valid A/AAAA records) or genuine NXDOMAIN (NS>=1 SOA) -> 0ms passthrough
                                 TrySendDnsRaw(h, recvBuf, recvLen, ref addr);
                                 continue;
@@ -4151,8 +4353,8 @@ namespace NetPulse.Bypass
             int antiThrottleEpoch = -1;
             NetworkAccelerator.EnsureCurrentThreadAntiThrottleSynced(ref antiThrottleEpoch);
 
-            byte[] recvBuf = new byte[65536];
-            byte[] pktScratch = new byte[65536];
+            byte[] recvBuf = new byte[131072];
+            byte[] pktScratch = new byte[131072];
             byte[] passBuf = _mainPassBuf;
             byte[] passFallbackScratch = _mainPassFallbackScratch;
             WinDivertAddress[] recvAddrs = new WinDivertAddress[32];
@@ -4160,6 +4362,7 @@ namespace NetPulse.Bypass
             _mainPassBytes = 0;
             _mainPassCount = 0;
             bool useLegacyRecv = false;
+            int singleRecvCountdown = 0;
             int errStreak = 0;
             int insBufStreak = 0;
 
@@ -4173,8 +4376,14 @@ namespace NetPulse.Bypass
                 uint recvLen;
                 int pktCount;
                 int recvErr;
-                if (!ReceiveBatchWithFallback(h, recvBuf, recvAddrs, ref useLegacyRecv, out recvLen, out pktCount, out recvErr))
+                bool tempSingleRecv = useLegacyRecv || singleRecvCountdown > 0;
+                bool permanentLegacy = useLegacyRecv;
+                if (!ReceiveBatchWithFallback(h, recvBuf, recvAddrs, ref tempSingleRecv, out recvLen, out pktCount, out recvErr))
                 {
+                    if (!permanentLegacy && tempSingleRecv && recvErr == 87)
+                    {
+                        useLegacyRecv = true;
+                    }
                     if (!_running || IsFatalWinDivertError(recvErr))
                     {
                         if (_running && IsFatalWinDivertError(recvErr))
@@ -4198,6 +4407,15 @@ namespace NetPulse.Bypass
                     if (errStreak > 16) Thread.Sleep(1);
                     continue;
                 }
+                if (!permanentLegacy && tempSingleRecv && singleRecvCountdown == 0)
+                {
+                    // Win32 error 87 inside ReceiveBatchWithFallback permanently flipped tempSingleRecv -> latch useLegacyRecv
+                    useLegacyRecv = true;
+                }
+                else if (singleRecvCountdown > 0)
+                {
+                    singleRecvCountdown--;
+                }
                 errStreak = 0;
                 insBufStreak = 0;
                 Interlocked.Exchange(ref _mainProcStartTicks, DateTime.UtcNow.Ticks);
@@ -4219,12 +4437,15 @@ namespace NetPulse.Bypass
                         : PacketDesyncCodec.DetermineBatchPacketLength(recvBuf, offset, remaining, isLast);
                     if (singleLen <= 0 || singleLen > remaining)
                     {
-                        if (ShouldFallbackToSingleRecvOnBatchLen(pktCount, singleLen, ref useLegacyRecv))
+                        bool lsoTransientFallback = false;
+                        if (ShouldFallbackToSingleRecvOnBatchLen(pktCount, singleLen, ref lsoTransientFallback))
                         {
+                            // Auto-recovering LSOv2 fallback: drain 32 single-packet receives then automatically resume WinDivertRecvEx batching!
+                            singleRecvCountdown = LsoSingleRecvRecoveryPackets;
                             long fbCount = Interlocked.Increment(ref _lsoBatchFallbackCount);
                             if (fbCount == 1)
                             {
-                                Log("WinDivert LSOv2 batch fallback: переключение на одиночный WinDivertRecv для нулевых потерь.");
+                                Log("WinDivert LSOv2 batch fallback: кратковременный одиночный WinDivertRecv (32 пакета с автовозвратом в batch).");
                             }
                             if (isLast && remaining >= 20)
                             {
@@ -4728,6 +4949,17 @@ namespace NetPulse.Bypass
                    (ip & 0xFFFFC000u) == 0x57F5C000u;
         }
 
+        private void ClearAllGgcPromotionState()
+        {
+            _ggcPromotedSlash24s.Clear();
+            _ggcWatchdogOnlySlash24s.Clear();
+            _ggcRaceRequiredSlash24s.Clear();
+            _seenHealthyGgcSlash24s.Clear();
+            _ggcDegradedFastRstSlash24s.Clear();
+            _ggcSilenceStreakBySlash24.Clear();
+            _trackedDirectGgcFlows.Clear();
+        }
+
         private bool IsGgcHappyEyeballsIp(uint dstIpHostOrder, long nowTicks)
         {
             if (dstIpHostOrder == 0u) return false;
@@ -4738,6 +4970,116 @@ namespace NetPulse.Bypass
             if (_ggcHappyEyeballsIps.Count == 0) return false;
             long exp;
             return _ggcHappyEyeballsIps.TryGet(IpAddrKey.FromIPv4(dstIpHostOrder), out exp, out _) && exp > nowTicks;
+        }
+
+        private bool IsGgcWatchdogOnlyIpv4(uint dstIpHostOrder, long nowTicks)
+        {
+            if (dstIpHostOrder == 0u || _ggcWatchdogOnlySlash24s.IsEmpty) return false;
+            uint slash24 = dstIpHostOrder & 0xFFFFFF00u;
+            long raceExp;
+            if (!_ggcRaceRequiredSlash24s.IsEmpty && _ggcRaceRequiredSlash24s.TryGetValue(slash24, out raceExp) && raceExp > nowTicks)
+                return false;
+            long wdExp;
+            return _ggcWatchdogOnlySlash24s.TryGetValue(slash24, out wdExp) && wdExp > nowTicks;
+        }
+
+        private bool HasOtherNonDegradedGgcSlash24(uint excludedSlash24, long nowTicks)
+        {
+            if (_seenHealthyGgcSlash24s.IsEmpty) return false;
+            foreach (KeyValuePair<uint, long> kv in _seenHealthyGgcSlash24s)
+            {
+                if (kv.Key == excludedSlash24 || kv.Value <= nowTicks) continue;
+                long degExp;
+                if (!_ggcDegradedFastRstSlash24s.IsEmpty &&
+                    _ggcDegradedFastRstSlash24s.TryGetValue(kv.Key, out degExp) &&
+                    degExp > nowTicks)
+                {
+                    continue;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        private bool IsGgcDegradedFastRstIpv4(uint dstIpHostOrder, long nowTicks)
+        {
+            if (dstIpHostOrder == 0u || _ggcDegradedFastRstSlash24s.IsEmpty) return false;
+            uint slash24 = dstIpHostOrder & 0xFFFFFF00u;
+            long degExp;
+            if (!_ggcDegradedFastRstSlash24s.TryGetValue(slash24, out degExp) || degExp <= nowTicks)
+                return false;
+            return HasOtherNonDegradedGgcSlash24(slash24, nowTicks);
+        }
+
+        private void RecordSeenHealthyGgcSlash24(uint dstIpHostOrder, long nowTicks)
+        {
+            if (dstIpHostOrder == 0u || IsPrivateOrReservedIpv4(dstIpHostOrder)) return;
+            uint slash24 = dstIpHostOrder & 0xFFFFFF00u;
+            if (_seenHealthyGgcSlash24s.Count >= 64 && !_seenHealthyGgcSlash24s.ContainsKey(slash24))
+            {
+                EvictHalf(_seenHealthyGgcSlash24s);
+            }
+            _seenHealthyGgcSlash24s[slash24] = nowTicks + TimeSpan.FromMinutes(SeenHealthyGgcSlash24ExpiryMinutes).Ticks;
+        }
+
+        private void RecordGgcSilenceAbortForIpv4(uint dstIpHostOrder, long nowTicks)
+        {
+            if (dstIpHostOrder == 0u || IsPrivateOrReservedIpv4(dstIpHostOrder)) return;
+            if (!IsGgcWatchdogOnlyIpv4(dstIpHostOrder, nowTicks)) return;
+
+            uint slash24 = dstIpHostOrder & 0xFFFFFF00u;
+            if (_ggcSilenceStreakBySlash24.Count >= 64 && !_ggcSilenceStreakBySlash24.ContainsKey(slash24))
+            {
+                EvictHalf(_ggcSilenceStreakBySlash24);
+            }
+            GgcSilenceStreakState st = _ggcSilenceStreakBySlash24.GetOrAdd(slash24, _ => new GgcSilenceStreakState());
+            long windowTicks = TimeSpan.FromMinutes(GgcSilenceStreakWindowMinutes).Ticks;
+            int streak;
+            lock (st)
+            {
+                if (st.ConsecutiveCount <= 0 || nowTicks < st.WindowStartTicks || (nowTicks - st.WindowStartTicks) > windowTicks)
+                {
+                    st.WindowStartTicks = nowTicks;
+                    st.ConsecutiveCount = 1;
+                }
+                else
+                {
+                    st.ConsecutiveCount++;
+                }
+                streak = st.ConsecutiveCount;
+            }
+
+            if (streak >= GgcSilenceStreakThreshold && HasOtherNonDegradedGgcSlash24(slash24, nowTicks))
+            {
+                long until = nowTicks + TimeSpan.FromMinutes(GgcDegradedFastRstMinutes).Ticks;
+                long prevExp;
+                bool alreadyActive = _ggcDegradedFastRstSlash24s.TryGetValue(slash24, out prevExp) && prevExp > nowTicks;
+                _ggcDegradedFastRstSlash24s[slash24] = until;
+                if (!alreadyActive)
+                {
+                    Log("GGC Fast-Failover: деградировавшая локальная подсеть " +
+                        FormatFlowIpKey(IpAddrKey.FromIPv4(slash24)) +
+                        "/24 — 0ms fast-RST на " + GgcDegradedFastRstMinutes + "м (мгновенный переход на рабочий GGC).");
+                }
+            }
+        }
+
+        private void RecordGgcHealthyReplyForIpv4(uint dstIpHostOrder, long nowTicks)
+        {
+            if (dstIpHostOrder == 0u || IsPrivateOrReservedIpv4(dstIpHostOrder)) return;
+            uint slash24 = dstIpHostOrder & 0xFFFFFF00u;
+            RecordSeenHealthyGgcSlash24(dstIpHostOrder, nowTicks);
+            GgcSilenceStreakState st;
+            if (_ggcSilenceStreakBySlash24.TryGetValue(slash24, out st))
+            {
+                lock (st)
+                {
+                    st.ConsecutiveCount = 0;
+                    st.WindowStartTicks = 0;
+                }
+            }
+            long ignoredDeg;
+            _ggcDegradedFastRstSlash24s.TryRemove(slash24, out ignoredDeg);
         }
 
         private void RefreshPromotedGgcSubnetTtl(uint dstIpHostOrder)
@@ -4751,18 +5093,28 @@ namespace NetPulse.Bypass
             {
                 _ggcPromotedSlash24s[slash24] = until;
             }
+            if (_ggcWatchdogOnlySlash24s.TryGetValue(slash24, out cur))
+            {
+                _ggcWatchdogOnlySlash24s[slash24] = until;
+            }
+            if (_ggcRaceRequiredSlash24s.TryGetValue(slash24, out cur))
+            {
+                _ggcRaceRequiredSlash24s[slash24] = until;
+            }
             if (_ggcHappyEyeballsIps.Count > 0 && _ggcHappyEyeballsIps.TryGet(IpAddrKey.FromIPv4(dstIpHostOrder), out cur, out _))
             {
                 _ggcHappyEyeballsIps.Put(IpAddrKey.FromIPv4(dstIpHostOrder), until, nowTicks);
             }
         }
 
-        private void PromoteGgcHappyEyeballsIpIfEligible(string host, IpAddrKey dstIp, long nowTicks)
+        private bool PromoteGgcHappyEyeballsIpIfEligible(
+            string host, IpAddrKey dstIp, long nowTicks,
+            bool watchdogOnly = false, bool synchronousSwap = false, bool deferHandleSwap = false)
         {
-            if (dstIp.IsIPv6 || dstIp.Lo == 0UL) return;
+            if (dstIp.IsIPv6 || dstIp.Lo == 0UL) return false;
             uint ip4 = (uint)dstIp.Lo;
-            if (IsPrivateOrReservedIpv4(ip4)) return;
-            if (string.IsNullOrEmpty(host) || host.IndexOf("googlevideo.com", StringComparison.OrdinalIgnoreCase) < 0) return;
+            if (IsPrivateOrReservedIpv4(ip4)) return false;
+            if (!PacketDesyncCodec.IsGoogleVideoOrCdnHost(host)) return false;
 
             uint slash24 = ip4 & 0xFFFFFF00u;
             long until = nowTicks + TimeSpan.FromMinutes(GgcHappyEyeballsMinutes).Ticks;
@@ -4780,6 +5132,8 @@ namespace NetPulse.Bypass
                     {
                         long ig;
                         _ggcPromotedSlash24s.TryRemove(kv.Key, out ig);
+                        _ggcWatchdogOnlySlash24s.TryRemove(kv.Key, out ig);
+                        _ggcRaceRequiredSlash24s.TryRemove(kv.Key, out ig);
                     }
                     else if (kv.Value < oldestExp)
                     {
@@ -4791,25 +5145,111 @@ namespace NetPulse.Bypass
                 {
                     long ig;
                     _ggcPromotedSlash24s.TryRemove(oldestKey, out ig);
+                    _ggcWatchdogOnlySlash24s.TryRemove(oldestKey, out ig);
+                    _ggcRaceRequiredSlash24s.TryRemove(oldestKey, out ig);
                 }
             }
 
             _ggcPromotedSlash24s[slash24] = until;
             _ggcHappyEyeballsIps.Put(dstIp, until, nowTicks);
+            if (watchdogOnly)
+            {
+                // Never downgrade an existing race-required subnet back to WatchdogOnly
+                long existingRaceExp;
+                if (!_ggcRaceRequiredSlash24s.TryGetValue(slash24, out existingRaceExp) || existingRaceExp <= nowTicks)
+                {
+                    _ggcWatchdogOnlySlash24s[slash24] = until;
+                }
+            }
+            else
+            {
+                // Handshake failure upgrades this /24 to full K=6+4+4 race (clears WatchdogOnly + degraded fast-RST)
+                _ggcRaceRequiredSlash24s[slash24] = until;
+                long ig;
+                _ggcWatchdogOnlySlash24s.TryRemove(slash24, out ig);
+                _ggcDegradedFastRstSlash24s.TryRemove(slash24, out ig);
+            }
+
+            bool handleMissing = _running && _ggcBridge.IsRunning &&
+                (_ggcHandle == IntPtr.Zero || _ggcHandle == WinDivertNative.InvalidHandleValue);
+            bool needsHandleSwap = !subnetAlreadyActive || handleMissing;
+
             if (!subnetAlreadyActive)
             {
-                Log("GGC Happy-Eyeballs: промотирована подсеть " + FormatFlowIpKey(IpAddrKey.FromIPv4(slash24)) + "/24 (" + host + ") — K=4+5+5 параллельная гонка портов (0ms RST).");
-                ScheduleEnsureOrSwapGgcHandle();
+                if (watchdogOnly)
+                {
+                    Log("GGC Watchdog-Only: промотирована локальная подсеть " +
+                        FormatFlowIpKey(IpAddrKey.FromIPv4(slash24)) + "/24 (" + host +
+                        ") — K=1 контроль тишины POST (1500ms).");
+                }
+                else
+                {
+                    Log("GGC Happy-Eyeballs: промотирована подсеть " +
+                        FormatFlowIpKey(IpAddrKey.FromIPv4(slash24)) + "/24 (" + host +
+                        ") — K=6+4+4 параллельная гонка портов (0ms RST).");
+                }
             }
-            else if (_running && _ggcBridge.IsRunning && (_ggcHandle == IntPtr.Zero || _ggcHandle == WinDivertNative.InvalidHandleValue))
+
+            if (needsHandleSwap && !deferHandleSwap)
             {
-                ScheduleEnsureOrSwapGgcHandle();
+                if (synchronousSwap)
+                {
+                    if (_running && _ggcBridge.IsRunning)
+                    {
+                        EnsureOrSwapGgcHandleLocked();
+                    }
+                }
+                else
+                {
+                    ScheduleEnsureOrSwapGgcHandle();
+                }
             }
+            return needsHandleSwap;
         }
 
         internal bool IsGgcHappyEyeballsIpv4ForTest(uint dstIpHostOrder, long nowTicks)
         {
             return IsGgcHappyEyeballsIp(dstIpHostOrder, nowTicks);
+        }
+
+        internal bool IsGgcWatchdogOnlyForTest(uint dstIpHostOrder, long nowTicks)
+        {
+            return IsGgcWatchdogOnlyIpv4(dstIpHostOrder, nowTicks);
+        }
+
+        internal bool IsGgcDegradedFastRstForTest(uint dstIpHostOrder, long nowTicks)
+        {
+            return IsGgcDegradedFastRstIpv4(dstIpHostOrder, nowTicks);
+        }
+
+        internal int TrackedDirectGgcFlowCountForTest => _trackedDirectGgcFlows.Count;
+
+        internal void RecordSeenHealthyGgcSlash24ForTest(uint dstIpHostOrder, long nowTicks)
+        {
+            RecordSeenHealthyGgcSlash24(dstIpHostOrder, nowTicks);
+        }
+
+        internal void RecordGgcSilenceAbortForTest(uint dstIpHostOrder, long nowTicks)
+        {
+            RecordGgcSilenceAbortForIpv4(dstIpHostOrder, nowTicks);
+        }
+
+        internal void RecordGgcHealthyReplyForTest(uint dstIpHostOrder, long nowTicks)
+        {
+            RecordGgcHealthyReplyForIpv4(dstIpHostOrder, nowTicks);
+        }
+
+        internal void ObserveTrackedDirectGgcOutboundForTest(in ParsedPacket pkt, long nowTicks)
+        {
+            bool isFinOrRst = (pkt.TcpFlags & (PacketDesyncCodec.TcpFlagFin | PacketDesyncCodec.TcpFlagRst)) != 0;
+            if (isFinOrRst)
+            {
+                ObserveTrackedDirectGgcFinOrRst(BuildFlowKey(pkt), pkt, nowTicks);
+            }
+            else if (pkt.PayloadLength >= 1)
+            {
+                ObserveTrackedDirectGgcPayload(BuildFlowKey(pkt), pkt, nowTicks);
+            }
         }
 
         internal int PromotedGgcSlash24CountForTest => _ggcPromotedSlash24s.Count;
@@ -4819,13 +5259,72 @@ namespace NetPulse.Bypass
             return BuildDynamicGgcRaceCaptureFilter(bridgePort, SnapshotPromotedGgcSlash24Prefixes(nowTicks));
         }
 
-        internal void PromoteGgcHappyEyeballsIpv4ForTest(uint dstIpHostOrder, long nowTicks)
+        internal void PromoteGgcHappyEyeballsIpv4ForTest(uint dstIpHostOrder, long nowTicks, bool watchdogOnly = false)
         {
             if (dstIpHostOrder == 0u || IsPrivateOrReservedIpv4(dstIpHostOrder)) return;
             uint slash24 = dstIpHostOrder & 0xFFFFFF00u;
             long until = nowTicks + TimeSpan.FromMinutes(GgcHappyEyeballsMinutes).Ticks;
             _ggcPromotedSlash24s[slash24] = until;
             _ggcHappyEyeballsIps.Put(IpAddrKey.FromIPv4(dstIpHostOrder), until, nowTicks);
+            if (watchdogOnly)
+            {
+                _ggcWatchdogOnlySlash24s[slash24] = until;
+                long ig;
+                _ggcRaceRequiredSlash24s.TryRemove(slash24, out ig);
+            }
+            else
+            {
+                _ggcRaceRequiredSlash24s[slash24] = until;
+                long ig;
+                _ggcWatchdogOnlySlash24s.TryRemove(slash24, out ig);
+            }
+        }
+
+        private void ObserveTrackedDirectGgcPayload(ulong flowKey, in ParsedPacket pkt, long nowTicks)
+        {
+            TrackedDirectGgcFlow flow;
+            if (!_trackedDirectGgcFlows.TryGetValue(flowKey, out flow)) return;
+            ObserveTrackedDirectGgcPayloadFlow(flow, pkt, nowTicks);
+        }
+
+        private static void ObserveTrackedDirectGgcPayloadFlow(TrackedDirectGgcFlow flow, in ParsedPacket pkt, long nowTicks)
+        {
+            long pendingTicks = Interlocked.Read(ref flow.PendingPostTicks);
+            if (pendingTicks != 0)
+            {
+                uint ackDelta = unchecked(pkt.TcpAck - flow.PendingPostAck);
+                if (ackDelta >= DirectGgcStallMaxAckAdvanceBytes && ackDelta < 0x80000000u)
+                {
+                    // Server advanced TcpAck by >= 512B (real response bytes, not NewSessionTicket/SETTINGS) -> disarm!
+                    Interlocked.Exchange(ref flow.PendingPostTicks, 0);
+                    pendingTicks = 0;
+                }
+            }
+            if (pkt.PayloadLength >= 512 && pendingTicks == 0)
+            {
+                flow.PendingPostAck = pkt.TcpAck;
+                Interlocked.Exchange(ref flow.PendingPostTicks, nowTicks);
+            }
+        }
+
+        private void ObserveTrackedDirectGgcFinOrRst(ulong flowKey, in ParsedPacket pkt, long nowTicks)
+        {
+            TrackedDirectGgcFlow flow;
+            if (!_trackedDirectGgcFlows.TryRemove(flowKey, out flow)) return;
+
+            long pendingTicks = Interlocked.Read(ref flow.PendingPostTicks);
+            if (pendingTicks != 0 &&
+                nowTicks >= pendingTicks &&
+                (nowTicks - pendingTicks) >= TimeSpan.FromMilliseconds(DirectGgcPostStallMinMs).Ticks)
+            {
+                uint ackDelta = unchecked(pkt.TcpAck - flow.PendingPostAck);
+                if (ackDelta < DirectGgcStallMaxAckAdvanceBytes)
+                {
+                    PromoteGgcHappyEyeballsIpIfEligible(
+                        flow.Host, IpAddrKey.FromIPv4(flow.DstIpHostOrder), nowTicks,
+                        watchdogOnly: true, synchronousSwap: false);
+                }
+            }
         }
 
         internal bool ShouldNatOutboundGgcPacketForTest(in ParsedPacket pkt, long nowTicks)
@@ -4983,7 +5482,7 @@ namespace NetPulse.Bypass
             {
                 if (!IsGgcHappyEyeballsIp(pkt.IPv4DstAddr, nowTicks))
                     return false;
-                if (_ggcNatTable.Count > 2048) PruneGgcNatTable();
+                if ((Interlocked.Increment(ref _hotMapInsertTick) & 63) == 0 && _ggcNatTable.Count > 2048) PruneGgcNatTable();
                 entry = new TelegramNatEntry
                 {
                     OrigSrcIp = pkt.IPv4SrcAddr,
@@ -5192,7 +5691,7 @@ namespace NetPulse.Bypass
             _ecmpRehashedFlows.Clear();
             _ecmpConsecutiveDeadlineByIp.Clear();
             _ggcHappyEyeballsIps.Clear();
-            _ggcPromotedSlash24s.Clear();
+            ClearAllGgcPromotionState();
             _ggcNatTable.Clear();
             CloseGgcHandleLocked();
             RefreshActiveOsDnsServersSnapshot();
@@ -5275,7 +5774,11 @@ namespace NetPulse.Bypass
             if (!_running) return;
             try
             {
-                if (_telegramNatTable.IsEmpty && _ggcNatTable.IsEmpty && _ggcPromotedSlash24s.IsEmpty && _autoLearnedBlockedHosts.IsEmpty &&
+                if (_telegramNatTable.IsEmpty && _ggcNatTable.IsEmpty && _ggcPromotedSlash24s.IsEmpty &&
+                    _ggcWatchdogOnlySlash24s.IsEmpty && _ggcRaceRequiredSlash24s.IsEmpty &&
+                    _seenHealthyGgcSlash24s.IsEmpty && _ggcDegradedFastRstSlash24s.IsEmpty &&
+                    _ggcSilenceStreakBySlash24.IsEmpty && _trackedDirectGgcFlows.IsEmpty &&
+                    _autoLearnedBlockedHosts.IsEmpty &&
                     _cleanSplitOnlyHosts.IsEmpty && _cleanSplitAlertTrack.IsEmpty && _synSentTicksByFlow.IsEmpty &&
                     _multiSegHelloEnds.IsEmpty && _lastClientHelloSeqByFlow.IsEmpty &&
                     _voiceFlowStates.IsEmpty && _gameUdpHandshakeStates.IsEmpty &&
@@ -5478,12 +5981,91 @@ namespace NetPulse.Bypass
                         {
                             long ig;
                             _ggcPromotedSlash24s.TryRemove(kv.Key, out ig);
+                            _ggcWatchdogOnlySlash24s.TryRemove(kv.Key, out ig);
+                            _ggcRaceRequiredSlash24s.TryRemove(kv.Key, out ig);
                         }
                     }
                     if (_ggcPromotedSlash24s.IsEmpty && _ggcNatTable.IsEmpty &&
                         _ggcHandle != IntPtr.Zero && _ggcHandle != WinDivertNative.InvalidHandleValue)
                     {
                         CloseGgcHandleLocked();
+                    }
+                }
+                if (!_ggcWatchdogOnlySlash24s.IsEmpty)
+                {
+                    foreach (KeyValuePair<uint, long> kv in _ggcWatchdogOnlySlash24s)
+                    {
+                        if (kv.Value <= nowTicks)
+                        {
+                            long ig;
+                            _ggcWatchdogOnlySlash24s.TryRemove(kv.Key, out ig);
+                        }
+                    }
+                }
+                if (!_ggcRaceRequiredSlash24s.IsEmpty)
+                {
+                    foreach (KeyValuePair<uint, long> kv in _ggcRaceRequiredSlash24s)
+                    {
+                        if (kv.Value <= nowTicks)
+                        {
+                            long ig;
+                            _ggcRaceRequiredSlash24s.TryRemove(kv.Key, out ig);
+                        }
+                    }
+                }
+                if (!_seenHealthyGgcSlash24s.IsEmpty)
+                {
+                    foreach (KeyValuePair<uint, long> kv in _seenHealthyGgcSlash24s)
+                    {
+                        if (kv.Value <= nowTicks)
+                        {
+                            long ig;
+                            _seenHealthyGgcSlash24s.TryRemove(kv.Key, out ig);
+                        }
+                    }
+                }
+                if (!_ggcDegradedFastRstSlash24s.IsEmpty)
+                {
+                    foreach (KeyValuePair<uint, long> kv in _ggcDegradedFastRstSlash24s)
+                    {
+                        if (kv.Value <= nowTicks)
+                        {
+                            long ig;
+                            _ggcDegradedFastRstSlash24s.TryRemove(kv.Key, out ig);
+                        }
+                    }
+                }
+                if (!_ggcSilenceStreakBySlash24.IsEmpty)
+                {
+                    long streakCutoff = nowTicks - TimeSpan.FromMinutes(GgcSilenceStreakWindowMinutes * 2).Ticks;
+                    foreach (KeyValuePair<uint, GgcSilenceStreakState> kv in _ggcSilenceStreakBySlash24)
+                    {
+                        bool expired;
+                        lock (kv.Value)
+                        {
+                            expired = kv.Value.ConsecutiveCount <= 0 || kv.Value.WindowStartTicks < streakCutoff;
+                        }
+                        if (expired)
+                        {
+                            GgcSilenceStreakState ig;
+                            _ggcSilenceStreakBySlash24.TryRemove(kv.Key, out ig);
+                        }
+                    }
+                }
+                if (!_trackedDirectGgcFlows.IsEmpty)
+                {
+                    long directCutoff = nowTicks - TimeSpan.FromMinutes(DirectGgcTrackedFlowExpiryMinutes).Ticks;
+                    foreach (KeyValuePair<ulong, TrackedDirectGgcFlow> kv in _trackedDirectGgcFlows)
+                    {
+                        if (kv.Value.EstablishedTicks < directCutoff)
+                        {
+                            TrackedDirectGgcFlow ig;
+                            _trackedDirectGgcFlows.TryRemove(kv.Key, out ig);
+                        }
+                    }
+                    if (_trackedDirectGgcFlows.Count > DirectGgcTrackedFlowMaxCount)
+                    {
+                        EvictOldestHalfBy(_trackedDirectGgcFlows, f => f.EstablishedTicks, DirectGgcTrackedFlowMaxCount / 2);
                     }
                 }
                 if (!_recentRstHostWindows.IsEmpty)
@@ -5884,7 +6466,9 @@ namespace NetPulse.Bypass
                     : 1;
                 _ecmpConsecutiveDeadlineByIp.Put(removed.DstIp, nextConsec, nowTicks);
                 ClearCleanSplitOnly(removed.Host, removed.DstIp);
-                PromoteGgcHappyEyeballsIpIfEligible(removed.Host, removed.DstIp, nowTicks);
+                PromoteGgcHappyEyeballsIpIfEligible(
+                    removed.Host, removed.DstIp, nowTicks,
+                    watchdogOnly: false, synchronousSwap: !forTest);
                 Volatile.Write(ref _lastFastFailRstLenForTest, rstLen);
                 Interlocked.Increment(ref _ecmpRehashFastFailsCount);
                 Interlocked.Increment(ref _ecmpActiveDeadlineFastFailsCount);
@@ -6163,6 +6747,11 @@ namespace NetPulse.Bypass
                 LastHelloSeqEntry ignoredSeq;
                 _lastClientHelloSeqByFlow.TryRemove(revKey, out ignoredSeq);
             }
+            if (!_trackedDirectGgcFlows.IsEmpty)
+            {
+                TrackedDirectGgcFlow ignoredGgc;
+                _trackedDirectGgcFlows.TryRemove(revKey, out ignoredGgc);
+            }
 
             bool protectedDst = IsProtectedFromCleanSplitOnly(pending.Host, pending.DstIp, nowTicks);
             if (!protectedDst)
@@ -6196,6 +6785,11 @@ namespace NetPulse.Bypass
             {
                 LastHelloSeqEntry ignoredSeq;
                 _lastClientHelloSeqByFlow.TryRemove(revKey, out ignoredSeq);
+            }
+            if (!_trackedDirectGgcFlows.IsEmpty)
+            {
+                TrackedDirectGgcFlow ignoredGgc;
+                _trackedDirectGgcFlows.TryRemove(revKey, out ignoredGgc);
             }
 
             if (_recentUnknownHellos.IsEmpty) return;
@@ -6299,6 +6893,11 @@ namespace NetPulse.Bypass
                 LastHelloSeqEntry ignoredSeq;
                 _lastClientHelloSeqByFlow.TryRemove(revKey, out ignoredSeq);
             }
+            if (!_trackedDirectGgcFlows.IsEmpty)
+            {
+                TrackedDirectGgcFlow ignoredGgc;
+                _trackedDirectGgcFlows.TryRemove(revKey, out ignoredGgc);
+            }
 
             if (_recentUnknownHellos.IsEmpty) return;
 
@@ -6316,13 +6915,36 @@ namespace NetPulse.Bypass
                     return;
                 }
 
-                if (_establishedTlsFlows.Count >= 1024) EvictHalf(_establishedTlsFlows);
+                if ((Interlocked.Increment(ref _hotMapInsertTick) & 63) == 0 && _establishedTlsFlows.Count >= 1024) EvictHalf(_establishedTlsFlows);
                 _establishedTlsFlows[revKey] = new EstablishedTlsFlow
                 {
                     Host = pending.Host,
                     DstIp = pending.DstIp,
                     EstablishedTicks = nowTicks
                 };
+                if (!pkt.IsIPv6 && PacketDesyncCodec.IsGoogleVideoOrCdnHost(pending.Host))
+                {
+                    uint dstIp4 = (uint)pending.DstIp.Lo;
+                    if (dstIp4 != 0u && !IsPrivateOrReservedIpv4(dstIp4))
+                    {
+                        RecordSeenHealthyGgcSlash24(dstIp4, nowTicks);
+                        if (!IsGgcHappyEyeballsIp(dstIp4, nowTicks))
+                        {
+                            if ((Interlocked.Increment(ref _hotMapInsertTick) & 63) == 0 && _trackedDirectGgcFlows.Count >= DirectGgcTrackedFlowMaxCount)
+                            {
+                                EvictOldestHalfBy(_trackedDirectGgcFlows, f => f.EstablishedTicks, DirectGgcTrackedFlowMaxCount / 2);
+                            }
+                            _trackedDirectGgcFlows[revKey] = new TrackedDirectGgcFlow
+                            {
+                                Host = pending.Host,
+                                DstIpHostOrder = dstIp4,
+                                EstablishedTicks = nowTicks,
+                                PendingPostTicks = 0,
+                                PendingPostAck = 0
+                            };
+                        }
+                    }
+                }
                 if (!_cleanSplitAlertTrack.IsEmpty)
                 {
                     CleanSplitAlertState remAlert;
@@ -6467,6 +7089,11 @@ namespace NetPulse.Bypass
             {
                 LastHelloSeqEntry ignoredSeq;
                 _lastClientHelloSeqByFlow.TryRemove(revKey, out ignoredSeq);
+            }
+            if (!_trackedDirectGgcFlows.IsEmpty)
+            {
+                TrackedDirectGgcFlow ignoredGgc;
+                _trackedDirectGgcFlows.TryRemove(revKey, out ignoredGgc);
             }
 
             if (_recentUnknownHellos.IsEmpty)
@@ -6790,7 +7417,7 @@ namespace NetPulse.Bypass
             if ((pkt.TcpFlags & (PacketDesyncCodec.TcpFlagSyn | PacketDesyncCodec.TcpFlagAck)) == PacketDesyncCodec.TcpFlagSyn)
             {
                 long synNow = CurrentUtcTicks();
-                if (_synSentTicksByFlow.Count >= 1024) EvictHalf(_synSentTicksByFlow);
+                if ((Interlocked.Increment(ref _hotMapInsertTick) & 63) == 0 && _synSentTicksByFlow.Count >= 1024) EvictHalf(_synSentTicksByFlow);
                 _synSentTicksByFlow[BuildFlowKey(pkt)] = synNow;
                 return false; // 0ms passthrough after recording outbound SYN timestamp for RTT calibration
             }
@@ -6798,6 +7425,10 @@ namespace NetPulse.Bypass
             if ((pkt.TcpFlags & (PacketDesyncCodec.TcpFlagFin | PacketDesyncCodec.TcpFlagRst)) != 0)
             {
                 ulong finKey = BuildFlowKey(pkt);
+                if (!_trackedDirectGgcFlows.IsEmpty)
+                {
+                    ObserveTrackedDirectGgcFinOrRst(finKey, pkt, CurrentUtcTicks());
+                }
                 if (!_synSentTicksByFlow.IsEmpty)
                 {
                     long ignoredSyn;
@@ -6833,16 +7464,33 @@ namespace NetPulse.Bypass
             {
                 if (_multiSegHelloEnds.IsEmpty)
                 {
+                    if (!_trackedDirectGgcFlows.IsEmpty)
+                    {
+                        flowKey = BuildFlowKey(pkt);
+                        flowKeyComputed = true;
+                        TrackedDirectGgcFlow directFlow;
+                        if (_trackedDirectGgcFlows.TryGetValue(flowKey, out directFlow))
+                        {
+                            nowTicks = CurrentUtcTicks();
+                            ObserveTrackedDirectGgcPayloadFlow(directFlow, pkt, nowTicks);
+                        }
+                    }
                     if (pkt.DstPort != 80 && pkt.DstPort != 8080 && pkt.DstPort != 8880) return false;
                 }
                 else
                 {
                     flowKey = BuildFlowKey(pkt);
                     flowKeyComputed = true;
+                    TrackedDirectGgcFlow directFlow;
+                    if (!_trackedDirectGgcFlows.IsEmpty && _trackedDirectGgcFlows.TryGetValue(flowKey, out directFlow))
+                    {
+                        nowTicks = CurrentUtcTicks();
+                        ObserveTrackedDirectGgcPayloadFlow(directFlow, pkt, nowTicks);
+                    }
                     MultiSegHelloState state;
                     if (_multiSegHelloEnds.TryGetValue(flowKey, out state))
                     {
-                        nowTicks = CurrentUtcTicks();
+                        if (nowTicks == 0) nowTicks = CurrentUtcTicks();
                         PruneExpiredMultiSegHellosIfNeeded(nowTicks);
                         if (nowTicks <= state.ExpiresAtTicks &&
                             !SeqLessThan(pkt.TcpSeq, state.StartSeq) &&
@@ -7203,17 +7851,18 @@ namespace NetPulse.Bypass
                 long flowElapsedTicks = nowTicks >= firstFlowTicks ? (nowTicks - firstFlowTicks) : 0L;
 
                 bool isGgcRacerOwned = !pkt.IsIPv6 && GgcRaceBridge.IsRacerActivePort(pkt.SrcPort);
-                if (isRetransmit && !isGgcRacerOwned)
+                bool willTriggerRtoFastFail = !isGgcRacerOwned && isRetransmit && hasPrevPending &&
+                    maxSegRtoCount >= EcmpRehashMinRtoCount &&
+                    flowElapsedTicks >= minElapsedTicks;
+                if (isRetransmit && !isGgcRacerOwned && !willTriggerRtoFastFail)
                 {
                     PromoteGgcHappyEyeballsIpIfEligible(effectiveSni, dstIpKey, nowTicks);
                 }
 
-                // NetPulse V4.2.2 RTT-Aware ECMP-Rehash Fast-Fail:
+                // NetPulse V5.0.0 RTT-Aware ECMP-Rehash Fast-Fail:
                 // Fires on silent bad TSPU blades when >= 2 RTOs (including partial-ACK [S0+5..L] tail retransmits)
                 // AND >= max(650ms, 4 * effRttMs) elapsed with no ServerHello; skipped on GgcRaceBridge owned upstream ports.
-                if (!isGgcRacerOwned && isRetransmit && hasPrevPending &&
-                    maxSegRtoCount >= EcmpRehashMinRtoCount &&
-                    flowElapsedTicks >= minElapsedTicks)
+                if (willTriggerRtoFastFail)
                 {
                     long prevFlowRehash;
                     bool alreadyRehashedFlow = _ecmpRehashedFlows.TryGetValue(flowKey, out prevFlowRehash) &&
@@ -7227,19 +7876,57 @@ namespace NetPulse.Bypass
                             if (_ecmpRehashedFlows.Count > 1024) EvictHalf(_ecmpRehashedFlows);
                             _ecmpRehashedFlows[flowKey] = nowTicks;
                             ClearCleanSplitOnly(effectiveSni, dstIpKey);
-                            PromoteGgcHappyEyeballsIpIfEligible(effectiveSni, dstIpKey, nowTicks);
+                            bool needsSyncGgcSwap = PromoteGgcHappyEyeballsIpIfEligible(
+                                effectiveSni, dstIpKey, nowTicks,
+                                watchdogOnly: false, synchronousSwap: false, deferHandleSwap: true);
                             Volatile.Write(ref _lastFastFailRstLenForTest, rstLen);
                             Interlocked.Increment(ref _ecmpRehashFastFailsCount);
                             MultiSegHelloState igMs; _multiSegHelloEnds.TryRemove(flowKey, out igMs);
                             PendingUnknownHello igPh; _recentUnknownHellos.TryRemove(flowKey, out igPh);
                             LastHelloSeqEntry igSq; _lastClientHelloSeqByFlow.TryRemove(flowKey, out igSq);
                             FlushMainPassthroughBatch();
-                            InjectInboundPacket(_handle, null, _mainScratchRst, rstLen, pkt.IsIPv6, 6, ref addr);
+                            if (needsSyncGgcSwap && _running && _ggcBridge.IsRunning)
+                            {
+                                // Never block PacketCaptureLoop: open/swap Handle 4 BEFORE injecting synthetic RST on ThreadPool!
+                                byte[] rstCopy = new byte[rstLen];
+                                Buffer.BlockCopy(_mainScratchRst, 0, rstCopy, 0, rstLen);
+                                WinDivertAddress addrCopy = addr;
+                                bool isV6Copy = pkt.IsIPv6;
+                                ThreadPool.QueueUserWorkItem(_ =>
+                                {
+                                    try
+                                    {
+                                        EnsureOrSwapGgcHandleLocked();
+                                        lock (_mainHandleLock)
+                                        {
+                                            IntPtr hSend = _handle;
+                                            if (_running && hSend != IntPtr.Zero && hSend != WinDivertNative.InvalidHandleValue)
+                                            {
+                                                WinDivertAddress a = addrCopy;
+                                                InjectInboundPacket(hSend, null, rstCopy, rstLen, isV6Copy, 6, ref a);
+                                            }
+                                        }
+                                    }
+                                    catch { }
+                                });
+                            }
+                            else
+                            {
+                                if (needsSyncGgcSwap)
+                                {
+                                    ScheduleEnsureOrSwapGgcHandle();
+                                }
+                                InjectInboundPacket(_handle, null, _mainScratchRst, rstLen, pkt.IsIPv6, 6, ref addr);
+                            }
                             string dstIpStr = FormatFlowIpKey(dstIpKey);
                             Log("ECMP-Rehash: быстрый RST для " + (string.IsNullOrEmpty(effectiveSni) ? dstIpStr : effectiveSni) +
                                 " (" + dstIpStr + ") — смена порта на чистый путь.");
                             return true;
                         }
+                    }
+                    else if (!isGgcRacerOwned)
+                    {
+                        PromoteGgcHappyEyeballsIpIfEligible(effectiveSni, dstIpKey, nowTicks);
                     }
                 }
 
@@ -7259,8 +7946,7 @@ namespace NetPulse.Bypass
                 uint clientNextSeq = (hasPrevPending && prevPending.ClientNextSeq != 0 && SeqLessThan(candidateNextSeq, prevPending.ClientNextSeq))
                     ? prevPending.ClientNextSeq
                     : candidateNextSeq;
-                bool isGoogleVideoHost = !string.IsNullOrEmpty(effectiveSni) &&
-                    effectiveSni.IndexOf("googlevideo.com", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool isGoogleVideoHost = PacketDesyncCodec.IsGoogleVideoOrCdnHost(effectiveSni);
                 bool isPromotedGgc = !pkt.IsIPv6 && IsGgcHappyEyeballsIp(pkt.IPv4DstAddr, nowTicks);
                 bool activeDeadlineEligible = !isGgcRacerOwned;
                 if (activeDeadlineEligible && string.IsNullOrEmpty(effectiveSni))
@@ -7382,7 +8068,7 @@ namespace NetPulse.Bypass
         private void TrackLastClientHelloSeq(ulong flowKey, uint seq, long nowTicks = 0)
         {
             if (nowTicks == 0) nowTicks = DateTime.UtcNow.Ticks;
-            if (_lastClientHelloSeqByFlow.Count >= MaxLastHelloSeqEntries)
+            if ((Interlocked.Increment(ref _hotMapInsertTick) & 63) == 0 && _lastClientHelloSeqByFlow.Count >= MaxLastHelloSeqEntries)
             {
                 EvictOldestHalfBy(_lastClientHelloSeqByFlow, e => e.SeenTicks, MaxLastHelloSeqEntries / 2);
             }
@@ -9042,6 +9728,13 @@ namespace NetPulse.Bypass
         {
             Stop();
             UnsubscribeNetworkEvents();
+            CancellationTokenSource stopCts = Interlocked.Exchange(ref _stopCts, null);
+            if (stopCts != null)
+            {
+                try { stopCts.Cancel(); } catch { }
+                try { stopCts.Dispose(); } catch { }
+            }
+            try { _dnsRescueConcurrency.Dispose(); } catch { }
             _tgBridge.Dispose();
             _ggcBridge.Dispose();
         }

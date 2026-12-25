@@ -13,9 +13,9 @@ namespace NetPulse.Bypass
     public static class NetPulseBuild
     {
         public const string ProductName = "NetPulse";
-        public const string ShortVersion = "4.3.0";
-        public const string Version = "4.3.0.0";
-        public const string SemVer = "4.3.0";
+        public const string ShortVersion = "5.0.0";
+        public const string Version = "5.0.0.0";
+        public const string SemVer = "5.0.0";
         public const string DisplayName = ProductName + " " + ShortVersion;
         /// <summary>Per-user data root: %LOCALAPPDATA%\NetPulse</summary>
         public const string DataFolderName = "NetPulse";
@@ -88,8 +88,11 @@ namespace NetPulse.Bypass
     /// </summary>
     public static class IspStrategyCore
     {
-        public const string CacheVersionString = "4.3.0";
+        public const string CacheVersionString = "5.0.0";
         internal const int CacheSchemaVersion = 9;
+        internal static Func<long> WinDivertServerHelloLocksProvider;
+        internal static Func<long> WinDivertGgcWinsProvider;
+        internal static Func<long> WinDivertGgcSilenceAbortsProvider;
         public const int StrategyCount = 7;
         private const int AllStrategiesMask = (1 << StrategyCount) - 1;
 
@@ -2268,9 +2271,28 @@ namespace NetPulse.Bypass
                 rotations = _totalRotations;
             }
 
+            long wdShLocks = 0;
+            long wdGgcWins = 0;
+            long wdGgcSilence = 0;
+            try
+            {
+                var shProv = WinDivertServerHelloLocksProvider;
+                if (shProv != null) wdShLocks = shProv();
+                var ggcWProv = WinDivertGgcWinsProvider;
+                if (ggcWProv != null) wdGgcWins = ggcWProv();
+                var ggcSProv = WinDivertGgcSilenceAbortsProvider;
+                if (ggcSProv != null) wdGgcSilence = ggcSProv();
+            }
+            catch { }
+
+            long effectiveWins = wdShLocks > locks ? wdShLocks : locks;
+            string wdSuffix = (wdShLocks > 0 || wdGgcWins > 0 || wdGgcSilence > 0)
+                ? string.Format(CultureInfo.InvariantCulture, " WdSh={0} GgcW={1} GgcSil={2}", wdShLocks, wdGgcWins, wdGgcSilence)
+                : "";
+
             return string.Format(
                 CultureInfo.InvariantCulture,
-                "v" + NetPulseBuild.ShortVersion + " Net={0} CoreHop={1} TspuHop={2} MTU={3} QuicBlk={4} Cap16K={5} DnsPoison={6} Clean={7} Locked={8}/{9} Wins={10} Rot={11} SldHits={12} Cap16KDet={13}",
+                "v" + NetPulseBuild.ShortVersion + " Net={0} CoreHop={1} TspuHop={2} MTU={3} QuicBlk={4} Cap16K={5} DnsPoison={6} Clean={7} Locked={8}/{9} Wins={10} Rot={11} SldHits={12} Cap16KDet={13}{14}",
                 p.NetworkFingerprint ?? "default",
                 p.IspCoreMaxHop,
                 p.EstimatedTspuHop,
@@ -2281,10 +2303,11 @@ namespace NetPulse.Bypass
                 p.IsCleanIsp ? 1 : 0,
                 lockedEntries,
                 totalEntries,
-                locks,
+                effectiveWins,
                 rotations,
                 MidStreamThrottlesDetected > 0 || SldSharedHits >= 0 ? SldSharedHits : 0,
-                MidStreamThrottlesDetected);
+                MidStreamThrottlesDetected,
+                wdSuffix);
         }
 
         private static string GetCacheFilePath()
@@ -2637,6 +2660,9 @@ namespace NetPulse.Bypass
             {
                 System.Threading.Interlocked.Exchange(ref _asyncSaveDirty, 0);
                 CacheFilePathOverrideForTest = null;
+                WinDivertServerHelloLocksProvider = null;
+                WinDivertGgcWinsProvider = null;
+                WinDivertGgcSilenceAbortsProvider = null;
                 lock (SyncLock)
                 {
                     _activeProfile = CreateDefaultProfile("default");

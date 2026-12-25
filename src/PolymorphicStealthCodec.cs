@@ -1628,6 +1628,14 @@ namespace NetPulse.Bypass
             return (uint)NextInt(524288, 2097153);
         }
 
+        public static uint NextV5BadAckDelta()
+        {
+            // NetPulse V5.0 Phantom-Shift V5 (RFC 5961 D2): CSPRNG-seeded thread-safe randomized far-past BadAck
+            // offset in [0x20000000..0x3FFFFFFF] (-512MB..-1GB) — strictly outside ANY RFC 5961 window up to ws=14
+            // (eliminates 0x32 decode_error on ws=7..10 servers like Tencent COS & ud.com while preserving TSPU desync).
+            return 0x20000000u + (((uint)NextUInt16() << 13) | ((uint)NextUInt16() & 0x1FFFu));
+        }
+
         public static uint NextBadSeqDelta()
         {
             return (uint)NextInt(6000, 18001);

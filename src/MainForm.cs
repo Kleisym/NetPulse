@@ -18,7 +18,7 @@ using System.Windows.Forms;
 namespace NetPulse.Bypass
 {
     /// <summary>
-    /// NetPulse v4.3.0 — Matte Architectural 3D Block/DPI Cube Desktop UI for Unified Phantom-Shift L4 WinDivert (0ms),
+    /// NetPulse v5.0.0 — Matte Architectural 3D Block/DPI Cube Desktop UI for Unified Phantom-Shift V5 WinDivert (0ms),
     /// Zero-3rdParty Local Authoritative DNS Rescue (IANA Root -> TLD -> Auth NS), and Automatic Zero-Flap Anti-Cheat Wintun Fallback.
     /// </summary>
     public sealed class MainForm : Form
@@ -69,7 +69,7 @@ namespace NetPulse.Bypass
         private bool _suppressToggleEvents;
         private string _lastTelemetryTip = "";
         private string _lastStatusTooltipShown = "";
-        private string _statusMessage = "Готов к запуску · " + NetPulseBuild.DisplayName + " · Phantom-Shift L4 v4.2 (0ms)";
+        private string _statusMessage = "Готов к запуску · " + NetPulseBuild.DisplayName + " · " + KernelEngineTag;
         private Color _statusColor = NetPulse7Theme.TextSecondary;
         private Color _lastDwmBorderAccent = Color.Empty;
 
@@ -79,7 +79,7 @@ namespace NetPulse.Bypass
         internal const int FastAntiCheatPollIntervalMs = 250;
         internal const int DeduplicatedAntiCheatPollIntervalMs = 5000;
 
-        private const string KernelEngineTag = "Phantom-Shift L4 v4.2 (0ms)";
+        internal const string KernelEngineTag = "Phantom-Shift V" + NetPulseBuild.ShortVersion + " (0ms)";
         private const string WintunAcEngineTag = "Wintun (Античит)";
         private const string UnifiedEngineTag = KernelEngineTag;
 
@@ -240,6 +240,13 @@ namespace NetPulse.Bypass
             _wintun = wintun;
             _autoStartOnLoad = autoStartOnLoad;
             _startMinimized = startMinimized;
+
+            if (_winDivert != null)
+            {
+                IspStrategyCore.WinDivertServerHelloLocksProvider = () => _winDivert.ServerHelloLockedCount;
+                IspStrategyCore.WinDivertGgcWinsProvider = () => _winDivert.GgcRaceWins;
+                IspStrategyCore.WinDivertGgcSilenceAbortsProvider = () => _winDivert.GgcSilenceAborts;
+            }
 
             _serviceTableRows = new TelemetryTileData[]
             {
@@ -3788,6 +3795,9 @@ namespace NetPulse.Bypass
                 if (IsWinDivertRunning())
                 {
                     sb.AppendLine("Network: Mode=WinDivert (0ms) | StrategyWins=" + _cachedStrategyWins +
+                        " | ShLocked=" + (_winDivert != null ? _winDivert.ServerHelloLockedCount : 0L) +
+                        " | GgcRaceWins=" + (_winDivert != null ? _winDivert.GgcRaceWins : 0L) +
+                        " | GgcSilenceAborts=" + (_winDivert != null ? _winDivert.GgcSilenceAborts : 0L) +
                         " | Heals=" + _cachedSelfHealCount);
                 }
                 else if (_wintun != null && _wintun.IsRunning)
