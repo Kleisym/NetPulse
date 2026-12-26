@@ -34,7 +34,7 @@ function Archive-Or-Lock([string]$Path) {
 
 $FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $OutExe = Join-Path $DistDir "NetPulse.exe"
-$OutZip = Join-Path $DistDir "NetPulse-v12.0.0-Portable.zip"
+$OutZip = Join-Path $DistDir "NetPulse-v12.0.1-Portable.zip"
 $GuideTxt = Join-Path $DistDir "HOW_TO_USE_RU.txt"
 $Manifest = Join-Path $SrcDir "app.manifest"
 $AppIcon = Join-Path $SrcDir "netpulse.ico"
@@ -132,7 +132,7 @@ function Invoke-V6Compile {
 $StageExe = Join-Path $DistDir "NetPulse.stage.exe"
 Archive-Or-Lock $StageExe
 
-Write-Host "Compiling NetPulse v12.0.0.0 (Colexit QuantumCube, single-file standalone)..."
+Write-Host "Compiling NetPulse v12.0.1.0 (Colexit QuantumCube, single-file standalone)..."
 Invoke-V6Compile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe" -Files $SrcFiles
 
 if (Test-Path $OutExe) { Archive-Or-Lock $OutExe }
@@ -152,18 +152,19 @@ $sha = Get-Sha256Hex $OutExe
 Write-Host "Built: $($fi.FullName) ($($fi.Length) bytes, SHA256=$sha)"
 
 $guide = @(
-    "NetPulse v12.0 — Colexit QuantumCube (Единый прозрачный режим)",
+    "NetPulse v12.0.1 — Colexit QuantumCube (Единый прозрачный режим)",
     "======================================================================",
     "  • Настоящий плавающий 3D-куб без рамки окна (WS_EX_LAYERED + 6 граней):",
     "    вращайте мышкой, кликайте по граням, сворачивайте в трей (—) и",
     "    закрывайте (×) прямо на гранях или через док под кубом.",
-    "  • Архитектура Colexit v12.0 QuantumCube (WinDivert 2.2.2 + RFC 793 future-ACK):",
+    "  • Архитектура Colexit v12.0.1 QuantumCube (WinDivert 2.2.2 + RFC 793 future-ACK):",
     "    1) Plane 1 (Main): HostFakeSplitBadAck с будущим ACK (+0x40000000, 0 BADMAC),",
     "       откат на SeqOvlMicroDisorder (100% на Cloudflare/X/Discord), Initial RTO 300 мс.",
     "    2) Phantom-Race GGC (:10811): параллельный pre-connect Wave-1 + быстрый откат",
     "       зависших пустых POST на локальном GGC (650 мс) с сохранением SABR (671B).",
-    "    3) Plane 2 (Telegram Auto-WSS NAT :10810): удалено убийство живых",
-    "       MTProto сессий по 12с тишины после msgs_ack — мгновенные сообщения!",
+    "    3) Plane 2 (Telegram Auto-WSS NAT :10810): MtProtoStreamSplitter (1 пакет =",
+    "       1 WS-фрейм), пакетная отправка, плавный пул WSS (95 с, <=2 фоновых коннекта),",
+    "       батчевый WinDivertRecvEx и корректный маппинг DC4.",
     "    4) Plane 3 (IANA GeoDNS-ECS Guard IPv4+IPv6): Warsaw EU ECS (83.0.0) +",
     "       прямой CloudFront fast-path и сортировка краёв по TCP RTT — без чужих DNS/DoH!",
     "  • Управление CLI: --status | --minimized | --tab <0..5> | --relay <...> | --replace",

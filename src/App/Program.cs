@@ -30,7 +30,7 @@ namespace NetPulse.V6
     {
         private const string SingleInstanceMutexName = @"Global\NetPulseV7SingleInstance";
         private const string FocusEventName = @"Global\NetPulseV7FocusEvent";
-        private const string AppVersion = "12.0.0.0";
+        private const string AppVersion = "12.0.1.0";
         private const string EngineTag = "Colexit v12.0 · QuantumCube";
         private const int AttachParentProcess = -1;
 

@@ -1,4 +1,4 @@
-# NetPulse v12.0.0 — Colexit QuantumCube
+# NetPulse v12.0.1 — Colexit QuantumCube
 
 Автономная утилита для Windows в **одном `.exe`** (`requireAdministrator`, без упаковщиков, обфускации и сторонних служб) с плавающим 3D-интерфейсом **QuantumCube**, локальным авторитативным DNS (без сторонних DNS/DoH серверов), ядром **Colexit v12.0** на базе встроенного драйвера WinDivert 2.2.2, гонкой `Phantom-Race GGC` и прозрачным мостом Telegram Auto-WSS.
 
@@ -22,8 +22,9 @@
    - Быстрый откат зависших пустых `POST` на локальном GGC (`500 мс` таймаут зависания) с сохранением `SABR` keep-alive потоков YouTube и YouTube Shorts.
 
 3. **Plane 2 — Telegram Auto-WSS NAT (`:10810`)**
-   - Прозрачная маршрутизация MTProto-over-WSS для `DC1–DC5` и тёплый пул соединений.
-   - Убрано принудительное закрытие живых MTProto-сессий после 12 с тишины вслед за `msgs_ack`, что убирает повторные задержки при отправке и приёме сообщений.
+   - Прозрачная маршрутизация MTProto-over-WSS для `DC1–DC5` (`185.76.151.0/24` и `91.108.4–23.x` отнесены к `DC4`) и батчевый `WinDivertRecvEx` в `TelegramLoop`.
+   - `MtProtoStreamSplitter` (потоковый AES-256-CTR с блока #4 для Abridged / Intermediate / Padded): строго `64B init` в первом фрейме и по 1 полному MTProto-пакету на WS-фрейм `0x82` с пакетной записью `WriteWsFramesBatchAsync`.
+   - Стабилизированный пул WSS (`95 с`, проверка раз в `15 с`, максимум `2` фоновых TLS/WSS-рукопожатия одновременно с экспоненциальным backoff), без фиксации буферов сокета (работает Windows TCP Auto-Tuning) и без закрытия живых сессий после `msgs_ack`.
    - Встроены локальные прокси `SOCKS5 127.0.0.1:10808` и `HTTP 127.0.0.1:10809` (опциональный внешний апстрим задаётся через `--relay`).
 
 4. **Plane 3 — IANA GeoDNS-ECS Guard (IPv4 + IPv6)**
@@ -42,7 +43,7 @@ src/
   Core/     KernelEngine.cs, PacketCodec.cs, GgcPhantomRacer.cs, LocalAuthDns.cs,
             TelegramBridge.cs, StrategyBandit.cs, NetTuner.cs, ProbeService.cs, Models.cs
   Native/   WinDivertNative.cs
-  Tests/    SelfTestSuite.cs (59 автоматических тестов)
+  Tests/    SelfTestSuite.cs (60 автоматических тестов)
 native/     Встроенные бинарники WinDivert 2.2.2 (x64/x86) и Wintun
 build.ps1   Сборка единого EXE, Portable ZIP, SHA256SUMS.txt и запуск тестов
 ```
@@ -59,9 +60,9 @@ build.ps1   Сборка единого EXE, Portable ZIP, SHA256SUMS.txt и з�
 
 ```powershell
 .\build.ps1               # собрать dist\NetPulse.exe, Portable ZIP и SHA256SUMS.txt
-.\build.ps1 -RunSelfTest  # то же + прогон 59 автотестов (dist\selftest-report.txt)
+.\build.ps1 -RunSelfTest  # то же + прогон 60 автотестов (dist\selftest-report.txt)
 ```
 
 ## Запуск
 
-Запустите `NetPulse.exe` от имени администратора (подтвердив запрос UAC). Портативный архив `NetPulse-v12.0.0-Portable.zip` включает `NetPulse.exe` и краткую инструкцию `HOW_TO_USE_RU.txt`.
+Запустите `NetPulse.exe` от имени администратора (подтвердив запрос UAC). Портативный архив `NetPulse-v12.0.1-Portable.zip` включает `NetPulse.exe` и краткую инструкцию `HOW_TO_USE_RU.txt`.

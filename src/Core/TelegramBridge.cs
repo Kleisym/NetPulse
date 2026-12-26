@@ -18,14 +18,16 @@ namespace NetPulse.V6
     public sealed class TelegramBridge : IDisposable
     {
         public const string PrimaryWssEdgeIp = "149.154.167.220";
-        private const int TargetWarmPerDc = 4;
-        private const int TargetWarmMediaPerDc = 4;
-        private const int MaxPoolSize = 20;
-        private const int PoolMaxAgeMs = 30000;
-        private const int PoolMaintIntervalMs = 10000;
+        private const int TargetWarmPerDc = 3;
+        private const int TargetWarmMediaPerDc = 2;
+        private const int MaxPoolSize = 16;
+        private const int PoolMaxAgeMs = 95000;
+        private const int PoolMaintIntervalMs = 15000;
+        private const int PooledZeroReplyTimeoutMs = 1500;
+        private const int DirectZeroReplyTimeoutMs = 8000;
         private const int StreamBufBytes = 32768;
-        private const int SocketBufBytes = 262144;
         private const int MaxConcurrentDials = 64;
+        private const int MaxBgPoolConcurrentDials = 2;
         private const int DialTimeoutMs = 4000;
         private const short BypassOwnTtl = 117;
 
@@ -70,10 +72,14 @@ namespace NetPulse.V6
         private readonly ConcurrentQueue<PooledWs>[] _dcMediaPools = new ConcurrentQueue<PooledWs>[6];
         private readonly int[] _inFlightByDc = new int[6];
         private readonly int[] _inFlightMediaByDc = new int[6];
+        private readonly int[] _poolFailStreak = new int[12];
+        private readonly long[] _poolRetryAfterSw = new long[12];
+        private readonly int[] _hostIdx = new int[12];
         private readonly long[] _dc302CooldownUntilSw = new long[6];
         private readonly ConcurrentDictionary<ulong, NatTarget> _natByKey = new ConcurrentDictionary<ulong, NatTarget>();
         private readonly RNGCryptoServiceProvider _rng = new RNGCryptoServiceProvider();
         private readonly SemaphoreSlim _dialGate = new SemaphoreSlim(MaxConcurrentDials, MaxConcurrentDials);
+        private readonly SemaphoreSlim _bgPoolDialGate = new SemaphoreSlim(MaxBgPoolConcurrentDials, MaxBgPoolConcurrentDials);
         private bool _disposed;
 
         private TcpListener _socksListener;
@@ -85,7 +91,6 @@ namespace NetPulse.V6
         private long _failovers;
         private long _activePipes;
         private long _natFlows;
-        private int _hostRr;
         private volatile bool _running;
         private volatile bool _proxyEnabled = true;
 
@@ -267,6 +272,7 @@ namespace NetPulse.V6
             Stop();
             try { _rng.Dispose(); } catch { }
             try { _dialGate.Dispose(); } catch { }
+            try { _bgPoolDialGate.Dispose(); } catch { }
         }
 
         private TcpListener StartListenerResilient(IPAddress bindIp, int preferredPort, Func<TcpListener, CancellationToken, Task> loop, Action<int> onBoundPort)
@@ -627,8 +633,6 @@ namespace NetPulse.V6
         {
             if (s == null) return;
             try { s.NoDelay = true; } catch { }
-            try { s.ReceiveBufferSize = SocketBufBytes; } catch { }
-            try { s.SendBufferSize = SocketBufBytes; } catch { }
             try
             {
                 s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
@@ -641,10 +645,12 @@ namespace NetPulse.V6
             catch { }
         }
 
-        internal static bool TryExtractMtProtoInitDc(byte[] buf, int len, out int dcId, out bool isMedia)
+        internal static bool TryParseMtProtoInit(byte[] buf, int len, out uint protoTag, out short rawDc, out byte[] encKey, out byte[] encIv)
         {
-            dcId = 0;
-            isMedia = false;
+            protoTag = 0;
+            rawDc = 0;
+            encKey = null;
+            encIv = null;
             if (buf == null || len < 64) return false;
             if (buf[0] == 0xEF) return false;
             if (buf[0] == 0x16 && buf[1] == 0x03) return false;
@@ -657,14 +663,16 @@ namespace NetPulse.V6
             {
                 byte[] key = new byte[32];
                 byte[] iv = new byte[16];
+                byte[] blk3Iv = new byte[16];
                 Buffer.BlockCopy(buf, 8, key, 0, 32);
                 Buffer.BlockCopy(buf, 40, iv, 0, 16);
+                Buffer.BlockCopy(iv, 0, blk3Iv, 0, 16);
                 // CTR block #3 (bytes 48..63): big-endian 128-bit increment by 3.
                 int carry = 3;
                 for (int i = 15; i >= 0 && carry > 0; i--)
                 {
-                    int sum = iv[i] + carry;
-                    iv[i] = (byte)(sum & 0xFF);
+                    int sum = blk3Iv[i] + carry;
+                    blk3Iv[i] = (byte)(sum & 0xFF);
                     carry = sum >> 8;
                 }
 
@@ -677,7 +685,7 @@ namespace NetPulse.V6
                     aes.Padding = PaddingMode.None;
                     using (var enc = aes.CreateEncryptor(key, null))
                     {
-                        enc.TransformBlock(iv, 0, 16, keystream, 0);
+                        enc.TransformBlock(blk3Iv, 0, 16, keystream, 0);
                     }
                 }
 
@@ -685,25 +693,257 @@ namespace NetPulse.V6
                 byte d1 = (byte)(buf[57] ^ keystream[9]);
                 byte d2 = (byte)(buf[58] ^ keystream[10]);
                 byte d3 = (byte)(buf[59] ^ keystream[11]);
-                bool protoOk =
-                    (d0 == 0xEF && d1 == 0xEF && d2 == 0xEF && d3 == 0xEF) ||
-                    (d0 == 0xEE && d1 == 0xEE && d2 == 0xEE && d3 == 0xEE) ||
-                    (d0 == 0xDD && d1 == 0xDD && d2 == 0xDD && d3 == 0xDD);
-                if (!protoOk) return false;
+                uint tag = ((uint)d0 << 24) | ((uint)d1 << 16) | ((uint)d2 << 8) | d3;
+                if (tag != MtProtoStreamSplitter.ProtoAbridged &&
+                    tag != MtProtoStreamSplitter.ProtoIntermediate &&
+                    tag != MtProtoStreamSplitter.ProtoPadded)
+                    return false;
 
                 byte d4 = (byte)(buf[60] ^ keystream[12]);
                 byte d5 = (byte)(buf[61] ^ keystream[13]);
-                short rawDc = (short)(d4 | (d5 << 8));
-                int absDc = Math.Abs((int)rawDc);
-                if (absDc >= 1 && absDc <= 5)
-                {
-                    dcId = absDc;
-                    isMedia = rawDc < 0;
-                    return true;
-                }
+                protoTag = tag;
+                rawDc = (short)(d4 | (d5 << 8));
+                encKey = key;
+                encIv = iv;
+                return true;
             }
             catch { }
             return false;
+        }
+
+        internal static bool TryExtractMtProtoInitDc(byte[] buf, int len, out int dcId, out bool isMedia)
+        {
+            dcId = 0;
+            isMedia = false;
+            uint protoTag;
+            short rawDc;
+            byte[] key;
+            byte[] iv;
+            if (!TryParseMtProtoInit(buf, len, out protoTag, out rawDc, out key, out iv))
+                return false;
+            int absDc = Math.Abs((int)rawDc);
+            if (absDc >= 1 && absDc <= 5)
+            {
+                dcId = absDc;
+                isMedia = rawDc < 0;
+                return true;
+            }
+            return false;
+        }
+
+        internal sealed class MtProtoStreamSplitter : IDisposable
+        {
+            public const uint ProtoAbridged = 0xEFEFEFEFu;
+            public const uint ProtoIntermediate = 0xEEEEEEEEu;
+            public const uint ProtoPadded = 0xDDDDDDDDu;
+            private const int MaxPacketBytes = 4 * 1024 * 1024;
+            private const int CompactThreshold = 16384;
+
+            private readonly uint _protoTag;
+            private readonly RijndaelManaged _aes;
+            private readonly ICryptoTransform _ecb;
+            private readonly byte[] _ctr = new byte[16];
+            private readonly byte[] _ks = new byte[16];
+            private int _ksPos = 16;
+
+            private byte[] _cipherBuf = new byte[4096];
+            private byte[] _plainBuf = new byte[4096];
+            private int _head;
+            private int _tail;
+            private bool _disabled;
+            private bool _disposed;
+
+            public MtProtoStreamSplitter(uint protoTag, byte[] encKey, byte[] encIv)
+            {
+                _protoTag = protoTag;
+                Buffer.BlockCopy(encIv, 0, _ctr, 0, 16);
+                // Fast-forward CTR by 4 blocks (64 bytes of obfuscated2 init already sent in Frame #1).
+                IncrementCounter(4);
+                _aes = new RijndaelManaged
+                {
+                    KeySize = 256,
+                    BlockSize = 128,
+                    Mode = CipherMode.ECB,
+                    Padding = PaddingMode.None
+                };
+                _ecb = _aes.CreateEncryptor(encKey, null);
+            }
+
+            private void IncrementCounter(int delta)
+            {
+                int carry = delta;
+                for (int i = 15; i >= 0 && carry > 0; i--)
+                {
+                    int sum = _ctr[i] + carry;
+                    _ctr[i] = (byte)(sum & 0xFF);
+                    carry = sum >> 8;
+                }
+            }
+
+            private void DecryptTo(byte[] src, int srcOff, byte[] dst, int dstOff, int len)
+            {
+                for (int i = 0; i < len; i++)
+                {
+                    if (_ksPos >= 16)
+                    {
+                        _ecb.TransformBlock(_ctr, 0, 16, _ks, 0);
+                        IncrementCounter(1);
+                        _ksPos = 0;
+                    }
+                    dst[dstOff + i] = (byte)(src[srcOff + i] ^ _ks[_ksPos++]);
+                }
+            }
+
+            private void EnsureCapacity(int addLen)
+            {
+                if (_tail + addLen <= _cipherBuf.Length) return;
+                int avail = _tail - _head;
+                if (_head > 0 && avail + addLen <= _cipherBuf.Length)
+                {
+                    if (avail > 0)
+                    {
+                        Buffer.BlockCopy(_cipherBuf, _head, _cipherBuf, 0, avail);
+                        Buffer.BlockCopy(_plainBuf, _head, _plainBuf, 0, avail);
+                    }
+                    _head = 0;
+                    _tail = avail;
+                    return;
+                }
+                int needed = avail + addLen;
+                int nextCap = _cipherBuf.Length;
+                while (nextCap < needed) nextCap = nextCap < 65536 ? nextCap * 2 : nextCap + 65536;
+                byte[] nextC = new byte[nextCap];
+                byte[] nextP = new byte[nextCap];
+                if (avail > 0)
+                {
+                    Buffer.BlockCopy(_cipherBuf, _head, nextC, 0, avail);
+                    Buffer.BlockCopy(_plainBuf, _head, nextP, 0, avail);
+                }
+                _cipherBuf = nextC;
+                _plainBuf = nextP;
+                _head = 0;
+                _tail = avail;
+            }
+
+            public List<byte[]> Feed(byte[] cipher, int off, int len)
+            {
+                var parts = new List<byte[]>(4);
+                if (cipher == null || len <= 0) return parts;
+                if (_disabled || _disposed)
+                {
+                    byte[] passthrough = new byte[len];
+                    Buffer.BlockCopy(cipher, off, passthrough, 0, len);
+                    parts.Add(passthrough);
+                    return parts;
+                }
+
+                EnsureCapacity(len);
+                Buffer.BlockCopy(cipher, off, _cipherBuf, _tail, len);
+                DecryptTo(cipher, off, _plainBuf, _tail, len);
+                _tail += len;
+
+                while (_head < _tail)
+                {
+                    int avail = _tail - _head;
+                    int hdrLen;
+                    int payloadLen;
+
+                    if (_protoTag == ProtoAbridged)
+                    {
+                        byte first = _plainBuf[_head];
+                        int tag = first & 0x7F;
+                        if (tag == 0x7F)
+                        {
+                            if (avail < 4) break;
+                            int words = _plainBuf[_head + 1] | (_plainBuf[_head + 2] << 8) | (_plainBuf[_head + 3] << 16);
+                            payloadLen = words * 4;
+                            hdrLen = 4;
+                        }
+                        else
+                        {
+                            payloadLen = tag * 4;
+                            hdrLen = 1;
+                        }
+                    }
+                    else if (_protoTag == ProtoIntermediate || _protoTag == ProtoPadded)
+                    {
+                        if (avail < 4) break;
+                        uint rawLen = ((uint)_plainBuf[_head] |
+                                      ((uint)_plainBuf[_head + 1] << 8) |
+                                      ((uint)_plainBuf[_head + 2] << 16) |
+                                      ((uint)_plainBuf[_head + 3] << 24)) & 0x7FFFFFFFu;
+                        if (rawLen == 0 || rawLen > MaxPacketBytes)
+                        {
+                            payloadLen = -1;
+                            hdrLen = 4;
+                        }
+                        else
+                        {
+                            payloadLen = (int)rawLen;
+                            hdrLen = 4;
+                        }
+                    }
+                    else
+                    {
+                        payloadLen = -1;
+                        hdrLen = 0;
+                    }
+
+                    if (payloadLen <= 0 || payloadLen > MaxPacketBytes)
+                    {
+                        byte[] rem = new byte[avail];
+                        Buffer.BlockCopy(_cipherBuf, _head, rem, 0, avail);
+                        parts.Add(rem);
+                        _head = 0;
+                        _tail = 0;
+                        _disabled = true;
+                        break;
+                    }
+
+                    int pktLen = hdrLen + payloadLen;
+                    if (avail < pktLen) break;
+
+                    byte[] pkt = new byte[pktLen];
+                    Buffer.BlockCopy(_cipherBuf, _head, pkt, 0, pktLen);
+                    parts.Add(pkt);
+                    _head += pktLen;
+                }
+
+                if (_head == _tail)
+                {
+                    _head = 0;
+                    _tail = 0;
+                }
+                else if (_head >= CompactThreshold)
+                {
+                    int rem = _tail - _head;
+                    Buffer.BlockCopy(_cipherBuf, _head, _cipherBuf, 0, rem);
+                    Buffer.BlockCopy(_plainBuf, _head, _plainBuf, 0, rem);
+                    _head = 0;
+                    _tail = rem;
+                }
+
+                return parts;
+            }
+
+            public byte[] FlushRemaining()
+            {
+                int rem = _tail - _head;
+                if (rem <= 0) return null;
+                byte[] tail = new byte[rem];
+                Buffer.BlockCopy(_cipherBuf, _head, tail, 0, rem);
+                _head = 0;
+                _tail = 0;
+                return tail;
+            }
+
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                try { _ecb?.Dispose(); } catch { }
+                try { _aes?.Dispose(); } catch { }
+            }
         }
 
         internal static bool IsIncompatibleWssPayload(byte[] buf, int len)
@@ -810,9 +1050,9 @@ namespace NetPulse.V6
 
             try
             {
-                // Pure-async accumulation (zero ThreadPool Poll!) up to 500ms budget until the complete
+                // Pure-async accumulation (zero ThreadPool Poll!) up to 3000ms budget until the complete
                 // 64-byte MTProto obfuscated2 init arrives so Frame 1 sent to 149.154.167.220 is never split < 64B.
-                long deadlineSw = Stopwatch.GetTimestamp() + (long)(500 * (Stopwatch.Frequency / 1000.0));
+                long deadlineSw = Stopwatch.GetTimestamp() + (long)(3000 * (Stopwatch.Frequency / 1000.0));
                 while (firstLen < 64)
                 {
                     long remTicks = deadlineSw - Stopwatch.GetTimestamp();
@@ -865,16 +1105,23 @@ namespace NetPulse.V6
             {
                 if (clientClosedEarly || ct.IsCancellationRequested) return;
                 if (firstLen >= 4 && IsIncompatibleWssPayload(firstBuf, firstLen)) return;
+                if (firstLen < 64) return;
 
-                int parsedDc;
+                uint protoTag;
+                short rawDc;
+                byte[] encKey;
+                byte[] encIv;
                 bool isMedia = false;
                 int targetDc = fallbackDcId;
-                if (firstLen >= 64 && TryExtractMtProtoInitDc(firstBuf, firstLen, out parsedDc, out isMedia))
+                bool hasMtProtoInit = TryParseMtProtoInit(firstBuf, firstLen, out protoTag, out rawDc, out encKey, out encIv);
+                if (hasMtProtoInit && rawDc != 0)
                 {
+                    int absDc = Math.Abs((int)rawDc);
                     // Never misroute unsupported DCs (DC1/3/5) onto DC2 WSS (causes -404 auth key destruction!).
-                    if (!IpUtil.IsTelegramWssSupportedDc(parsedDc))
+                    if (!IpUtil.IsTelegramWssSupportedDc(absDc))
                         return;
-                    targetDc = parsedDc;
+                    targetDc = absDc;
+                    isMedia = rawDc < 0;
                 }
 
                 byte[] initialSnapshot = firstBuf;
@@ -919,38 +1166,41 @@ namespace NetPulse.V6
                     uint maskSeed = NextMaskSeed();
                     long[] serverDataBytes = new long[1];
                     var sessionState = new WsSessionState();
-                    try
+                    using (var splitter = hasMtProtoInit ? new MtProtoStreamSplitter(protoTag, encKey, encIv) : null)
                     {
-                        bool ok = await RunSingleWsSessionAsync(
-                            clientNs, clientSock, ws.Ssl, initData, initLen, maskSeed, serverDataBytes,
-                            activeReplay, pendingRead, sessionState, fromPool, ct).ConfigureAwait(false);
-                        DisposeWs(ws);
-
-                        if (Volatile.Read(ref sessionState.ClientClosed) != 0)
-                            return;
-
-                        if (!ok)
+                        try
                         {
-                            if (fromPool && attempt == 0 && !ct.IsCancellationRequested)
+                            bool ok = await RunSingleWsSessionAsync(
+                                clientNs, clientSock, ws.Ssl, initData, initLen, maskSeed, serverDataBytes,
+                                activeReplay, pendingRead, sessionState, fromPool, ct, splitter).ConfigureAwait(false);
+                            DisposeWs(ws);
+
+                            if (Volatile.Read(ref sessionState.ClientClosed) != 0)
+                                return;
+
+                            if (!ok)
                             {
-                                byte[] checkSnap;
-                                if (replay.TrySnapshot(out checkSnap) && (checkSnap.Length > 0 || pendingRead.Task != null))
-                                    continue;
+                                if (fromPool && attempt == 0 && !ct.IsCancellationRequested)
+                                {
+                                    byte[] checkSnap;
+                                    if (replay.TrySnapshot(out checkSnap) && (checkSnap.Length > 0 || pendingRead.Task != null))
+                                        continue;
+                                }
+                                Interlocked.Increment(ref _failovers);
+                                return;
                             }
-                            Interlocked.Increment(ref _failovers);
+
+                            byte[] retrySnap;
+                            if (fromPool && attempt == 0 && Interlocked.Read(ref serverDataBytes[0]) == 0 &&
+                                replay.TrySnapshot(out retrySnap) && (retrySnap.Length > 0 || pendingRead.Task != null) &&
+                                !ct.IsCancellationRequested)
+                                continue;
                             return;
                         }
-
-                        byte[] retrySnap;
-                        if (fromPool && attempt == 0 && Interlocked.Read(ref serverDataBytes[0]) == 0 &&
-                            replay.TrySnapshot(out retrySnap) && (retrySnap.Length > 0 || pendingRead.Task != null) &&
-                            !ct.IsCancellationRequested)
-                            continue;
-                        return;
-                    }
-                    finally
-                    {
-                        DisposeWs(ws);
+                        finally
+                        {
+                            DisposeWs(ws);
+                        }
                     }
                 }
             }
@@ -977,7 +1227,7 @@ namespace NetPulse.V6
                 replay, null, new WsSessionState(), false, ct);
         }
 
-        internal static async Task<bool> RunSingleWsSessionAsync(
+        internal static Task<bool> RunSingleWsSessionAsync(
             Stream clientStream,
             Socket clientSock,
             Stream wsStream,
@@ -991,24 +1241,92 @@ namespace NetPulse.V6
             bool fromPool,
             CancellationToken ct)
         {
+            return RunSingleWsSessionAsync(
+                clientStream, clientSock, wsStream, initBuf, initLen, maskSeed, serverDataBytes,
+                replay, pendingRead, state, fromPool, ct, null);
+        }
+
+        private static async Task<uint> WriteWsFramesBatchAsync(Stream wsStream, List<byte[]> parts, uint maskSeed, CancellationToken ct)
+        {
+            long totalCap = 0;
+            for (int i = 0; i < parts.Count; i++)
+                totalCap += 14L + parts[i].Length;
+
+            bool pooled = totalCap <= 65536;
+            byte[] batch = pooled ? ByteBufferPool.Rent(65536) : new byte[totalCap];
+            try
+            {
+                int off = 0;
+                for (int i = 0; i < parts.Count; i++)
+                {
+                    byte[] part = parts[i];
+                    off += BuildMaskedWsFrameAt(batch, off, 0x82, part, 0, part.Length, ref maskSeed);
+                }
+                if (off > 0)
+                {
+                    await wsStream.WriteAsync(batch, 0, off, ct).ConfigureAwait(false);
+                    await wsStream.FlushAsync(ct).ConfigureAwait(false);
+                }
+                return maskSeed;
+            }
+            finally
+            {
+                if (pooled) ByteBufferPool.Return(batch);
+            }
+        }
+
+        internal static async Task<bool> RunSingleWsSessionAsync(
+            Stream clientStream,
+            Socket clientSock,
+            Stream wsStream,
+            byte[] initBuf,
+            int initLen,
+            uint maskSeed,
+            long[] serverDataBytes,
+            ClientReplayBuffer replay,
+            PendingClientRead pendingRead,
+            WsSessionState state,
+            bool fromPool,
+            CancellationToken ct,
+            MtProtoStreamSplitter splitter)
+        {
             if (state == null) state = new WsSessionState();
 
             if (initLen > 0)
             {
-                bool pooledInit = 14 + initLen <= 65536;
-                byte[] initFrame = pooledInit ? ByteBufferPool.Rent(65536) : new byte[14 + initLen];
                 try
                 {
-                    int fLen = BuildMaskedWsFrame(initFrame, 0x82, initBuf, 0, initLen, ref maskSeed);
-                    await wsStream.WriteAsync(initFrame, 0, fLen, ct).ConfigureAwait(false);
-                    await wsStream.FlushAsync(ct).ConfigureAwait(false);
+                    if (splitter != null && initLen >= 64)
+                    {
+                        var initParts = new List<byte[]>(4);
+                        byte[] init64 = new byte[64];
+                        Buffer.BlockCopy(initBuf, 0, init64, 0, 64);
+                        initParts.Add(init64);
+                        if (initLen > 64)
+                        {
+                            List<byte[]> extra = splitter.Feed(initBuf, 64, initLen - 64);
+                            for (int i = 0; i < extra.Count; i++) initParts.Add(extra[i]);
+                        }
+                        maskSeed = await WriteWsFramesBatchAsync(wsStream, initParts, maskSeed, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        bool pooledInit = 14 + initLen <= 65536;
+                        byte[] initFrame = pooledInit ? ByteBufferPool.Rent(65536) : new byte[14 + initLen];
+                        try
+                        {
+                            int fLen = BuildMaskedWsFrame(initFrame, 0x82, initBuf, 0, initLen, ref maskSeed);
+                            await wsStream.WriteAsync(initFrame, 0, fLen, ct).ConfigureAwait(false);
+                            await wsStream.FlushAsync(ct).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            if (pooledInit) ByteBufferPool.Return(initFrame);
+                        }
+                    }
                     state.RecordClientWrite();
                 }
                 catch { return false; }
-                finally
-                {
-                    if (pooledInit) ByteBufferPool.Return(initFrame);
-                }
             }
 
             // Do NOT send client-initiated 0x89 WebSocket PING frames: Telegram's WSS gateway closes
@@ -1022,15 +1340,14 @@ namespace NetPulse.V6
                     {
                         long cw = Interlocked.Read(ref state.LastClientWriteSw);
                         if (cw <= 0) return;
-                        long sr = Interlocked.Read(ref state.LastServerReadSw);
                         long srvBytes = Interlocked.Read(ref serverDataBytes[0]);
                         long elapsedMs = (Stopwatch.GetTimestamp() - cw) * 1000L / Stopwatch.Frequency;
 
-                        if (fromPool && srvBytes == 0 && elapsedMs >= 1200)
+                        if (fromPool && srvBytes == 0 && elapsedMs >= PooledZeroReplyTimeoutMs)
                         {
                             try { wsStream.Close(); } catch { }
                         }
-                        else if (!fromPool && srvBytes == 0 && elapsedMs >= 5000)
+                        else if (!fromPool && srvBytes == 0 && elapsedMs >= DirectZeroReplyTimeoutMs)
                         {
                             try { wsStream.Close(); } catch { }
                             try { if (clientSock != null) clientSock.Close(); } catch { }
@@ -1043,7 +1360,7 @@ namespace NetPulse.V6
                 Task s2c = null;
                 try
                 {
-                    c2s = PumpClientToWsAsync(clientStream, wsStream, writeLock, maskSeed, serverDataBytes, replay, pendingRead, state, pipeCts.Token);
+                    c2s = PumpClientToWsAsync(clientStream, wsStream, writeLock, maskSeed, serverDataBytes, replay, pendingRead, state, splitter, pipeCts.Token);
                     s2c = PumpWsToClientAsync(wsStream, clientStream, writeLock, unchecked(maskSeed ^ 0x9E3779B9u), serverDataBytes, state, pipeCts.Token);
                     await Task.WhenAny(c2s, s2c).ConfigureAwait(false);
                 }
@@ -1081,6 +1398,7 @@ namespace NetPulse.V6
             ClientReplayBuffer replay,
             PendingClientRead pendingRead,
             WsSessionState state,
+            MtProtoStreamSplitter splitter,
             CancellationToken ct)
         {
             byte[] buf = ByteBufferPool.Rent(StreamBufBytes);
@@ -1177,20 +1495,48 @@ namespace NetPulse.V6
 
                         if (n <= 0)
                         {
+                            if (splitter != null)
+                            {
+                                byte[] remTail = splitter.FlushRemaining();
+                                if (remTail != null && remTail.Length > 0)
+                                {
+                                    await writeLock.WaitAsync(ct).ConfigureAwait(false);
+                                    try
+                                    {
+                                        maskState = await WriteWsFramesBatchAsync(ws, new List<byte[]>(1) { remTail }, maskState, ct).ConfigureAwait(false);
+                                    }
+                                    finally { writeLock.Release(); }
+                                }
+                            }
                             if (state != null) Volatile.Write(ref state.ClientClosed, 1);
                             break;
                         }
                         if (replay != null && Interlocked.Read(ref serverDataBytes[0]) == 0)
                             replay.Append(srcBuf, srcOff, n);
-                        int totalLen = BuildMaskedWsFrame(frameBuf, 0x82, srcBuf, srcOff, n, ref maskState);
-                        await writeLock.WaitAsync(ct).ConfigureAwait(false);
-                        try
+                        if (splitter != null)
                         {
-                            await ws.WriteAsync(frameBuf, 0, totalLen, ct).ConfigureAwait(false);
-                            await ws.FlushAsync(ct).ConfigureAwait(false);
-                            if (state != null) state.RecordClientWrite();
+                            List<byte[]> parts = splitter.Feed(srcBuf, srcOff, n);
+                            if (parts.Count == 0) continue;
+                            await writeLock.WaitAsync(ct).ConfigureAwait(false);
+                            try
+                            {
+                                maskState = await WriteWsFramesBatchAsync(ws, parts, maskState, ct).ConfigureAwait(false);
+                                if (state != null) state.RecordClientWrite();
+                            }
+                            finally { writeLock.Release(); }
                         }
-                        finally { writeLock.Release(); }
+                        else
+                        {
+                            int totalLen = BuildMaskedWsFrame(frameBuf, 0x82, srcBuf, srcOff, n, ref maskState);
+                            await writeLock.WaitAsync(ct).ConfigureAwait(false);
+                            try
+                            {
+                                await ws.WriteAsync(frameBuf, 0, totalLen, ct).ConfigureAwait(false);
+                                await ws.FlushAsync(ct).ConfigureAwait(false);
+                                if (state != null) state.RecordClientWrite();
+                            }
+                            finally { writeLock.Release(); }
+                        }
                     }
                 }
                 catch { }
@@ -1300,6 +1646,11 @@ namespace NetPulse.V6
 
         private static int BuildMaskedWsFrame(byte[] frame, byte firstByte, byte[] data, int dataOff, int len, ref uint maskState)
         {
+            return BuildMaskedWsFrameAt(frame, 0, firstByte, data, dataOff, len, ref maskState);
+        }
+
+        private static int BuildMaskedWsFrameAt(byte[] frame, int frameOff, byte firstByte, byte[] data, int dataOff, int len, ref uint maskState)
+        {
             // Fast per-connection XorShift32 seeded from RNGCryptoServiceProvider; zero allocations & zero lock contention.
             uint x = maskState;
             if (x == 0) x = 0x6D2B79F5u;
@@ -1313,23 +1664,23 @@ namespace NetPulse.V6
             byte m2 = (byte)((x >> 16) & 0xFF);
             byte m3 = (byte)((x >> 24) & 0xFF);
 
-            frame[0] = firstByte;
-            int p = 2;
+            frame[frameOff] = firstByte;
+            int p = frameOff + 2;
             if (len < 126)
             {
-                frame[1] = (byte)(0x80 | len);
+                frame[frameOff + 1] = (byte)(0x80 | len);
             }
             else if (len <= 65535)
             {
-                frame[1] = 0x80 | 126;
-                IpUtil.WriteUInt16Be(frame, 2, (ushort)len);
-                p = 4;
+                frame[frameOff + 1] = 0x80 | 126;
+                IpUtil.WriteUInt16Be(frame, frameOff + 2, (ushort)len);
+                p = frameOff + 4;
             }
             else
             {
-                frame[1] = 0x80 | 127;
-                for (int i = 0; i < 8; i++) frame[2 + i] = (byte)((long)len >> ((7 - i) * 8));
-                p = 10;
+                frame[frameOff + 1] = 0x80 | 127;
+                for (int i = 0; i < 8; i++) frame[frameOff + 2 + i] = (byte)((long)len >> ((7 - i) * 8));
+                p = frameOff + 10;
             }
             frame[p] = m0;
             frame[p + 1] = m1;
@@ -1349,7 +1700,7 @@ namespace NetPulse.V6
                 }
                 frame[p + i] = (byte)(data[dataOff + i] ^ mk);
             }
-            return p + len;
+            return (p + len) - frameOff;
         }
 
         private uint NextMaskSeed()
@@ -1464,6 +1815,20 @@ namespace NetPulse.V6
             catch { cli.Close(); return null; }
         }
 
+        private int TotalInFlight()
+        {
+            int sum = 0;
+            for (int dc = 1; dc <= 5; dc++)
+                sum += Volatile.Read(ref _inFlightByDc[dc]) + Volatile.Read(ref _inFlightMediaByDc[dc]);
+            return sum;
+        }
+
+        private static int BucketIndex(int dcId, bool isMedia)
+        {
+            int d = (dcId >= 1 && dcId <= 5) ? dcId : 2;
+            return d + (isMedia ? 6 : 0);
+        }
+
         private void MaintainPoolAsync()
         {
             if (!_running || !_proxyEnabled || _cts == null || _cts.IsCancellationRequested) return;
@@ -1474,20 +1839,20 @@ namespace NetPulse.V6
                 PrunePool(_dcMediaPools[dc]);
             }
 
-            // Interleave DC2/DC4 chat and media refills so neither starves the other for _dialGate permits.
+            // Interleave DC2/DC4 chat and media refills with strict total warm+in-flight cap and paced concurrency.
             bool progressed = true;
-            while (progressed && PoolReady < MaxPoolSize && !ct.IsCancellationRequested)
+            while (progressed && (PoolReady + TotalInFlight()) < MaxPoolSize && !ct.IsCancellationRequested)
             {
                 progressed = false;
                 if (_dcPools[2].Count + Volatile.Read(ref _inFlightByDc[2]) < TargetWarmPerDc)
                     if (TryReplenishOne(2, false, ct)) progressed = true;
-                if (PoolReady >= MaxPoolSize) break;
+                if ((PoolReady + TotalInFlight()) >= MaxPoolSize) break;
                 if (_dcPools[4].Count + Volatile.Read(ref _inFlightByDc[4]) < TargetWarmPerDc)
                     if (TryReplenishOne(4, false, ct)) progressed = true;
-                if (PoolReady >= MaxPoolSize) break;
+                if ((PoolReady + TotalInFlight()) >= MaxPoolSize) break;
                 if (_dcMediaPools[2].Count + Volatile.Read(ref _inFlightMediaByDc[2]) < TargetWarmMediaPerDc)
                     if (TryReplenishOne(2, true, ct)) progressed = true;
-                if (PoolReady >= MaxPoolSize) break;
+                if ((PoolReady + TotalInFlight()) >= MaxPoolSize) break;
                 if (_dcMediaPools[4].Count + Volatile.Read(ref _inFlightMediaByDc[4]) < TargetWarmMediaPerDc)
                     if (TryReplenishOne(4, true, ct)) progressed = true;
             }
@@ -1496,7 +1861,15 @@ namespace NetPulse.V6
         private bool TryReplenishOne(int dcId, bool isMedia, CancellationToken ct)
         {
             if (dcId < 1 || dcId > 5) return false;
-            if (!_dialGate.Wait(0)) return false;
+            int bIdx = BucketIndex(dcId, isMedia);
+            if (Volatile.Read(ref _poolRetryAfterSw[bIdx]) > Stopwatch.GetTimestamp()) return false;
+            if ((PoolReady + TotalInFlight()) >= MaxPoolSize) return false;
+            if (!_bgPoolDialGate.Wait(0)) return false;
+            if (!_dialGate.Wait(0))
+            {
+                _bgPoolDialGate.Release();
+                return false;
+            }
             int[] flightArr = isMedia ? _inFlightMediaByDc : _inFlightByDc;
             ConcurrentQueue<PooledWs> targetPool = isMedia ? _dcMediaPools[dcId] : _dcPools[dcId];
             Interlocked.Increment(ref flightArr[dcId]);
@@ -1505,7 +1878,16 @@ namespace NetPulse.V6
                 try
                 {
                     PooledWs ws = await DialWssAsync(dcId, DialTimeoutMs, ct, isMedia).ConfigureAwait(false);
-                    if (ws == null) return;
+                    if (ws == null)
+                    {
+                        int streak = Interlocked.Increment(ref _poolFailStreak[bIdx]);
+                        int shift = Math.Min(streak - 1, 6);
+                        long delaySec = Math.Min(60L, 1L << shift);
+                        Interlocked.Exchange(ref _poolRetryAfterSw[bIdx], Stopwatch.GetTimestamp() + delaySec * Stopwatch.Frequency);
+                        return;
+                    }
+                    Interlocked.Exchange(ref _poolFailStreak[bIdx], 0);
+                    Interlocked.Exchange(ref _poolRetryAfterSw[bIdx], 0);
                     if (!_running || !_proxyEnabled || ct.IsCancellationRequested || PoolReady >= MaxPoolSize)
                     {
                         DisposeWs(ws);
@@ -1517,6 +1899,7 @@ namespace NetPulse.V6
                 {
                     Interlocked.Decrement(ref flightArr[dcId]);
                     _dialGate.Release();
+                    _bgPoolDialGate.Release();
                 }
             });
             return true;
@@ -1529,17 +1912,23 @@ namespace NetPulse.V6
             // Media pools MUST NEVER fall back to main chat hosts (causes -404 temp auth key destruction!).
             PooledWs picked = TryDequeueFresh(isMedia ? _dcMediaPools[dcId] : _dcPools[dcId], cutoff);
 
-            // Trigger async refill on checkout for warm DCs (DC2 & DC4 chat + media).
+            // Trigger async refill ONLY for the checked-out bucket so we never create refill storms.
             if ((dcId == 2 || dcId == 4) && _running && _proxyEnabled)
             {
-                if (isMedia && _dcMediaPools[dcId].Count + Volatile.Read(ref _inFlightMediaByDc[dcId]) < TargetWarmMediaPerDc)
-                    TryReplenishOne(dcId, true, ct);
-                if (_dcPools[dcId].Count + Volatile.Read(ref _inFlightByDc[dcId]) < TargetWarmPerDc)
-                    TryReplenishOne(dcId, false, ct);
+                if (isMedia)
+                {
+                    if (_dcMediaPools[dcId].Count + Volatile.Read(ref _inFlightMediaByDc[dcId]) < TargetWarmMediaPerDc)
+                        TryReplenishOne(dcId, true, ct);
+                }
+                else
+                {
+                    if (_dcPools[dcId].Count + Volatile.Read(ref _inFlightByDc[dcId]) < TargetWarmPerDc)
+                        TryReplenishOne(dcId, false, ct);
+                }
             }
 
             if (picked != null) return picked;
-            // Live direct dials NEVER block on _dialGate (reserved for background pool refills only).
+            // Live direct dials NEVER block on _bgPoolDialGate or _dialGate (reserved for background pool refills only).
             return await DialWssAsync(dcId, DialTimeoutMs, ct, isMedia).ConfigureAwait(false);
         }
 
@@ -1657,6 +2046,7 @@ namespace NetPulse.V6
                             false).ConfigureAwait(false);
                         if (linked.IsCancellationRequested || !await PerformWsUpgradeAsync(ssl, wsHost, dcId, linked).ConfigureAwait(false))
                         {
+                            Interlocked.Increment(ref _hostIdx[BucketIndex(dcId, isMedia)]);
                             ssl.Dispose();
                             return null;
                         }
@@ -1664,12 +2054,14 @@ namespace NetPulse.V6
 
                     sock.ReceiveTimeout = 0;
                     sock.SendTimeout = 0;
+                    Interlocked.Exchange(ref _hostIdx[BucketIndex(dcId, isMedia)], 0);
                     var onOk = OnEdgeHealthy;
                     if (onOk != null) { try { onOk(IpUtil.ParseIpv4Be(PrimaryWssEdgeIp)); } catch { } }
                     return new PooledWs { Ssl = ssl, Sock = sock, CreatedTicks = DateTime.UtcNow.Ticks, DcId = dcId };
                 }
                 catch
                 {
+                    Interlocked.Increment(ref _hostIdx[BucketIndex(dcId, isMedia)]);
                     try { ssl?.Dispose(); } catch { }
                     try { sock?.Close(); } catch { }
                     return null;
@@ -1888,7 +2280,7 @@ namespace NetPulse.V6
             if (dcId == 4) candidates = isMedia ? Dc4MediaHosts : Dc4Hosts;
             else if (dcId == 2) candidates = isMedia ? Dc2MediaHosts : Dc2Hosts;
             else return GetWssHost(dcId);
-            int idx = Math.Abs(Interlocked.Increment(ref _hostRr)) % candidates.Length;
+            int idx = Math.Abs(Volatile.Read(ref _hostIdx[BucketIndex(dcId, isMedia)])) % candidates.Length;
             return candidates[idx];
         }
 

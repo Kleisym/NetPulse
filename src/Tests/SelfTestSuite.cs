@@ -105,6 +105,7 @@ namespace NetPulse.V6
             run("57. TelegramBridge active session survival and 1.2s pool failover", TestTelegramWatchdogAndFastPoolFailover);
             run("58. FloatingCubeRenderer 6-face quaternions, ray hit-test, and alpha", TestFloatingCubeRenderer);
             run("59. Warsaw EU ECS and TLS-Alert SeqOvlMicroDisorder fallback", TestWarsawEcsAndTlsAlertCleanFallback);
+            run("60. Telegram MTProtoStreamSplitter, batched WS frames, dc=0 & DC4 map", TestTelegramMtProtoStreamSplitterAndDc4Map);
 
             swAll.Stop();
             string summary = string.Format("Summary: {0} PASSED, {1} FAILED ({2} ms)", passed, failed, swAll.ElapsedMilliseconds);
@@ -1834,7 +1835,7 @@ namespace NetPulse.V6
             Assert(ProbeService.InstagramProbeHost == "www.instagram.com",
                 "InstagramProbeHost must be www.instagram.com, got " + ProbeService.InstagramProbeHost);
             var snap = new EngineSnapshot();
-            Assert(snap.Version == "12.0.0.0", "EngineSnapshot.Version must be 12.0.0.0, got " + snap.Version);
+            Assert(snap.Version == "12.0.1.0", "EngineSnapshot.Version must be 12.0.1.0, got " + snap.Version);
             Assert(snap.EngineModeTag.Contains("12.0"), "EngineModeTag must reference 12.0, got " + snap.EngineModeTag);
             Assert(snap.EdgeRedirects != null, "EdgeRedirects list must be initialized");
         }
@@ -2700,6 +2701,270 @@ namespace NetPulse.V6
                 StrategyBandit.StatePathOverrideForTest = null;
                 try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
             }
+        }
+
+        // 60. Telegram MTProtoStreamSplitter (Abridged/0x7F/0x80, Intermediate, Padded), batched WS frames, rawDc=0 & DC4 map
+        private static void TestTelegramMtProtoStreamSplitterAndDc4Map()
+        {
+            Assert(IpUtil.DetectTelegramDcFromIpv4(IpUtil.ParseIpv4Be("185.76.151.50")) == 4, "185.76.151.50 must map to DC4");
+            Assert(IpUtil.DetectTelegramDcFromIpv4(IpUtil.ParseIpv4Be("91.108.16.10")) == 4, "91.108.16.10 must map to DC4");
+            Assert(IpUtil.DetectTelegramDcFromIpv4(IpUtil.ParseIpv4Be("91.108.56.130")) == 5, "91.108.56.130 must map to DC5");
+            Assert(IpUtil.DetectTelegramDcFromIpv4(IpUtil.ParseIpv4Be("149.154.167.51")) == 2, "149.154.167.51 must map to DC2");
+            Assert(IpUtil.DetectTelegramDcFromIpv4(IpUtil.ParseIpv4Be("149.154.167.91")) == 4, "149.154.167.91 must map to DC4");
+
+            Func<uint, short, Tuple<byte[], byte[], byte[]>> makeObfs2 = (protoTag, rawDc) =>
+            {
+                byte[] init = new byte[64];
+                for (int i = 0; i < 56; i++) init[i] = (byte)((i * 37 + 13) & 0xFF);
+                init[0] = 0x42;
+                init[4] = 0x11;
+                byte[] key = new byte[32];
+                byte[] iv = new byte[16];
+                Buffer.BlockCopy(init, 8, key, 0, 32);
+                Buffer.BlockCopy(init, 40, iv, 0, 16);
+
+                byte[] plainTail = new byte[8];
+                plainTail[0] = (byte)(protoTag >> 24);
+                plainTail[1] = (byte)(protoTag >> 16);
+                plainTail[2] = (byte)(protoTag >> 8);
+                plainTail[3] = (byte)protoTag;
+                plainTail[4] = (byte)(rawDc & 0xFF);
+                plainTail[5] = (byte)((rawDc >> 8) & 0xFF);
+
+                byte[] blk3 = (byte[])iv.Clone();
+                int carry = 3;
+                for (int i = 15; i >= 0 && carry > 0; i--)
+                {
+                    int s = blk3[i] + carry;
+                    blk3[i] = (byte)(s & 0xFF);
+                    carry = s >> 8;
+                }
+                byte[] ks = new byte[16];
+                using (var aes = new System.Security.Cryptography.RijndaelManaged
+                {
+                    KeySize = 256,
+                    BlockSize = 128,
+                    Mode = System.Security.Cryptography.CipherMode.ECB,
+                    Padding = System.Security.Cryptography.PaddingMode.None
+                })
+                using (var enc = aes.CreateEncryptor(key, null))
+                    enc.TransformBlock(blk3, 0, 16, ks, 0);
+
+                for (int i = 0; i < 8; i++)
+                    init[56 + i] = (byte)(plainTail[i] ^ ks[8 + i]);
+                return Tuple.Create(init, key, iv);
+            };
+
+            Func<byte[], byte[], byte[], byte[]> ctrCryptFrom64 = (key, iv, plain) =>
+            {
+                byte[] ctr = (byte[])iv.Clone();
+                int carry = 4;
+                for (int i = 15; i >= 0 && carry > 0; i--)
+                {
+                    int s = ctr[i] + carry;
+                    ctr[i] = (byte)(s & 0xFF);
+                    carry = s >> 8;
+                }
+                byte[] outb = new byte[plain.Length];
+                byte[] ks = new byte[16];
+                int ksPos = 16;
+                using (var aes = new System.Security.Cryptography.RijndaelManaged
+                {
+                    KeySize = 256,
+                    BlockSize = 128,
+                    Mode = System.Security.Cryptography.CipherMode.ECB,
+                    Padding = System.Security.Cryptography.PaddingMode.None
+                })
+                using (var enc = aes.CreateEncryptor(key, null))
+                {
+                    for (int i = 0; i < plain.Length; i++)
+                    {
+                        if (ksPos >= 16)
+                        {
+                            enc.TransformBlock(ctr, 0, 16, ks, 0);
+                            int c = 1;
+                            for (int j = 15; j >= 0 && c > 0; j--)
+                            {
+                                int s = ctr[j] + c;
+                                ctr[j] = (byte)(s & 0xFF);
+                                c = s >> 8;
+                            }
+                            ksPos = 0;
+                        }
+                        outb[i] = (byte)(plain[i] ^ ks[ksPos++]);
+                    }
+                }
+                return outb;
+            };
+
+            // Verify rawDc == 0 support in TryParseMtProtoInit while TryExtractMtProtoInitDc rejects it.
+            var dc0 = makeObfs2(TelegramBridge.MtProtoStreamSplitter.ProtoIntermediate, 0);
+            uint parsedTag; short parsedDc; byte[] pKey; byte[] pIv;
+            Assert(TelegramBridge.TryParseMtProtoInit(dc0.Item1, 64, out parsedTag, out parsedDc, out pKey, out pIv) &&
+                   parsedTag == TelegramBridge.MtProtoStreamSplitter.ProtoIntermediate &&
+                   parsedDc == 0 && pKey.Length == 32 && pIv.Length == 16,
+                "TryParseMtProtoInit must succeed with rawDc == 0");
+            int dummyDc; bool dummyMedia;
+            Assert(!TelegramBridge.TryExtractMtProtoInitDc(dc0.Item1, 64, out dummyDc, out dummyMedia),
+                "TryExtractMtProtoInitDc must continue returning false for rawDc == 0");
+
+            // Build Abridged (1-byte, 0x80 quick-ack bit, and 0x7F 4-byte long header), Intermediate, and Padded streams.
+            Func<int, byte, byte[]> makeAbridgedShort = (words, ackFlag) =>
+            {
+                byte[] b = new byte[1 + words * 4];
+                b[0] = (byte)(words | ackFlag);
+                for (int i = 1; i < b.Length; i++) b[i] = (byte)(i & 0xFF);
+                return b;
+            };
+            Func<int, byte[]> makeAbridgedLong = words =>
+            {
+                byte[] b = new byte[4 + words * 4];
+                b[0] = 0x7F;
+                b[1] = (byte)(words & 0xFF);
+                b[2] = (byte)((words >> 8) & 0xFF);
+                b[3] = (byte)((words >> 16) & 0xFF);
+                for (int i = 4; i < b.Length; i++) b[i] = (byte)((i * 3) & 0xFF);
+                return b;
+            };
+            Func<int, bool, byte[]> makeInterm = (payloadLen, quickAck) =>
+            {
+                byte[] b = new byte[4 + payloadLen];
+                uint hdr = (uint)payloadLen | (quickAck ? 0x80000000u : 0u);
+                b[0] = (byte)(hdr & 0xFF);
+                b[1] = (byte)((hdr >> 8) & 0xFF);
+                b[2] = (byte)((hdr >> 16) & 0xFF);
+                b[3] = (byte)((hdr >> 24) & 0xFF);
+                for (int i = 4; i < b.Length; i++) b[i] = (byte)((i * 5 + 7) & 0xFF);
+                return b;
+            };
+
+            var cases = new[]
+            {
+                Tuple.Create("Abridged", TelegramBridge.MtProtoStreamSplitter.ProtoAbridged, new[] { makeAbridgedShort(4, 0x00), makeAbridgedShort(6, 0x80), makeAbridgedLong(130) }),
+                Tuple.Create("Intermediate", TelegramBridge.MtProtoStreamSplitter.ProtoIntermediate, new[] { makeInterm(16, false), makeInterm(24, true), makeInterm(64, false) }),
+                Tuple.Create("Padded", TelegramBridge.MtProtoStreamSplitter.ProtoPadded, new[] { makeInterm(19, false), makeInterm(27, true), makeInterm(51, false) })
+            };
+
+            int[] fragPlan = { 1, 3, 7, 2, 19, 5, 11, 4, 13, 23 };
+            foreach (var tc in cases)
+            {
+                var init = makeObfs2(tc.Item2, 2);
+                var pkts = tc.Item3;
+                int totalPlain = 0;
+                for (int i = 0; i < pkts.Length; i++) totalPlain += pkts[i].Length;
+                byte[] plainAll = new byte[totalPlain];
+                int w = 0;
+                for (int i = 0; i < pkts.Length; i++) { Buffer.BlockCopy(pkts[i], 0, plainAll, w, pkts[i].Length); w += pkts[i].Length; }
+                byte[] cipherAll = ctrCryptFrom64(init.Item2, init.Item3, plainAll);
+
+                // Coalesced feed
+                List<byte[]> coalesced;
+                using (var sp = new TelegramBridge.MtProtoStreamSplitter(tc.Item2, init.Item2, init.Item3))
+                {
+                    coalesced = sp.Feed(cipherAll, 0, cipherAll.Length);
+                    Assert(sp.FlushRemaining() == null, tc.Item1 + " coalesced feed must leave zero trailing bytes");
+                }
+                Assert(coalesced.Count == 3, tc.Item1 + " expected 3 coalesced packets, got " + coalesced.Count);
+                int off = 0;
+                for (int i = 0; i < 3; i++)
+                {
+                    Assert(coalesced[i].Length == pkts[i].Length, tc.Item1 + " packet " + i + " length mismatch");
+                    byte[] exp = new byte[pkts[i].Length];
+                    Buffer.BlockCopy(cipherAll, off, exp, 0, exp.Length);
+                    Assert(BytesEqual(coalesced[i], exp), tc.Item1 + " packet " + i + " ciphertext mismatch");
+                    off += exp.Length;
+                }
+
+                // Fragmented feed crossing every boundary
+                var fragmented = new List<byte[]>();
+                using (var sp = new TelegramBridge.MtProtoStreamSplitter(tc.Item2, init.Item2, init.Item3))
+                {
+                    int pos = 0, stepIdx = 0;
+                    while (pos < cipherAll.Length)
+                    {
+                        int chunk = Math.Min(fragPlan[stepIdx % fragPlan.Length], cipherAll.Length - pos);
+                        stepIdx++;
+                        var got = sp.Feed(cipherAll, pos, chunk);
+                        for (int k = 0; k < got.Count; k++) fragmented.Add(got[k]);
+                        pos += chunk;
+                    }
+                    Assert(sp.FlushRemaining() == null, tc.Item1 + " fragmented feed must leave zero trailing bytes");
+                }
+                Assert(fragmented.Count == 3, tc.Item1 + " expected 3 fragmented packets, got " + fragmented.Count);
+                for (int i = 0; i < 3; i++)
+                    Assert(BytesEqual(fragmented[i], coalesced[i]), tc.Item1 + " fragmented packet " + i + " must match coalesced");
+            }
+
+            // End-to-end RunSingleWsSessionAsync with MtProtoStreamSplitter: 64B init + 17B pkt1 + 25B pkt2 = 106B
+            var obf = makeObfs2(TelegramBridge.MtProtoStreamSplitter.ProtoAbridged, -4);
+            byte[] p1Plain = makeAbridgedShort(4, 0x00); // 17 bytes
+            byte[] p2Plain = makeAbridgedShort(6, 0x80); // 25 bytes
+            byte[] twoPlain = new byte[p1Plain.Length + p2Plain.Length];
+            Buffer.BlockCopy(p1Plain, 0, twoPlain, 0, p1Plain.Length);
+            Buffer.BlockCopy(p2Plain, 0, twoPlain, p1Plain.Length, p2Plain.Length);
+            byte[] twoCipher = ctrCryptFrom64(obf.Item2, obf.Item3, twoPlain);
+            byte[] combinedInit = new byte[64 + twoCipher.Length];
+            Buffer.BlockCopy(obf.Item1, 0, combinedInit, 0, 64);
+            Buffer.BlockCopy(twoCipher, 0, combinedInit, 64, twoCipher.Length);
+
+            var lClient = new TcpListener(IPAddress.Loopback, 0);
+            var lWs = new TcpListener(IPAddress.Loopback, 0);
+            lClient.Start();
+            lWs.Start();
+            try
+            {
+                int cp = ((IPEndPoint)lClient.LocalEndpoint).Port;
+                int wp = ((IPEndPoint)lWs.LocalEndpoint).Port;
+                using (var cSide = new TcpClient())
+                using (var wSide = new TcpClient())
+                {
+                    var ac = lClient.AcceptTcpClientAsync();
+                    var aw = lWs.AcceptTcpClientAsync();
+                    cSide.Connect(IPAddress.Loopback, cp);
+                    wSide.Connect(IPAddress.Loopback, wp);
+                    using (var cPeer = ac.Result)
+                    using (var wPeer = aw.Result)
+                    using (var cts = new CancellationTokenSource(3000))
+                    using (var sp = new TelegramBridge.MtProtoStreamSplitter(TelegramBridge.MtProtoStreamSplitter.ProtoAbridged, obf.Item2, obf.Item3))
+                    {
+                        long[] srvBytes = new long[1];
+                        var sess = TelegramBridge.RunSingleWsSessionAsync(
+                            cSide.GetStream(), cSide.Client, wSide.GetStream(), combinedInit, combinedInit.Length,
+                            0x2468ACE0u, srvBytes, null, null, new TelegramBridge.WsSessionState(), false, cts.Token, sp);
+
+                        var ws = wPeer.GetStream();
+                        ws.ReadTimeout = 1500;
+                        int[] expLens = { 64, 17, 25 };
+                        var frames = new List<byte[]>();
+                        for (int f = 0; f < 3; f++)
+                        {
+                            byte[] hdr = new byte[2];
+                            int hGot = 0;
+                            while (hGot < 2) hGot += ws.Read(hdr, hGot, 2 - hGot);
+                            Assert(hdr[0] == 0x82 && (hdr[1] & 0x80) != 0, "Expected masked binary 0x82 frame #" + f);
+                            int fLen = hdr[1] & 0x7F;
+                            Assert(fLen == expLens[f], "Frame #" + f + " expected len " + expLens[f] + ", got " + fLen);
+                            byte[] mk = new byte[4];
+                            int mGot = 0;
+                            while (mGot < 4) mGot += ws.Read(mk, mGot, 4 - mGot);
+                            byte[] body = new byte[fLen];
+                            int bGot = 0;
+                            while (bGot < fLen) bGot += ws.Read(body, bGot, fLen - bGot);
+                            for (int i = 0; i < fLen; i++) body[i] ^= mk[i & 3];
+                            frames.Add(body);
+                        }
+                        Assert(BytesEqual(frames[0], obf.Item1), "Frame #0 must be exact 64B init");
+                        byte[] expP1 = new byte[17]; Buffer.BlockCopy(twoCipher, 0, expP1, 0, 17);
+                        byte[] expP2 = new byte[25]; Buffer.BlockCopy(twoCipher, 17, expP2, 0, 25);
+                        Assert(BytesEqual(frames[1], expP1), "Frame #1 must be exact 17B ciphertext packet");
+                        Assert(BytesEqual(frames[2], expP2), "Frame #2 must be exact 25B ciphertext packet");
+
+                        wPeer.Close();
+                        Assert(sess.Wait(1500), "Batched splitter WS session must exit cleanly on EOF");
+                    }
+                }
+            }
+            finally { lClient.Stop(); lWs.Stop(); }
         }
 
         private static bool BytesEqual(byte[] a, byte[] b)

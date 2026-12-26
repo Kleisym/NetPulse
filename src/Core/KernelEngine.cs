@@ -2064,97 +2064,159 @@ namespace NetPulse.V6
 
         private void TelegramLoop()
         {
-            byte[] buf = new byte[MaxPacketBuf];
+            byte[] batchBuf = new byte[MaxPacketBuf];
+            byte[] singleBuf = new byte[MaxPacketBuf];
+            WinDivertAddress[] addrs = new WinDivertAddress[RecvBatchAddrs];
+            bool useBatch = true;
             while (_running)
             {
                 IntPtr h = _hTelegram;
                 if (!IsValidHandle(h)) break;
-                WinDivertAddress addr = default(WinDivertAddress);
-                uint recvLen;
-                if (!WinDivertNative.WinDivertRecv(h, buf, (uint)buf.Length, out recvLen, ref addr))
-                {
-                    if (!_running) break;
-                    Thread.Sleep(1);
-                    continue;
-                }
 
-                int len = (int)recvLen;
-                ParsedPacket pkt;
-                if (!ParsedPacket.TryParse(buf, len, out pkt) || !pkt.IsTcp)
+                if (useBatch)
                 {
-                    SendRaw(h, buf, recvLen, ref addr);
-                    continue;
-                }
-
-                if (_l4Paused || _vpnSymbiosisPaused || _mode == BypassMode.Relay ||
-                    (addr.NetworkIfIdx != 0 && _virtualIfIndices.ContainsKey(addr.NetworkIfIdx)))
-                {
-                    // Never leak un-rewritten replies from local _tgPort onto the NIC during pause/VPN/Relay.
-                    if (pkt.SrcPort != _tgPort)
-                        SendRaw(h, buf, recvLen, ref addr);
-                    continue;
-                }
-
-                bool consumed = false;
-                try
-                {
-                    if (pkt.IsIPv6 && pkt.Syn && !pkt.Ack)
+                    uint recvLen;
+                    uint addrLen = (uint)(addrs.Length * WinDivertNative.AddressSizeBytes);
+                    if (!WinDivertNative.WinDivertRecvEx(h, batchBuf, (uint)batchBuf.Length, out recvLen, 0, addrs, ref addrLen, IntPtr.Zero))
                     {
-                        // Fail-fast IPv6 SYN (<1ms) with RST|ACK + ICMPv6 Unreachable so Windows stops 2s SYN retries.
-                        byte[] rst6 = DesyncBuilder.BuildInboundTcpRstForSyn(buf, pkt);
-                        if (rst6 != null)
-                        {
-                            InjectInbound(h, rst6, rst6.Length, ref addr, true);
-                            consumed = true;
-                        }
-                        byte[] icmp6 = DesyncBuilder.BuildIcmpv6UnreachableReply(buf, len, pkt, 1);
-                        if (icmp6 != null)
-                        {
-                            InjectInbound(h, icmp6, icmp6.Length, ref addr, true);
-                            consumed = true;
-                        }
-                    }
-                    else if (!pkt.IsIPv6 && pkt.SrcPort == _tgPort)
-                    {
-                        consumed = HandleTelegramBridgeReply(h, buf, len, pkt, ref addr);
-                    }
-                    else if (!pkt.IsIPv6 && IpUtil.IsTelegramDcIpv4(pkt.IPv4Dst))
-                    {
-                        int dcId = IpUtil.DetectTelegramDcFromIpv4(pkt.IPv4Dst);
-                        if (_mode != BypassMode.Relay && (pkt.DstPort != 443 || !IpUtil.IsTelegramWssSupportedDc(dcId)))
-                        {
-                            // Reject non-443 (HTTP POST /api on :80, :5222) and unsupported DC1/DC3/DC5 immediately
-                            // with RST|ACK + ICMP Host Unreachable so Telegram stays on warm DC2/DC4 :443 Auto-WSS.
-                            if (pkt.Syn && !pkt.Ack)
-                            {
-                                byte[] rst4 = DesyncBuilder.BuildInboundTcpRstForSyn(buf, pkt);
-                                if (rst4 != null)
-                                    InjectInbound(h, rst4, rst4.Length, ref addr, false);
-                                byte[] icmp4 = DesyncBuilder.BuildIcmpPortUnreachableReply(buf, len, pkt, 1);
-                                if (icmp4 != null)
-                                    InjectInbound(h, icmp4, icmp4.Length, ref addr, false);
-                            }
-                            else if (!pkt.Rst)
-                            {
-                                byte[] rst4 = DesyncBuilder.BuildInboundTcpRstForFlow(
-                                    false, pkt.IPv4Src, pkt.IPv4Dst, 0, 0, 0, 0,
-                                    pkt.SrcPort, pkt.DstPort, pkt.TcpAck, unchecked(pkt.TcpSeq + (uint)Math.Max(1, pkt.PayloadLen)));
-                                if (rst4 != null)
-                                    InjectInbound(h, rst4, rst4.Length, ref addr, false);
-                            }
-                            consumed = true;
-                        }
+                        if (!_running) break;
+                        int err = Marshal.GetLastWin32Error();
+                        if (err == 87 || err == 127)
+                            useBatch = false;
                         else
+                            Thread.Sleep(1);
+                        continue;
+                    }
+
+                    int addrCount = (int)(addrLen / (uint)WinDivertNative.AddressSizeBytes);
+                    if (addrCount <= 1)
+                    {
+                        WinDivertAddress a0 = addrs[0];
+                        ProcessTelegramPacket(h, batchBuf, (int)recvLen, ref a0);
+                    }
+                    else
+                    {
+                        int off = 0;
+                        int total = (int)recvLen;
+                        for (int i = 0; i < addrCount && off + 20 <= total; i++)
                         {
-                            consumed = HandleTelegramOutboundNat(h, buf, len, pkt, ref addr);
+                            int ver = (batchBuf[off] >> 4) & 0x0F;
+                            int pktLen = 0;
+                            if (ver == 4)
+                            {
+                                pktLen = (batchBuf[off + 2] << 8) | batchBuf[off + 3];
+                                if (pktLen == 0 && i == addrCount - 1) pktLen = total - off;
+                            }
+                            else if (ver == 6 && off + 40 <= total)
+                            {
+                                pktLen = 40 + ((batchBuf[off + 4] << 8) | batchBuf[off + 5]);
+                                if (pktLen == 40 && i == addrCount - 1 && total - off > 40) pktLen = total - off;
+                            }
+                            if (pktLen < 20 || off + pktLen > total)
+                            {
+                                useBatch = false;
+                                break;
+                            }
+
+                            Buffer.BlockCopy(batchBuf, off, singleBuf, 0, pktLen);
+                            off += pktLen;
+                            WinDivertAddress ai = addrs[i];
+                            ProcessTelegramPacket(h, singleBuf, pktLen, ref ai);
                         }
                     }
                 }
-                catch { }
-
-                if (!consumed)
-                    SendRaw(h, buf, recvLen, ref addr);
+                else
+                {
+                    WinDivertAddress addr = default(WinDivertAddress);
+                    uint recvLen;
+                    if (!WinDivertNative.WinDivertRecv(h, singleBuf, (uint)singleBuf.Length, out recvLen, ref addr))
+                    {
+                        if (!_running) break;
+                        Thread.Sleep(1);
+                        continue;
+                    }
+                    ProcessTelegramPacket(h, singleBuf, (int)recvLen, ref addr);
+                }
             }
+        }
+
+        private void ProcessTelegramPacket(IntPtr h, byte[] buf, int len, ref WinDivertAddress addr)
+        {
+            ParsedPacket pkt;
+            if (!ParsedPacket.TryParse(buf, len, out pkt) || !pkt.IsTcp)
+            {
+                SendRaw(h, buf, (uint)len, ref addr);
+                return;
+            }
+
+            if (_l4Paused || _vpnSymbiosisPaused || _mode == BypassMode.Relay ||
+                (addr.NetworkIfIdx != 0 && _virtualIfIndices.ContainsKey(addr.NetworkIfIdx)))
+            {
+                // Never leak un-rewritten replies from local _tgPort onto the NIC during pause/VPN/Relay.
+                if (pkt.SrcPort != _tgPort)
+                    SendRaw(h, buf, (uint)len, ref addr);
+                return;
+            }
+
+            bool consumed = false;
+            try
+            {
+                if (pkt.IsIPv6 && pkt.Syn && !pkt.Ack)
+                {
+                    // Fail-fast IPv6 SYN (<1ms) with RST|ACK + ICMPv6 Unreachable so Windows stops 2s SYN retries.
+                    byte[] rst6 = DesyncBuilder.BuildInboundTcpRstForSyn(buf, pkt);
+                    if (rst6 != null)
+                    {
+                        InjectInbound(h, rst6, rst6.Length, ref addr, true);
+                        consumed = true;
+                    }
+                    byte[] icmp6 = DesyncBuilder.BuildIcmpv6UnreachableReply(buf, len, pkt, 1);
+                    if (icmp6 != null)
+                    {
+                        InjectInbound(h, icmp6, icmp6.Length, ref addr, true);
+                        consumed = true;
+                    }
+                }
+                else if (!pkt.IsIPv6 && pkt.SrcPort == _tgPort)
+                {
+                    consumed = HandleTelegramBridgeReply(h, buf, len, pkt, ref addr);
+                }
+                else if (!pkt.IsIPv6 && IpUtil.IsTelegramDcIpv4(pkt.IPv4Dst))
+                {
+                    int dcId = IpUtil.DetectTelegramDcFromIpv4(pkt.IPv4Dst);
+                    if (_mode != BypassMode.Relay && (pkt.DstPort != 443 || !IpUtil.IsTelegramWssSupportedDc(dcId)))
+                    {
+                        // Reject non-443 (HTTP POST /api on :80, :5222) and unsupported DC1/DC3/DC5 immediately
+                        // with RST|ACK + ICMP Host Unreachable so Telegram stays on warm DC2/DC4 :443 Auto-WSS.
+                        if (pkt.Syn && !pkt.Ack)
+                        {
+                            byte[] rst4 = DesyncBuilder.BuildInboundTcpRstForSyn(buf, pkt);
+                            if (rst4 != null)
+                                InjectInbound(h, rst4, rst4.Length, ref addr, false);
+                            byte[] icmp4 = DesyncBuilder.BuildIcmpPortUnreachableReply(buf, len, pkt, 1);
+                            if (icmp4 != null)
+                                InjectInbound(h, icmp4, icmp4.Length, ref addr, false);
+                        }
+                        else if (!pkt.Rst)
+                        {
+                            byte[] rst4 = DesyncBuilder.BuildInboundTcpRstForFlow(
+                                false, pkt.IPv4Src, pkt.IPv4Dst, 0, 0, 0, 0,
+                                pkt.SrcPort, pkt.DstPort, pkt.TcpAck, unchecked(pkt.TcpSeq + (uint)Math.Max(1, pkt.PayloadLen)));
+                            if (rst4 != null)
+                                InjectInbound(h, rst4, rst4.Length, ref addr, false);
+                        }
+                        consumed = true;
+                    }
+                    else
+                    {
+                        consumed = HandleTelegramOutboundNat(h, buf, len, pkt, ref addr);
+                    }
+                }
+            }
+            catch { }
+
+            if (!consumed)
+                SendRaw(h, buf, (uint)len, ref addr);
         }
 
         private int ActiveMtu

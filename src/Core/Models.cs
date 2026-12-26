@@ -6,11 +6,11 @@ using System.Reflection;
 using System.Text;
 using System.Threading;
 
-[assembly: AssemblyTitle("NetPulse v12.0 — Colexit QuantumCube")]
+[assembly: AssemblyTitle("NetPulse v12.0.1 — Colexit QuantumCube")]
 [assembly: AssemblyDescription("Proprietary Colexit v12.0 QuantumCube DPI bypass, RFC-793 future-ACK HostFakeSplitBadAck engine, Warsaw-EU IANA GeoDNS-ECS rescue, GGC fast-failover, NetBoost accelerator, Phantom-Edge failover, and transparent Telegram Auto-WSS NAT for Windows")]
 [assembly: AssemblyProduct("NetPulse Colexit")]
-[assembly: AssemblyVersion("12.0.0.0")]
-[assembly: AssemblyFileVersion("12.0.0.0")]
+[assembly: AssemblyVersion("12.0.1.0")]
+[assembly: AssemblyFileVersion("12.0.1.0")]
 
 namespace NetPulse.V6
 {
@@ -138,7 +138,7 @@ namespace NetPulse.V6
         public bool VpnSymbiosisActive;
         public string VpnSymbiosisName = "";
         public string ActiveDefaultInterface = "";
-        public string Version = "12.0.0.0";
+        public string Version = "12.0.1.0";
         public string EngineModeTag = "Colexit v12.0 · QuantumCube";
         public bool NetBoostActive;
         public bool BrowserGuardActive;
@@ -464,9 +464,10 @@ namespace NetPulse.V6
             }
             if (a == 91 && b == 108)
             {
-                if (c >= 4 && c <= 11) return 4;
+                if (c >= 4 && c <= 23) return 4;
                 if (c >= 56 && c <= 59) return 5;
             }
+            if (a == 185 && b == 76 && c == 151) return 4;
             return 2;
         }
 
