@@ -297,7 +297,7 @@ namespace NetPulse.Bypass
             }
         }
 
-        public const string NativeCacheVersion = "v" + NetPulseBuild.ShortVersion;
+        public const string NativeCacheVersion = "v6.0.0";
         public const string DriverBinaryCacheDirName = "windivert-2.2.2";
 
         public static string ActiveNativeDir

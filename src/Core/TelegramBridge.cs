@@ -1,0 +1,2064 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace NetPulse.V6
+{
+    public sealed class TelegramBridge : IDisposable
+    {
+        public const string PrimaryWssEdgeIp = "149.154.167.220";
+        private const int TargetWarmPerDc = 4;
+        private const int TargetWarmMediaPerDc = 4;
+        private const int MaxPoolSize = 20;
+        private const int PoolMaxAgeMs = 30000;
+        private const int PoolMaintIntervalMs = 10000;
+        private const int StreamBufBytes = 32768;
+        private const int SocketBufBytes = 262144;
+        private const int MaxConcurrentDials = 64;
+        private const int DialTimeoutMs = 4000;
+        private const short BypassOwnTtl = 117;
+
+        internal static readonly string[] Dc2Hosts = { "kws2.web.telegram.org", "zws2.web.telegram.org", "venus.web.telegram.org" };
+        internal static readonly string[] Dc2MediaHosts = { "kws2-1.web.telegram.org", "zws2-1.web.telegram.org", "venus-1.web.telegram.org" };
+        internal static readonly string[] Dc4Hosts = { "kws4.web.telegram.org", "zws4.web.telegram.org", "vesta.web.telegram.org" };
+        internal static readonly string[] Dc4MediaHosts = { "kws4-1.web.telegram.org", "zws4-1.web.telegram.org", "vesta-1.web.telegram.org" };
+
+        private sealed class PooledWs
+        {
+            public SslStream Ssl;
+            public Socket Sock;
+            public long CreatedTicks;
+            public int DcId;
+            public bool FromPool;
+        }
+
+        private sealed class NatTarget
+        {
+            public uint OrigDstIp;
+            public ushort OrigDstPort;
+            public long CreatedTicks;
+        }
+
+        private sealed class RelaySpec
+        {
+            public bool IsSocks5;
+            public string Host;
+            public int Port;
+            public string User;
+            public string Pass;
+        }
+
+        private readonly NetPulseConfig _config;
+        private readonly LocalAuthDns _dns;
+        private readonly Func<EngineSnapshot> _snapshotProvider;
+        private readonly Action _onFocusRequested;
+        private readonly Action _onShutdownRequested;
+        private readonly Action<int> _onTabRequested;
+
+        private readonly ConcurrentQueue<PooledWs>[] _dcPools = new ConcurrentQueue<PooledWs>[6];
+        private readonly ConcurrentQueue<PooledWs>[] _dcMediaPools = new ConcurrentQueue<PooledWs>[6];
+        private readonly int[] _inFlightByDc = new int[6];
+        private readonly int[] _inFlightMediaByDc = new int[6];
+        private readonly long[] _dc302CooldownUntilSw = new long[6];
+        private readonly ConcurrentDictionary<ulong, NatTarget> _natByKey = new ConcurrentDictionary<ulong, NatTarget>();
+        private readonly RNGCryptoServiceProvider _rng = new RNGCryptoServiceProvider();
+        private readonly SemaphoreSlim _dialGate = new SemaphoreSlim(MaxConcurrentDials, MaxConcurrentDials);
+        private bool _disposed;
+
+        private TcpListener _socksListener;
+        private TcpListener _httpListener;
+        private TcpListener _tgListener;
+        private CancellationTokenSource _cts;
+        private Timer _poolTimer;
+        private RelaySpec _relay;
+        private long _failovers;
+        private long _activePipes;
+        private long _natFlows;
+        private int _hostRr;
+        private volatile bool _running;
+        private volatile bool _proxyEnabled = true;
+
+        public Action<uint> OnEdgeHealthy;
+        public int PoolReady
+        {
+            get
+            {
+                int sum = 0;
+                for (int dc = 1; dc <= 5; dc++)
+                    sum += _dcPools[dc].Count + _dcMediaPools[dc].Count;
+                return sum;
+            }
+        }
+        public long Failovers { get { return Interlocked.Read(ref _failovers); } }
+        public long ActivePipes { get { return Interlocked.Read(ref _activePipes); } }
+        public long NatFlows { get { return Interlocked.Read(ref _natFlows); } }
+        public int ActiveNatPortCount { get { return _natByKey.Count; } }
+        public bool IsRunning { get { return _running; } }
+        public bool ProxyEnabled { get { return _proxyEnabled; } }
+
+        public TelegramBridge(
+            NetPulseConfig config,
+            LocalAuthDns dns,
+            Func<EngineSnapshot> snapshotProvider,
+            Action onFocusRequested = null,
+            Action onShutdownRequested = null,
+            Action<int> onTabRequested = null)
+        {
+            _config = config ?? new NetPulseConfig();
+            _dns = dns;
+            _snapshotProvider = snapshotProvider;
+            _onFocusRequested = onFocusRequested;
+            _onShutdownRequested = onShutdownRequested;
+            _onTabRequested = onTabRequested;
+            for (int dc = 1; dc <= 5; dc++)
+            {
+                _dcPools[dc] = new ConcurrentQueue<PooledWs>();
+                _dcMediaPools[dc] = new ConcurrentQueue<PooledWs>();
+            }
+
+            Volatile.Write(ref _relay, ParseRelayUri(_config.RelayUri));
+        }
+
+        public void SetProxyEnabled(bool enabled)
+        {
+            _proxyEnabled = enabled;
+            if (enabled && _running) MaintainPoolAsync();
+        }
+
+        public void UpdateRelayUri(string relayUri)
+        {
+            _config.RelayUri = relayUri ?? "";
+            Volatile.Write(ref _relay, ParseRelayUri(_config.RelayUri));
+        }
+
+        private static ulong MakeNatKey(uint origDstIp, ushort clientPort)
+        {
+            return ((ulong)origDstIp << 16) | clientPort;
+        }
+
+        public void RegisterNatClientPort(ushort clientPort, uint origDstIp, ushort origDstPort)
+        {
+            if (clientPort == 0 || origDstIp == 0) return;
+            _natByKey[MakeNatKey(origDstIp, clientPort)] = new NatTarget
+            {
+                OrigDstIp = origDstIp,
+                OrigDstPort = origDstPort == 0 ? (ushort)443 : origDstPort,
+                CreatedTicks = DateTime.UtcNow.Ticks
+            };
+        }
+
+        public bool TryGetNatTarget(uint remoteIpBe, ushort clientPort, out uint origDstIp, out ushort origDstPort)
+        {
+            origDstIp = 0;
+            origDstPort = 0;
+            if (remoteIpBe == 0 || clientPort == 0) return false;
+            NatTarget entry;
+            if (!_natByKey.TryGetValue(MakeNatKey(remoteIpBe, clientPort), out entry) || entry == null) return false;
+            origDstIp = entry.OrigDstIp;
+            origDstPort = entry.OrigDstPort;
+            return true;
+        }
+
+        public bool TryGetNatTarget(ushort clientPort, out uint origDstIp, out ushort origDstPort)
+        {
+            origDstIp = 0;
+            origDstPort = 0;
+            foreach (var kv in _natByKey)
+            {
+                if ((ushort)(kv.Key & 0xFFFFu) == clientPort && kv.Value != null)
+                {
+                    origDstIp = kv.Value.OrigDstIp;
+                    origDstPort = kv.Value.OrigDstPort;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public void RemoveNatClientPort(ushort clientPort, uint origDstIp)
+        {
+            NatTarget ignored;
+            _natByKey.TryRemove(MakeNatKey(origDstIp, clientPort), out ignored);
+        }
+
+        public void RemoveNatClientPort(ushort clientPort)
+        {
+            foreach (var kv in _natByKey)
+            {
+                if ((ushort)(kv.Key & 0xFFFFu) == clientPort)
+                {
+                    NatTarget ignored;
+                    _natByKey.TryRemove(kv.Key, out ignored);
+                }
+            }
+        }
+
+        public bool TryCheckLocalBridgeHealth(out string detail)
+        {
+            if (!_running)
+            {
+                detail = "stopped";
+                return false;
+            }
+            bool httpOk = _httpListener != null;
+            bool socksOk = _socksListener != null;
+            bool tgOk = _tgListener != null;
+            int pool = PoolReady;
+            int natCount = _natByKey.Count;
+            if (!httpOk || (_proxyEnabled && (!socksOk || !tgOk)))
+            {
+                detail = string.Format("listener down (http={0}, socks={1}, tg={2})", httpOk, socksOk, tgOk);
+                return false;
+            }
+            detail = string.Format("ok (proxy={0}, pool={1}, nat={2})", _proxyEnabled ? "on" : "off", pool, natCount);
+            return true;
+        }
+
+        public void Start()
+        {
+            if (_running) return;
+            _cts = new CancellationTokenSource();
+            _running = true;
+
+            _socksListener = StartListenerResilient(IPAddress.Loopback, _config.SocksPort, AcceptSocksLoopAsync, p => _config.SocksPort = p);
+            _httpListener = StartListenerResilient(IPAddress.Loopback, _config.HttpPort, AcceptHttpLoopAsync, p => _config.HttpPort = p);
+            // Bind TgWssPort on IPAddress.Any so Plane 2 rewritten packets (dst = localNicIp, src = origDstIp)
+            // are accepted by Windows tcpip.sys. Security enforced in HandleTgWssClientAsync.
+            _tgListener = StartListenerResilient(IPAddress.Any, _config.TgWssPort, AcceptTgLoopAsync, p => _config.TgWssPort = p);
+
+            _poolTimer = new Timer(_ => MaintainPoolAsync(), null, 250, PoolMaintIntervalMs);
+        }
+
+        public void Stop()
+        {
+            if (!_running) return;
+            _running = false;
+            try { _cts?.Cancel(); } catch { }
+            try { _poolTimer?.Dispose(); } catch { }
+            _poolTimer = null;
+            SafeStop(_socksListener);
+            SafeStop(_httpListener);
+            SafeStop(_tgListener);
+            for (int dc = 1; dc <= 5; dc++)
+            {
+                DrainPool(_dcPools[dc]);
+                DrainPool(_dcMediaPools[dc]);
+            }
+            _natByKey.Clear();
+            try { _cts?.Dispose(); } catch { }
+            _cts = null;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            Stop();
+            try { _rng.Dispose(); } catch { }
+            try { _dialGate.Dispose(); } catch { }
+        }
+
+        private TcpListener StartListenerResilient(IPAddress bindIp, int preferredPort, Func<TcpListener, CancellationToken, Task> loop, Action<int> onBoundPort)
+        {
+            int basePort = preferredPort > 0 ? preferredPort : 10808;
+            for (int delta = 0; delta <= 16; delta++)
+            {
+                int p = basePort + delta;
+                if (p > 65000) p = p % 50000 + 20000;
+                try
+                {
+                    var l = StartListener(bindIp, p, loop);
+                    if (l != null)
+                    {
+                        int actual = ((IPEndPoint)l.LocalEndpoint).Port;
+                        if (onBoundPort != null) onBoundPort(actual);
+                        if (actual != preferredPort)
+                            RingLog.Info("Proxy listener port " + preferredPort + " busy -> bound on " + actual);
+                        return l;
+                    }
+                }
+                catch (SocketException) { }
+                catch { }
+            }
+            return null;
+        }
+
+        private TcpListener StartListener(IPAddress bindIp, int port, Func<TcpListener, CancellationToken, Task> loop)
+        {
+            if (port <= 0) return null;
+            var l = new TcpListener(bindIp, port);
+            l.Start(512);
+            CancellationToken tok = _cts.Token;
+            Task.Run(() => loop(l, tok));
+            return l;
+        }
+
+        private static void SafeStop(TcpListener l)
+        {
+            if (l != null) { try { l.Stop(); } catch { } }
+        }
+
+        private async Task AcceptSocksLoopAsync(TcpListener listener, CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                TcpClient cli = null;
+                try { cli = await listener.AcceptTcpClientAsync().ConfigureAwait(false); }
+                catch { if (ct.IsCancellationRequested) break; continue; }
+                var captured = cli;
+                var _ = Task.Run(() => HandleSocksClientAsync(captured, ct));
+            }
+        }
+
+        private async Task AcceptHttpLoopAsync(TcpListener listener, CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                TcpClient cli = null;
+                try { cli = await listener.AcceptTcpClientAsync().ConfigureAwait(false); }
+                catch { if (ct.IsCancellationRequested) break; continue; }
+                var captured = cli;
+                var _ = Task.Run(() => HandleHttpClientAsync(captured, ct));
+            }
+        }
+
+        private async Task AcceptTgLoopAsync(TcpListener listener, CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                TcpClient cli = null;
+                try { cli = await listener.AcceptTcpClientAsync().ConfigureAwait(false); }
+                catch { if (ct.IsCancellationRequested) break; continue; }
+                var captured = cli;
+                var _ = Task.Run(() => HandleTgWssClientAsync(captured, ct));
+            }
+        }
+
+        private RelaySpec GetActiveRelay()
+        {
+            return Volatile.Read(ref _relay);
+        }
+
+        private async Task HandleHttpClientAsync(TcpClient client, CancellationToken ct)
+        {
+            Interlocked.Increment(ref _activePipes);
+            try
+            {
+                using (client)
+                {
+                    client.NoDelay = true;
+                    NetworkStream ns = client.GetStream();
+                    string header = await ReadHeaderBlockAsync(ns, 8192, ct).ConfigureAwait(false);
+                    if (string.IsNullOrEmpty(header)) return;
+
+                    string[] lines = header.Split(new[] { "\r\n" }, StringSplitOptions.None);
+                    if (lines.Length == 0) return;
+                    string[] req = lines[0].Split(' ');
+                    if (req.Length < 2) return;
+
+                    string method = req[0].ToUpperInvariant();
+                    string target = req[1];
+
+                    // Control plane endpoints stay alive even when proxy/L4 protection is OFF.
+                    if (method == "GET" && (target == "/status" || target.StartsWith("/status?", StringComparison.Ordinal)))
+                    {
+                        await SendJsonResponseAsync(ns, 200, "OK", BuildStatusJson(), ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (method == "POST" && (target == "/focus" || target.StartsWith("/focus?", StringComparison.Ordinal)))
+                    {
+                        var cb = _onFocusRequested;
+                        if (cb != null) ThreadPool.QueueUserWorkItem(_ => { try { cb(); } catch { } });
+                        await SendJsonResponseAsync(ns, 200, "OK", "{\"ok\":true}", ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (method == "POST" && (target == "/shutdown" || target.StartsWith("/shutdown?", StringComparison.Ordinal)))
+                    {
+                        var cb = _onShutdownRequested;
+                        if (cb != null) ThreadPool.QueueUserWorkItem(_ => { try { cb(); } catch { } });
+                        await SendJsonResponseAsync(ns, 200, "OK", "{\"ok\":true}", ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (method == "POST" && (target.StartsWith("/tab?", StringComparison.Ordinal) || target.StartsWith("/tab/", StringComparison.Ordinal)))
+                    {
+                        int tabIdx = -1;
+                        if (target.StartsWith("/tab/", StringComparison.Ordinal))
+                        {
+                            string seg = target.Substring(5);
+                            int q = seg.IndexOf('?');
+                            if (q >= 0) seg = seg.Substring(0, q);
+                            int.TryParse(seg, out tabIdx);
+                        }
+                        else
+                        {
+                            int eq = target.IndexOf("i=", StringComparison.Ordinal);
+                            if (eq >= 0)
+                            {
+                                string rest = target.Substring(eq + 2);
+                                int amp = rest.IndexOf('&');
+                                if (amp >= 0) rest = rest.Substring(0, amp);
+                                int.TryParse(rest, out tabIdx);
+                            }
+                        }
+                        if (tabIdx >= 0 && tabIdx <= 5)
+                        {
+                            var cb = _onTabRequested;
+                            int capturedTab = tabIdx;
+                            if (cb != null) ThreadPool.QueueUserWorkItem(_ => { try { cb(capturedTab); } catch { } });
+                            await SendJsonResponseAsync(ns, 200, "OK", "{\"ok\":true,\"tab\":" + tabIdx + "}", ct).ConfigureAwait(false);
+                            return;
+                        }
+                        await SendJsonResponseAsync(ns, 400, "Bad Request", "{\"ok\":false}", ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (method == "CONNECT")
+                    {
+                        if (!_proxyEnabled)
+                        {
+                            byte[] off = Encoding.ASCII.GetBytes("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            await ns.WriteAsync(off, 0, off.Length, ct).ConfigureAwait(false);
+                            return;
+                        }
+
+                        string host;
+                        int port;
+                        ParseHostPort(target, 443, out host, out port);
+                        if (string.IsNullOrEmpty(host)) return;
+
+                        RelaySpec relay = GetActiveRelay();
+                        if (IsTelegramHostOrIp(host) && relay == null)
+                        {
+                            int dc = DetectDc(host);
+                            if (!IpUtil.IsTelegramWssSupportedDc(dc))
+                            {
+                                byte[] bad = Encoding.ASCII.GetBytes("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                await ns.WriteAsync(bad, 0, bad.Length, ct).ConfigureAwait(false);
+                                return;
+                            }
+                            byte[] okBytes = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
+                            await ns.WriteAsync(okBytes, 0, okBytes.Length, ct).ConfigureAwait(false);
+                            await BridgeRawOrWssAsync(ns, client.Client, dc, ct).ConfigureAwait(false);
+                            return;
+                        }
+
+                        using (TcpClient upstream = await ConnectTargetAsync(host, port, ct).ConfigureAwait(false))
+                        {
+                            if (upstream == null)
+                            {
+                                byte[] bad = Encoding.ASCII.GetBytes("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+                                await ns.WriteAsync(bad, 0, bad.Length, ct).ConfigureAwait(false);
+                                return;
+                            }
+                            byte[] okBytes = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
+                            await ns.WriteAsync(okBytes, 0, okBytes.Length, ct).ConfigureAwait(false);
+                            await SpliceAsync(ns, upstream.GetStream(), ct).ConfigureAwait(false);
+                        }
+                        return;
+                    }
+
+                    byte[] nf = Encoding.ASCII.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    await ns.WriteAsync(nf, 0, nf.Length, ct).ConfigureAwait(false);
+                }
+            }
+            catch { }
+            finally { Interlocked.Decrement(ref _activePipes); }
+        }
+
+        private static async Task SendJsonResponseAsync(NetworkStream ns, int code, string reason, string body, CancellationToken ct)
+        {
+            byte[] json = Encoding.UTF8.GetBytes(body);
+            string resp = string.Format(
+                "HTTP/1.1 {0} {1}\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {2}\r\n\r\n",
+                code, reason, json.Length);
+            byte[] hdrBytes = Encoding.ASCII.GetBytes(resp);
+            await ns.WriteAsync(hdrBytes, 0, hdrBytes.Length, ct).ConfigureAwait(false);
+            await ns.WriteAsync(json, 0, json.Length, ct).ConfigureAwait(false);
+            await ns.FlushAsync(ct).ConfigureAwait(false);
+        }
+
+        private async Task HandleSocksClientAsync(TcpClient client, CancellationToken ct)
+        {
+            Interlocked.Increment(ref _activePipes);
+            try
+            {
+                using (client)
+                {
+                    if (!_proxyEnabled) return;
+                    client.NoDelay = true;
+                    NetworkStream ns = client.GetStream();
+                    byte[] greet = new byte[2];
+                    if (!await ReadExactAsync(ns, greet, 0, 2, ct).ConfigureAwait(false) || greet[0] != 5) return;
+                    byte[] methods = new byte[greet[1]];
+                    if (greet[1] > 0 && !await ReadExactAsync(ns, methods, 0, greet[1], ct).ConfigureAwait(false)) return;
+                    await ns.WriteAsync(new byte[] { 5, 0 }, 0, 2, ct).ConfigureAwait(false);
+
+                    byte[] req = new byte[4];
+                    if (!await ReadExactAsync(ns, req, 0, 4, ct).ConfigureAwait(false) || req[0] != 5 || req[1] != 1) return;
+
+                    string host;
+                    if (req[3] == 1)
+                    {
+                        byte[] ip4 = new byte[4];
+                        if (!await ReadExactAsync(ns, ip4, 0, 4, ct).ConfigureAwait(false)) return;
+                        host = new IPAddress(ip4).ToString();
+                    }
+                    else if (req[3] == 3)
+                    {
+                        byte[] l = new byte[1];
+                        if (!await ReadExactAsync(ns, l, 0, 1, ct).ConfigureAwait(false)) return;
+                        byte[] name = new byte[l[0]];
+                        if (!await ReadExactAsync(ns, name, 0, l[0], ct).ConfigureAwait(false)) return;
+                        host = Encoding.ASCII.GetString(name);
+                    }
+                    else if (req[3] == 4)
+                    {
+                        byte[] ip6 = new byte[16];
+                        if (!await ReadExactAsync(ns, ip6, 0, 16, ct).ConfigureAwait(false)) return;
+                        host = new IPAddress(ip6).ToString();
+                    }
+                    else return;
+
+                    byte[] portBuf = new byte[2];
+                    if (!await ReadExactAsync(ns, portBuf, 0, 2, ct).ConfigureAwait(false)) return;
+                    int port = IpUtil.ToUInt16Be(portBuf, 0);
+
+                    RelaySpec relay = GetActiveRelay();
+                    if (IsTelegramHostOrIp(host) && relay == null)
+                    {
+                        int dc = DetectDc(host);
+                        if (!IpUtil.IsTelegramWssSupportedDc(dc))
+                        {
+                            byte[] fail = new byte[] { 5, 5, 0, 1, 0, 0, 0, 0, 0, 0 };
+                            await ns.WriteAsync(fail, 0, fail.Length, ct).ConfigureAwait(false);
+                            return;
+                        }
+                        byte[] ok = new byte[] { 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+                        await ns.WriteAsync(ok, 0, ok.Length, ct).ConfigureAwait(false);
+                        await BridgeRawOrWssAsync(ns, client.Client, dc, ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    using (TcpClient upstream = await ConnectTargetAsync(host, port, ct).ConfigureAwait(false))
+                    {
+                        if (upstream == null)
+                        {
+                            byte[] fail = new byte[] { 5, 5, 0, 1, 0, 0, 0, 0, 0, 0 };
+                            await ns.WriteAsync(fail, 0, fail.Length, ct).ConfigureAwait(false);
+                            return;
+                        }
+                        byte[] ok = new byte[] { 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+                        await ns.WriteAsync(ok, 0, ok.Length, ct).ConfigureAwait(false);
+                        await SpliceAsync(ns, upstream.GetStream(), ct).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch { }
+            finally { Interlocked.Decrement(ref _activePipes); }
+        }
+
+        private async Task HandleTgWssClientAsync(TcpClient client, CancellationToken ct)
+        {
+            Interlocked.Increment(ref _activePipes);
+            try
+            {
+                using (client)
+                {
+                    if (!_proxyEnabled) return;
+
+                    var remoteEp = client.Client.RemoteEndPoint as IPEndPoint;
+                    if (remoteEp == null) return;
+                    ushort clientPort = (ushort)remoteEp.Port;
+                    bool isLoopback = IPAddress.IsLoopback(remoteEp.Address);
+
+                    uint remoteIpBe = remoteEp.AddressFamily == AddressFamily.InterNetwork
+                        ? IpUtil.ParseIpv4Be(remoteEp.Address.ToString())
+                        : 0u;
+                    uint origDstIp = 0;
+                    ushort origDstPort = 0;
+                    bool isNat = remoteIpBe != 0 && TryGetNatTarget(remoteIpBe, clientPort, out origDstIp, out origDstPort);
+
+                    // Security gate: allow only loopback OR exact (OrigDstIp, ClientPort) Plane 2 NAT entries.
+                    if (!isLoopback && !isNat) return;
+
+                    client.NoDelay = true;
+                    ConfigureSocketBuffersAndKeepAlive(client.Client);
+                    if (isNat) Interlocked.Increment(ref _natFlows);
+
+                    RelaySpec relay = GetActiveRelay();
+                    if (relay != null && isNat)
+                    {
+                        string dstHost = IpUtil.FormatIpv4Be(origDstIp);
+                        using (TcpClient upstream = await ConnectViaRelayAsync(relay, dstHost, origDstPort, ct).ConfigureAwait(false))
+                        {
+                            if (upstream == null)
+                            {
+                                Interlocked.Increment(ref _failovers);
+                                return;
+                            }
+                            await SpliceAsync(client.GetStream(), upstream.GetStream(), ct).ConfigureAwait(false);
+                        }
+                        return;
+                    }
+
+                    int dcId = isNat ? DetectDcFromIp(origDstIp) : 2;
+                    await BridgeRawOrWssAsync(client.GetStream(), client.Client, dcId, ct).ConfigureAwait(false);
+                }
+            }
+            catch { }
+            finally { Interlocked.Decrement(ref _activePipes); }
+        }
+
+        private static void ConfigureSocketBuffersAndKeepAlive(Socket s)
+        {
+            if (s == null) return;
+            try { s.NoDelay = true; } catch { }
+            try { s.ReceiveBufferSize = SocketBufBytes; } catch { }
+            try { s.SendBufferSize = SocketBufBytes; } catch { }
+            try
+            {
+                s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                byte[] ka = new byte[12];
+                BitConverter.GetBytes((uint)1).CopyTo(ka, 0);      // on/off
+                BitConverter.GetBytes((uint)15000).CopyTo(ka, 4);  // idle 15s
+                BitConverter.GetBytes((uint)2000).CopyTo(ka, 8);   // interval 2s
+                s.IOControl(IOControlCode.KeepAliveValues, ka, null);
+            }
+            catch { }
+        }
+
+        internal static bool TryExtractMtProtoInitDc(byte[] buf, int len, out int dcId, out bool isMedia)
+        {
+            dcId = 0;
+            isMedia = false;
+            if (buf == null || len < 64) return false;
+            if (buf[0] == 0xEF) return false;
+            if (buf[0] == 0x16 && buf[1] == 0x03) return false;
+            if (buf[0] == (byte)'G' && buf[1] == (byte)'E' && buf[2] == (byte)'T' && buf[3] == (byte)' ') return false;
+            if (buf[0] == (byte)'P' && buf[1] == (byte)'O' && buf[2] == (byte)'S' && buf[3] == (byte)'T') return false;
+            if (buf[0] == (byte)'H' && buf[1] == (byte)'E' && buf[2] == (byte)'A' && buf[3] == (byte)'D') return false;
+            if (buf[0] == (byte)'O' && buf[1] == (byte)'P' && buf[2] == (byte)'T' && buf[3] == (byte)'I') return false;
+
+            try
+            {
+                byte[] key = new byte[32];
+                byte[] iv = new byte[16];
+                Buffer.BlockCopy(buf, 8, key, 0, 32);
+                Buffer.BlockCopy(buf, 40, iv, 0, 16);
+                // CTR block #3 (bytes 48..63): big-endian 128-bit increment by 3.
+                int carry = 3;
+                for (int i = 15; i >= 0 && carry > 0; i--)
+                {
+                    int sum = iv[i] + carry;
+                    iv[i] = (byte)(sum & 0xFF);
+                    carry = sum >> 8;
+                }
+
+                byte[] keystream = new byte[16];
+                using (var aes = new RijndaelManaged())
+                {
+                    aes.KeySize = 256;
+                    aes.BlockSize = 128;
+                    aes.Mode = CipherMode.ECB;
+                    aes.Padding = PaddingMode.None;
+                    using (var enc = aes.CreateEncryptor(key, null))
+                    {
+                        enc.TransformBlock(iv, 0, 16, keystream, 0);
+                    }
+                }
+
+                byte d0 = (byte)(buf[56] ^ keystream[8]);
+                byte d1 = (byte)(buf[57] ^ keystream[9]);
+                byte d2 = (byte)(buf[58] ^ keystream[10]);
+                byte d3 = (byte)(buf[59] ^ keystream[11]);
+                bool protoOk =
+                    (d0 == 0xEF && d1 == 0xEF && d2 == 0xEF && d3 == 0xEF) ||
+                    (d0 == 0xEE && d1 == 0xEE && d2 == 0xEE && d3 == 0xEE) ||
+                    (d0 == 0xDD && d1 == 0xDD && d2 == 0xDD && d3 == 0xDD);
+                if (!protoOk) return false;
+
+                byte d4 = (byte)(buf[60] ^ keystream[12]);
+                byte d5 = (byte)(buf[61] ^ keystream[13]);
+                short rawDc = (short)(d4 | (d5 << 8));
+                int absDc = Math.Abs((int)rawDc);
+                if (absDc >= 1 && absDc <= 5)
+                {
+                    dcId = absDc;
+                    isMedia = rawDc < 0;
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        internal static bool IsIncompatibleWssPayload(byte[] buf, int len)
+        {
+            if (buf == null || len < 4) return false;
+            if (buf[0] == 0x16 && buf[1] == 0x03) return true; // TLS inside raw WSS bridge
+            if (buf[0] == (byte)'P' && buf[1] == (byte)'O' && buf[2] == (byte)'S' && buf[3] == (byte)'T') return true;
+            if (buf[0] == (byte)'G' && buf[1] == (byte)'E' && buf[2] == (byte)'T' && buf[3] == (byte)' ') return true;
+            if (buf[0] == (byte)'H' && buf[1] == (byte)'E' && buf[2] == (byte)'A' && buf[3] == (byte)'D') return true;
+            if (buf[0] == (byte)'O' && buf[1] == (byte)'P' && buf[2] == (byte)'T' && buf[3] == (byte)'I') return true;
+            return false;
+        }
+
+        internal sealed class ClientReplayBuffer
+        {
+            private const int MaxReplayBytes = 16384;
+            private readonly object _lock = new object();
+            private readonly MemoryStream _ms = new MemoryStream(2048);
+            private bool _overflow;
+
+            public void Append(byte[] data, int off, int len)
+            {
+                if (data == null || len <= 0) return;
+                lock (_lock)
+                {
+                    if (_overflow) return;
+                    if (_ms.Length + len > MaxReplayBytes) { _overflow = true; return; }
+                    _ms.Write(data, off, len);
+                }
+            }
+
+            public bool TrySnapshot(out byte[] bytes)
+            {
+                lock (_lock)
+                {
+                    if (_overflow) { bytes = null; return false; }
+                    bytes = _ms.ToArray();
+                    return true;
+                }
+            }
+        }
+
+        internal sealed class PendingClientRead
+        {
+            public byte[] Buf;
+            public int BufOff;
+            public bool BufPooled;
+            public Task<int> Task;
+
+            public void ReleaseOrphanedBuffer()
+            {
+                byte[] b = Buf;
+                bool pooled = BufPooled;
+                Task<int> t = Task;
+                Buf = null;
+                BufOff = 0;
+                BufPooled = false;
+                Task = null;
+                if (!pooled || b == null) return;
+                if (t == null || t.IsCompleted)
+                {
+                    if (t != null) { var ig = t.Exception; }
+                    ByteBufferPool.Return(b);
+                }
+                else
+                {
+                    t.ContinueWith(done =>
+                    {
+                        var ig = done.Exception;
+                        ByteBufferPool.Return(b);
+                    }, TaskContinuationOptions.ExecuteSynchronously);
+                }
+            }
+        }
+
+        internal sealed class WsSessionState
+        {
+            public long LastClientWriteSw;
+            public long LastServerReadSw;
+            public int ClientClosed;
+
+            public void RecordClientWrite()
+            {
+                long now = Stopwatch.GetTimestamp();
+                long curWrite = Interlocked.Read(ref LastClientWriteSw);
+                long curRead = Interlocked.Read(ref LastServerReadSw);
+                if (curWrite == 0 || curWrite <= curRead)
+                    Interlocked.Exchange(ref LastClientWriteSw, now);
+            }
+
+            public void RecordServerRead()
+            {
+                Interlocked.Exchange(ref LastServerReadSw, Stopwatch.GetTimestamp());
+            }
+        }
+
+        private async Task BridgeRawOrWssAsync(NetworkStream clientNs, Socket clientSock, int fallbackDcId, CancellationToken ct)
+        {
+            byte[] firstBuf = new byte[4096];
+            int firstLen = 0;
+            bool clientClosedEarly = false;
+            Task<int> pendingReadTask = null;
+            int pendingReadOff = 0;
+
+            try
+            {
+                // Pure-async accumulation (zero ThreadPool Poll!) up to 500ms budget until the complete
+                // 64-byte MTProto obfuscated2 init arrives so Frame 1 sent to 149.154.167.220 is never split < 64B.
+                long deadlineSw = Stopwatch.GetTimestamp() + (long)(500 * (Stopwatch.Frequency / 1000.0));
+                while (firstLen < 64)
+                {
+                    long remTicks = deadlineSw - Stopwatch.GetTimestamp();
+                    int remMs = remTicks > 0 ? (int)(remTicks * 1000L / Stopwatch.Frequency) : 0;
+                    if (remMs <= 0) break;
+
+                    pendingReadOff = firstLen;
+                    pendingReadTask = clientNs.ReadAsync(firstBuf, pendingReadOff, firstBuf.Length - pendingReadOff, CancellationToken.None);
+                    if (!pendingReadTask.IsCompleted)
+                    {
+                        using (var dCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                        {
+                            await Task.WhenAny(pendingReadTask, Task.Delay(remMs, dCts.Token)).ConfigureAwait(false);
+                            dCts.Cancel();
+                        }
+                    }
+
+                    if (!pendingReadTask.IsCompleted)
+                        break;
+
+                    int got = await pendingReadTask.ConfigureAwait(false);
+                    pendingReadTask = null;
+                    if (got <= 0)
+                    {
+                        clientClosedEarly = true;
+                        break;
+                    }
+                    firstLen += got;
+                    if (firstLen >= 1 && firstBuf[0] == 0xEF)
+                        break;
+                    if (firstLen >= 4 && IsIncompatibleWssPayload(firstBuf, firstLen))
+                        break;
+                }
+            }
+            catch
+            {
+                pendingReadTask = null;
+                clientClosedEarly = true;
+            }
+
+            var pendingRead = new PendingClientRead
+            {
+                Buf = pendingReadTask != null ? firstBuf : null,
+                BufOff = pendingReadTask != null ? pendingReadOff : 0,
+                BufPooled = false,
+                Task = pendingReadTask
+            };
+
+            try
+            {
+                if (clientClosedEarly || ct.IsCancellationRequested) return;
+                if (firstLen >= 4 && IsIncompatibleWssPayload(firstBuf, firstLen)) return;
+
+                int parsedDc;
+                bool isMedia = false;
+                int targetDc = fallbackDcId;
+                if (firstLen >= 64 && TryExtractMtProtoInitDc(firstBuf, firstLen, out parsedDc, out isMedia))
+                {
+                    // Never misroute unsupported DCs (DC1/3/5) onto DC2 WSS (causes -404 auth key destruction!).
+                    if (!IpUtil.IsTelegramWssSupportedDc(parsedDc))
+                        return;
+                    targetDc = parsedDc;
+                }
+
+                byte[] initialSnapshot = firstBuf;
+                if (firstLen > 0 && pendingRead.Task != null)
+                {
+                    initialSnapshot = new byte[firstLen];
+                    Buffer.BlockCopy(firstBuf, 0, initialSnapshot, 0, firstLen);
+                }
+
+                var replay = new ClientReplayBuffer();
+                if (firstLen > 0) replay.Append(initialSnapshot, 0, firstLen);
+
+                // Up to 2 attempts: if a warm pooled socket dies or silently stalls before a single server byte arrives,
+                // seamlessly dial a fresh WSS socket and replay EVERY client byte read so far without closing clientSock.
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    PooledWs ws;
+                    byte[] initData;
+                    int initLen;
+                    if (attempt == 0)
+                    {
+                        ws = await CheckoutOrDialWssAsync(targetDc, isMedia, ct).ConfigureAwait(false);
+                        initData = initialSnapshot;
+                        initLen = firstLen;
+                    }
+                    else
+                    {
+                        if (!replay.TrySnapshot(out initData) || (initData.Length == 0 && pendingRead.Task == null))
+                            return;
+                        initLen = initData.Length;
+                        ws = await DialWssAsync(targetDc, DialTimeoutMs, ct, isMedia).ConfigureAwait(false);
+                    }
+
+                    bool fromPool = ws != null && ws.FromPool;
+                    if (ws == null)
+                    {
+                        Interlocked.Increment(ref _failovers);
+                        return;
+                    }
+
+                    ClientReplayBuffer activeReplay = (attempt == 0 && fromPool) ? replay : null;
+                    uint maskSeed = NextMaskSeed();
+                    long[] serverDataBytes = new long[1];
+                    var sessionState = new WsSessionState();
+                    try
+                    {
+                        bool ok = await RunSingleWsSessionAsync(
+                            clientNs, clientSock, ws.Ssl, initData, initLen, maskSeed, serverDataBytes,
+                            activeReplay, pendingRead, sessionState, fromPool, ct).ConfigureAwait(false);
+                        DisposeWs(ws);
+
+                        if (Volatile.Read(ref sessionState.ClientClosed) != 0)
+                            return;
+
+                        if (!ok)
+                        {
+                            if (fromPool && attempt == 0 && !ct.IsCancellationRequested)
+                            {
+                                byte[] checkSnap;
+                                if (replay.TrySnapshot(out checkSnap) && (checkSnap.Length > 0 || pendingRead.Task != null))
+                                    continue;
+                            }
+                            Interlocked.Increment(ref _failovers);
+                            return;
+                        }
+
+                        byte[] retrySnap;
+                        if (fromPool && attempt == 0 && Interlocked.Read(ref serverDataBytes[0]) == 0 &&
+                            replay.TrySnapshot(out retrySnap) && (retrySnap.Length > 0 || pendingRead.Task != null) &&
+                            !ct.IsCancellationRequested)
+                            continue;
+                        return;
+                    }
+                    finally
+                    {
+                        DisposeWs(ws);
+                    }
+                }
+            }
+            finally
+            {
+                try { if (clientSock != null) clientSock.Close(); } catch { }
+                pendingRead.ReleaseOrphanedBuffer();
+            }
+        }
+
+        internal static Task<bool> RunSingleWsSessionAsync(
+            Stream clientStream,
+            Socket clientSock,
+            Stream wsStream,
+            byte[] initBuf,
+            int initLen,
+            uint maskSeed,
+            long[] serverDataBytes,
+            ClientReplayBuffer replay,
+            CancellationToken ct)
+        {
+            return RunSingleWsSessionAsync(
+                clientStream, clientSock, wsStream, initBuf, initLen, maskSeed, serverDataBytes,
+                replay, null, new WsSessionState(), false, ct);
+        }
+
+        internal static async Task<bool> RunSingleWsSessionAsync(
+            Stream clientStream,
+            Socket clientSock,
+            Stream wsStream,
+            byte[] initBuf,
+            int initLen,
+            uint maskSeed,
+            long[] serverDataBytes,
+            ClientReplayBuffer replay,
+            PendingClientRead pendingRead,
+            WsSessionState state,
+            bool fromPool,
+            CancellationToken ct)
+        {
+            if (state == null) state = new WsSessionState();
+
+            if (initLen > 0)
+            {
+                bool pooledInit = 14 + initLen <= 65536;
+                byte[] initFrame = pooledInit ? ByteBufferPool.Rent(65536) : new byte[14 + initLen];
+                try
+                {
+                    int fLen = BuildMaskedWsFrame(initFrame, 0x82, initBuf, 0, initLen, ref maskSeed);
+                    await wsStream.WriteAsync(initFrame, 0, fLen, ct).ConfigureAwait(false);
+                    await wsStream.FlushAsync(ct).ConfigureAwait(false);
+                    state.RecordClientWrite();
+                }
+                catch { return false; }
+                finally
+                {
+                    if (pooledInit) ByteBufferPool.Return(initFrame);
+                }
+            }
+
+            // Do NOT send client-initiated 0x89 WebSocket PING frames: Telegram's WSS gateway closes
+            // the connection with FIN on 0x89. Use TCP SO_KEEPALIVE + Silent-Stall Watchdog instead.
+            using (var pipeCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            using (var writeLock = new SemaphoreSlim(1, 1))
+            {
+                Timer watchdog = new Timer(_ =>
+                {
+                    try
+                    {
+                        long cw = Interlocked.Read(ref state.LastClientWriteSw);
+                        if (cw <= 0) return;
+                        long sr = Interlocked.Read(ref state.LastServerReadSw);
+                        long srvBytes = Interlocked.Read(ref serverDataBytes[0]);
+                        long elapsedMs = (Stopwatch.GetTimestamp() - cw) * 1000L / Stopwatch.Frequency;
+
+                        if (fromPool && srvBytes == 0 && elapsedMs >= 1200)
+                        {
+                            try { wsStream.Close(); } catch { }
+                        }
+                        else if (!fromPool && srvBytes == 0 && elapsedMs >= 5000)
+                        {
+                            try { wsStream.Close(); } catch { }
+                            try { if (clientSock != null) clientSock.Close(); } catch { }
+                        }
+                    }
+                    catch { }
+                }, null, 500, 500);
+
+                Task c2s = null;
+                Task s2c = null;
+                try
+                {
+                    c2s = PumpClientToWsAsync(clientStream, wsStream, writeLock, maskSeed, serverDataBytes, replay, pendingRead, state, pipeCts.Token);
+                    s2c = PumpWsToClientAsync(wsStream, clientStream, writeLock, unchecked(maskSeed ^ 0x9E3779B9u), serverDataBytes, state, pipeCts.Token);
+                    await Task.WhenAny(c2s, s2c).ConfigureAwait(false);
+                }
+                finally
+                {
+                    try { watchdog.Dispose(); } catch { }
+                }
+
+                pipeCts.Cancel();
+                try { wsStream.Close(); } catch { }
+
+                bool clientClosed = Volatile.Read(ref state.ClientClosed) != 0;
+                bool canRetryOnFreshWs = !clientClosed &&
+                                         replay != null &&
+                                         Interlocked.Read(ref serverDataBytes[0]) == 0;
+                if (!canRetryOnFreshWs)
+                {
+                    try { if (clientSock != null) clientSock.Close(); } catch { }
+                }
+
+                if (c2s != null && s2c != null)
+                {
+                    try { await Task.WhenAll(c2s, s2c).ConfigureAwait(false); } catch { }
+                }
+            }
+            return true;
+        }
+
+        private static async Task PumpClientToWsAsync(
+            Stream client,
+            Stream ws,
+            SemaphoreSlim writeLock,
+            uint maskState,
+            long[] serverDataBytes,
+            ClientReplayBuffer replay,
+            PendingClientRead pendingRead,
+            WsSessionState state,
+            CancellationToken ct)
+        {
+            byte[] buf = ByteBufferPool.Rent(StreamBufBytes);
+            bool bufOwnershipTransferred = false;
+            byte[] frameBuf = ByteBufferPool.Rent(65536);
+            int readCap = Math.Min(StreamBufBytes, buf.Length);
+            var cancelTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (ct.Register(() => cancelTcs.TrySetResult(true)))
+            {
+                try
+                {
+                    while (!ct.IsCancellationRequested)
+                    {
+                        byte[] srcBuf;
+                        int srcOff;
+                        bool srcPooled;
+                        Task<int> readTask;
+
+                        if (pendingRead != null && pendingRead.Task != null)
+                        {
+                            srcBuf = pendingRead.Buf;
+                            srcOff = pendingRead.BufOff;
+                            srcPooled = pendingRead.BufPooled;
+                            readTask = pendingRead.Task;
+                            pendingRead.Buf = null;
+                            pendingRead.BufOff = 0;
+                            pendingRead.BufPooled = false;
+                            pendingRead.Task = null;
+                        }
+                        else
+                        {
+                            srcBuf = buf;
+                            srcOff = 0;
+                            srcPooled = false;
+                            readTask = client.ReadAsync(buf, 0, readCap, CancellationToken.None);
+                        }
+
+                        if (!readTask.IsCompleted)
+                        {
+                            Task done = await Task.WhenAny(readTask, cancelTcs.Task).ConfigureAwait(false);
+                            if (done != readTask && !readTask.IsCompleted)
+                            {
+                                if (pendingRead != null)
+                                {
+                                    pendingRead.Buf = srcBuf;
+                                    pendingRead.BufOff = srcOff;
+                                    pendingRead.BufPooled = ReferenceEquals(srcBuf, buf) || srcPooled;
+                                    pendingRead.Task = readTask;
+                                    if (ReferenceEquals(srcBuf, buf))
+                                        bufOwnershipTransferred = true;
+                                }
+                                else
+                                {
+                                    if (ReferenceEquals(srcBuf, buf))
+                                    {
+                                        bufOwnershipTransferred = true;
+                                        byte[] orphan = buf;
+                                        var _ = readTask.ContinueWith(t =>
+                                        {
+                                            var ig = t.Exception;
+                                            ByteBufferPool.Return(orphan);
+                                        }, TaskContinuationOptions.ExecuteSynchronously);
+                                    }
+                                    else if (srcPooled && srcBuf != null)
+                                    {
+                                        byte[] orphan = srcBuf;
+                                        var _ = readTask.ContinueWith(t =>
+                                        {
+                                            var ig = t.Exception;
+                                            ByteBufferPool.Return(orphan);
+                                        }, TaskContinuationOptions.ExecuteSynchronously);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+
+                        int n;
+                        try
+                        {
+                            n = await readTask.ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            if (!ct.IsCancellationRequested && state != null)
+                                Volatile.Write(ref state.ClientClosed, 1);
+                            break;
+                        }
+                        finally
+                        {
+                            if (srcPooled && srcBuf != null && !ReferenceEquals(srcBuf, buf))
+                                ByteBufferPool.Return(srcBuf);
+                        }
+
+                        if (n <= 0)
+                        {
+                            if (state != null) Volatile.Write(ref state.ClientClosed, 1);
+                            break;
+                        }
+                        if (replay != null && Interlocked.Read(ref serverDataBytes[0]) == 0)
+                            replay.Append(srcBuf, srcOff, n);
+                        int totalLen = BuildMaskedWsFrame(frameBuf, 0x82, srcBuf, srcOff, n, ref maskState);
+                        await writeLock.WaitAsync(ct).ConfigureAwait(false);
+                        try
+                        {
+                            await ws.WriteAsync(frameBuf, 0, totalLen, ct).ConfigureAwait(false);
+                            await ws.FlushAsync(ct).ConfigureAwait(false);
+                            if (state != null) state.RecordClientWrite();
+                        }
+                        finally { writeLock.Release(); }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (!bufOwnershipTransferred && buf != null)
+                        ByteBufferPool.Return(buf);
+                    ByteBufferPool.Return(frameBuf);
+                }
+            }
+        }
+
+        private static async Task PumpWsToClientAsync(
+            Stream ws,
+            Stream client,
+            SemaphoreSlim writeLock,
+            uint pongMaskState,
+            long[] serverDataBytes,
+            WsSessionState state,
+            CancellationToken ct)
+        {
+            byte[] hdr = new byte[14];
+            byte[] mask = new byte[4];
+            byte[] buf = ByteBufferPool.Rent(StreamBufBytes);
+            int bufCap = Math.Min(StreamBufBytes, buf.Length);
+            byte[] pingBuf = new byte[125];
+            byte[] pongFrame = new byte[14 + 125];
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    if (!await ReadExactAsync(ws, hdr, 0, 2, ct).ConfigureAwait(false)) break;
+                    int op = hdr[0] & 0x0F;
+                    bool masked = (hdr[1] & 0x80) != 0;
+                    long len = hdr[1] & 0x7F;
+                    if (len == 126)
+                    {
+                        if (!await ReadExactAsync(ws, hdr, 2, 2, ct).ConfigureAwait(false)) break;
+                        len = IpUtil.ToUInt16Be(hdr, 2);
+                    }
+                    else if (len == 127)
+                    {
+                        if (!await ReadExactAsync(ws, hdr, 2, 8, ct).ConfigureAwait(false)) break;
+                        len = 0;
+                        for (int i = 0; i < 8; i++) len = (len << 8) | hdr[2 + i];
+                        if (len < 0) break;
+                    }
+                    if (masked)
+                    {
+                        if (!await ReadExactAsync(ws, mask, 0, 4, ct).ConfigureAwait(false)) break;
+                    }
+                    if (op == 8) break;
+
+                    if (op == 9)
+                    {
+                        if (len > 125) break;
+                        int pLen = (int)len;
+                        if (pLen > 0)
+                        {
+                            if (!await ReadExactAsync(ws, pingBuf, 0, pLen, ct).ConfigureAwait(false)) break;
+                            if (masked)
+                            {
+                                for (int i = 0; i < pLen; i++) pingBuf[i] ^= mask[i & 3];
+                            }
+                        }
+                        int pongLen = BuildMaskedWsFrame(pongFrame, 0x8A, pingBuf, 0, pLen, ref pongMaskState);
+                        await writeLock.WaitAsync(ct).ConfigureAwait(false);
+                        try
+                        {
+                            await ws.WriteAsync(pongFrame, 0, pongLen, ct).ConfigureAwait(false);
+                            await ws.FlushAsync(ct).ConfigureAwait(false);
+                        }
+                        finally { writeLock.Release(); }
+                        continue;
+                    }
+
+                    long rem = len;
+                    while (rem > 0)
+                    {
+                        int chunk = (int)Math.Min(rem, bufCap);
+                        if (!await ReadExactAsync(ws, buf, 0, chunk, ct).ConfigureAwait(false)) return;
+                        if (masked)
+                        {
+                            for (int i = 0; i < chunk; i++) buf[i] ^= mask[i & 3];
+                        }
+                        if (op == 2 || op == 1 || op == 0)
+                        {
+                            Interlocked.Add(ref serverDataBytes[0], chunk);
+                            if (state != null) state.RecordServerRead();
+                            await client.WriteAsync(buf, 0, chunk, ct).ConfigureAwait(false);
+                        }
+                        rem -= chunk;
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                ByteBufferPool.Return(buf);
+            }
+        }
+
+        private static int BuildMaskedWsFrame(byte[] frame, byte firstByte, byte[] data, int len, ref uint maskState)
+        {
+            return BuildMaskedWsFrame(frame, firstByte, data, 0, len, ref maskState);
+        }
+
+        private static int BuildMaskedWsFrame(byte[] frame, byte firstByte, byte[] data, int dataOff, int len, ref uint maskState)
+        {
+            // Fast per-connection XorShift32 seeded from RNGCryptoServiceProvider; zero allocations & zero lock contention.
+            uint x = maskState;
+            if (x == 0) x = 0x6D2B79F5u;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            maskState = x;
+
+            byte m0 = (byte)(x & 0xFF);
+            byte m1 = (byte)((x >> 8) & 0xFF);
+            byte m2 = (byte)((x >> 16) & 0xFF);
+            byte m3 = (byte)((x >> 24) & 0xFF);
+
+            frame[0] = firstByte;
+            int p = 2;
+            if (len < 126)
+            {
+                frame[1] = (byte)(0x80 | len);
+            }
+            else if (len <= 65535)
+            {
+                frame[1] = 0x80 | 126;
+                IpUtil.WriteUInt16Be(frame, 2, (ushort)len);
+                p = 4;
+            }
+            else
+            {
+                frame[1] = 0x80 | 127;
+                for (int i = 0; i < 8; i++) frame[2 + i] = (byte)((long)len >> ((7 - i) * 8));
+                p = 10;
+            }
+            frame[p] = m0;
+            frame[p + 1] = m1;
+            frame[p + 2] = m2;
+            frame[p + 3] = m3;
+            p += 4;
+
+            for (int i = 0; i < len; i++)
+            {
+                byte mk;
+                switch (i & 3)
+                {
+                    case 0: mk = m0; break;
+                    case 1: mk = m1; break;
+                    case 2: mk = m2; break;
+                    default: mk = m3; break;
+                }
+                frame[p + i] = (byte)(data[dataOff + i] ^ mk);
+            }
+            return p + len;
+        }
+
+        private uint NextMaskSeed()
+        {
+            byte[] b = new byte[4];
+            lock (_rng) _rng.GetBytes(b);
+            uint v = IpUtil.ToUInt32Be(b, 0);
+            return v == 0 ? 0xA5A5F0F1u : v;
+        }
+
+        private async Task<TcpClient> ConnectTargetAsync(string host, int port, CancellationToken ct)
+        {
+            RelaySpec relay = GetActiveRelay();
+            if (relay != null)
+            {
+                return await ConnectViaRelayAsync(relay, host, port, ct).ConfigureAwait(false);
+            }
+
+            IPAddress targetIp;
+            if (!IPAddress.TryParse(host, out targetIp))
+            {
+                try
+                {
+                    IPAddress[] resolved = await Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
+                    if (resolved != null && resolved.Length > 0) targetIp = resolved[0];
+                }
+                catch { }
+                if (targetIp == null && _dns != null)
+                {
+                    IPAddress[] rescued = _dns.ResolveAuthoritative(host, 2000);
+                    if (rescued.Length > 0) targetIp = rescued[0];
+                }
+            }
+            if (targetIp == null) return null;
+
+            var cli = new TcpClient(targetIp.AddressFamily);
+            cli.NoDelay = true;
+            try
+            {
+                var conn = cli.ConnectAsync(targetIp, port);
+                var done = await Task.WhenAny(conn, Task.Delay(3500, ct)).ConfigureAwait(false);
+                if (done != conn) { cli.Close(); return null; }
+                await conn.ConfigureAwait(false);
+                return cli;
+            }
+            catch { cli.Close(); return null; }
+        }
+
+        private static async Task<TcpClient> ConnectViaRelayAsync(RelaySpec relay, string host, int port, CancellationToken ct)
+        {
+            var cli = new TcpClient();
+            cli.NoDelay = true;
+            try
+            {
+                var conn = cli.ConnectAsync(relay.Host, relay.Port);
+                if (await Task.WhenAny(conn, Task.Delay(3500, ct)).ConfigureAwait(false) != conn) { cli.Close(); return null; }
+                await conn.ConfigureAwait(false);
+                NetworkStream ns = cli.GetStream();
+
+                if (relay.IsSocks5)
+                {
+                    bool hasAuth = !string.IsNullOrEmpty(relay.User);
+                    await ns.WriteAsync(hasAuth ? new byte[] { 5, 2, 0, 2 } : new byte[] { 5, 1, 0 }, 0, hasAuth ? 4 : 3, ct).ConfigureAwait(false);
+                    byte[] sel = new byte[2];
+                    if (!await ReadExactAsync(ns, sel, 0, 2, ct).ConfigureAwait(false) || sel[0] != 5) { cli.Close(); return null; }
+                    if (sel[1] == 2)
+                    {
+                        byte[] u = Encoding.UTF8.GetBytes(relay.User ?? "");
+                        byte[] p = Encoding.UTF8.GetBytes(relay.Pass ?? "");
+                        byte[] auth = new byte[3 + u.Length + p.Length];
+                        auth[0] = 1; auth[1] = (byte)u.Length;
+                        Buffer.BlockCopy(u, 0, auth, 2, u.Length);
+                        auth[2 + u.Length] = (byte)p.Length;
+                        Buffer.BlockCopy(p, 0, auth, 3 + u.Length, p.Length);
+                        await ns.WriteAsync(auth, 0, auth.Length, ct).ConfigureAwait(false);
+                        byte[] ar = new byte[2];
+                        if (!await ReadExactAsync(ns, ar, 0, 2, ct).ConfigureAwait(false) || ar[1] != 0) { cli.Close(); return null; }
+                    }
+                    else if (sel[1] != 0) { cli.Close(); return null; }
+
+                    byte[] hb = Encoding.ASCII.GetBytes(host);
+                    byte[] req = new byte[7 + hb.Length];
+                    req[0] = 5; req[1] = 1; req[2] = 0; req[3] = 3; req[4] = (byte)hb.Length;
+                    Buffer.BlockCopy(hb, 0, req, 5, hb.Length);
+                    IpUtil.WriteUInt16Be(req, 5 + hb.Length, (ushort)port);
+                    await ns.WriteAsync(req, 0, req.Length, ct).ConfigureAwait(false);
+                    byte[] resp = new byte[4];
+                    if (!await ReadExactAsync(ns, resp, 0, 4, ct).ConfigureAwait(false) || resp[1] != 0) { cli.Close(); return null; }
+                    int skip = resp[3] == 1 ? 6 : (resp[3] == 4 ? 18 : 0);
+                    if (resp[3] == 3)
+                    {
+                        byte[] dl = new byte[1];
+                        if (!await ReadExactAsync(ns, dl, 0, 1, ct).ConfigureAwait(false)) { cli.Close(); return null; }
+                        skip = dl[0] + 2;
+                    }
+                    if (skip > 0 && !await ReadExactAsync(ns, new byte[skip], 0, skip, ct).ConfigureAwait(false)) { cli.Close(); return null; }
+                    return cli;
+                }
+
+                string authHdr = "";
+                if (!string.IsNullOrEmpty(relay.User))
+                {
+                    string tok = Convert.ToBase64String(Encoding.UTF8.GetBytes(relay.User + ":" + (relay.Pass ?? "")));
+                    authHdr = "Proxy-Authorization: Basic " + tok + "\r\n";
+                }
+                byte[] connectReq = Encoding.ASCII.GetBytes("CONNECT " + host + ":" + port + " HTTP/1.1\r\nHost: " + host + ":" + port + "\r\n" + authHdr + "\r\n");
+                await ns.WriteAsync(connectReq, 0, connectReq.Length, ct).ConfigureAwait(false);
+                string hdr = await ReadHeaderBlockAsync(ns, 4096, ct).ConfigureAwait(false);
+                if (hdr == null || !hdr.Contains(" 200 ")) { cli.Close(); return null; }
+                return cli;
+            }
+            catch { cli.Close(); return null; }
+        }
+
+        private void MaintainPoolAsync()
+        {
+            if (!_running || !_proxyEnabled || _cts == null || _cts.IsCancellationRequested) return;
+            CancellationToken ct = _cts.Token;
+            for (int dc = 1; dc <= 5; dc++)
+            {
+                PrunePool(_dcPools[dc]);
+                PrunePool(_dcMediaPools[dc]);
+            }
+
+            // Interleave DC2/DC4 chat and media refills so neither starves the other for _dialGate permits.
+            bool progressed = true;
+            while (progressed && PoolReady < MaxPoolSize && !ct.IsCancellationRequested)
+            {
+                progressed = false;
+                if (_dcPools[2].Count + Volatile.Read(ref _inFlightByDc[2]) < TargetWarmPerDc)
+                    if (TryReplenishOne(2, false, ct)) progressed = true;
+                if (PoolReady >= MaxPoolSize) break;
+                if (_dcPools[4].Count + Volatile.Read(ref _inFlightByDc[4]) < TargetWarmPerDc)
+                    if (TryReplenishOne(4, false, ct)) progressed = true;
+                if (PoolReady >= MaxPoolSize) break;
+                if (_dcMediaPools[2].Count + Volatile.Read(ref _inFlightMediaByDc[2]) < TargetWarmMediaPerDc)
+                    if (TryReplenishOne(2, true, ct)) progressed = true;
+                if (PoolReady >= MaxPoolSize) break;
+                if (_dcMediaPools[4].Count + Volatile.Read(ref _inFlightMediaByDc[4]) < TargetWarmMediaPerDc)
+                    if (TryReplenishOne(4, true, ct)) progressed = true;
+            }
+        }
+
+        private bool TryReplenishOne(int dcId, bool isMedia, CancellationToken ct)
+        {
+            if (dcId < 1 || dcId > 5) return false;
+            if (!_dialGate.Wait(0)) return false;
+            int[] flightArr = isMedia ? _inFlightMediaByDc : _inFlightByDc;
+            ConcurrentQueue<PooledWs> targetPool = isMedia ? _dcMediaPools[dcId] : _dcPools[dcId];
+            Interlocked.Increment(ref flightArr[dcId]);
+            Task.Run(async () =>
+            {
+                try
+                {
+                    PooledWs ws = await DialWssAsync(dcId, DialTimeoutMs, ct, isMedia).ConfigureAwait(false);
+                    if (ws == null) return;
+                    if (!_running || !_proxyEnabled || ct.IsCancellationRequested || PoolReady >= MaxPoolSize)
+                    {
+                        DisposeWs(ws);
+                        return;
+                    }
+                    targetPool.Enqueue(ws);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref flightArr[dcId]);
+                    _dialGate.Release();
+                }
+            });
+            return true;
+        }
+
+        private async Task<PooledWs> CheckoutOrDialWssAsync(int dcId, bool isMedia, CancellationToken ct)
+        {
+            if (dcId < 1 || dcId > 5) dcId = 2;
+            long cutoff = DateTime.UtcNow.Ticks - TimeSpan.FromMilliseconds(PoolMaxAgeMs).Ticks;
+            // Media pools MUST NEVER fall back to main chat hosts (causes -404 temp auth key destruction!).
+            PooledWs picked = TryDequeueFresh(isMedia ? _dcMediaPools[dcId] : _dcPools[dcId], cutoff);
+
+            // Trigger async refill on checkout for warm DCs (DC2 & DC4 chat + media).
+            if ((dcId == 2 || dcId == 4) && _running && _proxyEnabled)
+            {
+                if (isMedia && _dcMediaPools[dcId].Count + Volatile.Read(ref _inFlightMediaByDc[dcId]) < TargetWarmMediaPerDc)
+                    TryReplenishOne(dcId, true, ct);
+                if (_dcPools[dcId].Count + Volatile.Read(ref _inFlightByDc[dcId]) < TargetWarmPerDc)
+                    TryReplenishOne(dcId, false, ct);
+            }
+
+            if (picked != null) return picked;
+            // Live direct dials NEVER block on _dialGate (reserved for background pool refills only).
+            return await DialWssAsync(dcId, DialTimeoutMs, ct, isMedia).ConfigureAwait(false);
+        }
+
+        private static PooledWs TryDequeueFresh(ConcurrentQueue<PooledWs> q, long cutoffTicks)
+        {
+            PooledWs entry;
+            while (q.TryDequeue(out entry))
+            {
+                if (entry != null && entry.CreatedTicks >= cutoffTicks && IsAlive(entry.Sock))
+                {
+                    entry.FromPool = true;
+                    return entry;
+                }
+                DisposeWs(entry);
+            }
+            return null;
+        }
+
+        public static bool ProbeWssHandshake(int timeoutMs, out int latencyMs, out string detail)
+        {
+            int tcpMs;
+            return ProbeWssHandshake(timeoutMs, out tcpMs, out latencyMs, out detail);
+        }
+
+        public static bool ProbeWssHandshake(int timeoutMs, out int tcpMs, out int totalMs, out string detail)
+        {
+            tcpMs = -1;
+            totalMs = -1;
+            detail = "WSS timeout";
+            var sw = Stopwatch.StartNew();
+            Socket sock = null;
+            SslStream ssl = null;
+            try
+            {
+                sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                sock.Ttl = BypassOwnTtl;
+                ConfigureSocketBuffersAndKeepAlive(sock);
+                var ar = sock.BeginConnect(IPAddress.Parse(PrimaryWssEdgeIp), 443, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs, false)) return false;
+                sock.EndConnect(ar);
+                tcpMs = Math.Max(1, (int)sw.ElapsedMilliseconds);
+                int remMs = Math.Max(300, timeoutMs - tcpMs);
+                sock.ReceiveTimeout = remMs;
+                sock.SendTimeout = remMs;
+
+                ssl = new SslStream(new NetworkStream(sock, true), false, ValidateTelegramCert);
+                // Force TLS 1.2 (or 1.3 via OS default): standalone single-file exe lacks .config sku=v4.8!
+                ssl.AuthenticateAsClient(
+                    "kws2.web.telegram.org",
+                    null,
+                    System.Security.Authentication.SslProtocols.Tls12 | (System.Security.Authentication.SslProtocols)12288,
+                    false);
+                if (!PerformWsUpgradeSync(ssl, "kws2.web.telegram.org"))
+                {
+                    detail = "No 101 Switching Protocols";
+                    return false;
+                }
+                sw.Stop();
+                totalMs = Math.Max(tcpMs, (int)sw.ElapsedMilliseconds);
+                detail = string.Format("101 WSS ({0} мс, TCP {1} мс)", totalMs, tcpMs);
+                return true;
+            }
+            catch (Exception ex) { detail = ex.Message; return false; }
+            finally
+            {
+                try { ssl?.Dispose(); } catch { }
+                try { sock?.Close(); } catch { }
+            }
+        }
+
+        private async Task<PooledWs> DialWssAsync(int dcId, int timeoutMs, CancellationToken ct, bool isMedia = false)
+        {
+            if (dcId < 1 || dcId > 5) dcId = 2;
+            if (!IpUtil.IsTelegramWssSupportedDc(dcId) &&
+                Volatile.Read(ref _dc302CooldownUntilSw[dcId]) > Stopwatch.GetTimestamp())
+                return null;
+            Socket sock = null;
+            SslStream ssl = null;
+            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                timeoutCts.CancelAfter(timeoutMs);
+                CancellationToken linked = timeoutCts.Token;
+                try
+                {
+                    sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                    sock.Ttl = BypassOwnTtl;
+                    ConfigureSocketBuffersAndKeepAlive(sock);
+                    sock.ReceiveTimeout = timeoutMs;
+                    sock.SendTimeout = timeoutMs;
+
+                    var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    using (linked.Register(() =>
+                    {
+                        try { sock.Close(); } catch { }
+                        tcs.TrySetResult(false);
+                    }))
+                    {
+                        sock.BeginConnect(IPAddress.Parse(PrimaryWssEdgeIp), 443, ar =>
+                        {
+                            try { sock.EndConnect(ar); tcs.TrySetResult(sock.Connected); }
+                            catch { tcs.TrySetResult(false); }
+                        }, null);
+                        if (!await tcs.Task.ConfigureAwait(false))
+                        {
+                            try { sock.Close(); } catch { }
+                            return null;
+                        }
+
+                        string wsHost = PickWssHost(dcId, isMedia);
+                        ssl = new SslStream(new NetworkStream(sock, true), false, ValidateTelegramCert);
+                        await ssl.AuthenticateAsClientAsync(
+                            wsHost,
+                            null,
+                            System.Security.Authentication.SslProtocols.Tls12 | (System.Security.Authentication.SslProtocols)12288,
+                            false).ConfigureAwait(false);
+                        if (linked.IsCancellationRequested || !await PerformWsUpgradeAsync(ssl, wsHost, dcId, linked).ConfigureAwait(false))
+                        {
+                            ssl.Dispose();
+                            return null;
+                        }
+                    }
+
+                    sock.ReceiveTimeout = 0;
+                    sock.SendTimeout = 0;
+                    var onOk = OnEdgeHealthy;
+                    if (onOk != null) { try { onOk(IpUtil.ParseIpv4Be(PrimaryWssEdgeIp)); } catch { } }
+                    return new PooledWs { Ssl = ssl, Sock = sock, CreatedTicks = DateTime.UtcNow.Ticks, DcId = dcId };
+                }
+                catch
+                {
+                    try { ssl?.Dispose(); } catch { }
+                    try { sock?.Close(); } catch { }
+                    return null;
+                }
+            }
+        }
+
+        private static bool PerformWsUpgradeSync(Stream ssl, string host)
+        {
+            byte[] keyBytes = new byte[16];
+            using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(keyBytes);
+            string req = "GET /apiws HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " +
+                         Convert.ToBase64String(keyBytes) + "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n\r\n";
+            byte[] b = Encoding.ASCII.GetBytes(req);
+            ssl.Write(b, 0, b.Length);
+            ssl.Flush();
+            byte[] resp = new byte[1024];
+            int n = ssl.Read(resp, 0, resp.Length);
+            return n > 12 && Encoding.ASCII.GetString(resp, 0, n).Contains(" 101 ");
+        }
+
+        private async Task<bool> PerformWsUpgradeAsync(Stream ssl, string host, int dcId, CancellationToken ct)
+        {
+            byte[] keyBytes = new byte[16];
+            lock (_rng) _rng.GetBytes(keyBytes);
+            string req = "GET /apiws HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " +
+                         Convert.ToBase64String(keyBytes) + "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n\r\n";
+            byte[] b = Encoding.ASCII.GetBytes(req);
+            await ssl.WriteAsync(b, 0, b.Length, ct).ConfigureAwait(false);
+            await ssl.FlushAsync(ct).ConfigureAwait(false);
+            string hdr = await ReadHeaderBlockAsync(ssl, 2048, ct).ConfigureAwait(false);
+            if (hdr != null && hdr.Contains(" 101 ")) return true;
+            if (hdr != null && hdr.Contains(" 302 ") && dcId >= 1 && dcId <= 5 && !IpUtil.IsTelegramWssSupportedDc(dcId))
+                Interlocked.Exchange(ref _dc302CooldownUntilSw[dcId], Stopwatch.GetTimestamp() + 60L * Stopwatch.Frequency);
+            return false;
+        }
+
+        internal static bool IsAllowedTelegramHost(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            string clean = name.Trim().TrimEnd('.').ToLowerInvariant();
+            if (clean.StartsWith("*.", StringComparison.Ordinal)) clean = clean.Substring(2);
+            return IpUtil.IsAsciiHostSuffix(clean, "telegram.org") || IpUtil.IsAsciiHostSuffix(clean, "telesco.pe");
+        }
+
+        private static bool ValidateTelegramCert(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errors)
+        {
+            if (cert == null) return false;
+            if ((errors & ~SslPolicyErrors.RemoteCertificateNameMismatch) != SslPolicyErrors.None) return false;
+            var c2 = cert as X509Certificate2 ?? new X509Certificate2(cert);
+            try
+            {
+                string dnsName = c2.GetNameInfo(X509NameType.DnsName, false);
+                if (IsAllowedTelegramHost(dnsName)) return true;
+            }
+            catch { }
+
+            foreach (X509Extension ext in c2.Extensions)
+            {
+                if (ext.Oid != null && ext.Oid.Value == "2.5.29.17" && ext.RawData != null)
+                {
+                    byte[] raw = ext.RawData;
+                    for (int i = 0; i + 2 <= raw.Length; i++)
+                    {
+                        // ASN.1 GeneralName dNSName [2] IMPLICIT IA5String (tag 0x82)
+                        if (raw[i] == 0x82)
+                        {
+                            int len = raw[i + 1];
+                            if (len > 0 && len < 128 && i + 2 + len <= raw.Length)
+                            {
+                                string san = Encoding.ASCII.GetString(raw, i + 2, len);
+                                if (IsAllowedTelegramHost(san)) return true;
+                                i += 1 + len;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static async Task SpliceAsync(Stream a, Stream b, CancellationToken ct)
+        {
+            var ab = CopyLoopAsync(a, b, ct);
+            var ba = CopyLoopAsync(b, a, ct);
+            try
+            {
+                await Task.WhenAny(ab, ba).ConfigureAwait(false);
+            }
+            finally
+            {
+                try { a.Close(); } catch { }
+                try { b.Close(); } catch { }
+                try { await Task.WhenAll(ab, ba).ConfigureAwait(false); } catch { }
+            }
+        }
+
+        private static async Task CopyLoopAsync(Stream src, Stream dst, CancellationToken ct)
+        {
+            byte[] buf = ByteBufferPool.Rent(StreamBufBytes);
+            int cap = Math.Min(StreamBufBytes, buf.Length);
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    int n = await src.ReadAsync(buf, 0, cap, ct).ConfigureAwait(false);
+                    if (n <= 0) break;
+                    await dst.WriteAsync(buf, 0, n, ct).ConfigureAwait(false);
+                    await dst.FlushAsync(ct).ConfigureAwait(false);
+                }
+            }
+            catch { }
+            finally
+            {
+                ByteBufferPool.Return(buf);
+            }
+        }
+
+        private static async Task<string> ReadHeaderBlockAsync(Stream s, int maxBytes, CancellationToken ct)
+        {
+            byte[] buf = new byte[maxBytes];
+            int total = 0;
+            while (total < maxBytes)
+            {
+                int n = await s.ReadAsync(buf, total, Math.Min(512, maxBytes - total), ct).ConfigureAwait(false);
+                if (n <= 0) break;
+                int start = Math.Max(0, total - 3);
+                total += n;
+                for (int i = start; i + 3 < total; i++)
+                {
+                    if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n')
+                        return Encoding.ASCII.GetString(buf, 0, i + 4);
+                }
+            }
+            return null;
+        }
+
+        private static async Task<bool> ReadExactAsync(Stream s, byte[] buf, int off, int count, CancellationToken ct)
+        {
+            int pos = 0;
+            while (pos < count)
+            {
+                int n = await s.ReadAsync(buf, off + pos, count - pos, ct).ConfigureAwait(false);
+                if (n <= 0) return false;
+                pos += n;
+            }
+            return true;
+        }
+
+        private static void PrunePool(ConcurrentQueue<PooledWs> q)
+        {
+            long cutoff = DateTime.UtcNow.Ticks - TimeSpan.FromMilliseconds(PoolMaxAgeMs).Ticks;
+            int n = q.Count;
+            for (int i = 0; i < n; i++)
+            {
+                PooledWs ws;
+                if (!q.TryDequeue(out ws)) break;
+                if (ws != null && ws.CreatedTicks >= cutoff && IsAlive(ws.Sock)) q.Enqueue(ws);
+                else DisposeWs(ws);
+            }
+        }
+
+        private static void DrainPool(ConcurrentQueue<PooledWs> q)
+        {
+            PooledWs ws;
+            while (q.TryDequeue(out ws)) DisposeWs(ws);
+        }
+
+        private static bool IsAlive(Socket s)
+        {
+            if (s == null) return false;
+            try
+            {
+                return s.Connected &&
+                       !(s.Poll(0, SelectMode.SelectRead) && s.Available == 0) &&
+                       !s.Poll(0, SelectMode.SelectError);
+            }
+            catch { return false; }
+        }
+
+        private static void DisposeWs(PooledWs ws)
+        {
+            if (ws == null) return;
+            try { ws.Ssl?.Dispose(); } catch { }
+            try { ws.Sock?.Close(); } catch { }
+        }
+
+        private static RelaySpec ParseRelayUri(string uriStr)
+        {
+            if (string.IsNullOrWhiteSpace(uriStr)) return null;
+            Uri uri;
+            if (!Uri.TryCreate(uriStr.Trim(), UriKind.Absolute, out uri)) return null;
+            string sch = uri.Scheme.ToLowerInvariant();
+            if (sch != "socks5" && sch != "http") return null;
+            string user = "", pass = "";
+            if (!string.IsNullOrEmpty(uri.UserInfo))
+            {
+                int colon = uri.UserInfo.IndexOf(':');
+                user = colon >= 0 ? Uri.UnescapeDataString(uri.UserInfo.Substring(0, colon)) : Uri.UnescapeDataString(uri.UserInfo);
+                pass = colon >= 0 ? Uri.UnescapeDataString(uri.UserInfo.Substring(colon + 1)) : "";
+            }
+            return new RelaySpec { IsSocks5 = sch == "socks5", Host = uri.Host, Port = uri.Port > 0 ? uri.Port : (sch == "socks5" ? 1080 : 8080), User = user, Pass = pass };
+        }
+
+        private static bool IsTelegramHostOrIp(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            uint ip = IpUtil.ParseIpv4Be(host);
+            if (ip != 0 && IpUtil.IsTelegramDcIpv4(ip)) return true;
+            return IpUtil.IsAsciiHostSuffix(host, "web.telegram.org");
+        }
+
+        private string PickWssHost(int dcId, bool isMedia)
+        {
+            string[] candidates;
+            if (dcId == 4) candidates = isMedia ? Dc4MediaHosts : Dc4Hosts;
+            else if (dcId == 2) candidates = isMedia ? Dc2MediaHosts : Dc2Hosts;
+            else return GetWssHost(dcId);
+            int idx = Math.Abs(Interlocked.Increment(ref _hostRr)) % candidates.Length;
+            return candidates[idx];
+        }
+
+        private static string GetWssHost(int dcId)
+        {
+            switch (dcId)
+            {
+                case 1: return "kws1.web.telegram.org";
+                case 3: return "kws3.web.telegram.org";
+                case 4: return "kws4.web.telegram.org";
+                case 5: return "kws5.web.telegram.org";
+                default: return "kws2.web.telegram.org";
+            }
+        }
+
+        private static int DetectDcFromIp(uint ipBe)
+        {
+            return IpUtil.DetectTelegramDcFromIpv4(ipBe);
+        }
+
+        private static int DetectDc(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return 2;
+            if (host.StartsWith("kws1", StringComparison.OrdinalIgnoreCase) || host.StartsWith("zws1", StringComparison.OrdinalIgnoreCase) || host.StartsWith("pluto", StringComparison.OrdinalIgnoreCase)) return 1;
+            if (host.StartsWith("kws2", StringComparison.OrdinalIgnoreCase) || host.StartsWith("zws2", StringComparison.OrdinalIgnoreCase) || host.StartsWith("venus", StringComparison.OrdinalIgnoreCase)) return 2;
+            if (host.StartsWith("kws3", StringComparison.OrdinalIgnoreCase) || host.StartsWith("zws3", StringComparison.OrdinalIgnoreCase) || host.StartsWith("aurora", StringComparison.OrdinalIgnoreCase)) return 3;
+            if (host.StartsWith("kws4", StringComparison.OrdinalIgnoreCase) || host.StartsWith("zws4", StringComparison.OrdinalIgnoreCase) || host.StartsWith("vesta", StringComparison.OrdinalIgnoreCase)) return 4;
+            if (host.StartsWith("kws5", StringComparison.OrdinalIgnoreCase) || host.StartsWith("zws5", StringComparison.OrdinalIgnoreCase) || host.StartsWith("flora", StringComparison.OrdinalIgnoreCase)) return 5;
+            uint ip = IpUtil.ParseIpv4Be(host);
+            if (ip != 0) return DetectDcFromIp(ip);
+            return 2;
+        }
+
+        private static void ParseHostPort(string target, int defaultPort, out string host, out int port)
+        {
+            host = "";
+            port = defaultPort;
+            int idx = target.LastIndexOf(':');
+            if (idx > 0 && int.TryParse(target.Substring(idx + 1), out port))
+                host = target.Substring(0, idx).Trim('[', ']');
+            else
+                host = target.Trim('[', ']');
+        }
+
+        private string BuildStatusJson()
+        {
+            EngineSnapshot s = null;
+            try { if (_snapshotProvider != null) s = _snapshotProvider(); } catch { }
+            if (s == null) s = new EngineSnapshot();
+            IspTopology t = s.Topology ?? new IspTopology();
+            CoexistenceReport c = s.Coexistence ?? new CoexistenceReport();
+
+            var sb = new StringBuilder(2560);
+            sb.Append('{');
+            sb.Append("\"running\":").Append(s.Running ? "true" : "false");
+            sb.Append(",\"l4PausedByConflict\":").Append(s.L4SuspendedByConflict ? "true" : "false");
+            sb.Append(",\"vpnSymbiosisActive\":").Append(s.VpnSymbiosisActive ? "true" : "false");
+            sb.Append(",\"vpnSymbiosisName\":\"").Append(JsonLite.Escape(s.VpnSymbiosisName)).Append('"');
+            sb.Append(",\"activeDefaultInterface\":\"").Append(JsonLite.Escape(s.ActiveDefaultInterface)).Append('"');
+            sb.Append(",\"version\":\"").Append(JsonLite.Escape(s.Version)).Append('"');
+            sb.Append(",\"engineModeTag\":\"").Append(JsonLite.Escape(s.EngineModeTag)).Append('"');
+            sb.Append(",\"netBoostActive\":").Append(s.NetBoostActive ? "true" : "false");
+            sb.Append(",\"browserGuardActive\":").Append(s.BrowserGuardActive ? "true" : "false");
+            sb.Append(",\"browserRestartHint\":").Append(s.BrowserRestartHint ? "true" : "false");
+            sb.Append(",\"edgeRedirects\":[");
+            if (s.EdgeRedirects != null)
+            {
+                for (int i = 0; i < s.EdgeRedirects.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append('"').Append(JsonLite.Escape(s.EdgeRedirects[i])).Append('"');
+                }
+            }
+            sb.Append(']');
+            sb.Append(",\"mode\":\"").Append(JsonLite.Escape(s.Mode.ToString())).Append('"');
+            sb.Append(",\"socksPort\":").Append(s.SocksPort);
+            sb.Append(",\"httpPort\":").Append(s.HttpPort);
+            sb.Append(",\"tgWssPort\":").Append(s.TgWssPort);
+            sb.Append(",\"proxyEnabled\":").Append(_proxyEnabled ? "true" : "false");
+            sb.Append(",\"ispCoreMaxHop\":").Append(t.CoreMaxHop);
+            sb.Append(",\"estimatedTspuHop\":").Append(t.EstimatedTspuHop);
+            sb.Append(",\"activeMtu\":").Append(t.ActiveMtu);
+            sb.Append(",\"wins\":").Append(s.TotalWins);
+            sb.Append(",\"verifiedWins\":").Append(s.VerifiedBidirectionalWins);
+            sb.Append(",\"shSeen\":").Append(s.ServerHellosSeen);
+            sb.Append(",\"rot\":").Append(s.Rotations);
+            sb.Append(",\"quicAlive\":").Append(s.QuicAliveCount);
+            sb.Append(",\"quicInOk\":").Append(s.QuicInboundOk);
+            sb.Append(",\"qTtl\":").Append(s.ActiveQuicCutoffTtl);
+            sb.Append(",\"quicTcpFallbacks\":").Append(s.QuicTcpFallbacks);
+            sb.Append(",\"dnsRescued\":").Append(s.DnsRescued);
+            sb.Append(",\"nsdiRescuedV4\":").Append(s.NsdiRescuedV4);
+            sb.Append(",\"nsdiRescuedV6\":").Append(s.NsdiRescuedV6);
+            sb.Append(",\"tgPoolReady\":").Append(PoolReady);
+            sb.Append(",\"tgFailovers\":").Append(s.TgFailovers);
+            sb.Append(",\"tgNatFlows\":").Append(s.TgNatFlows);
+            sb.Append(",\"ggcRaceFlows\":").Append(s.GgcRaceFlows);
+            sb.Append(",\"ggcRaceWins\":").Append(s.GgcRaceWins);
+            sb.Append(",\"stalledGgcResets\":").Append(s.StalledGgcResets);
+            sb.Append(",\"rstShielded\":").Append(s.RstShielded);
+            sb.Append(",\"retransRotations\":").Append(s.RetransRotations);
+            sb.Append(",\"ecmpRehashes\":").Append(s.EcmpRehashes);
+            sb.Append(",\"pqSeg2Desyncs\":").Append(s.PqSeg2Desyncs);
+            sb.Append(",\"escalatedDomains\":").Append(s.EscalatedDomains);
+            sb.Append(",\"trackedFlows\":").Append(s.TrackedFlows);
+            sb.Append(",\"avgKernelProcessUs\":").Append(s.AvgKernelProcessUs.ToString("0.00", CultureInfo.InvariantCulture));
+            sb.Append(",\"probesInFlight\":").Append(s.ProbesInFlight ? "true" : "false");
+            sb.Append(",\"workingSetMb\":").Append(s.WorkingSetMb);
+            sb.Append(",\"privateMb\":").Append(s.PrivateMb);
+            sb.Append(",\"uptimeSeconds\":").Append(s.UptimeSeconds);
+            sb.Append(",\"gameName\":\"").Append(JsonLite.Escape(s.GameName)).Append('"');
+            sb.Append(",\"gamePingMs\":").Append(s.GamePingMs);
+            sb.Append(",\"strategySummary\":\"").Append(JsonLite.Escape(s.StrategySummary)).Append('"');
+            sb.Append(",\"stealthStats\":\"").Append(JsonLite.Escape(s.StealthStats)).Append('"');
+
+            sb.Append(",\"learnedBlockedDomains\":[");
+            if (s.LearnedBlockedDomains != null)
+            {
+                for (int i = 0; i < s.LearnedBlockedDomains.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append('"').Append(JsonLite.Escape(s.LearnedBlockedDomains[i])).Append('"');
+                }
+            }
+            sb.Append(']');
+
+            sb.Append(",\"coexistenceHints\":[");
+            for (int i = 0; i < c.ActiveHints.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append('"').Append(JsonLite.Escape(c.ActiveHints[i])).Append('"');
+            }
+            sb.Append(']');
+
+            sb.Append(",\"browserVpnExtensions\":[");
+            for (int i = 0; i < c.BrowserVpnExtensions.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append('"').Append(JsonLite.Escape(c.BrowserVpnExtensions[i])).Append('"');
+            }
+            sb.Append(']');
+
+            sb.Append(",\"lastServiceProbes\":{");
+            bool firstProbe = true;
+            if (s.ServiceProbes != null)
+            {
+                foreach (var kv in s.ServiceProbes)
+                {
+                    if (!firstProbe) sb.Append(',');
+                    firstProbe = false;
+                    ProbeResult p = kv.Value ?? new ProbeResult();
+                    sb.Append('"').Append(JsonLite.Escape(kv.Key)).Append("\":{\"ok\":").Append(p.Ok ? "true" : "false")
+                      .Append(",\"latencyMs\":").Append(p.LatencyMs)
+                      .Append(",\"coldTotalMs\":").Append(p.ColdTotalMs)
+                      .Append(",\"tcpRttMs\":").Append(p.TcpRttMs)
+                      .Append(",\"detail\":\"").Append(JsonLite.Escape(p.Detail)).Append("\"}");
+                }
+            }
+            sb.Append('}');
+
+            sb.Append(",\"recentLogs\":[");
+            List<string> logs = s.RecentLogs ?? new List<string>();
+            int start = Math.Max(0, logs.Count - 40);
+            for (int i = start; i < logs.Count; i++)
+            {
+                if (i > start) sb.Append(',');
+                sb.Append('"').Append(JsonLite.Escape(logs[i])).Append('"');
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+    }
+}

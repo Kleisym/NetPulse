@@ -9,6 +9,8 @@ bin/
 
 # Distribution scratch, legacy backups, logs & runtime reports
 .legacy_locked/
+.archive/
+tools/
 .np63_baseline_src/
 dist/*.bak
 dist/*.old.*
@@ -17,6 +19,7 @@ dist/*.exe
 dist/*.zip
 dist/SHA256SUMS.txt
 dist/HOW_TO_USE_RU.txt
+dist/КАК_ПОЛЬЗОВАТЬСЯ.txt
 dist/*-report.txt
 dist/*-err.txt
 dist/selftest-*.txt
