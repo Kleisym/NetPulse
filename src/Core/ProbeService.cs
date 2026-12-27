@@ -47,7 +47,8 @@ namespace NetPulse.V6
         }
 
         public Dictionary<string, ProbeResult> RunAllProbes(
-            out string gameName, out string gameIp, out int gamePingMs, out int gameJitterMs)
+            out string gameName, out string gameIp, out int gamePingMs, out int gameJitterMs,
+            Task waitBeforeInstagram = null)
         {
             gameName = "Roblox";
             gameIp = "128.116.5.3";
@@ -59,12 +60,19 @@ namespace NetPulse.V6
             {
                 Task.Run(() => ProbeHttps("YouTube", "Video", "www.youtube.com", "/generate_204", 2600, StatusRule.StandardOkOrRedirect)),
                 Task.Run(() => ProbeHttps("Shorts", "Video", "redirector.googlevideo.com", "/generate_204", 2600, StatusRule.StandardOkOrRedirect)),
-                Task.Run(() => ProbeHttps("SoundCloud", "Audio", "soundcloud.com", "/", 2600, StatusRule.Ok200OrRedirect)),
+                Task.Run(() => ProbeHttps("SoundCloud", "Audio", "soundcloud.com", "/robots.txt", 2600, StatusRule.Ok200OrRedirect)),
                 Task.Run(() => ProbeHttps("Discord", "Chat", "discord.com", "/api/v10/gateway", 2600, StatusRule.Exact200)),
                 Task.Run(() => ProbeHttps("Discord GW", "Chat", "gateway.discord.gg", "/", 2600, StatusRule.DiscordGateway)),
                 Task.Run(() => ProbeDiscordVoiceUdp("Discord Voice", DiscordVoiceEndpoints)),
                 Task.Run(() => ProbeTelegramWss("Telegram")),
-                Task.Run(() => ProbeHttps("Instagram", "Web", InstagramProbeHost, "/", 3000, StatusRule.InstagramOk)),
+                Task.Run(() =>
+                {
+                    if (waitBeforeInstagram != null)
+                    {
+                        try { waitBeforeInstagram.Wait(3200); } catch { }
+                    }
+                    return ProbeHttps("Instagram", "Web", InstagramProbeHost, "/", 3000, StatusRule.InstagramOk);
+                }),
                 Task.Run(() => ProbeHttps("X", "Web", "x.com", "/", 3000, StatusRule.XOk)),
                 Task.Run(() => ProbeRobloxFull())
             };
@@ -114,8 +122,10 @@ namespace NetPulse.V6
 
         private ProbeResult ProbeRobloxFull()
         {
-            var r = ProbeHttps("Roblox", "Game", "roblox.com", "/", 2800, StatusRule.StandardOkOrRedirect);
-            IPAddress cdnIp = ResolveSystemHost("tr.rbxcdn.com");
+            var cdnTask = Task.Run(() => ResolveSystemHost("tr.rbxcdn.com"));
+            var r = ProbeHttps("Roblox", "Game", "roblox.com", "/robots.txt", 2800, StatusRule.StandardOkOrRedirect);
+            IPAddress cdnIp = null;
+            try { if (cdnTask.Wait(2500)) cdnIp = cdnTask.Result; } catch { }
             bool cdnValid = false;
             if (cdnIp != null && cdnIp.AddressFamily == AddressFamily.InterNetwork)
             {
@@ -176,15 +186,24 @@ namespace NetPulse.V6
 
                 sock = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
                 sock.NoDelay = true;
+                try { sock.IOControl((IOControlCode)unchecked((int)0x98000017), BitConverter.GetBytes(1), null); } catch { }
                 var totalSw = Stopwatch.StartNew();
                 var ar = sock.BeginConnect(ip, 443, null, null);
-                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs, false))
+                try
                 {
-                    res.Detail = "TCP timeout";
-                    if (_dns != null) _dns.InvalidateHost(host);
-                    return res;
+                    if (!ar.AsyncWaitHandle.WaitOne(timeoutMs, false))
+                    {
+                        res.Detail = "TCP timeout";
+                        if (_dns != null && !string.Equals(host, InstagramProbeHost, StringComparison.OrdinalIgnoreCase))
+                            _dns.InvalidateHost(host);
+                        return res;
+                    }
+                    sock.EndConnect(ar);
                 }
-                sock.EndConnect(ar);
+                finally
+                {
+                    try { ar.AsyncWaitHandle.Close(); } catch { }
+                }
                 int tcpMs = Math.Max(1, (int)totalSw.ElapsedMilliseconds);
                 res.TcpRttMs = tcpMs;
                 int remMs = Math.Max(300, timeoutMs - tcpMs);
@@ -198,12 +217,13 @@ namespace NetPulse.V6
                     System.Security.Authentication.SslProtocols.Tls12 | (System.Security.Authentication.SslProtocols)12288,
                     false);
 
-                string req = "HEAD " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: NetPulse-Colexit/10.0\r\nConnection: close\r\n\r\n";
+                string req = "HEAD " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: NetPulse-Colexit/14.5\r\nConnection: close\r\n\r\n";
                 byte[] b = Encoding.ASCII.GetBytes(req);
                 ssl.Write(b, 0, b.Length);
                 ssl.Flush();
 
-                string headers = ReadHttpHeaders(ssl, 2048);
+                bool earlyStatusOk = (rule != StatusRule.DiscordGateway && rule != StatusRule.XOk);
+                string headers = ReadHttpHeaders(ssl, 4096, earlyStatusOk);
                 totalSw.Stop();
                 if (string.IsNullOrEmpty(headers))
                 {
@@ -236,7 +256,8 @@ namespace NetPulse.V6
             }
             catch (Exception ex)
             {
-                if (_dns != null) _dns.InvalidateHost(host);
+                if (_dns != null && !string.Equals(host, InstagramProbeHost, StringComparison.OrdinalIgnoreCase))
+                    _dns.InvalidateHost(host);
                 res.Detail = ex.Message;
                 return res;
             }
@@ -247,7 +268,7 @@ namespace NetPulse.V6
             }
         }
 
-        private static string ReadHttpHeaders(SslStream ssl, int maxBytes)
+        private static string ReadHttpHeaders(SslStream ssl, int maxBytes, bool allowEarlyOkStatusExit)
         {
             byte[] buf = new byte[maxBytes];
             int total = 0;
@@ -257,6 +278,18 @@ namespace NetPulse.V6
                 if (n <= 0) break;
                 int start = Math.Max(0, total - 3);
                 total += n;
+                if (allowEarlyOkStatusExit && total >= 14)
+                {
+                    int nl = -1;
+                    for (int i = 0; i < total; i++) { if (buf[i] == '\n') { nl = i; break; } }
+                    if (nl >= 12)
+                    {
+                        string sl = Encoding.ASCII.GetString(buf, 0, nl).Trim();
+                        int code;
+                        if (TryParseHttpStatus(sl, out code) && (code == 200 || code == 204))
+                            return Encoding.ASCII.GetString(buf, 0, total);
+                    }
+                }
                 for (int i = start; i + 3 < total; i++)
                 {
                     if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n')
@@ -341,47 +374,100 @@ namespace NetPulse.V6
         private static ProbeResult ProbeDiscordVoiceUdp(string name, string[] endpoints)
         {
             var res = new ProbeResult { Name = name, Category = "Voice", LatencyMs = -1, ColdTotalMs = -1, TcpRttMs = -1 };
+            if (endpoints == null || endpoints.Length == 0) { res.Detail = "No endpoints"; return res; }
+            var cts = new System.Threading.CancellationTokenSource();
+            var done = new System.Threading.ManualResetEventSlim(false);
+            ProbeResult winner = null;
             string lastErr = "No UDP reply";
+            int remaining = endpoints.Length;
+            var tasks = new Task[endpoints.Length];
+            var tok = cts.Token;
+
             for (int i = 0; i < endpoints.Length; i++)
             {
+                int idx = i;
                 string epStr = endpoints[i];
-                int colon = epStr.LastIndexOf(':');
-                if (colon <= 0) continue;
-                string ipStr = epStr.Substring(0, colon);
-                int port;
-                if (!int.TryParse(epStr.Substring(colon + 1), out port)) continue;
-                int timeoutMs = i == 0 ? 1000 : 800;
-
-                try
+                tasks[i] = Task.Run(() =>
                 {
-                    using (var udp = new UdpClient())
+                    UdpClient udp = null;
+                    try
                     {
-                        udp.Client.ReceiveTimeout = timeoutMs;
-                        // Discord IP discovery 74-byte packet (Type=1, Length=70, SSRC=0x12345678).
-                        byte[] pkt = new byte[74];
-                        pkt[1] = 1; pkt[3] = 70; pkt[4] = 0x12; pkt[5] = 0x34; pkt[6] = 0x56; pkt[7] = 0x78;
-                        var sw = Stopwatch.StartNew();
-                        udp.Send(pkt, pkt.Length, ipStr, port);
-                        IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0);
-                        byte[] rx = udp.Receive(ref ep);
-                        sw.Stop();
-                        if (rx != null && rx.Length >= 74 && rx[1] == 2)
+                        if (idx > 0)
                         {
-                            int ms = Math.Max(1, (int)sw.ElapsedMilliseconds);
-                            res.Ok = true;
-                            res.LatencyMs = ms;
-                            res.ColdTotalMs = ms;
-                            res.TcpRttMs = ms;
-                            res.Detail = string.Format("{0} мс (UDP 74B · {1})", ms, epStr);
-                            return res;
+                            try { Task.Delay(idx * 150, tok).Wait(); } catch { return; }
                         }
-                        lastErr = "Invalid UDP reply";
+                        if (tok.IsCancellationRequested) return;
+                        int colon = epStr.LastIndexOf(':');
+                        if (colon <= 0) return;
+                        string ipStr = epStr.Substring(0, colon);
+                        int port;
+                        if (!int.TryParse(epStr.Substring(colon + 1), out port)) return;
+
+                        udp = new UdpClient();
+                        udp.Client.ReceiveTimeout = 900;
+                        using (tok.Register(() => { try { udp.Close(); } catch { } }))
+                        {
+                            // Discord IP discovery 74-byte packet (Type=1, Length=70, SSRC=0x12345678).
+                            byte[] pkt = new byte[74];
+                            pkt[1] = 1; pkt[3] = 70; pkt[4] = 0x12; pkt[5] = 0x34; pkt[6] = 0x56; pkt[7] = 0x78;
+                            var sw = Stopwatch.StartNew();
+                            udp.Send(pkt, pkt.Length, ipStr, port);
+                            IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+                            byte[] rx = udp.Receive(ref ep);
+                            sw.Stop();
+                            if (rx != null && rx.Length >= 74 && rx[1] == 2)
+                            {
+                                int ms = Math.Max(1, (int)sw.ElapsedMilliseconds);
+                                var ok = new ProbeResult
+                                {
+                                    Name = name,
+                                    Category = "Voice",
+                                    Ok = true,
+                                    LatencyMs = ms,
+                                    ColdTotalMs = ms,
+                                    TcpRttMs = ms,
+                                    Detail = string.Format("{0} мс (UDP 74B · {1})", ms, epStr)
+                                };
+                                if (System.Threading.Interlocked.CompareExchange(ref winner, ok, null) == null)
+                                {
+                                    try { cts.Cancel(); } catch { }
+                                    try { done.Set(); } catch { }
+                                }
+                            }
+                            else System.Threading.Interlocked.Exchange(ref lastErr, "Invalid UDP reply");
+                        }
                     }
-                }
-                catch (Exception ex) { lastErr = ex.Message; }
+                    catch (Exception ex)
+                    {
+                        if (!tok.IsCancellationRequested) System.Threading.Interlocked.Exchange(ref lastErr, ex.Message);
+                    }
+                    finally
+                    {
+                        try { udp?.Close(); } catch { }
+                        if (System.Threading.Interlocked.Decrement(ref remaining) == 0)
+                        {
+                            try { done.Set(); } catch { }
+                        }
+                    }
+                });
             }
-            res.Detail = lastErr;
-            return res;
+            try
+            {
+                done.Wait(1400);
+                try { cts.Cancel(); } catch { }
+                var win = System.Threading.Volatile.Read(ref winner);
+                if (win != null) return win;
+                res.Detail = System.Threading.Volatile.Read(ref lastErr);
+                return res;
+            }
+            finally
+            {
+                var _ = Task.WhenAll(tasks).ContinueWith(__ =>
+                {
+                    try { cts.Dispose(); } catch { }
+                    try { done.Dispose(); } catch { }
+                }, TaskScheduler.Default);
+            }
         }
 
         private static IPAddress ResolveSystemHost(string host)
@@ -403,18 +489,30 @@ namespace NetPulse.V6
 
         private static Tuple<int, int> MeasureIcmpStats(string ip)
         {
-            var rtts = new List<int>(3);
-            using (var ping = new Ping())
+            var tasks = new Task<int>[3];
+            for (int i = 0; i < 3; i++)
             {
-                for (int i = 0; i < 3; i++)
+                tasks[i] = Task.Run(() =>
                 {
                     try
                     {
-                        PingReply r = ping.Send(ip, 450);
-                        if (r != null && r.Status == IPStatus.Success) rtts.Add(Math.Max(1, (int)r.RoundtripTime));
+                        using (var ping = new Ping())
+                        {
+                            PingReply r = ping.Send(ip, 450);
+                            if (r != null && r.Status == IPStatus.Success)
+                                return Math.Max(1, (int)r.RoundtripTime);
+                        }
                     }
                     catch { }
-                }
+                    return 0;
+                });
+            }
+            try { Task.WaitAll(tasks, 700); } catch { }
+            var rtts = new List<int>(3);
+            for (int i = 0; i < tasks.Length; i++)
+            {
+                if (tasks[i].Status == TaskStatus.RanToCompletion && tasks[i].Result > 0)
+                    rtts.Add(tasks[i].Result);
             }
             if (rtts.Count == 0) return Tuple.Create(0, 0);
             int sum = 0, min = int.MaxValue, max = 0;

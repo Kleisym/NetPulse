@@ -30,6 +30,8 @@ namespace NetPulse.V6
             public int ConsecDrops;
             public int VerifiedWins;
             public long LastUsedTicks;
+            public long LastRotatedTicks;
+            public long PinnedCleanUntilTicks;
         }
 
         private sealed class QuicSubnetState
@@ -54,12 +56,13 @@ namespace NetPulse.V6
             TcpStrategyId.WhitelistSniPhantom
         };
 
-        // Empirically proven zero-fake winners on GGC (74.125.x.x); fake packets fail 100% on GGC.
+        // Empirically proven winners on local & external GGC nodes (zero L5 split-record, disorder_1_mid & badsum_disorder primary).
         public static readonly TcpStrategyId[] TcpGgcRotationOrder =
         {
+            TcpStrategyId.ColexitCleanDisorder,
+            TcpStrategyId.ColexitBadSumDisorder,
             TcpStrategyId.SeqOvlMicroDisorder,
-            TcpStrategyId.MultiDisorder6,
-            TcpStrategyId.SeqOvlSplit
+            TcpStrategyId.MultiDisorder6
         };
 
         private const int MaxEntries = 4096;
@@ -74,6 +77,7 @@ namespace NetPulse.V6
         private readonly ConcurrentDictionary<uint, TcpSubnetState> _tcpBySlash24 = new ConcurrentDictionary<uint, TcpSubnetState>();
         private readonly ConcurrentDictionary<uint, QuicSubnetState> _quicBySlash24 = new ConcurrentDictionary<uint, QuicSubnetState>();
         private readonly ConcurrentDictionary<uint, int> _serverHopsBySlash24 = new ConcurrentDictionary<uint, int>();
+        private int _serverHopsCount;
         private long _rotationsCount;
         private long _cutoffTtlRot;
 
@@ -119,16 +123,25 @@ namespace NetPulse.V6
             UpdateServerHopEstimateByKey(IpUtil.Slash24(dstIp), synAckTtl);
         }
 
+        private static readonly int[] TcpFakeTtlDeltas = { 3, 2, 4, 3, 5, 2 };
+        private static readonly int[] QuicCutoffTtlDeltas = { 3, 4, 2 };
+
         internal void UpdateServerHopEstimateByKey(uint s24Key, byte synAckTtl)
         {
             if (s24Key == 0 || synAckTtl == 0) return;
             int initTtl = synAckTtl <= 64 ? 64 : (synAckTtl <= 128 ? 128 : 255);
             int hops = initTtl - synAckTtl;
-            if (hops < 3 || hops > 40) return;
+            if (hops < 1 || hops > 40) return;
 
-            if (_serverHopsBySlash24.Count >= MaxEntries + 512 && !_serverHopsBySlash24.ContainsKey(s24Key))
+            int existing;
+            if (_serverHopsBySlash24.TryGetValue(s24Key, out existing))
+            {
+                if (existing != hops) _serverHopsBySlash24[s24Key] = hops;
                 return;
-            _serverHopsBySlash24[s24Key] = hops;
+            }
+            if (Volatile.Read(ref _serverHopsCount) >= MaxEntries + 512) return;
+            if (_serverHopsBySlash24.TryAdd(s24Key, hops))
+                Interlocked.Increment(ref _serverHopsCount);
         }
 
         internal void ForceCleanStrategyByKey(uint s24Key, TcpStrategyId cleanStrat)
@@ -147,6 +160,8 @@ namespace NetPulse.V6
                 st.Active = cleanStrat;
                 st.ConsecDrops = 0;
                 st.LastUsedTicks = now;
+                st.LastRotatedTicks = now;
+                st.PinnedCleanUntilTicks = now + TimeSpan.FromMinutes(60).Ticks;
                 if (wasFakeAtSeq && prev != cleanStrat)
                     Interlocked.Increment(ref _rotationsCount);
             }
@@ -161,7 +176,7 @@ namespace NetPulse.V6
         internal int EstimateServerHopsByKey(uint s24Key)
         {
             int h;
-            if (s24Key != 0 && _serverHopsBySlash24.TryGetValue(s24Key, out h) && h >= 3)
+            if (s24Key != 0 && _serverHopsBySlash24.TryGetValue(s24Key, out h) && h >= 1)
                 return h;
             return Math.Max(8, Topology.EstimatedTspuHop + 4);
         }
@@ -169,8 +184,7 @@ namespace NetPulse.V6
         private int ResolveFakeTtlByKey(uint s24Key, int attemptIndex)
         {
             int serverHops = EstimateServerHopsByKey(s24Key);
-            int[] deltas = { 3, 2, 4, 3, 5, 2 };
-            int delta = deltas[Math.Abs(attemptIndex % deltas.Length)];
+            int delta = TcpFakeTtlDeltas[Math.Abs(attemptIndex % TcpFakeTtlDeltas.Length)];
             int t = serverHops - delta;
             int upper = Math.Min(32, serverHops > 5 ? serverHops - 1 : 4);
             if (t < 4) t = 4;
@@ -182,7 +196,7 @@ namespace NetPulse.V6
         {
             if (dstIp == 0 || IpUtil.IsPrivateOrLoopback(dstIp))
             {
-                fakeTtl = ResolveFakeTtlByKey(0, attemptIndex);
+                fakeTtl = 10;
                 return TcpStrategyId.PlainPassthrough;
             }
             return SelectTcpStrategyByKey(IpUtil.Slash24(dstIp), mode, attemptIndex, out fakeTtl, IpUtil.IsGoogleVideoIp(dstIp));
@@ -190,32 +204,63 @@ namespace NetPulse.V6
 
         internal TcpStrategyId SelectTcpStrategyByKey(uint s24Key, BypassMode mode, int attemptIndex, out int fakeTtl, bool isGgc = false)
         {
-            fakeTtl = ResolveFakeTtlByKey(s24Key, attemptIndex);
+            fakeTtl = 10;
             if (s24Key == 0) return TcpStrategyId.PlainPassthrough;
             if (mode == BypassMode.Relay || mode == BypassMode.Gaming) return TcpStrategyId.PlainPassthrough;
-            if (mode == BypassMode.WhitelistSni) return TcpStrategyId.WhitelistSniPhantom;
+            if (mode == BypassMode.WhitelistSni)
+            {
+                fakeTtl = ResolveFakeTtlByKey(s24Key, attemptIndex);
+                return TcpStrategyId.WhitelistSniPhantom;
+            }
 
             TcpStrategyId[] order = isGgc ? TcpGgcRotationOrder : TcpRotationOrder;
-            long now = DateTime.UtcNow.Ticks;
+            TcpStrategyId chosen;
             TcpSubnetState st;
             if (_tcpBySlash24.TryGetValue(s24Key, out st) && st != null)
             {
                 TcpStrategyId effActive;
-                lock (st)
+                if (attemptIndex <= 0)
                 {
-                    st.LastUsedTicks = now;
+                    // Lock-free fast read of settled strategy (keep learned winning strategy without 30-min regression reset).
                     effActive = st.Active;
+                }
+                else
+                {
+                    long now = DateTime.UtcNow.Ticks;
+                    lock (st)
+                    {
+                        st.LastUsedTicks = now;
+                        effActive = st.Active;
+                    }
                 }
                 if (isGgc && Array.IndexOf(TcpGgcRotationOrder, effActive) < 0)
                     effActive = TcpGgcRotationOrder[0];
-                if (attemptIndex <= 0) return effActive;
-                int pos = Array.IndexOf(order, effActive);
-                if (pos < 0) pos = 0;
-                return order[(pos + attemptIndex) % order.Length];
+                if (attemptIndex <= 0)
+                {
+                    chosen = effActive;
+                }
+                else
+                {
+                    int pos = Array.IndexOf(order, effActive);
+                    if (pos < 0) pos = 0;
+                    chosen = order[(pos + attemptIndex) % order.Length];
+                }
+            }
+            else
+            {
+                chosen = attemptIndex <= 0 ? order[0] : order[attemptIndex % order.Length];
             }
 
-            if (attemptIndex <= 0) return order[0];
-            return order[attemptIndex % order.Length];
+            if (chosen != TcpStrategyId.HostFakeSplitBadAck &&
+                chosen != TcpStrategyId.SeqOvlMicroDisorder &&
+                chosen != TcpStrategyId.SeqOvlSplit &&
+                chosen != TcpStrategyId.MultiDisorder6 &&
+                chosen != TcpStrategyId.ColexitBadSumDisorder &&
+                chosen != TcpStrategyId.ColexitCleanDisorder)
+            {
+                fakeTtl = ResolveFakeTtlByKey(s24Key, attemptIndex);
+            }
+            return chosen;
         }
 
         public QuicStrategyId SelectQuicStrategy(uint dstIp, out int cutoffTtl)
@@ -253,9 +298,8 @@ namespace NetPulse.V6
         private int ResolveQuicCutoffTtlByKey(uint s24Key)
         {
             int serverHops = s24Key != 0 ? EstimateServerHopsByKey(s24Key) : 13;
-            int[] deltas = { 3, 4, 2 };
-            int idx = Math.Abs((int)(Interlocked.Read(ref _cutoffTtlRot) % deltas.Length));
-            int t = serverHops - deltas[idx];
+            int idx = Math.Abs((int)(Interlocked.Read(ref _cutoffTtlRot) % QuicCutoffTtlDeltas.Length));
+            int t = serverHops - QuicCutoffTtlDeltas[idx];
             if (t < 5) t = 5;
             if (t > 16) t = 16;
             return t;
@@ -272,8 +316,13 @@ namespace NetPulse.V6
             if (s24Key == 0) return;
             TcpStrategyId[] order = isGgc ? TcpGgcRotationOrder : TcpRotationOrder;
             long now = DateTime.UtcNow.Ticks;
-            TcpStrategyId initStrat = (isGgc && Array.IndexOf(TcpGgcRotationOrder, strat) < 0) ? TcpGgcRotationOrder[0] : strat;
-            TcpSubnetState st = _tcpBySlash24.GetOrAdd(s24Key, _ => new TcpSubnetState { Active = initStrat, LastUsedTicks = now });
+            TcpSubnetState st;
+            if (!_tcpBySlash24.TryGetValue(s24Key, out st) || st == null)
+            {
+                TcpStrategyId initStrat = (isGgc && Array.IndexOf(TcpGgcRotationOrder, strat) < 0) ? TcpGgcRotationOrder[0] : strat;
+                var created = new TcpSubnetState { Active = initStrat, LastUsedTicks = now };
+                st = _tcpBySlash24.GetOrAdd(s24Key, created);
+            }
             lock (st)
             {
                 st.LastUsedTicks = now;
@@ -285,6 +334,8 @@ namespace NetPulse.V6
                 }
                 else if (isShDrop && strat != TcpStrategyId.PlainPassthrough)
                 {
+                    // Ignore late drops from stale strategies so parallel flows never cascade a healthy /24.
+                    if (strat != st.Active) return;
                     st.ConsecDrops++;
                     int threshold = st.VerifiedWins > 0 ? RotateAfterConsecDropsLearned : RotateAfterConsecDrops;
                     if (st.ConsecDrops >= threshold)
@@ -292,6 +343,7 @@ namespace NetPulse.V6
                         st.ConsecDrops = 0;
                         int pos = Array.IndexOf(order, st.Active);
                         st.Active = order[(pos < 0 ? 0 : pos + 1) % order.Length];
+                        st.LastRotatedTicks = now;
                         Interlocked.Increment(ref _rotationsCount);
                     }
                 }
@@ -392,6 +444,7 @@ namespace NetPulse.V6
             _tcpBySlash24.Clear();
             _quicBySlash24.Clear();
             _serverHopsBySlash24.Clear();
+            Interlocked.Exchange(ref _serverHopsCount, 0);
             Interlocked.Exchange(ref _rotationsCount, 0);
             try { if (File.Exists(StatePath)) File.Delete(StatePath); } catch { }
         }
@@ -447,7 +500,7 @@ namespace NetPulse.V6
                             tVal = (int)st.Active;
                             wins = st.VerifiedWins;
                         }
-                        if (wins <= 0 || tVal < 1 || tVal > 8) continue;
+                        if (wins <= 0 || tVal < 1 || tVal > 10) continue;
                         if (!first) sb.Append(",\n");
                         first = false;
                         sb.AppendFormat(CultureInfo.InvariantCulture, "    {{\"s24\":{0},\"strat\":{1},\"wins\":{2}}}", kv.Key, tVal, wins);
@@ -505,26 +558,34 @@ namespace NetPulse.V6
                     // Ignore old v61-state.json strategies because v7.0 TcpStrategyId enum IDs changed.
                     if (isLegacy) return;
 
-                    long aliveExp = DateTime.UtcNow.Ticks + TimeSpan.FromMinutes(QuicAliveMinutes).Ticks;
+                    long nowTicks = DateTime.UtcNow.Ticks;
+                    bool tcpStateStale = updTicks > 0 && (nowTicks - updTicks) > TimeSpan.FromHours(24).Ticks;
+                    long aliveExp = nowTicks + TimeSpan.FromMinutes(QuicAliveMinutes).Ticks;
                     foreach (string obj in ExtractArrayObjects(json, "quic"))
                     {
                         uint s24 = (uint)ReadJsonLong(obj, "s24", 0);
                         int strat = ReadJsonInt(obj, "strat", 1);
                         int ok = ReadJsonInt(obj, "ok", 1);
                         if (s24 != 0 && strat >= 1 && strat <= 2)
-                            _quicBySlash24[s24] = new QuicSubnetState { Active = (QuicStrategyId)strat, Alive = true, OkCount = ok, AliveUntilTicks = aliveExp, LastUsedTicks = DateTime.UtcNow.Ticks };
+                            _quicBySlash24[s24] = new QuicSubnetState { Active = (QuicStrategyId)strat, Alive = true, OkCount = ok, AliveUntilTicks = aliveExp, LastUsedTicks = nowTicks };
                     }
-                    foreach (string obj in ExtractArrayObjects(json, "tcp"))
+                    if (!tcpStateStale)
                     {
-                        uint s24 = (uint)ReadJsonLong(obj, "s24", 0);
-                        int strat = ReadJsonInt(obj, "strat", 1);
-                        int wins = ReadJsonInt(obj, "wins", 1);
-                        if (s24 != 0 && strat >= 1 && strat <= 8)
+                        foreach (string obj in ExtractArrayObjects(json, "tcp"))
                         {
-                            TcpStrategyId active = (TcpStrategyId)strat;
-                            if (IpUtil.IsGoogleVideoIp(s24) && Array.IndexOf(TcpGgcRotationOrder, active) < 0)
-                                active = TcpGgcRotationOrder[0];
-                            _tcpBySlash24[s24] = new TcpSubnetState { Active = active, VerifiedWins = wins, LastUsedTicks = DateTime.UtcNow.Ticks };
+                            uint s24 = (uint)ReadJsonLong(obj, "s24", 0);
+                            int strat = ReadJsonInt(obj, "strat", 1);
+                            int wins = ReadJsonInt(obj, "wins", 1);
+                            if (s24 != 0 && strat >= 1 && strat <= 10)
+                            {
+                                TcpStrategyId active = (TcpStrategyId)strat;
+                                if (IpUtil.IsGoogleVideoIp(s24) &&
+                                    (Array.IndexOf(TcpGgcRotationOrder, active) < 0 ||
+                                     active == TcpStrategyId.SeqOvlMicroDisorder ||
+                                     active == TcpStrategyId.ColexitBadSumDisorder))
+                                    active = TcpGgcRotationOrder[0];
+                                _tcpBySlash24[s24] = new TcpSubnetState { Active = active, VerifiedWins = wins, LastUsedTicks = nowTicks, LastRotatedTicks = nowTicks };
+                            }
                         }
                     }
                 }
@@ -683,8 +744,11 @@ namespace NetPulse.V6
                 foreach (var kv in _serverHopsBySlash24)
                 {
                     int ig;
-                    if (_serverHopsBySlash24.TryRemove(kv.Key, out ig) && ++removed >= drop)
-                        break;
+                    if (_serverHopsBySlash24.TryRemove(kv.Key, out ig))
+                    {
+                        Interlocked.Decrement(ref _serverHopsCount);
+                        if (++removed >= drop) break;
+                    }
                 }
             }
         }

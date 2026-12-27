@@ -150,7 +150,7 @@ namespace NetPulse.V6
             _trayRenderer = new ObsidianTrayRenderer(_dpiScale);
             _trayMenu = new ContextMenuStrip { Renderer = _trayRenderer, ShowImageMargin = false, Font = _trayRenderer.RegularFont };
 
-            _trayHeaderItem = new ToolStripMenuItem("NetPulse QuantumCube") { Enabled = false, Font = _trayRenderer.SemiboldFont };
+            _trayHeaderItem = new ToolStripMenuItem("NetPulse HyperFlow") { Enabled = false, Font = _trayRenderer.SemiboldFont };
             _trayMenu.Items.Add(_trayHeaderItem);
             _trayMenu.Items.Add(new ToolStripSeparator());
             _trayMenu.Items.Add(new ToolStripMenuItem("Открыть куб", null, (s, e) => ShowAndFocus()));
@@ -266,14 +266,19 @@ namespace NetPulse.V6
 
         private void StartAnimLoopIfVisible()
         {
-            if (_exitingCleanly || IsDisposed || !Visible) return;
+            if (_exitingCleanly || IsDisposed || !Visible || WindowState == FormWindowState.Minimized) return;
+            _animTimer.Interval = 16;
             _lastAnimSw = Stopwatch.GetTimestamp();
             if (!_animTimer.Enabled) _animTimer.Start();
         }
 
         private void OnAnimTick(object sender, EventArgs e)
         {
-            if (IsDisposed || Disposing || !IsHandleCreated) { _animTimer.Stop(); return; }
+            if (IsDisposed || Disposing || !IsHandleCreated || !Visible || WindowState == FormWindowState.Minimized)
+            {
+                _animTimer.Stop();
+                return;
+            }
             long nowSw = Stopwatch.GetTimestamp();
             float dt = _lastAnimSw > 0 ? (float)((nowSw - _lastAnimSw) / (double)Stopwatch.Frequency) : 0.016f;
             _lastAnimSw = nowSw;
@@ -283,6 +288,14 @@ namespace NetPulse.V6
                 return;
             }
             RenderAndPush();
+            if (_phys.IsSettledIdle())
+            {
+                _animTimer.Stop();
+            }
+            else if (_animTimer.Interval != 16)
+            {
+                _animTimer.Interval = 16;
+            }
         }
 
         private void RenderAndPush()
@@ -330,6 +343,7 @@ namespace NetPulse.V6
             {
                 Capture = true;
                 _phys.BeginDrag();
+                StartAnimLoopIfVisible();
             }
         }
 
@@ -357,6 +371,7 @@ namespace NetPulse.V6
                     float dx = screenPt.X - _lastScreenPt.X;
                     float dy = screenPt.Y - _lastScreenPt.Y;
                     _phys.ApplyDragDelta(dx, dy);
+                    StartAnimLoopIfVisible();
                 }
                 _lastScreenPt = screenPt;
                 return;
@@ -408,6 +423,7 @@ namespace NetPulse.V6
                 _state.HoverAction = CubeHitAction.None;
                 _state.HoverDockTab = -1;
                 _state.HoverServiceRow = -1;
+                if (Visible && IsHandleCreated && !_animTimer.Enabled) RenderAndPush();
             }
         }
 
@@ -422,12 +438,14 @@ namespace NetPulse.V6
                 int total = (_snap != null && _snap.RecentLogs != null) ? _snap.RecentLogs.Count : 0;
                 _state.LogScrollOffset = Math.Max(0, Math.Min(Math.Max(0, total - 14), _state.LogScrollOffset + delta));
                 _renderer.InvalidateFace(3);
+                RenderAndPush();
                 return;
             }
             int dir = e.Delta > 0 ? -1 : 1;
             int next = (_phys.ActiveFace + dir + 6) % 6;
             _phys.SnapToFace(next);
             _renderer.InvalidateFace(next);
+            StartAnimLoopIfVisible();
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -480,6 +498,7 @@ namespace NetPulse.V6
             {
                 if (prevFace >= 0) _renderer.InvalidateFace(prevFace);
                 if (_state.HoverFace >= 0) _renderer.InvalidateFace(_state.HoverFace);
+                if (Visible && IsHandleCreated && !_animTimer.Enabled) RenderAndPush();
             }
         }
 
@@ -497,6 +516,7 @@ namespace NetPulse.V6
             {
                 _phys.ApplyClickRecoil(hit.U, hit.V);
                 _phys.AddRipple(hit.FaceIndex, hit.U, hit.V, hit.Action == CubeHitAction.ExitApp ? ObsidianTheme.Rose : accent);
+                StartAnimLoopIfVisible();
             }
 
             // Clicking a side face rotates it smoothly to the front!
@@ -745,7 +765,7 @@ namespace NetPulse.V6
             EngineSnapshot s = _snap ?? (_cb.GetSnapshot != null ? _cb.GetSnapshot() : null);
             if (s == null) return;
             var sb = new StringBuilder(1024);
-            sb.AppendLine("=== NetPulse v12.0 Colexit QuantumCube (" + s.Version + ") ===");
+            sb.AppendLine("=== NetPulse v14.5 Colexit HyperFlow (" + s.Version + ") ===");
             sb.AppendLine(string.Format("running={0} netBoost={1} vpn={2} iface={3} kernelUs={4:F1} sh={5} wins={6} qFallback={7} stalledReset={8} tgNat={9} tgPool={10} tgFo={11} dns={12}/{13} ram={14}/{15}MB",
                 s.Running, s.NetBoostActive, s.VpnSymbiosisActive ? s.VpnSymbiosisName : "no", s.ActiveDefaultInterface,
                 s.AvgKernelProcessUs, s.ServerHellosSeen, s.TotalWins, s.QuicTcpFallbacks, s.StalledGgcResets,
@@ -779,17 +799,18 @@ namespace NetPulse.V6
             _snap = snap;
             _state.Snapshot = snap;
 
+            bool dirty = force;
             int vst = VisualStateOf(snap);
             if (vst != _state.VisualState)
             {
                 _state.VisualState = vst;
                 _renderer.InvalidateAllFaces();
+                dirty = true;
             }
             _state.ProbesInFlight = snap.ProbesInFlight;
 
             if (snap.TotalWins > _lastWinsForPulse)
             {
-                if (_lastWinsForPulse > 0) _phys.PulseBoost = Math.Min(1f, _phys.PulseBoost + 0.6f);
                 _lastWinsForPulse = snap.TotalWins;
             }
 
@@ -798,19 +819,23 @@ namespace NetPulse.V6
             if (_minimizedToTray || !Visible) return;
 
             string srvSig = BuildServicesSig();
-            if (force || srvSig != _lastServiceSig) { _lastServiceSig = srvSig; _renderer.InvalidateFace(1); _renderer.InvalidateFace(0); }
+            if (force || srvSig != _lastServiceSig) { _lastServiceSig = srvSig; _renderer.InvalidateFace(1); _renderer.InvalidateFace(0); dirty = true; }
 
             string logSig = snap.RecentLogs != null ? (snap.RecentLogs.Count + "|" + (snap.RecentLogs.Count > 0 ? snap.RecentLogs[snap.RecentLogs.Count - 1] : "")) : "0";
-            if (force || logSig != _lastLogSig) { _lastLogSig = logSig; _renderer.InvalidateFace(3); }
+            if (force || logSig != _lastLogSig) { _lastLogSig = logSig; _renderer.InvalidateFace(3); dirty = true; }
 
-            string snapSig = string.Concat(snap.Running, "|", snap.TotalWins, "|", snap.AvgKernelProcessUs.ToString("F1"), "|",
+            string snapSig = string.Concat(snap.Running, "|", snap.TotalWins, "|", snap.TrackedFlows, "|", snap.AvgKernelProcessUs.ToString("F2"), "|",
                 snap.TgPoolReady, "|", snap.GgcRaceWins, "|", snap.WorkingSetMb, "|", snap.LearnedBlockedDomains != null ? snap.LearnedBlockedDomains.Count : 0);
             if (force || snapSig != _lastSnapSig)
             {
                 _lastSnapSig = snapSig;
+                _renderer.InvalidateFace(0);
                 _renderer.InvalidateFace(4);
                 _renderer.InvalidateFace(5);
+                dirty = true;
             }
+            if (dirty && !_animTimer.Enabled && Visible && IsHandleCreated && WindowState != FormWindowState.Minimized)
+                RenderAndPush();
         }
 
         private void ApplyProbes(EngineSnapshot snap)
@@ -885,7 +910,7 @@ namespace NetPulse.V6
                 _trayIcon.Icon = _statusIcons[st] ?? _statusIcons[0];
             }
             string status = st == 1 ? "Подключено" : (st == 2 ? "Симбиоз VPN" : (st == 3 ? "Пауза" : "Отключено"));
-            _trayIcon.Text = "NetPulse QuantumCube · " + status;
+            _trayIcon.Text = "NetPulse HyperFlow · " + status;
             _trayHeaderItem.Text = "NetPulse · " + status;
             _trayToggleItem.Text = snap.Running ? "Выключить" : "Включить";
             _trayCloseOthersItem.Visible = hasConflict;

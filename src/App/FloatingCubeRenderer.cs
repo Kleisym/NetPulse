@@ -500,6 +500,17 @@ namespace NetPulse.V6
             return true;
         }
 
+        public bool IsSettledIdle()
+        {
+            if (Dragging || Appearing || Disappearing || Snapping) return false;
+            if (Ripples.Count > 0 || PulseBoost > 0.005f) return false;
+            if (Math.Abs(RecoilX) >= 0.0005f || Math.Abs(RecoilY) >= 0.0005f) return false;
+            if (Math.Abs(RecoilVelX) >= 0.001f || Math.Abs(RecoilVelY) >= 0.001f) return false;
+            if (Math.Abs(ActiveFace - DockPillX) >= 0.002f) return false;
+            if (Math.Abs(Quatf.Dot(Orientation, TargetOrientation)) <= 0.99992f) return false;
+            return true;
+        }
+
         public Quatf EffectiveOrientation
         {
             get
@@ -544,6 +555,8 @@ namespace NetPulse.V6
         private readonly Font _badgeFont;
         private readonly Font _monoFont;
         private readonly Font _monoSmallFont;
+        private Font _dockTabFont;
+        private float _dockTabFontScale = -1f;
         private readonly StringFormat _leftMid;
         private readonly StringFormat _rightMid;
         private readonly StringFormat _centerMid;
@@ -571,7 +584,7 @@ namespace NetPulse.V6
             "Сразу скрывать куб",
             "Корневые NS · без чужих DNS",
             "Мгновенный сброс битого H3",
-            "TCPNoDelay · AckFreq=1",
+            "TCPNoDelay · AutoTune",
             "Auto-WSS DC2/DC4 NAT"
         };
 
@@ -629,23 +642,6 @@ namespace NetPulse.V6
             if (_disposed || targetBmp == null || phys == null || st == null) return;
             float s = Math.Max(0.75f, dpiScale);
 
-            // Redraw dirty face textures (Face 0 updates when power core animates or ripples run).
-            _faceDirty[0] = true;
-            for (int r = 0; r < phys.Ripples.Count; r++)
-            {
-                int fi = phys.Ripples[r].FaceIndex;
-                if (fi >= 0 && fi < 6) _faceDirty[fi] = true;
-            }
-            for (int i = 0; i < 6; i++)
-            {
-                if (_faceDirty[i])
-                {
-                    DrawFaceTexture(i, phys, st);
-                    CacheFacePixels(i);
-                    _faceDirty[i] = false;
-                }
-            }
-
             float opacity = Math.Max(0f, Math.Min(1f, phys.Opacity));
             if (opacity <= 0.005f)
             {
@@ -662,16 +658,36 @@ namespace NetPulse.V6
 
             var visible = new List<KeyValuePair<int, float>>(4);
             bool anyTilted = false;
+            bool face0Visible = false;
             for (int i = 0; i < 6; i++)
             {
                 Vec3f nw = q.Rotate(CubeLayout.Faces[i].Normal);
                 if (nw.Z > 0.015f)
                 {
                     visible.Add(new KeyValuePair<int, float>(i, nw.Z));
+                    if (i == 0) face0Visible = true;
                     if (nw.Z <= 0.996f) anyTilted = true;
                 }
             }
             visible.Sort((a, b) => a.Value.CompareTo(b.Value));
+
+            // Redraw dirty face textures (Face 0 only animates when visible and active or pulsing).
+            if (face0Visible && (st.VisualState > 0 || phys.PulseBoost > 0.005f))
+                _faceDirty[0] = true;
+            for (int r = 0; r < phys.Ripples.Count; r++)
+            {
+                int fi = phys.Ripples[r].FaceIndex;
+                if (fi >= 0 && fi < 6) _faceDirty[fi] = true;
+            }
+            for (int i = 0; i < 6; i++)
+            {
+                if (_faceDirty[i])
+                {
+                    DrawFaceTexture(i, phys, st);
+                    CacheFacePixels(i);
+                    _faceDirty[i] = false;
+                }
+            }
 
             using (Graphics g = Graphics.FromImage(targetBmp))
             {
@@ -1005,19 +1021,22 @@ namespace NetPulse.V6
                     g.DrawPath(ppen, pp);
             }
 
-            using (var tabFont = MakePxFont("Segoe UI Semibold", 10.6f * s, FontStyle.Bold))
+            if (_dockTabFont == null || Math.Abs(_dockTabFontScale - s) > 0.01f)
             {
-                for (int i = 0; i < 6; i++)
-                {
-                    RectangleF tr = CubeLayout.GetDockTabRect(i, s);
-                    bool act = (phys.ActiveFace == i);
-                    bool hov = (st.HoverDockTab == i);
-                    Color ink = act
-                        ? Color.FromArgb((int)(255 * opacity), 248, 250, 252)
-                        : (hov ? Color.FromArgb((int)(235 * opacity), 210, 214, 224) : Color.FromArgb((int)(175 * opacity), 148, 154, 168));
-                    using (var br = new SolidBrush(ink))
-                        g.DrawString(CubeLayout.Faces[i].DockLabel, tabFont, br, tr, _centerMid);
-                }
+                _dockTabFont?.Dispose();
+                _dockTabFont = MakePxFont("Segoe UI Semibold", 10.6f * s, FontStyle.Bold);
+                _dockTabFontScale = s;
+            }
+            for (int i = 0; i < 6; i++)
+            {
+                RectangleF tr = CubeLayout.GetDockTabRect(i, s);
+                bool act = (phys.ActiveFace == i);
+                bool hov = (st.HoverDockTab == i);
+                Color ink = act
+                    ? Color.FromArgb((int)(255 * opacity), 248, 250, 252)
+                    : (hov ? Color.FromArgb((int)(235 * opacity), 210, 214, 224) : Color.FromArgb((int)(175 * opacity), 148, 154, 168));
+                using (var br = new SolidBrush(ink))
+                    g.DrawString(CubeLayout.Faces[i].DockLabel, _dockTabFont, br, tr, _centerMid);
             }
         }
 
@@ -1179,7 +1198,9 @@ namespace NetPulse.V6
             EngineSnapshot s = st.Snapshot;
             string sub = (s == null || !s.Running)
                 ? "Нажмите на ядро · вращайте куб"
-                : string.Format("Colexit v12.0 · {0:F1} мкс · потоки {1}", s.AvgKernelProcessUs, s.TrackedFlows);
+                : (s.AvgKernelProcessUs < 1.0
+                    ? string.Format("Colexit v14.5 · {0:F2} мкс · потоки {1}", s.AvgKernelProcessUs, s.TrackedFlows)
+                    : string.Format("Colexit v14.5 · {0:F1} мкс · потоки {1}", s.AvgKernelProcessUs, s.TrackedFlows));
 
             using (var tbr = new SolidBrush(st.VisualState > 0 ? Color.FromArgb(248, 250, 252) : Color.FromArgb(182, 186, 196)))
                 g.DrawString(title, _heroFont, tbr, new RectangleF(16, 236, sz - 32, 28), _centerMid);
@@ -1375,7 +1396,7 @@ namespace NetPulse.V6
             if (learned == null || learned.Count == 0)
             {
                 using (var br = new SolidBrush(Color.FromArgb(132, 138, 152)))
-                    g.DrawString("Все сайты работают через Colexit v12.0\nбез эскалации.", _smallFont, br, new RectangleF(24, 164, sz - 48, 116), _centerMid);
+                    g.DrawString("Все сайты работают через Colexit v14.5\nбез эскалации.", _smallFont, br, new RectangleF(24, 164, sz - 48, 116), _centerMid);
             }
             else
             {
@@ -1580,6 +1601,8 @@ namespace NetPulse.V6
             _badgeFont?.Dispose();
             _monoFont?.Dispose();
             _monoSmallFont?.Dispose();
+            _dockTabFont?.Dispose();
+            _dockTabFont = null;
             _leftMid?.Dispose();
             _rightMid?.Dispose();
             _centerMid?.Dispose();
@@ -1676,8 +1699,27 @@ namespace NetPulse.V6
     {
         private readonly TextBox _box1;
         private readonly TextBox _box2;
+        private readonly List<Font> _ownedFonts = new List<Font>(6);
         public string Value1 { get; private set; }
         public string Value2 { get; private set; }
+
+        private Font TrackFont(string family, float size, FontStyle style = FontStyle.Regular)
+        {
+            var f = new Font(family, size, style);
+            _ownedFonts.Add(f);
+            return f;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                for (int i = 0; i < _ownedFonts.Count; i++)
+                    try { _ownedFonts[i].Dispose(); } catch { }
+                _ownedFonts.Clear();
+            }
+            base.Dispose(disposing);
+        }
 
         public CubeTextEditorDialog(string title, string label1, string val1, string label2, string val2, bool multiline)
         {
@@ -1698,7 +1740,7 @@ namespace NetPulse.V6
             {
                 Text = title, Left = 16, Top = 12, Width = Width - 32, Height = 24,
                 ForeColor = ObsidianTheme.TextPrimary,
-                Font = new Font("Segoe UI Semibold", 10.5f, FontStyle.Bold),
+                Font = TrackFont("Segoe UI Semibold", 10.5f, FontStyle.Bold),
                 BackColor = ObsidianTheme.Card
             };
             Controls.Add(hdr);
@@ -1707,7 +1749,7 @@ namespace NetPulse.V6
             {
                 Text = label1, Left = 16, Top = 42, Width = Width - 32, Height = 18,
                 ForeColor = ObsidianTheme.TextSecondary,
-                Font = new Font("Segoe UI", 8.5f),
+                Font = TrackFont("Segoe UI", 8.5f),
                 BackColor = ObsidianTheme.Card
             };
             Controls.Add(l1);
@@ -1721,7 +1763,7 @@ namespace NetPulse.V6
                     Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical,
                     Left = 16, Top = 62, Width = colW, Height = 216,
                     BackColor = ObsidianTheme.InputSurface, ForeColor = ObsidianTheme.TextPrimary,
-                    BorderStyle = BorderStyle.FixedSingle, Font = new Font("Consolas", 9f),
+                    BorderStyle = BorderStyle.FixedSingle, Font = TrackFont("Consolas", 9f),
                     Text = val1 ?? ""
                 };
                 Controls.Add(_box1);
@@ -1730,7 +1772,7 @@ namespace NetPulse.V6
                 {
                     Text = label2, Left = 28 + colW, Top = 42, Width = colW, Height = 18,
                     ForeColor = ObsidianTheme.TextSecondary,
-                    Font = new Font("Segoe UI", 8.5f),
+                    Font = TrackFont("Segoe UI", 8.5f),
                     BackColor = ObsidianTheme.Card
                 };
                 Controls.Add(l2);
@@ -1740,7 +1782,7 @@ namespace NetPulse.V6
                     Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical,
                     Left = 28 + colW, Top = 62, Width = colW, Height = 216,
                     BackColor = ObsidianTheme.InputSurface, ForeColor = ObsidianTheme.TextPrimary,
-                    BorderStyle = BorderStyle.FixedSingle, Font = new Font("Consolas", 9f),
+                    BorderStyle = BorderStyle.FixedSingle, Font = TrackFont("Consolas", 9f),
                     Text = val2 ?? ""
                 };
                 Controls.Add(_box2);
@@ -1751,7 +1793,7 @@ namespace NetPulse.V6
                 {
                     Left = 16, Top = 64, Width = Width - 32, Height = 26,
                     BackColor = ObsidianTheme.InputSurface, ForeColor = ObsidianTheme.TextPrimary,
-                    BorderStyle = BorderStyle.FixedSingle, Font = new Font("Consolas", 9.5f),
+                    BorderStyle = BorderStyle.FixedSingle, Font = TrackFont("Consolas", 9.5f),
                     Text = val1 ?? ""
                 };
                 Controls.Add(_box1);
@@ -1763,7 +1805,7 @@ namespace NetPulse.V6
                 Left = Width - 16 - 110 - 8 - 90, Top = Height - 44,
                 FlatStyle = FlatStyle.Flat, BackColor = ObsidianTheme.Emerald,
                 ForeColor = ObsidianTheme.DarkInk, Cursor = Cursors.Hand,
-                Font = new Font("Segoe UI Semibold", 9f, FontStyle.Bold)
+                Font = TrackFont("Segoe UI Semibold", 9f, FontStyle.Bold)
             };
             btnSave.FlatAppearance.BorderSize = 0;
             btnSave.Click += (s, e) =>
@@ -1781,7 +1823,7 @@ namespace NetPulse.V6
                 Left = Width - 16 - 90, Top = Height - 44,
                 FlatStyle = FlatStyle.Flat, BackColor = ObsidianTheme.Elevated,
                 ForeColor = ObsidianTheme.TextPrimary, Cursor = Cursors.Hand,
-                Font = new Font("Segoe UI", 9f)
+                Font = TrackFont("Segoe UI", 9f)
             };
             btnCancel.FlatAppearance.BorderColor = ObsidianTheme.BorderHover;
             btnCancel.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };

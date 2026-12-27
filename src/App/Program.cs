@@ -30,8 +30,8 @@ namespace NetPulse.V6
     {
         private const string SingleInstanceMutexName = @"Global\NetPulseV7SingleInstance";
         private const string FocusEventName = @"Global\NetPulseV7FocusEvent";
-        private const string AppVersion = "12.0.1.0";
-        private const string EngineTag = "Colexit v12.0 · QuantumCube";
+        private const string AppVersion = "14.5.0.0";
+        private const string EngineTag = "Colexit v14.5 · HyperFlow";
         private const int AttachParentProcess = -1;
 
         private static readonly string AppDataDir = Path.Combine(
@@ -68,10 +68,15 @@ namespace NetPulse.V6
         private static System.Threading.Timer _coexScanTimer;
         private static int _initialTab;
         private static int _conflictPaused;
+        private static int _conflictTicks;
+        private static int _coexScanRunning;
+        private static volatile bool _browserRestartHint = true;
+        private static volatile bool _browserRestartLatchedOff;
         private static EventWaitHandle _focusEvent;
         private static ManualResetEvent _stopWaitEvent;
         private static Thread _focusThread;
         private static Task _startupApexTask;
+        private static long _lastPostProbeApexCheckTicks;
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool AttachConsole(int dwProcessId);
@@ -135,13 +140,13 @@ namespace NetPulse.V6
                 _startUtc = DateTime.UtcNow;
                 _config = LoadConfig();
                 ApplyCliOverrides(_config, args);
-                // Unified single adaptive mode (Phantom-Core Nova handles RKN, whitelist SNI, games, and VPN symbiosis automatically).
+                // Unified single adaptive mode (Colexit HyperFlow handles RKN, whitelist SNI, games, and VPN symbiosis automatically).
                 _config.Mode = BypassMode.Auto;
                 IpUtil.SetCustomDomainRules(_config.CustomBypassDomains, _config.CustomExcludeDomains);
 
                 try { _config.AutoStart = NetTuner.IsWindowsAutoStartEnabled(); } catch { }
 
-                RingLog.AppendStartupLog("Starting NetPulse v12.0 Colexit QuantumCube (" + AppVersion + ", pid=" + Process.GetCurrentProcess().Id +
+                RingLog.AppendStartupLog("Starting NetPulse v14.5 Colexit HyperFlow (" + AppVersion + ", pid=" + Process.GetCurrentProcess().Id +
                     ", mode=" + _config.Mode + ", min=" + _config.StartMinimized + ")");
 
                 _bandit = new StrategyBandit();
@@ -170,9 +175,9 @@ namespace NetPulse.V6
                 StartFocusListener();
                 StartServices();
 
-                // Background coexistence scan (15s) and conflict auto-mutex guard (2.5s) off the UI thread.
+                // Background coexistence scan (45s) and conflict auto-mutex guard (2.5s) off the UI thread.
                 _coexistGuardTimer = new System.Threading.Timer(_ => CoexistenceGuardTick(), null, 1200, 2500);
-                _coexScanTimer = new System.Threading.Timer(_ => CoexistenceScanTick(), null, 2000, 15000);
+                _coexScanTimer = new System.Threading.Timer(_ => CoexistenceScanTick(), null, 2000, 45000);
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
@@ -369,6 +374,7 @@ namespace NetPulse.V6
             try { _running = _kernel.Start(); } catch (Exception ex) { _running = false; RingLog.Info("KernelEngine: " + ex.Message); }
 
             try { _dns.PreWarmTldsAsync(); } catch { }
+            try { _dns.PreWarmServiceZonesAsync(); } catch { }
             try { _dns.DetectPublicIspPrefixAsync(); } catch { }
             _startupApexTask = Task.Run(() =>
             {
@@ -379,7 +385,7 @@ namespace NetPulse.V6
                         _dns.EnsureFastHealthyEdge(ProbeService.InstagramProbeHost, 1000, out deadIp, out healthyIp) &&
                         deadIp != 0 && healthyIp != 0)
                     {
-                        _kernel.RegisterSynBlackholeEdgeRedirect(ProbeService.InstagramProbeHost, deadIp, healthyIp);
+                        _kernel.RegisterSynBlackholeEdgeRedirect(ProbeService.InstagramProbeHost, deadIp, healthyIp, true, true);
                     }
                 }
                 catch { }
@@ -399,7 +405,7 @@ namespace NetPulse.V6
                 }
             }
 
-            RingLog.Info(string.Format("Colexit v12.0 · QuantumCube {0} · Единый прозрачный режим (без прокси)",
+            RingLog.Info(string.Format("Colexit v14.5 · HyperFlow {0} · Единый прозрачный режим (без прокси)",
                 _running ? "активен" : "ожидание"));
         }
 
@@ -422,7 +428,7 @@ namespace NetPulse.V6
                         _conflictPaused = 1;
                         _kernel.SetL4Paused(true);
                     }
-                    RingLog.Info(_running ? "Защита включена (Colexit v12.0 · QuantumCube)" : "Запуск ядра не удался");
+                    RingLog.Info(_running ? "Защита включена (Colexit v14.5 · HyperFlow)" : "Запуск ядра не удался");
                 }
                 else
                 {
@@ -441,7 +447,7 @@ namespace NetPulse.V6
             _config.Mode = BypassMode.Auto;
             try { _kernel.UpdateMode(BypassMode.Auto); } catch { }
             SaveConfig(_config);
-            RingLog.Info("Единый авто-режим Colexit v12.0 · QuantumCube активен");
+            RingLog.Info("Единый авто-режим Colexit v14.5 · HyperFlow активен");
         }
 
         private static void SetNetBoost(bool enabled)
@@ -502,6 +508,7 @@ namespace NetPulse.V6
         {
             int selfPid = Process.GetCurrentProcess().Id;
             int count = 0;
+            DateTime nowUtc = DateTime.UtcNow;
             Process[] all;
             try { all = Process.GetProcesses(); } catch { return 0; }
             foreach (var p in all)
@@ -509,7 +516,17 @@ namespace NetPulse.V6
                 try
                 {
                     string n = p.ProcessName ?? "";
-                    if (p.Id != selfPid && n.StartsWith("NetPulse", StringComparison.OrdinalIgnoreCase)) count++;
+                    if (p.Id != selfPid && n.StartsWith("NetPulse", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool isShortLived = false;
+                        try
+                        {
+                            if ((nowUtc - p.StartTime.ToUniversalTime()).TotalMilliseconds < 1500.0)
+                                isShortLived = true;
+                        }
+                        catch { }
+                        if (!isShortLived) count++;
+                    }
                 }
                 catch { }
                 finally { try { p.Dispose(); } catch { } }
@@ -525,12 +542,17 @@ namespace NetPulse.V6
                 int others = CountOtherNetpulses();
                 if (others > 0)
                 {
-                    if (_running && Interlocked.CompareExchange(ref _conflictPaused, 1, 0) == 0 && _kernel != null)
+                    if (Interlocked.Increment(ref _conflictTicks) >= 2 &&
+                        _running && Interlocked.CompareExchange(ref _conflictPaused, 1, 0) == 0 && _kernel != null)
                         _kernel.SetL4Paused(true);
                 }
-                else if (Interlocked.CompareExchange(ref _conflictPaused, 0, 1) == 1)
+                else
                 {
-                    if (_running && _kernel != null) _kernel.SetL4Paused(false);
+                    Interlocked.Exchange(ref _conflictTicks, 0);
+                    if (Interlocked.CompareExchange(ref _conflictPaused, 0, 1) == 1)
+                    {
+                        if (_running && _kernel != null) _kernel.SetL4Paused(false);
+                    }
                 }
             }
             catch { }
@@ -539,6 +561,7 @@ namespace NetPulse.V6
         private static void CoexistenceScanTick()
         {
             if (Volatile.Read(ref _shutdownDone) != 0 || _tuner == null) return;
+            if (Interlocked.CompareExchange(ref _coexScanRunning, 1, 0) != 0) return;
             try
             {
                 var rep = _tuner.ScanCoexistence();
@@ -546,8 +569,16 @@ namespace NetPulse.V6
                 {
                     lock (_coexLock) _lastCoex = rep;
                 }
+                if (!_browserRestartLatchedOff)
+                {
+                    string restartBrowsers;
+                    bool hint = NetTuner.DetectRunningBrowserStartedBefore(_startUtc, out restartBrowsers);
+                    _browserRestartHint = hint;
+                    if (!hint) _browserRestartLatchedOff = true;
+                }
             }
             catch { }
+            finally { Interlocked.Exchange(ref _coexScanRunning, 0); }
         }
 
         private static CoexistenceReport GetLastCoexSnapshot()
@@ -595,7 +626,7 @@ namespace NetPulse.V6
             CoexistenceScanTick();
             if (count > 0)
             {
-                RingLog.Info("Закрыто других экземпляров NetPulse: " + count + " — трафик на v12.0");
+                RingLog.Info("Закрыто других экземпляров NetPulse: " + count + " — трафик на v14.5");
                 TriggerProbesAsync(false);
             }
             return count;
@@ -608,15 +639,13 @@ namespace NetPulse.V6
             {
                 try
                 {
-                    if (allowRetry && _startupApexTask != null)
-                    {
-                        try { _startupApexTask.Wait(3500); } catch { }
-                    }
-                    bool anyFail = RunProbePassOnce();
+                    if (allowRetry && Volatile.Read(ref _shutdownDone) == 0)
+                        Thread.Sleep(350);
+                    bool anyFail = RunProbePassOnce(allowRetry);
                     if (allowRetry && anyFail && Volatile.Read(ref _shutdownDone) == 0)
                     {
-                        Thread.Sleep(8000);
-                        if (Volatile.Read(ref _shutdownDone) == 0) RunProbePassOnce();
+                        Thread.Sleep(2000);
+                        if (Volatile.Read(ref _shutdownDone) == 0) RunProbePassOnce(false);
                     }
                 }
                 finally
@@ -626,27 +655,53 @@ namespace NetPulse.V6
             });
         }
 
-        private static bool RunProbePassOnce()
+        private static bool RunProbePassOnce(bool waitStartupApex = false)
         {
             try
             {
                 string gName, gIp;
                 int gPing, gJit;
-                var res = _probes.RunAllProbes(out gName, out gIp, out gPing, out gJit);
+                var res = _probes.RunAllProbes(out gName, out gIp, out gPing, out gJit, waitStartupApex ? _startupApexTask : null);
                 ProbeResult igRes;
-                if (res != null && res.TryGetValue("Instagram", out igRes) && (igRes == null || !igRes.Ok) &&
-                    _running && _dns != null && _kernel != null)
+                if (res != null && res.TryGetValue("Instagram", out igRes) && _running && _dns != null && _kernel != null)
                 {
                     try
                     {
                         uint deadIp, healthyIp;
-                        if (_dns.EnsureFastHealthyEdge(ProbeService.InstagramProbeHost, 1000, out deadIp, out healthyIp) &&
-                            deadIp != 0 && healthyIp != 0)
+                        if (igRes == null || !igRes.Ok)
                         {
-                            _kernel.RegisterSynBlackholeEdgeRedirect(ProbeService.InstagramProbeHost, deadIp, healthyIp);
+                            if (_dns.EnsureFastHealthyEdge(ProbeService.InstagramProbeHost, 1000, out deadIp, out healthyIp) &&
+                                deadIp != 0 && healthyIp != 0)
+                            {
+                                _kernel.RegisterSynBlackholeEdgeRedirect(ProbeService.InstagramProbeHost, deadIp, healthyIp, true, true);
+                            }
+                            ProbeResult igRetry = _probes.ProbeInstagramOnce();
+                            if (igRetry != null) res["Instagram"] = igRetry;
                         }
-                        ProbeResult igRetry = _probes.ProbeInstagramOnce();
-                        if (igRetry != null) res["Instagram"] = igRetry;
+                        else
+                        {
+                            // Keep seeded healthy Instagram edge fresh asynchronously (60s atomic cooldown).
+                            long nowApexTicks = DateTime.UtcNow.Ticks;
+                            long prevApexTicks = Interlocked.Read(ref _lastPostProbeApexCheckTicks);
+                            if (nowApexTicks - prevApexTicks >= TimeSpan.FromSeconds(60).Ticks &&
+                                Interlocked.CompareExchange(ref _lastPostProbeApexCheckTicks, nowApexTicks, prevApexTicks) == prevApexTicks)
+                            {
+                                Task.Run(() =>
+                                {
+                                    try
+                                    {
+                                        uint dIp, hIp;
+                                        if (_running && _dns != null && _kernel != null &&
+                                            _dns.EnsureFastHealthyEdge(ProbeService.InstagramProbeHost, 1000, out dIp, out hIp) &&
+                                            dIp != 0 && hIp != 0)
+                                        {
+                                            _kernel.RegisterSynBlackholeEdgeRedirect(ProbeService.InstagramProbeHost, dIp, hIp, true, true);
+                                        }
+                                    }
+                                    catch { }
+                                });
+                            }
+                        }
                     }
                     catch { }
                 }
@@ -676,9 +731,6 @@ namespace NetPulse.V6
         private static EngineSnapshot BuildSnapshot()
         {
             var topo = _bandit != null ? _bandit.Topology : new IspTopology();
-            string restartBrowsers;
-            bool browserRestartHint = false;
-            try { browserRestartHint = NetTuner.DetectRunningBrowserStartedBefore(_startUtc, out restartBrowsers); } catch { }
             var snap = new EngineSnapshot
             {
                 Running = _running,
@@ -686,7 +738,7 @@ namespace NetPulse.V6
                 EngineModeTag = EngineTag,
                 NetBoostActive = _tuner != null && _tuner.IsApplied,
                 BrowserGuardActive = _tuner != null && _tuner.IsBrowserGuardApplied,
-                BrowserRestartHint = browserRestartHint,
+                BrowserRestartHint = _browserRestartHint,
                 Mode = _config.Mode,
                 SocksPort = _config.SocksPort,
                 HttpPort = _config.HttpPort,
@@ -806,7 +858,7 @@ namespace NetPulse.V6
                 }
                 catch { }
             }
-            Console.Error.WriteLine("Status unavailable (NetPulse v12.0 not running)");
+            Console.Error.WriteLine("Status unavailable (NetPulse v14.5 not running)");
             return 1;
         }
 

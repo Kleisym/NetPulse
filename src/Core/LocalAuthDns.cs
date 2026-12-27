@@ -21,11 +21,20 @@ namespace NetPulse.V6
             public IPAddress[] Addresses;
             public uint TtlSeconds;
             public long ExpiresUtcTicks;
+            public long HardExpiresUtcTicks;
             public long LastUsedUtcTicks;
+            public int Refreshing;
             public bool IsFailed;
             public bool IsAuthNx;
             public bool IsNoData;
             public bool IsRescued;
+        }
+
+        private sealed class NsHealth
+        {
+            public double EwmaMs = 80.0;
+            public long CooldownUntilSw;
+            public int ConsecFails;
         }
 
         private sealed class NsEntry
@@ -93,7 +102,7 @@ namespace NetPulse.V6
         // EU EDNS0 Client Subnet sent ONLY directly to authoritative nameservers during Stage-2 GeoDNS-ECS rescue
         // (never to third-party DNS resolvers) to unblock RU GeoDNS blackholes like 0.0.0.1 and dangling CNAMEs.
         internal static readonly byte[] GeoRescueEcsPrefix = new byte[] { 83, 0, 0 };     // Warsaw EU (~70ms Meta/CF)
-        private static readonly byte[] DeGeoRescueEcsPrefix = new byte[] { 83, 0, 0 };
+        private static readonly byte[] DeGeoRescueEcsPrefix = new byte[] { 77, 0, 0 };      // Frankfurt DE distinct EU prefix
         private static readonly byte[] SeGeoRescueEcsPrefix = new byte[] { 81, 224, 0 };  // Stockholm backup (~80ms Meta)
 
         private const int MaxCacheEntries = 1024;
@@ -102,11 +111,33 @@ namespace NetPulse.V6
         private const int MaxHops = 10;
         private const int MinSuccessTtlSec = 120;
         private const int MaxSuccessTtlSec = 300;
+        private const int SwrHardTtlMin = 30;
+        private const int SwrWireTtlSec = 15;
+        private const int EcsZoneTtlSec = 1800;
+        private const int UdpDegradedSec = 300;
+        private const int NsCooldownSec = 30;
         private const int RealNxTtlSec = 60;
-        private const int FailCooldownSec = 10;
+        private const int FailCooldownSec = 3;
         private const int UdpHopBudgetMs = 180;
         private const int TcpHopBudgetMs = 550;
         private const short OwnSocketTtl = 117;
+
+        private static readonly string[] WarmTlds = { "com", "net", "org", "uk", "ai", "io", "gg", "tv", "me", "co", "be", "app", "dev" };
+        private static readonly string[] WarmServiceZones =
+        {
+            "rbxcdn.com", "cloudfront.net", "instagram.com", "googlevideo.com", "youtube.com",
+            "fbcdn.net", "ytimg.com", "ggpht.com", "googleapis.com",
+            "discord.com", "discord.gg", "telegram.org",
+            "x.com", "twimg.com", "soundcloud.com", "roblox.com"
+        };
+
+        private sealed class SingleflightResult
+        {
+            public IPAddress[] Ips;
+            public bool AuthNx;
+            public bool IsNoData;
+            public uint RemTtl;
+        }
 
         private readonly ConcurrentDictionary<string, CacheEntry> _cache =
             new ConcurrentDictionary<string, CacheEntry>(StringComparer.OrdinalIgnoreCase);
@@ -116,8 +147,14 @@ namespace NetPulse.V6
             new ConcurrentDictionary<string, NsEntry>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, NsEntry> _nsIps =
             new ConcurrentDictionary<string, NsEntry>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<IPAddress, NsHealth> _nsHealth =
+            new ConcurrentDictionary<IPAddress, NsHealth>();
+        private readonly ConcurrentDictionary<string, long> _ecsRequiredZones =
+            new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<ushort, long> _ownUdpPorts =
             new ConcurrentDictionary<ushort, long>();
+        private readonly ConcurrentDictionary<string, Task<SingleflightResult>> _inFlight =
+            new ConcurrentDictionary<string, Task<SingleflightResult>>(StringComparer.OrdinalIgnoreCase);
 
         private readonly RNGCryptoServiceProvider _rng = new RNGCryptoServiceProvider();
         private readonly object _rngLock = new object();
@@ -129,7 +166,79 @@ namespace NetPulse.V6
         private int _evictingNx;
         private int _pruningPorts;
         private int _preWarmed;
+        private int _serviceZonesWarmed;
+        private int _udpConsecFails;
+        private long _udp53DegradedUntilSw;
+        private long _lastTldRefreshSw;
+        private int _tldRefreshing;
         private bool _disposed;
+
+        public LocalAuthDns()
+        {
+            long seedExp = Stopwatch.GetTimestamp() + EcsZoneTtlSec * Stopwatch.Frequency;
+            _ecsRequiredZones["rbxcdn.com"] = seedExp;
+            _ecsRequiredZones["workbuddy.ai"] = seedExp;
+        }
+
+        internal static bool IsGoogleOrYouTubeCdnHost(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            return IpUtil.IsGoogleVideoHost(host) ||
+                   IpUtil.IsAsciiHostSuffix(host, "youtube.com") ||
+                   IpUtil.IsAsciiHostSuffix(host, "ytimg.com") ||
+                   IpUtil.IsAsciiHostSuffix(host, "ggpht.com") ||
+                   IpUtil.IsAsciiHostSuffix(host, "googleapis.com");
+        }
+
+        public void RefreshTldsIfStaleAsync()
+        {
+            if (_disposed) return;
+            long nowSw = Stopwatch.GetTimestamp();
+            long prevSw = Interlocked.Read(ref _lastTldRefreshSw);
+            if (prevSw > 0 && ((nowSw - prevSw) * 1000L / Stopwatch.Frequency) < 300000L)
+                return;
+            if (Interlocked.CompareExchange(ref _tldRefreshing, 1, 0) != 0) return;
+            Interlocked.Exchange(ref _lastTldRefreshSw, nowSw);
+
+            Task.Run(() =>
+            {
+                try
+                {
+                    long refreshCutoff = DateTime.UtcNow.Ticks + TimeSpan.FromMinutes(15).Ticks;
+                    var stale = new List<string>(WarmTlds.Length);
+                    for (int i = 0; i < WarmTlds.Length; i++)
+                    {
+                        NsEntry e;
+                        if (!_zoneNs.TryGetValue(WarmTlds[i], out e) || e == null || e.ExpiresUtcTicks <= refreshCutoff)
+                            stale.Add("a." + WarmTlds[i]);
+                    }
+                    if (stale.Count == 0) return;
+                    var tasks = new Task[stale.Count];
+                    for (int i = 0; i < stale.Count; i++)
+                    {
+                        string tldHost = stale[i];
+                        tasks[i] = Task.Run(() =>
+                        {
+                            if (_disposed) return;
+                            try
+                            {
+                                long deadlineSw = Stopwatch.GetTimestamp() + (long)(1200 * (Stopwatch.Frequency / 1000.0));
+                                bool pref = Volatile.Read(ref _udp53DegradedUntilSw) > Stopwatch.GetTimestamp();
+                                ParsedDns msg = QueryHop(RootServers, tldHost, 1, null, deadlineSw, ref pref);
+                                if (msg != null && !string.IsNullOrEmpty(msg.DelegatedZone) && msg.NsNames.Count > 0)
+                                    CollectReferralServers(msg, msg.DelegatedZone, deadlineSw, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase), ref pref);
+                            }
+                            catch { }
+                        });
+                    }
+                    try { Task.WaitAll(tasks, 1800); } catch { }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _tldRefreshing, 0);
+                }
+            });
+        }
 
         public long RescuedCount { get { return Interlocked.Read(ref _rescuedCount); } }
         public int CacheCount { get { return _cache.Count; } }
@@ -143,11 +252,10 @@ namespace NetPulse.V6
             if (Interlocked.Exchange(ref _preWarmed, 1) != 0) return;
             System.Threading.Tasks.Task.Run(() =>
             {
-                string[] tlds = { "a.com", "a.net", "a.org", "a.ai", "a.io", "a.gg", "a.tv", "a.me", "a.co" };
-                var tasks = new Task[tlds.Length];
-                for (int i = 0; i < tlds.Length; i++)
+                var tasks = new Task[WarmTlds.Length];
+                for (int i = 0; i < WarmTlds.Length; i++)
                 {
-                    string tldHost = tlds[i];
+                    string tldHost = "a." + WarmTlds[i];
                     tasks[i] = Task.Run(() =>
                     {
                         if (_disposed) return;
@@ -158,7 +266,7 @@ namespace NetPulse.V6
                             IPAddress[] servers = DeepestCachedZone(tldHost, out zone);
                             if (zone == ".")
                             {
-                                bool pref = false;
+                                bool pref = Volatile.Read(ref _udp53DegradedUntilSw) > Stopwatch.GetTimestamp();
                                 ParsedDns msg = QueryHop(servers, tldHost, 1, null, deadlineSw, ref pref);
                                 if (msg != null && !string.IsNullOrEmpty(msg.DelegatedZone) && msg.NsNames.Count > 0)
                                     CollectReferralServers(msg, msg.DelegatedZone, deadlineSw, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase), ref pref);
@@ -168,6 +276,43 @@ namespace NetPulse.V6
                     });
                 }
                 try { Task.WaitAll(tasks, 1500); } catch { }
+            });
+        }
+
+        /// <summary>
+        /// Pre-warms authoritative NS referrals (_zoneNs/_nsIps ONLY — never populates _cache)
+        /// for core service zones so cold GeoDNS rescues skip both Root and TLD hops.
+        /// </summary>
+        public void PreWarmServiceZonesAsync()
+        {
+            if (Interlocked.Exchange(ref _serviceZonesWarmed, 1) != 0) return;
+            Task.Run(() =>
+            {
+                using (var gate = new SemaphoreSlim(6, 6))
+                {
+                    var tasks = new Task[WarmServiceZones.Length];
+                    for (int i = 0; i < WarmServiceZones.Length; i++)
+                    {
+                        string zoneHost = WarmServiceZones[i];
+                        tasks[i] = Task.Run(() =>
+                        {
+                            if (_disposed) return;
+                            if (!gate.Wait(2000)) return;
+                            try
+                            {
+                                if (_disposed) return;
+                                long dl = Stopwatch.GetTimestamp() + (long)(1600 * (Stopwatch.Frequency / 1000.0));
+                                bool pref = Volatile.Read(ref _udp53DegradedUntilSw) > Stopwatch.GetTimestamp();
+                                uint igTtl; bool igNx, igNoData;
+                                WalkIterative(zoneHost, 1, dl, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                                    out igTtl, out igNx, out igNoData, ref pref, null);
+                            }
+                            catch { }
+                            finally { try { gate.Release(); } catch { } }
+                        });
+                    }
+                    try { Task.WaitAll(tasks, 4000); } catch { }
+                }
             });
         }
 
@@ -219,7 +364,11 @@ namespace NetPulse.V6
             _realNxCache.Clear();
             _zoneNs.Clear();
             _nsIps.Clear();
+            _nsHealth.Clear();
+            _ecsRequiredZones.Clear();
             _ownUdpPorts.Clear();
+            Volatile.Write(ref _udpConsecFails, 0);
+            Interlocked.Exchange(ref _udp53DegradedUntilSw, 0);
         }
 
         public void Dispose()
@@ -523,6 +672,54 @@ namespace NetPulse.V6
             return true;
         }
 
+        public bool TryParseQueryAnyTypeFast(byte[] buf, int off, int len, out ushort txId, out string host, out ushort qtype)
+        {
+            txId = 0;
+            host = "";
+            qtype = 0;
+            if (buf == null || len < 17 || off < 0 || off + len > buf.Length) return false;
+            if ((buf[off + 2] & 0x80) != 0) return false;
+            ushort qdCount = IpUtil.ToUInt16Be(buf, off + 4);
+            if (qdCount == 0) return false;
+
+            int end = off + len;
+            int pos = off + 12;
+            string qname;
+            if (!TryReadName(buf, off, end, ref pos, out qname) || pos + 4 > end) return false;
+            ushort qt = IpUtil.ToUInt16Be(buf, pos);
+            string norm = NormalizeHost(qname);
+            if (norm.Length == 0 || IpUtil.IsPureDomesticOrSkipForDesync(norm)) return false;
+
+            txId = IpUtil.ToUInt16Be(buf, off);
+            host = norm;
+            qtype = qt;
+            return true;
+        }
+
+        public static byte[] BuildEmptyNoErrorReplyWire(byte[] queryBuf, int qOff, int qLen, uint ttlSec = 60)
+        {
+            if (queryBuf == null || qLen < 17 || qOff < 0 || qOff + qLen > queryBuf.Length) return null;
+            int pos = qOff + 12;
+            int end = qOff + qLen;
+            while (pos < end)
+            {
+                int l = queryBuf[pos++];
+                if (l == 0) break;
+                if (l > 63 || pos + l > end) return null;
+                pos += l;
+            }
+            if (pos + 4 > end) return null;
+            int qWireLen = (pos + 4) - qOff;
+            byte[] reply = new byte[qWireLen];
+            Buffer.BlockCopy(queryBuf, qOff, reply, 0, qWireLen);
+            reply[2] = 0x81; reply[3] = 0x80; // QR=1 RD=1 RA=1 NOERROR
+            reply[4] = 0; reply[5] = 1;       // QD=1
+            reply[6] = 0; reply[7] = 0;       // AN=0
+            reply[8] = 0; reply[9] = 0;       // NS=0
+            reply[10] = 0; reply[11] = 0;     // AR=0
+            return reply;
+        }
+
         /// <summary>
         /// Builds an immediate 0ms cached DNS reply wire for an outbound A/AAAA query if present
         /// and positive in the authoritative cache, optionally stripping blackholed IPv4 siblings
@@ -538,9 +735,16 @@ namespace NetPulse.V6
             long now = DateTime.UtcNow.Ticks;
             CacheEntry cached;
             if (!_cache.TryGetValue(host + ":" + qtype, out cached) || cached == null ||
-                cached.ExpiresUtcTicks <= now || cached.IsFailed || !cached.IsRescued ||
+                cached.IsFailed || !cached.IsRescued ||
                 cached.Addresses == null || cached.Addresses.Length == 0)
                 return false;
+
+            bool isStale = cached.ExpiresUtcTicks <= now;
+            if (isStale)
+            {
+                if (cached.HardExpiresUtcTicks <= now) return false;
+                TriggerBackgroundSwrRefresh(host + ":" + qtype, host, qtype, true, cached);
+            }
 
             Interlocked.Exchange(ref cached.LastUsedUtcTicks, now);
             IPAddress[] finalIps = cached.Addresses;
@@ -560,12 +764,35 @@ namespace NetPulse.V6
                     finalIps = healthy.ToArray();
             }
 
-            long rem = (cached.ExpiresUtcTicks - now) / TimeSpan.TicksPerSecond;
-            uint remTtl = (uint)Math.Max(1L, Math.Min(MaxSuccessTtlSec, rem));
+            uint remTtl;
+            if (isStale)
+            {
+                remTtl = SwrWireTtlSec;
+            }
+            else
+            {
+                long rem = (cached.ExpiresUtcTicks - now) / TimeSpan.TicksPerSecond;
+                remTtl = (uint)Math.Max(1L, Math.Min(MaxSuccessTtlSec, rem));
+            }
             byte[] qCopy = new byte[len];
             Buffer.BlockCopy(queryBuf, off, qCopy, 0, len);
             replyWire = BuildIpReplyWire(qCopy, qCopy.Length, txId, qtype, finalIps, remTtl);
             return replyWire != null;
+        }
+
+        private void TriggerBackgroundSwrRefresh(string key, string host, ushort qtype, bool markRescued, CacheEntry entry)
+        {
+            if (_disposed || entry == null) return;
+            if (Interlocked.CompareExchange(ref entry.Refreshing, 1, 0) != 0) return;
+            Task.Run(() =>
+            {
+                try
+                {
+                    if (!_disposed) ExecuteAuthoritativeWalk(key, host, qtype, 2200, markRescued);
+                }
+                catch { }
+                finally { Interlocked.Exchange(ref entry.Refreshing, 0); }
+            });
         }
 
         /// <summary>
@@ -643,7 +870,7 @@ namespace NetPulse.V6
         {
             string norm = NormalizeHost(host);
             if (norm.Length == 0 || ips == null || ips.Length == 0) return;
-            uint safeTtl = Math.Max((uint)MinSuccessTtlSec, Math.Min(900u, ttlSec));
+            uint safeTtl = Math.Max((uint)MinSuccessTtlSec, Math.Min(1800u, ttlSec));
             long now = DateTime.UtcNow.Ticks;
             if (_cache.Count >= MaxCacheEntries) EvictOldestQuarter(_cache, e => e != null ? e.LastUsedUtcTicks : 0L);
             _cache[norm + ":1"] = new CacheEntry
@@ -651,6 +878,7 @@ namespace NetPulse.V6
                 Addresses = ips,
                 TtlSeconds = safeTtl,
                 ExpiresUtcTicks = now + TimeSpan.FromSeconds(safeTtl).Ticks,
+                HardExpiresUtcTicks = now + TimeSpan.FromMinutes(SwrHardTtlMin).Ticks,
                 LastUsedUtcTicks = now,
                 IsFailed = false,
                 IsAuthNx = false,
@@ -672,7 +900,8 @@ namespace NetPulse.V6
         {
             string normBlocked = NormalizeHost(host);
             if (normBlocked.Length == 0) return false;
-            if (IpUtil.IsBypassDirectRuDomain(normBlocked) ||
+            if (IsGoogleOrYouTubeCdnHost(normBlocked) ||
+                IpUtil.IsBypassDirectRuDomain(normBlocked) ||
                 IpUtil.IsVpnOrProxyInfrastructureHost(normBlocked) ||
                 IpUtil.IsAntiCheatDomain(normBlocked) ||
                 IpUtil.IsPkiOrStrictHttpHost(normBlocked))
@@ -717,51 +946,100 @@ namespace NetPulse.V6
                 }
             };
 
-            // 1. OS DNS for apexHost (e.g. instagram.com -> 57.144.x.34 in <5ms)
-            try { addCands(Dns.GetHostAddresses(apexHost)); } catch { }
-
-            // 2. Un-hijacked TCP:53 + Warsaw EU ECS (83.0.0) on blockedHost (yields ~70ms EU edge)
-            try
+            // 1. Run OS DNS + all 3 un-hijacked TCP:53 authoritative walks in parallel!
+            object candLock = new object();
+            var tasks = new Task[4];
+            tasks[0] = Task.Run(() =>
             {
-                uint igTtl; bool igNx, igNoData;
-                bool preferTcp = true;
-                long dl = Stopwatch.GetTimestamp() + (long)(2200 * (Stopwatch.Frequency / 1000.0));
-                IPAddress[] authBlockedPl = WalkIterative(
-                    normBlocked, 1, dl, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-                    out igTtl, out igNx, out igNoData, ref preferTcp, GeoRescueEcsPrefix);
-                addCands(authBlockedPl);
-            }
-            catch { }
-
-            // 3. Un-hijacked TCP:53 + Stockholm EU ECS (81.224.0) backup on blockedHost (~80ms edge)
-            try
+                try
+                {
+                    var ips = Dns.GetHostAddresses(apexHost);
+                    lock (candLock) addCands(ips);
+                }
+                catch { }
+            });
+            tasks[1] = Task.Run(() =>
             {
-                uint igTtl; bool igNx, igNoData;
-                bool preferTcp = true;
-                long dl = Stopwatch.GetTimestamp() + (long)(1800 * (Stopwatch.Frequency / 1000.0));
-                IPAddress[] authBlockedSe = WalkIterative(
-                    normBlocked, 1, dl, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-                    out igTtl, out igNx, out igNoData, ref preferTcp, SeGeoRescueEcsPrefix);
-                addCands(authBlockedSe);
-            }
-            catch { }
-
-            // 4. Un-hijacked TCP:53 + Warsaw EU ECS on apexHost
-            try
+                try
+                {
+                    uint igTtl; bool igNx, igNoData;
+                    bool preferTcp = true;
+                    long dl = Stopwatch.GetTimestamp() + (long)(2200 * (Stopwatch.Frequency / 1000.0));
+                    IPAddress[] authBlockedPl = WalkIterative(
+                        normBlocked, 1, dl, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                        out igTtl, out igNx, out igNoData, ref preferTcp, GeoRescueEcsPrefix);
+                    lock (candLock) addCands(authBlockedPl);
+                }
+                catch { }
+            });
+            tasks[2] = Task.Run(() =>
             {
-                uint igTtl; bool igNx, igNoData;
-                bool preferTcp = true;
-                long dl = Stopwatch.GetTimestamp() + (long)(2200 * (Stopwatch.Frequency / 1000.0));
-                IPAddress[] authApex = WalkIterative(
-                    apexHost, 1, dl, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-                    out igTtl, out igNx, out igNoData, ref preferTcp, DeGeoRescueEcsPrefix);
-                addCands(authApex);
-            }
-            catch { }
+                try
+                {
+                    uint igTtl; bool igNx, igNoData;
+                    bool preferTcp = true;
+                    long dl = Stopwatch.GetTimestamp() + (long)(1800 * (Stopwatch.Frequency / 1000.0));
+                    IPAddress[] authBlockedSe = WalkIterative(
+                        normBlocked, 1, dl, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                        out igTtl, out igNx, out igNoData, ref preferTcp, SeGeoRescueEcsPrefix);
+                    lock (candLock) addCands(authBlockedSe);
+                }
+                catch { }
+            });
+            tasks[3] = Task.Run(() =>
+            {
+                try
+                {
+                    uint igTtl; bool igNx, igNoData;
+                    bool preferTcp = true;
+                    long dl = Stopwatch.GetTimestamp() + (long)(2200 * (Stopwatch.Frequency / 1000.0));
+                    IPAddress[] authApex = WalkIterative(
+                        apexHost, 1, dl, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                        out igTtl, out igNx, out igNoData, ref preferTcp, DeGeoRescueEcsPrefix);
+                    lock (candLock) addCands(authApex);
+                }
+                catch { }
+            });
+            try { Task.WaitAll(tasks, 2400); } catch { }
 
-            List<IPAddress> sorted = SortCandidatesByTcpRtt(cands, 450);
+            List<IPAddress> sorted;
+            lock (candLock) sorted = SortCandidatesByTcpRtt(new List<IPAddress>(cands), 450);
             int tried = 0;
-            for (int i = 0; i < sorted.Count && tried < 4; i++)
+            if (sorted.Count >= 2)
+            {
+                var t0 = Task.Run(() => VerifyTlsEdgeMatchesHost(sorted[0], normBlocked, 1600));
+                var t1 = Task.Run(() => VerifyTlsEdgeMatchesHost(sorted[1], normBlocked, 1600));
+                int first = Task.WaitAny(new Task[] { t0, t1 }, 1800);
+                if (first == 0 && t0.Status == TaskStatus.RanToCompletion && t0.Result)
+                {
+                    healthyEdgeIp = sorted[0];
+                    SeedRescuedHost(normBlocked, new[] { healthyEdgeIp }, 900);
+                    Interlocked.Increment(ref _rescuedCount);
+                    return true;
+                }
+                if (first == 1 && t1.Status == TaskStatus.RanToCompletion && t1.Result)
+                {
+                    // Prefer lowest-RTT sorted[0] if it confirms within 350ms
+                    try { t0.Wait(350); } catch { }
+                    healthyEdgeIp = (t0.Status == TaskStatus.RanToCompletion && t0.Result) ? sorted[0] : sorted[1];
+                    SeedRescuedHost(normBlocked, new[] { healthyEdgeIp }, 900);
+                    Interlocked.Increment(ref _rescuedCount);
+                    return true;
+                }
+                // Wait for the remaining task of the pair
+                Task<bool> rem = (first == 0) ? t1 : t0;
+                IPAddress remIp = (first == 0) ? sorted[1] : sorted[0];
+                try { rem.Wait(1200); } catch { }
+                if (rem.Status == TaskStatus.RanToCompletion && rem.Result)
+                {
+                    healthyEdgeIp = remIp;
+                    SeedRescuedHost(normBlocked, new[] { healthyEdgeIp }, 900);
+                    Interlocked.Increment(ref _rescuedCount);
+                    return true;
+                }
+                tried = 2;
+            }
+            for (int i = tried; i < sorted.Count && tried < 4; i++)
             {
                 IPAddress cand = sorted[i];
                 tried++;
@@ -1057,6 +1335,39 @@ namespace NetPulse.V6
             if (!TryGetParentApexHost(norm, out apexHost)) return false;
 
             IPAddress firstV4 = null;
+            CacheEntry cachedEntry;
+            if (_cache.TryGetValue(norm + ":1", out cachedEntry) && cachedEntry != null &&
+                cachedEntry.HardExpiresUtcTicks > DateTime.UtcNow.Ticks &&
+                cachedEntry.Addresses != null && cachedEntry.Addresses.Length > 0)
+            {
+                for (int i = 0; i < cachedEntry.Addresses.Length; i++)
+                {
+                    IPAddress ci = cachedEntry.Addresses[i];
+                    if (ci == null || ci.AddressFamily != AddressFamily.InterNetwork) continue;
+                    try
+                    {
+                        using (var sc = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                        {
+                            sc.Ttl = OwnSocketTtl;
+                            sc.NoDelay = true;
+                            var swC = Stopwatch.StartNew();
+                            var arC = sc.BeginConnect(ci, 443, null, null);
+                            try
+                            {
+                                if (arC.AsyncWaitHandle.WaitOne(85, false))
+                                {
+                                    sc.EndConnect(arC);
+                                    swC.Stop();
+                                    if (swC.ElapsedMilliseconds <= 85)
+                                        return false;
+                                }
+                            }
+                            finally { try { arC.AsyncWaitHandle.Close(); } catch { } }
+                        }
+                    }
+                    catch { }
+                }
+            }
             try
             {
                 IPAddress[] sysIps = Dns.GetHostAddresses(norm);
@@ -1091,20 +1402,45 @@ namespace NetPulse.V6
 
             bool synOk = false;
             long synRttMs = long.MaxValue;
+            Task<IPAddress> specTask = null;
             try
             {
                 using (var s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
                 {
                     s.Ttl = OwnSocketTtl;
                     s.NoDelay = true;
+                    int totalTimeout = Math.Max(500, synTimeoutMs);
+                    int specWait = Math.Min(350, totalTimeout);
                     var sw = Stopwatch.StartNew();
                     var ar = s.BeginConnect(firstV4, 443, null, null);
-                    if (ar.AsyncWaitHandle.WaitOne(Math.Max(500, synTimeoutMs), false))
+                    try
                     {
-                        s.EndConnect(ar);
-                        sw.Stop();
-                        synRttMs = Math.Max(1L, sw.ElapsedMilliseconds);
-                        synOk = true;
+                        if (ar.AsyncWaitHandle.WaitOne(specWait, false))
+                        {
+                            s.EndConnect(ar);
+                            sw.Stop();
+                            synRttMs = Math.Max(1L, sw.ElapsedMilliseconds);
+                            synOk = true;
+                        }
+                        else if (totalTimeout > specWait)
+                        {
+                            specTask = Task.Run(() =>
+                            {
+                                IPAddress h;
+                                return TryDiscoverHealthyApexEdge(norm, ipBe, out h) ? h : null;
+                            });
+                            if (ar.AsyncWaitHandle.WaitOne(totalTimeout - specWait, false))
+                            {
+                                s.EndConnect(ar);
+                                sw.Stop();
+                                synRttMs = Math.Max(1L, sw.ElapsedMilliseconds);
+                                synOk = true;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        try { ar.AsyncWaitHandle.Close(); } catch { }
                     }
                 }
             }
@@ -1112,9 +1448,16 @@ namespace NetPulse.V6
 
             if (!synOk)
             {
-                IPAddress healthy;
-                if (!TryDiscoverHealthyApexEdge(norm, ipBe, out healthy) || healthy == null)
-                    return false;
+                IPAddress healthy = null;
+                if (specTask != null)
+                {
+                    try { if (specTask.Wait(2800)) healthy = specTask.Result; } catch { }
+                }
+                if (healthy == null)
+                {
+                    if (!TryDiscoverHealthyApexEdge(norm, ipBe, out healthy) || healthy == null)
+                        return false;
+                }
                 byte[] hb = healthy.GetAddressBytes();
                 if (hb.Length != 4) return false;
                 deadIpBe = ipBe;
@@ -1126,8 +1469,11 @@ namespace NetPulse.V6
             // in the 0ms DNS cache if the current IP is slower than 78ms so OS TTL rotation never hits a dead POP.
             if (synRttMs > 78)
             {
-                IPAddress faster;
-                TryDiscoverHealthyApexEdge(norm, 0, out faster);
+                if (specTask == null)
+                {
+                    IPAddress faster;
+                    TryDiscoverHealthyApexEdge(norm, 0, out faster);
+                }
             }
             return false;
         }
@@ -1142,6 +1488,39 @@ namespace NetPulse.V6
             if (!TryGetParentApexHost(norm, out apexHost)) return false;
 
             IPAddress firstV4 = null;
+            CacheEntry cachedEntry;
+            if (_cache.TryGetValue(norm + ":1", out cachedEntry) && cachedEntry != null &&
+                cachedEntry.HardExpiresUtcTicks > DateTime.UtcNow.Ticks &&
+                cachedEntry.Addresses != null && cachedEntry.Addresses.Length > 0)
+            {
+                for (int i = 0; i < cachedEntry.Addresses.Length; i++)
+                {
+                    IPAddress ci = cachedEntry.Addresses[i];
+                    if (ci == null || ci.AddressFamily != AddressFamily.InterNetwork) continue;
+                    try
+                    {
+                        using (var sc = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                        {
+                            sc.Ttl = OwnSocketTtl;
+                            sc.NoDelay = true;
+                            var swC = Stopwatch.StartNew();
+                            var arC = sc.BeginConnect(ci, 443, null, null);
+                            try
+                            {
+                                if (arC.AsyncWaitHandle.WaitOne(85, false))
+                                {
+                                    sc.EndConnect(arC);
+                                    swC.Stop();
+                                    if (swC.ElapsedMilliseconds <= 85)
+                                        return false;
+                                }
+                            }
+                            finally { try { arC.AsyncWaitHandle.Close(); } catch { } }
+                        }
+                    }
+                    catch { }
+                }
+            }
             try
             {
                 IPAddress[] sysIps = Dns.GetHostAddresses(norm);
@@ -1595,25 +1974,115 @@ namespace NetPulse.V6
                     remTtl = (uint)Math.Max(1L, Math.Min(MaxSuccessTtlSec, rem));
                     return cached.IsFailed ? new IPAddress[0] : cached.Addresses;
                 }
+                if (cached.HardExpiresUtcTicks > now && !cached.IsFailed && cached.Addresses != null && cached.Addresses.Length > 0)
+                {
+                    Interlocked.Exchange(ref cached.LastUsedUtcTicks, now);
+                    if (markRescued) cached.IsRescued = true;
+                    remTtl = SwrWireTtlSec;
+                    TriggerBackgroundSwrRefresh(key, host, qtype, markRescued || cached.IsRescued, cached);
+                    return cached.Addresses;
+                }
                 CacheEntry ig;
                 _cache.TryRemove(key, out ig);
             }
 
             int budgetMs = Math.Max(400, Math.Min(timeoutMs, 5000));
+            Task<SingleflightResult> flightTask = null;
+            bool isLeader = false;
+            while (true)
+            {
+                if (_inFlight.TryGetValue(key, out flightTask) && flightTask != null)
+                    break;
+                var created = new Task<SingleflightResult>(() => ExecuteAuthoritativeWalk(key, host, qtype, budgetMs, markRescued));
+                if (_inFlight.TryAdd(key, created))
+                {
+                    flightTask = created;
+                    isLeader = true;
+                    break;
+                }
+            }
+
+            SingleflightResult sfRes;
+            if (isLeader)
+            {
+                try
+                {
+                    flightTask.RunSynchronously(TaskScheduler.Default);
+                }
+                finally
+                {
+                    Task<SingleflightResult> igFlight;
+                    _inFlight.TryRemove(key, out igFlight);
+                }
+                sfRes = flightTask.Status == TaskStatus.RanToCompletion ? flightTask.Result : null;
+            }
+            else
+            {
+                try
+                {
+                    flightTask.Wait(budgetMs + 200);
+                }
+                catch { }
+                sfRes = flightTask.Status == TaskStatus.RanToCompletion ? flightTask.Result : null;
+            }
+
+            if (sfRes == null) return new IPAddress[0];
+            authNx = sfRes.AuthNx;
+            isNoData = sfRes.IsNoData;
+            remTtl = sfRes.RemTtl;
+            if (markRescued && !sfRes.AuthNx && sfRes.Ips != null && sfRes.Ips.Length > 0)
+            {
+                CacheEntry ce;
+                if (_cache.TryGetValue(key, out ce) && ce != null && !ce.IsFailed) ce.IsRescued = true;
+            }
+            return sfRes.Ips ?? new IPAddress[0];
+        }
+
+        private static string GetZone2(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return "";
+            int lastDot = host.LastIndexOf('.');
+            if (lastDot <= 0) return host;
+            int prevDot = host.LastIndexOf('.', lastDot - 1);
+            return prevDot >= 0 ? host.Substring(prevDot + 1) : host;
+        }
+
+        internal bool IsEcsZoneCachedForTest(string host)
+        {
+            string z = GetZone2(NormalizeHost(host));
+            long exp;
+            return z.Length > 0 && _ecsRequiredZones.TryGetValue(z, out exp) && exp > Stopwatch.GetTimestamp();
+        }
+
+        internal void RecordEcsZoneForTest(string host)
+        {
+            string z = GetZone2(NormalizeHost(host));
+            if (z.Length > 0 && !IsGoogleOrYouTubeCdnHost(z))
+                _ecsRequiredZones[z] = Stopwatch.GetTimestamp() + EcsZoneTtlSec * Stopwatch.Frequency;
+        }
+
+        private SingleflightResult ExecuteAuthoritativeWalk(string key, string host, ushort qtype, int budgetMs, bool markRescued)
+        {
             long deadlineSw = Stopwatch.GetTimestamp() + (long)(budgetMs * (Stopwatch.Frequency / 1000.0));
             uint minTtl;
             bool walkAuthNx;
             bool walkNoData;
-            bool preferTcp = false;
+            bool walkCnameChased;
+            bool preferTcp = Volatile.Read(ref _udp53DegradedUntilSw) > Stopwatch.GetTimestamp();
+            bool ecsEligible = qtype == 1 && !IsGoogleOrYouTubeCdnHost(host) && !IpUtil.IsBypassDirectRuDomain(host);
+            string zone2 = ecsEligible ? GetZone2(host) : "";
+            long ecsExp;
+            bool skipStage1 = ecsEligible && zone2.Length > 0 &&
+                              _ecsRequiredZones.TryGetValue(zone2, out ecsExp) && ecsExp > Stopwatch.GetTimestamp();
+
             IPAddress[] ips = WalkIterative(
                 host, qtype, deadlineSw, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-                out minTtl, out walkAuthNx, out walkNoData, ref preferTcp, null);
+                out minTtl, out walkAuthNx, out walkNoData, out walkCnameChased, ref preferTcp, skipStage1 ? GeoRescueEcsPrefix : null);
 
             // Stage-2 Colexit GeoDNS-ECS Rescue: if the domain's own authoritative NS returned a RU GeoDNS
-            // blackhole (e.g. 0.0.0.1 or dangling CNAME), re-query the SAME authoritative NS with EU ECS.
-            if ((ips == null || ips.Length == 0) && !walkAuthNx && qtype == 1 &&
-                !IpUtil.IsGoogleVideoHost(host) && !IpUtil.IsAsciiHostSuffix(host, "youtube.com") &&
-                !IpUtil.IsBypassDirectRuDomain(host) &&
+            // blackhole (e.g. 0.0.0.1 or dangling CNAME NXDOMAIN), re-query the SAME authoritative NS with EU ECS.
+            bool allowStage2Nx = !walkAuthNx || (walkCnameChased && IpUtil.IsTargetBlockedDomain(host));
+            if (!skipStage1 && (ips == null || ips.Length == 0) && allowStage2Nx && ecsEligible &&
                 RemainingMs(deadlineSw) > 450)
             {
                 uint ecsTtl;
@@ -1627,6 +2096,8 @@ namespace NetPulse.V6
                     ips = ecsIps;
                     minTtl = ecsTtl;
                     walkNoData = false;
+                    if (zone2.Length > 0)
+                        _ecsRequiredZones[zone2] = Stopwatch.GetTimestamp() + EcsZoneTtlSec * Stopwatch.Frequency;
                 }
                 else
                 {
@@ -1635,29 +2106,27 @@ namespace NetPulse.V6
                 }
             }
 
-            authNx = walkAuthNx;
-            isNoData = walkNoData;
-            remTtl = ClampTtl(minTtl);
+            uint remTtl = ClampTtl(minTtl);
 
             if (walkAuthNx)
             {
                 StoreRealNx(host, qtype);
                 StoreCache(key, null, RealNxTtlSec, true, false);
-                return new IPAddress[0];
+                return new SingleflightResult { Ips = new IPAddress[0], AuthNx = true, IsNoData = false, RemTtl = remTtl };
             }
             if (ips != null && ips.Length > 0)
             {
                 StoreCache(key, ips, remTtl, false, false, markRescued);
-                return ips;
+                return new SingleflightResult { Ips = ips, AuthNx = false, IsNoData = false, RemTtl = remTtl };
             }
             if (qtype == 28 && walkNoData)
             {
                 StoreCache(key, null, remTtl, false, true);
-                return new IPAddress[0];
+                return new SingleflightResult { Ips = new IPAddress[0], AuthNx = false, IsNoData = true, RemTtl = remTtl };
             }
 
             StoreCache(key, null, FailCooldownSec, false, false);
-            return new IPAddress[0];
+            return new SingleflightResult { Ips = new IPAddress[0], AuthNx = false, IsNoData = false, RemTtl = remTtl };
         }
 
         private bool IsPoisonedOrSinkhole(ParsedDns resp, string host)
@@ -1750,9 +2219,18 @@ namespace NetPulse.V6
             string startHost, ushort qtype, long deadlineSw, int depth,
             HashSet<string> active, out uint outTtl, out bool authNx, out bool isNoData, ref bool preferTcp, byte[] ecsOverride = null)
         {
+            bool igCname;
+            return WalkIterative(startHost, qtype, deadlineSw, depth, active, out outTtl, out authNx, out isNoData, out igCname, ref preferTcp, ecsOverride);
+        }
+
+        private IPAddress[] WalkIterative(
+            string startHost, ushort qtype, long deadlineSw, int depth,
+            HashSet<string> active, out uint outTtl, out bool authNx, out bool isNoData, out bool cnameChased, ref bool preferTcp, byte[] ecsOverride = null)
+        {
             outTtl = MinSuccessTtlSec;
             authNx = false;
             isNoData = false;
+            cnameChased = false;
             if (depth > MaxHops || !active.Add(startHost + ":" + qtype)) return null;
             try
             {
@@ -1788,6 +2266,7 @@ namespace NetPulse.V6
                     if (!preferTcp && IsForgedUdpRootOrTldAnswer(zone, target, msg.AnCount))
                     {
                         preferTcp = true;
+                        MarkUdpDegraded();
                         msg = QueryHop(servers, target, qtype, hopEcs, deadlineSw, ref preferTcp);
                         if (msg == null) return null;
                     }
@@ -1814,6 +2293,7 @@ namespace NetPulse.V6
                         }
                         if (!string.IsNullOrEmpty(terminalCname) && ++cnameHops <= 5)
                         {
+                            cnameChased = true;
                             target = terminalCname;
                             servers = DeepestCachedZone(target, out zone);
                             sendRealEcs = qtype == 1 && Volatile.Read(ref _localIspSlash24) != null &&
@@ -1864,19 +2344,20 @@ namespace NetPulse.V6
                 List<IPAddress> glue;
                 if (msg.GlueV4.TryGetValue(ns, out glue) && glue != null)
                 {
-                    bool anyGlue = false;
+                    List<IPAddress> cleanGlue = null;
                     for (int k = 0; k < glue.Count; k++)
                     {
-                        if (!IsSinkholeIp(glue[k]) && seen.Add(glue[k]))
+                        if (!IsSinkholeIp(glue[k]))
                         {
-                            found.Add(glue[k]);
-                            anyGlue = true;
+                            if (cleanGlue == null) cleanGlue = new List<IPAddress>(glue.Count);
+                            cleanGlue.Add(glue[k]);
+                            if (seen.Add(glue[k])) found.Add(glue[k]);
                         }
                     }
-                    if (anyGlue)
+                    if (cleanGlue != null && cleanGlue.Count > 0)
                     {
                         resolvedNs.Add(ns);
-                        StoreNs(_nsIps, ns, glue.ToArray(), now);
+                        StoreNs(_nsIps, ns, cleanGlue.ToArray(), now);
                     }
                     continue;
                 }
@@ -1894,22 +2375,73 @@ namespace NetPulse.V6
 
             bool needSubResolve = (found.Count == 0 && depth < 3) ||
                                   (found.Count > 0 && AllSameSlash16(found) && depth < 2 && orderedNs.Count > 1);
-            if (needSubResolve)
+            if (needSubResolve && RemainingMs(deadlineSw) > 150)
             {
-                for (int i = 0; i < orderedNs.Count && found.Count < 4 && RemainingMs(deadlineSw) > 150; i++)
+                var subNames = new List<string>(3);
+                for (int i = 0; i < orderedNs.Count && subNames.Count < 3; i++)
                 {
                     string ns = orderedNs[i];
                     if (resolvedNs.Contains(ns) || IpUtil.IsAsciiHostSuffix(ns, zone)) continue;
-                    uint igTtl;
-                    bool igNx, igNoData;
-                    IPAddress[] sub = WalkIterative(ns, 1, deadlineSw, depth + 1, active, out igTtl, out igNx, out igNoData, ref preferTcp, null);
-                    if (sub != null && sub.Length > 0)
+                    subNames.Add(ns);
+                }
+                if (subNames.Count > 0)
+                {
+                    bool localPreferTcp = preferTcp;
+                    object mergeLock = new object();
+                    var subTasks = new Task[subNames.Count];
+                    for (int i = 0; i < subNames.Count; i++)
                     {
-                        resolvedNs.Add(ns);
-                        StoreNs(_nsIps, ns, sub, DateTime.UtcNow.Ticks);
-                        for (int k = 0; k < sub.Length; k++)
+                        string ns = subNames[i];
+                        var branchActive = new HashSet<string>(active, StringComparer.OrdinalIgnoreCase);
+                        subTasks[i] = Task.Run(() =>
                         {
-                            if (!IsSinkholeIp(sub[k]) && seen.Add(sub[k])) found.Add(sub[k]);
+                            try
+                            {
+                                uint igTtl;
+                                bool igNx, igNoData;
+                                bool pTcp = localPreferTcp;
+                                IPAddress[] sub = WalkIterative(ns, 1, deadlineSw, depth + 1, branchActive, out igTtl, out igNx, out igNoData, ref pTcp, null);
+                                if (sub != null && sub.Length > 0)
+                                {
+                                    StoreNs(_nsIps, ns, sub, DateTime.UtcNow.Ticks);
+                                    lock (mergeLock)
+                                    {
+                                        resolvedNs.Add(ns);
+                                        for (int k = 0; k < sub.Length; k++)
+                                        {
+                                            if (!IsSinkholeIp(sub[k]) && seen.Add(sub[k])) found.Add(sub[k]);
+                                        }
+                                    }
+                                }
+                            }
+                            catch { }
+                        });
+                    }
+                    int waitMs = Math.Max(100, RemainingMs(deadlineSw));
+                    long endSw = Stopwatch.GetTimestamp() + (long)(waitMs * (Stopwatch.Frequency / 1000.0));
+                    var pending = new List<Task>(subTasks);
+                    long firstFoundSw = 0;
+                    while (pending.Count > 0)
+                    {
+                        long remTicks = endSw - Stopwatch.GetTimestamp();
+                        int sliceMs = (int)(remTicks * 1000L / Stopwatch.Frequency);
+                        if (firstFoundSw > 0)
+                        {
+                            int graceLeft = 150 - (int)((Stopwatch.GetTimestamp() - firstFoundSw) * 1000L / Stopwatch.Frequency);
+                            if (graceLeft <= 0) break;
+                            if (graceLeft < sliceMs) sliceMs = graceLeft;
+                        }
+                        if (sliceMs <= 0) break;
+                        int doneIdx;
+                        try { doneIdx = Task.WaitAny(pending.ToArray(), sliceMs); }
+                        catch { break; }
+                        if (doneIdx < 0) break;
+                        pending.RemoveAt(doneIdx);
+                        lock (mergeLock)
+                        {
+                            if (found.Count >= 2 && !AllSameSlash16(found)) break;
+                            if (found.Count >= 1 && firstFoundSw == 0)
+                                firstFoundSw = Stopwatch.GetTimestamp();
                         }
                     }
                 }
@@ -1940,27 +2472,96 @@ namespace NetPulse.V6
             return RootServers;
         }
 
+        private void MarkUdpDegraded()
+        {
+            Interlocked.Exchange(ref _udp53DegradedUntilSw, Stopwatch.GetTimestamp() + UdpDegradedSec * Stopwatch.Frequency);
+        }
+
+        private void RecordNsOutcome(IPAddress srv, bool ok, long rttMs)
+        {
+            if (srv == null) return;
+            NsHealth h;
+            if (!_nsHealth.TryGetValue(srv, out h))
+                h = _nsHealth.GetOrAdd(srv, _ => new NsHealth());
+            lock (h)
+            {
+                if (ok)
+                {
+                    double clamped = Math.Max(1.0, Math.Min(2000.0, rttMs));
+                    h.EwmaMs = h.EwmaMs * 0.7 + clamped * 0.3;
+                    h.ConsecFails = 0;
+                    h.CooldownUntilSw = 0;
+                }
+                else
+                {
+                    h.ConsecFails++;
+                    if (h.ConsecFails >= 2)
+                        h.CooldownUntilSw = Stopwatch.GetTimestamp() + NsCooldownSec * Stopwatch.Frequency;
+                }
+            }
+        }
+
+        private IPAddress[] OrderServersForHop(IPAddress[] servers)
+        {
+            if (servers == null || servers.Length <= 1) return servers;
+            long nowSw = Stopwatch.GetTimestamp();
+            var ranked = new List<IPAddress>(servers);
+            ranked.Sort((a, b) =>
+            {
+                NsHealth ha, hb;
+                bool aCool = _nsHealth.TryGetValue(a, out ha) && ha.CooldownUntilSw > nowSw;
+                bool bCool = _nsHealth.TryGetValue(b, out hb) && hb.CooldownUntilSw > nowSw;
+                if (aCool != bCool) return aCool ? 1 : -1;
+                double ea = ha != null ? ha.EwmaMs : 80.0;
+                double eb = hb != null ? hb.EwmaMs : 80.0;
+                return ea.CompareTo(eb);
+            });
+            return OrderIpsBySlash16Diversity(ranked, Math.Min(6, ranked.Count));
+        }
+
         private ParsedDns QueryHop(IPAddress[] servers, string qname, ushort qtype, byte[] ecsPrefix, long deadlineSw, ref bool preferTcp)
         {
             if (servers == null || servers.Length == 0) return null;
+            IPAddress[] ordered = OrderServersForHop(servers);
+            if (!preferTcp && Volatile.Read(ref _udp53DegradedUntilSw) > Stopwatch.GetTimestamp())
+                preferTcp = true;
+
             if (!preferTcp)
             {
                 int rem = RemainingMs(deadlineSw);
                 if (rem > 60)
                 {
                     bool truncated;
-                    ParsedDns msg = QueryUdp(servers[0], qname, qtype, ecsPrefix, Math.Min(UdpHopBudgetMs, rem), out truncated);
-                    if (msg != null) return msg;
-                    if (!truncated) preferTcp = true;
+                    var udpSw = Stopwatch.StartNew();
+                    ParsedDns msg = QueryUdp(ordered[0], qname, qtype, ecsPrefix, Math.Min(UdpHopBudgetMs, rem), out truncated);
+                    udpSw.Stop();
+                    if (msg != null)
+                    {
+                        Volatile.Write(ref _udpConsecFails, 0);
+                        RecordNsOutcome(ordered[0], true, udpSw.ElapsedMilliseconds);
+                        return msg;
+                    }
+                    if (!truncated)
+                    {
+                        preferTcp = true;
+                        if (Interlocked.Increment(ref _udpConsecFails) >= 2)
+                            MarkUdpDegraded();
+                    }
                 }
             }
 
             int tcpRem = RemainingMs(deadlineSw);
             if (tcpRem <= 100) return null;
             int budget = Math.Min(TcpHopBudgetMs, tcpRem);
-            int count = Math.Min(3, servers.Length);
+            int count = Math.Min(3, ordered.Length);
             if (count == 1)
-                return QueryTcp(servers[0], qname, qtype, ecsPrefix, budget, CancellationToken.None);
+            {
+                var tcpSw = Stopwatch.StartNew();
+                ParsedDns single = QueryTcp(ordered[0], qname, qtype, ecsPrefix, budget, CancellationToken.None);
+                tcpSw.Stop();
+                RecordNsOutcome(ordered[0], single != null, tcpSw.ElapsedMilliseconds);
+                return single;
+            }
 
             var raceCts = new CancellationTokenSource();
             var done = new ManualResetEventSlim(false);
@@ -1971,16 +2572,26 @@ namespace NetPulse.V6
 
             for (int i = 0; i < count; i++)
             {
-                IPAddress srv = servers[i];
+                IPAddress srv = ordered[i];
                 tasks[i] = Task.Run(() =>
                 {
                     try
                     {
+                        var sw = Stopwatch.StartNew();
                         ParsedDns res = QueryTcp(srv, qname, qtype, ecsPrefix, budget, raceTok);
-                        if (res != null && Interlocked.CompareExchange(ref winner, res, null) == null)
+                        sw.Stop();
+                        if (res != null)
                         {
-                            try { raceCts.Cancel(); } catch { }
-                            try { done.Set(); } catch { }
+                            RecordNsOutcome(srv, true, sw.ElapsedMilliseconds);
+                            if (Interlocked.CompareExchange(ref winner, res, null) == null)
+                            {
+                                try { raceCts.Cancel(); } catch { }
+                                try { done.Set(); } catch { }
+                            }
+                        }
+                        else if (!raceTok.IsCancellationRequested)
+                        {
+                            RecordNsOutcome(srv, false, sw.ElapsedMilliseconds);
                         }
                     }
                     catch { }
@@ -2012,7 +2623,16 @@ namespace NetPulse.V6
 
         private ParsedDns QueryUdp(IPAddress server, string qname, ushort qtype, byte[] ecsPrefix, int timeoutMs, out bool truncated)
         {
+            ParsedDns res = QueryUdpOnce(server, qname, qtype, ecsPrefix, timeoutMs, out truncated, out bool retryNoEcs);
+            if (res == null && retryNoEcs && ecsPrefix != null && !truncated)
+                res = QueryUdpOnce(server, qname, qtype, null, timeoutMs, out truncated, out _);
+            return res;
+        }
+
+        private ParsedDns QueryUdpOnce(IPAddress server, string qname, ushort qtype, byte[] ecsPrefix, int timeoutMs, out bool truncated, out bool retryNoEcs)
+        {
             truncated = false;
+            retryNoEcs = false;
             ushort txId = NextTxId();
             string normQ = NormalizeHost(qname);
             byte[] wire = BuildQueryWire(normQ, qtype, txId, ecsPrefix);
@@ -2041,7 +2661,12 @@ namespace NetPulse.V6
                 if (!string.Equals(NormalizeHost(msg.Qname), normQ, StringComparison.OrdinalIgnoreCase))
                     return null;
                 if (msg.IsTruncated) { truncated = true; return null; }
-                if (msg.Rcode == 1 || msg.Rcode == 2 || msg.Rcode == 5) return null;
+                if (msg.Rcode == 1 || msg.Rcode == 4 || msg.Rcode == 5)
+                {
+                    if (ecsPrefix != null) retryNoEcs = true;
+                    return null;
+                }
+                if (msg.Rcode == 2) return null;
                 if (msg.Rcode == 3 && msg.AnCount == 0 && msg.NsCount == 0) return null;
                 return msg;
             }
@@ -2074,6 +2699,15 @@ namespace NetPulse.V6
 
         private ParsedDns QueryTcp(IPAddress server, string qname, ushort qtype, byte[] ecsPrefix, int timeoutMs, CancellationToken ct = default(CancellationToken))
         {
+            ParsedDns res = QueryTcpOnce(server, qname, qtype, ecsPrefix, timeoutMs, ct, out bool retryNoEcs);
+            if (res == null && retryNoEcs && ecsPrefix != null && !ct.IsCancellationRequested)
+                res = QueryTcpOnce(server, qname, qtype, null, timeoutMs, ct, out _);
+            return res;
+        }
+
+        private ParsedDns QueryTcpOnce(IPAddress server, string qname, ushort qtype, byte[] ecsPrefix, int timeoutMs, CancellationToken ct, out bool retryNoEcs)
+        {
+            retryNoEcs = false;
             if (ct.IsCancellationRequested) return null;
             ushort txId = NextTxId();
             string normQ = NormalizeHost(qname);
@@ -2110,7 +2744,12 @@ namespace NetPulse.V6
                         return null;
                     if (!string.Equals(NormalizeHost(msg.Qname), normQ, StringComparison.OrdinalIgnoreCase))
                         return null;
-                    if (msg.Rcode == 1 || msg.Rcode == 2 || msg.Rcode == 5) return null;
+                    if (msg.Rcode == 1 || msg.Rcode == 4 || msg.Rcode == 5)
+                    {
+                        if (ecsPrefix != null) retryNoEcs = true;
+                        return null;
+                    }
+                    if (msg.Rcode == 2) return null;
                     if (msg.Rcode == 3 && msg.AnCount == 0 && msg.NsCount == 0 && !msg.IsAuthoritative) return null;
                     return msg;
                 }
@@ -2130,7 +2769,7 @@ namespace NetPulse.V6
             return true;
         }
 
-        private static byte[] BuildQueryWire(string qname, ushort qtype, ushort txId, byte[] ecsPrefix3)
+        internal static byte[] BuildQueryWire(string qname, ushort qtype, ushort txId, byte[] ecsPrefix3)
         {
             using (var ms = new MemoryStream(96))
             {
@@ -2141,7 +2780,7 @@ namespace NetPulse.V6
                 ms.WriteByte(0); ms.WriteByte(0); // AN=0
                 ms.WriteByte(0); ms.WriteByte(0); // NS=0
                 bool hasEcs = ecsPrefix3 != null && ecsPrefix3.Length == 3;
-                ms.WriteByte(0); ms.WriteByte((byte)(hasEcs ? 1 : 0));
+                ms.WriteByte(0); ms.WriteByte(1); // Always emit EDNS0 OPT (1232B) to avoid 512B UDP TC=1 truncations.
 
                 string[] labels = qname.Trim('.').Split('.');
                 for (int i = 0; i < labels.Length; i++)
@@ -2154,13 +2793,13 @@ namespace NetPulse.V6
                 ms.WriteByte((byte)(qtype >> 8)); ms.WriteByte((byte)qtype);
                 ms.WriteByte(0); ms.WriteByte(1);
 
+                ms.WriteByte(0);
+                ms.WriteByte(0); ms.WriteByte(41); // OPT
+                ms.WriteByte(4); ms.WriteByte(0xD0); // 1232
+                ms.WriteByte(0); ms.WriteByte(0);
+                ms.WriteByte(0); ms.WriteByte(0);
                 if (hasEcs)
                 {
-                    ms.WriteByte(0);
-                    ms.WriteByte(0); ms.WriteByte(41); // OPT
-                    ms.WriteByte(4); ms.WriteByte(0xD0); // 1232
-                    ms.WriteByte(0); ms.WriteByte(0);
-                    ms.WriteByte(0); ms.WriteByte(0);
                     ms.WriteByte(0); ms.WriteByte(11);
                     ms.WriteByte(0); ms.WriteByte(8); // ECS
                     ms.WriteByte(0); ms.WriteByte(7);
@@ -2168,6 +2807,10 @@ namespace NetPulse.V6
                     ms.WriteByte(24);
                     ms.WriteByte(0);
                     ms.Write(ecsPrefix3, 0, 3);
+                }
+                else
+                {
+                    ms.WriteByte(0); ms.WriteByte(0);
                 }
                 return ms.ToArray();
             }
@@ -2499,6 +3142,25 @@ namespace NetPulse.V6
             StoreCache(clean + ":" + qtype, ips, 120, false, false, isRescued);
         }
 
+        internal void SeedStaleCacheForTest(string host, ushort qtype, IPAddress[] ips, bool isRescued)
+        {
+            string clean = NormalizeHost(host);
+            if (clean.Length == 0 || ips == null || ips.Length == 0) return;
+            long now = DateTime.UtcNow.Ticks;
+            _cache[clean + ":" + qtype] = new CacheEntry
+            {
+                Addresses = ips,
+                TtlSeconds = 120,
+                ExpiresUtcTicks = now - TimeSpan.FromSeconds(5).Ticks,
+                HardExpiresUtcTicks = now + TimeSpan.FromMinutes(SwrHardTtlMin).Ticks,
+                LastUsedUtcTicks = now,
+                IsFailed = false,
+                IsAuthNx = false,
+                IsNoData = false,
+                IsRescued = isRescued
+            };
+        }
+
         /// <summary>
         /// Parses an RFC 5389 STUN Binding Success Response and extracts the public IPv4 address
         /// from XOR-MAPPED-ADDRESS (0x0020, preferred) or MAPPED-ADDRESS (0x0001).
@@ -2557,43 +3219,53 @@ namespace NetPulse.V6
                     new IPEndPoint(IPAddress.Parse("74.125.250.129"), 19302),
                     new IPEndPoint(IPAddress.Parse("216.93.246.18"), 3478)
                 };
-                for (int i = 0; i < endpoints.Length && !_disposed; i++)
+                int found = 0;
+                var tasks = new Task[endpoints.Length];
+                for (int i = 0; i < endpoints.Length; i++)
                 {
-                    try
+                    IPEndPoint ep = endpoints[i];
+                    tasks[i] = Task.Run(() =>
                     {
-                        byte[] tx = new byte[12];
-                        lock (_rngLock) { _rng.GetBytes(tx); }
-                        byte[] req = new byte[20];
-                        req[0] = 0x00; req[1] = 0x01; // Binding Request
-                        req[2] = 0x00; req[3] = 0x00; // len = 0
-                        IpUtil.WriteUInt32Be(req, 4, 0x2112A442u);
-                        Buffer.BlockCopy(tx, 0, req, 8, 12);
-
-                        using (var s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
+                        if (_disposed || Volatile.Read(ref found) != 0) return;
+                        try
                         {
-                            s.Ttl = OwnSocketTtl;
-                            s.SendTimeout = 1200;
-                            s.ReceiveTimeout = 1200;
-                            s.SendTo(req, endpoints[i]);
-                            byte[] buf = new byte[512];
-                            EndPoint from = new IPEndPoint(IPAddress.Any, 0);
-                            int got = s.ReceiveFrom(buf, 0, buf.Length, SocketFlags.None, ref from);
-                            uint pubIp;
-                            if (TryParseStunXorMappedIpv4(buf, got, tx, out pubIp) && !IpUtil.IsPrivateOrLoopback(pubIp))
+                            byte[] tx = new byte[12];
+                            lock (_rngLock) { _rng.GetBytes(tx); }
+                            byte[] req = new byte[20];
+                            req[0] = 0x00; req[1] = 0x01; // Binding Request
+                            req[2] = 0x00; req[3] = 0x00; // len = 0
+                            IpUtil.WriteUInt32Be(req, 4, 0x2112A442u);
+                            Buffer.BlockCopy(tx, 0, req, 8, 12);
+
+                            using (var s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
                             {
-                                SetLocalIspPrefix(new byte[]
+                                s.Ttl = OwnSocketTtl;
+                                s.SendTimeout = 1200;
+                                s.ReceiveTimeout = 1200;
+                                s.SendTo(req, ep);
+                                byte[] buf = new byte[512];
+                                EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                                int got = s.ReceiveFrom(buf, 0, buf.Length, SocketFlags.None, ref from);
+                                uint pubIp;
+                                if (TryParseStunXorMappedIpv4(buf, got, tx, out pubIp) && !IpUtil.IsPrivateOrLoopback(pubIp))
                                 {
-                                    (byte)((pubIp >> 24) & 0xFF),
-                                    (byte)((pubIp >> 16) & 0xFF),
-                                    (byte)((pubIp >> 8) & 0xFF),
-                                    0
-                                });
-                                return;
+                                    if (Interlocked.CompareExchange(ref found, 1, 0) == 0)
+                                    {
+                                        SetLocalIspPrefix(new byte[]
+                                        {
+                                            (byte)((pubIp >> 24) & 0xFF),
+                                            (byte)((pubIp >> 16) & 0xFF),
+                                            (byte)((pubIp >> 8) & 0xFF),
+                                            0
+                                        });
+                                    }
+                                }
                             }
                         }
-                    }
-                    catch { }
+                        catch { }
+                    });
                 }
+                try { Task.WaitAll(tasks, 1500); } catch { }
             });
         }
 
@@ -2615,6 +3287,7 @@ namespace NetPulse.V6
                 Addresses = ok ? ips : new IPAddress[0],
                 TtlSeconds = safeTtl,
                 ExpiresUtcTicks = now + TimeSpan.FromSeconds(safeTtl).Ticks,
+                HardExpiresUtcTicks = ok ? (now + TimeSpan.FromMinutes(SwrHardTtlMin).Ticks) : 0L,
                 LastUsedUtcTicks = now,
                 IsFailed = !ok,
                 IsAuthNx = isAuthNx,
@@ -2626,7 +3299,7 @@ namespace NetPulse.V6
         private void StoreNs(ConcurrentDictionary<string, NsEntry> map, string zone, IPAddress[] ips, long now)
         {
             if (map.Count >= MaxNsCacheEntries) EvictOldestQuarter(map, e => e != null ? e.LastUsedUtcTicks : 0L);
-            map[zone] = new NsEntry { Addresses = ips, ExpiresUtcTicks = now + TimeSpan.FromMinutes(30).Ticks, LastUsedUtcTicks = now };
+            map[zone] = new NsEntry { Addresses = ips, ExpiresUtcTicks = now + TimeSpan.FromHours(4).Ticks, LastUsedUtcTicks = now };
         }
 
         private void EvictOldestQuarter<TVal>(ConcurrentDictionary<string, TVal> map, Func<TVal, long> ts)

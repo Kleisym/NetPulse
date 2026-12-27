@@ -34,7 +34,7 @@ function Archive-Or-Lock([string]$Path) {
 
 $FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $OutExe = Join-Path $DistDir "NetPulse.exe"
-$OutZip = Join-Path $DistDir "NetPulse-v12.0.1-Portable.zip"
+$OutZip = Join-Path $DistDir "NetPulse-v14.5.0-Portable.zip"
 $GuideTxt = Join-Path $DistDir "HOW_TO_USE_RU.txt"
 $Manifest = Join-Path $SrcDir "app.manifest"
 $AppIcon = Join-Path $SrcDir "netpulse.ico"
@@ -132,7 +132,7 @@ function Invoke-V6Compile {
 $StageExe = Join-Path $DistDir "NetPulse.stage.exe"
 Archive-Or-Lock $StageExe
 
-Write-Host "Compiling NetPulse v12.0.1.0 (Colexit QuantumCube, single-file standalone)..."
+Write-Host "Compiling NetPulse v14.5.0.0 (Colexit HyperFlow, single-file standalone)..."
 Invoke-V6Compile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe" -Files $SrcFiles
 
 if (Test-Path $OutExe) { Archive-Or-Lock $OutExe }
@@ -152,21 +152,26 @@ $sha = Get-Sha256Hex $OutExe
 Write-Host "Built: $($fi.FullName) ($($fi.Length) bytes, SHA256=$sha)"
 
 $guide = @(
-    "NetPulse v12.0.1 — Colexit QuantumCube (Единый прозрачный режим)",
+    "NetPulse v14.5.0 — Colexit HyperFlow (Единый прозрачный режим)",
     "======================================================================",
     "  • Настоящий плавающий 3D-куб без рамки окна (WS_EX_LAYERED + 6 граней):",
     "    вращайте мышкой, кликайте по граням, сворачивайте в трей (—) и",
     "    закрывайте (×) прямо на гранях или через док под кубом.",
-    "  • Архитектура Colexit v12.0.1 QuantumCube (WinDivert 2.2.2 + RFC 793 future-ACK):",
-    "    1) Plane 1 (Main): HostFakeSplitBadAck с будущим ACK (+0x40000000, 0 BADMAC),",
-    "       откат на SeqOvlMicroDisorder (100% на Cloudflare/X/Discord), Initial RTO 300 мс.",
-    "    2) Phantom-Race GGC (:10811): параллельный pre-connect Wave-1 + быстрый откат",
-    "       зависших пустых POST на локальном GGC (650 мс) с сохранением SABR (671B).",
-    "    3) Plane 2 (Telegram Auto-WSS NAT :10810): MtProtoStreamSplitter (1 пакет =",
-    "       1 WS-фрейм), пакетная отправка, плавный пул WSS (95 с, <=2 фоновых коннекта),",
-    "       батчевый WinDivertRecvEx и корректный маппинг DC4.",
-    "    4) Plane 3 (IANA GeoDNS-ECS Guard IPv4+IPv6): Warsaw EU ECS (83.0.0) +",
-    "       прямой CloudFront fast-path и сортировка краёв по TCP RTT — без чужих DNS/DoH!",
+    "  • Архитектура Colexit v14.5.0 HyperFlow (WinDivert 2.2.2 + Zero-RTT):",
+    "    1) Plane 1 (Main inline): единый LSOv2-безопасный фильтр, zero-alloc батчевый",
+    "       BuildTcpTlsDesyncBatch -> WinDivertSendEx, struct ParsedPacket, ConcurrentStack пулы,",
+    "       быстрый HostFakeSplitBadAck (+0x40000000) и попарный micro-disorder с PSH.",
+    "    2) Local GGC + Zero-RTT Phantom-Race (:10811): без L5 tlsrec — disorder_1_mid (TTL 118)",
+    "       и badsum_disorder (TTL 120) в Wave-1, синхронное добавление локальных GGC до DNS SendRaw",
+    "       и пре-HotSwap RST re-route, быстрый failover локальных GGC (500/750 мс, отсечка 25 мс),",
+    "       свежий external 0B blackhole guard (3800 мс) + client-abort TTL eviction.",
+    "    3) Plane 2 (Telegram Auto-WSS NAT :10810): LIFO-пул, 6 параллельных прогревов с t=0,",
+    "       O(1) header-only AES-CTR splitter, 32КБ read-ahead и без лишних FlushAsync.",
+    "    4) Plane 3 (IANA GeoDNS-ECS Guard IPv4+IPv6): Stale-While-Revalidate (0 мс),",
+    "       0 мс синтез пустого NOERROR для HTTPS/SVCB/AAAA, прогрев 12 TLD + 15 сервисных зон,",
+    "       sticky TCP:53, EWMA NS-рейтинг и параллельный STUN.",
+    "    5) Симбиоз с Bunny/Urban VPN: очистка ProxyMode в HKCU/HKLM/WOW6432Node",
+    "       и детекция конфликта [держит прокси] между VPN-расширениями браузера.",
     "  • Управление CLI: --status | --minimized | --tab <0..5> | --relay <...> | --replace",
     "",
     "Запуск: NetPulse.exe от имени администратора. Выход восстанавливает реестр."

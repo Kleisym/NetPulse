@@ -4,10 +4,11 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using NetPulse.Bypass;
 
 namespace NetPulse.V6
 {
-    public sealed class ParsedPacket
+    public struct ParsedPacket
     {
         public bool IsIPv6;
         public bool IsTcp;
@@ -51,10 +52,10 @@ namespace NetPulse.V6
 
         public static bool TryParse(byte[] buf, int len, out ParsedPacket pkt)
         {
-            pkt = null;
+            pkt = default(ParsedPacket);
             if (buf == null || len < 20 || len > buf.Length) return false;
             int ver = (buf[0] >> 4) & 0x0F;
-            var p = new ParsedPacket();
+            ParsedPacket p = default(ParsedPacket);
             if (ver == 4)
             {
                 int ihl = (buf[0] & 0x0F) * 4;
@@ -265,8 +266,16 @@ namespace NetPulse.V6
 
         private static uint SumBytes(uint sum, byte[] buf, int off, int len)
         {
+            if (buf == null || len <= 0 || (uint)off + (uint)len > (uint)buf.Length) return sum;
             int end = off + len;
             int i = off;
+            int end8 = end - 7;
+            while (i < end8)
+            {
+                sum += (uint)(((buf[i] << 8) | buf[i + 1]) + ((buf[i + 2] << 8) | buf[i + 3]) +
+                              ((buf[i + 4] << 8) | buf[i + 5]) + ((buf[i + 6] << 8) | buf[i + 7]));
+                i += 8;
+            }
             int end4 = end - 3;
             while (i < end4)
             {
@@ -299,7 +308,7 @@ namespace NetPulse.V6
             {
                 buf[l4Offset + 16] = 0;
                 buf[l4Offset + 17] = 0;
-                uint sum = PseudoHeaderSum(buf, isIPv6, 6, l4Len);
+                uint sum = PseudoHeaderSum(buf, 0, isIPv6, 6, l4Len);
                 ushort csum = OnesComplement16(SumBytes(sum, buf, l4Offset, l4Len));
                 IpUtil.WriteUInt16Be(buf, l4Offset + 16, csum);
             }
@@ -307,7 +316,7 @@ namespace NetPulse.V6
             {
                 buf[l4Offset + 6] = 0;
                 buf[l4Offset + 7] = 0;
-                uint sum = PseudoHeaderSum(buf, isIPv6, 17, l4Len);
+                uint sum = PseudoHeaderSum(buf, 0, isIPv6, 17, l4Len);
                 ushort csum = OnesComplement16(SumBytes(sum, buf, l4Offset, l4Len));
                 if (csum == 0) csum = 0xFFFF;
                 IpUtil.WriteUInt16Be(buf, l4Offset + 6, csum);
@@ -323,24 +332,61 @@ namespace NetPulse.V6
             {
                 buf[l4Offset + 2] = 0;
                 buf[l4Offset + 3] = 0;
-                uint sum = PseudoHeaderSum(buf, true, 58, l4Len);
+                uint sum = PseudoHeaderSum(buf, 0, true, 58, l4Len);
                 ushort csum = OnesComplement16(SumBytes(sum, buf, l4Offset, l4Len));
                 IpUtil.WriteUInt16Be(buf, l4Offset + 2, csum);
             }
         }
 
-        private static uint PseudoHeaderSum(byte[] buf, bool isIPv6, byte proto, int l4Len)
+        public static void UpdateIpAndTransportChecksumsAt(byte[] buf, int pktOff, int pktLen, int ipHdrLen, byte proto, int l4Len)
+        {
+            UpdateIpAndTransportChecksumsAt(buf, pktOff, pktLen, false, ipHdrLen, proto, l4Len);
+        }
+
+        public static void UpdateIpAndTransportChecksumsAt(byte[] buf, int pktOff, int pktLen, bool isIPv6, int ipHdrLen, byte proto, int l4Len)
+        {
+            if (buf == null || pktOff < 0 || pktLen <= 0 || pktOff + pktLen > buf.Length) return;
+            if (!isIPv6 && ipHdrLen >= 20 && ipHdrLen <= pktLen)
+            {
+                buf[pktOff + 10] = 0;
+                buf[pktOff + 11] = 0;
+                ushort ipCsum = OnesComplement16(SumBytes(0, buf, pktOff, ipHdrLen));
+                IpUtil.WriteUInt16Be(buf, pktOff + 10, ipCsum);
+            }
+
+            int l4Offset = pktOff + ipHdrLen;
+            if (l4Len <= 0 || ipHdrLen + l4Len > pktLen) return;
+            if (proto == 6 && l4Len >= 20)
+            {
+                buf[l4Offset + 16] = 0;
+                buf[l4Offset + 17] = 0;
+                uint sum = PseudoHeaderSum(buf, pktOff, isIPv6, 6, l4Len);
+                ushort csum = OnesComplement16(SumBytes(sum, buf, l4Offset, l4Len));
+                IpUtil.WriteUInt16Be(buf, l4Offset + 16, csum);
+            }
+            else if (proto == 17 && l4Len >= 8)
+            {
+                buf[l4Offset + 6] = 0;
+                buf[l4Offset + 7] = 0;
+                uint sum = PseudoHeaderSum(buf, pktOff, isIPv6, 17, l4Len);
+                ushort csum = OnesComplement16(SumBytes(sum, buf, l4Offset, l4Len));
+                if (csum == 0) csum = 0xFFFF;
+                IpUtil.WriteUInt16Be(buf, l4Offset + 6, csum);
+            }
+        }
+
+        private static uint PseudoHeaderSum(byte[] buf, int pktOff, bool isIPv6, byte proto, int l4Len)
         {
             uint sum = 0;
             if (!isIPv6)
             {
-                sum = SumBytes(sum, buf, 12, 8);
+                sum = SumBytes(sum, buf, pktOff + 12, 8);
                 sum += proto;
                 sum += (uint)l4Len;
             }
             else
             {
-                sum = SumBytes(sum, buf, 8, 32);
+                sum = SumBytes(sum, buf, pktOff + 8, 32);
                 sum += (uint)l4Len;
                 sum += proto;
             }
@@ -389,7 +435,11 @@ namespace NetPulse.V6
             "netflix.com",
             "cloudflare.com",
             "x.com",
-            "t.me"
+            "t.me",
+            "glevideo.com",
+            "evideo.com",
+            "video.com",
+            "tube.com"
         };
 
         public static bool TryParseTlsClientHello(
@@ -412,18 +462,12 @@ namespace NetPulse.V6
             int recLen = IpUtil.ToUInt16Be(buf, off + 3);
             if (recLen < 4 || recLen > 16384) return false;
             totalRecordLen = 5 + recLen;
-            int recCursor = off + totalRecordLen;
-            while (recCursor + 5 <= off + len &&
-                   buf[recCursor] == 0x16 && buf[recCursor + 1] == 0x03)
-            {
-                int nextRecLen = IpUtil.ToUInt16Be(buf, recCursor + 3);
-                if (nextRecLen < 1 || totalRecordLen + 5 + nextRecLen > 16384) break;
-                totalRecordLen += 5 + nextRecLen;
-                recCursor += 5 + nextRecLen;
-            }
+            int hsLen = (buf[off + 6] << 16) | (buf[off + 7] << 8) | buf[off + 8];
+            if (hsLen >= 4 && hsLen <= 16380 && hsLen + 4 > recLen)
+                totalRecordLen = Math.Max(totalRecordLen, Math.Min(16384, 5 + 4 + hsLen + 5));
             if (totalRecordLen > len) isMultiSegPq = true;
 
-            int end = Math.Min(off + len, off + totalRecordLen);
+            int end = off + Math.Min(len, totalRecordLen);
             int p = off + 5 + 4; // skip record hdr + handshake hdr
             if (p + 34 > end) return true;
             p += 2 + 32; // version + random
@@ -488,9 +532,9 @@ namespace NetPulse.V6
                         if (lp + nameLen > listEnd) break;
                         if (nameType == 0 && nameLen > 0 && nameLen <= 253)
                         {
+                            sni = DecodeAsciiLower(buf, lp, nameLen);
                             sniOffset = lp;
                             sniLen = nameLen;
-                            sni = DecodeAsciiLower(buf, lp, nameLen);
                             break;
                         }
                         lp += nameLen;
@@ -657,9 +701,17 @@ namespace NetPulse.V6
                    buf[off] == 0x15 && buf[off + 1] == 0x03;
         }
 
+        public static bool IsFatalHandshakeTlsAlert(byte[] buf, int off, int len)
+        {
+            if (buf == null || len < 7 || off < 0 || off + 7 > buf.Length) return false;
+            if (buf[off] != 0x15 || buf[off + 1] != 0x03 || buf[off + 5] != 2) return false;
+            byte desc = buf[off + 6];
+            return desc == 20 || desc == 40 || desc == 47 || desc == 50 || desc == 51 || desc == 70 || desc == 80;
+        }
+
         private static readonly string[] HttpMethods = new string[]
         {
-            "GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "PATCH ", "OPTIONS ", "CONNECT "
+            "GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "PATCH ", "OPTIONS "
         };
 
         public static bool IsHttpRequest(byte[] buf, int off, int len, out int hostValOff, out int hostValLen)
@@ -1508,100 +1560,742 @@ namespace NetPulse.V6
     public static class DesyncBuilder
     {
         public const int MaxSegPayload = 1200;
-        private const int SeqOvlPrefixLen = 211;
+        private const int MaxSeqOvlPrefixLen = 256;
         public const uint BadAckDelta = 0x40000000u;
         internal const uint BadAckDeltaForTest = BadAckDelta;
         private const int BadTsDelta = -600000;
 
         /// <summary>
-        /// Splits a TLS ClientHello payload into TWO valid RFC 8446 TLS Handshake records right across the SNI SLD
-        /// (preserving any trailing records/bytes after 5 + recLen verbatim). Total output length is clientHello.Length + 5.
-        /// Used on user-mode TCP sockets (e.g. GgcPhantomRacer) where WinDivert L3/L4 packet forging is bypassed.
+        /// Stream-exact, MTU-safe (&lt;=1200B payload), MD5-free TCP TLS desync for ClientHello Segment 1.
+        /// Every real byte at sequence >= pkt.TcpSeq reconstructs byte-for-byte regardless of arrival order.
         /// </summary>
-        public static bool TryBuildTlsRecordSplit(byte[] clientHello, out byte[] splitRecords)
+        private static readonly byte[] HostFakePadBytes = BuildHostFakePadBytes();
+        private static readonly byte[] MaxRuDecoyTemplate = DecoyRings.BuildFakeTlsClientHello("max.ru", null);
+        private static readonly byte[] SeqOvlGoogleTemplate = DecoyRings.BuildFakeTlsClientHello("www.google.com", null);
+        [ThreadStatic] private static uint t_seqOvlPrng;
+
+        internal static uint NextFastPrng()
         {
-            splitRecords = null;
-            if (clientHello == null || clientHello.Length < 16) return false;
-            if (clientHello[0] != 0x16 || clientHello[1] != 0x03 || clientHello[5] != 0x01) return false;
+            return NextBatchPrng();
+        }
 
-            int recLen = (clientHello[3] << 8) | clientHello[4];
-            if (recLen < 10 || recLen > 16384 || 5 + recLen > clientHello.Length) return false;
+        private static uint NextBatchPrng()
+        {
+            uint x = t_seqOvlPrng;
+            if (x == 0) x = (uint)(Environment.TickCount ^ (Thread.CurrentThread.ManagedThreadId * 0x9E3779B9));
+            if (x == 0) x = 0x6D2B79F5u;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            t_seqOvlPrng = x;
+            return x;
+        }
 
-            int firstRecTotal = 5 + recLen;
-            string sni;
-            int sniOff, sniLen, sidOff, sidLen, totalRecordLen;
-            bool isMultiSegPq;
-            TlsAndQuicParser.TryParseTlsClientHello(
-                clientHello, 0, firstRecTotal,
-                out sni, out sniOff, out sniLen,
-                out sidOff, out sidLen, out totalRecordLen, out isMultiSegPq);
-
-            int splitHandshakeOff;
-            if (sniOff >= 5 && sniLen >= 4 && sniOff + sniLen <= firstRecTotal)
+        private static void PatchTemplateRandomInPlace(byte[] buf, int payloadBase, int pcopy)
+        {
+            if (pcopy >= 43)
             {
-                int prevDotAbs = sniOff - 1;
-                int lastDotAbs = -1;
-                int sniEndAbs = sniOff + sniLen;
-                for (int i = sniOff; i < sniEndAbs; i++)
+                for (int i = 11; i < 43; i += 4)
                 {
-                    if (clientHello[i] == (byte)'.')
+                    uint r = NextBatchPrng();
+                    buf[payloadBase + i] = (byte)r;
+                    buf[payloadBase + i + 1] = (byte)(r >> 8);
+                    buf[payloadBase + i + 2] = (byte)(r >> 16);
+                    buf[payloadBase + i + 3] = (byte)(r >> 24);
+                }
+            }
+            if (pcopy >= 76 && buf[payloadBase + 43] == 32)
+            {
+                for (int i = 44; i < 76; i += 4)
+                {
+                    uint r = NextBatchPrng();
+                    buf[payloadBase + i] = (byte)r;
+                    buf[payloadBase + i + 1] = (byte)(r >> 8);
+                    buf[payloadBase + i + 2] = (byte)(r >> 16);
+                    buf[payloadBase + i + 3] = (byte)(r >> 24);
+                }
+            }
+        }
+
+        private static byte[] BuildHostFakePadBytes()
+        {
+            byte[] b = new byte[260];
+            const string decoy = "max.ru";
+            for (int i = 0; i < b.Length; i++)
+                b[i] = i < decoy.Length ? (byte)decoy[i] : (byte)'a';
+            return b;
+        }
+
+        [ThreadStatic] private static int[] t_cutStarts;
+        [ThreadStatic] private static int[] t_cutEnds;
+        [ThreadStatic] private static int[] t_sortedCuts;
+
+        private static void EnsureCutArrays()
+        {
+            if (t_cutStarts == null) t_cutStarts = new int[32];
+            if (t_cutEnds == null) t_cutEnds = new int[32];
+            if (t_sortedCuts == null) t_sortedCuts = new int[16];
+        }
+
+        internal static void WarmStaticTemplates()
+        {
+            byte[] dummyBatch = new byte[8192];
+            var dummyAddrs = new WinDivertAddress[16];
+            byte[] ch = MaxRuDecoyTemplate;
+            byte[] g = SeqOvlGoogleTemplate;
+            int padLen = HostFakePadBytes.Length;
+            if (ch == null || g == null || padLen == 0) return;
+
+            string sni; int sniOff, sniLen, sidOff, sidLen, totalRec; bool isPq;
+            TlsAndQuicParser.TryParseTlsClientHello(ch, 0, ch.Length, out sni, out sniOff, out sniLen, out sidOff, out sidLen, out totalRec, out isPq);
+
+            int total = 40 + ch.Length;
+            byte[] raw = new byte[total];
+            raw[0] = 0x45; IpUtil.WriteUInt16Be(raw, 2, (ushort)total); raw[8] = 128; raw[9] = 6;
+            raw[12] = 192; raw[13] = 168; raw[14] = 0; raw[15] = 3;
+            raw[16] = 142; raw[17] = 251; raw[18] = 150; raw[19] = 4;
+            IpUtil.WriteUInt16Be(raw, 20, 50000); IpUtil.WriteUInt16Be(raw, 22, 443);
+            raw[32] = 0x50; raw[33] = 0x18;
+            Buffer.BlockCopy(ch, 0, raw, 40, ch.Length);
+            ParsedPacket pkt;
+            if (ParsedPacket.TryParse(raw, total, out pkt))
+            {
+                var baseAddr = new WinDivertAddress { Outbound = true };
+                int tb;
+                BuildTcpTlsDesyncBatch(raw, total, pkt, TcpStrategyId.HostFakeSplitBadAck, 9, sni, pkt.PayloadOffset + sniOff, sniLen, null, dummyBatch, dummyAddrs, ref baseAddr, out tb);
+                BuildTcpTlsDesyncBatch(raw, total, pkt, TcpStrategyId.SeqOvlMicroDisorder, 9, sni, pkt.PayloadOffset + sniOff, sniLen, null, dummyBatch, dummyAddrs, ref baseAddr, out tb);
+                BuildTcpTlsDesyncBatch(raw, total, pkt, TcpStrategyId.ColexitBadSumDisorder, 9, sni, pkt.PayloadOffset + sniOff, sniLen, null, dummyBatch, dummyAddrs, ref baseAddr, out tb);
+                BuildTcpTlsDesyncBatch(raw, total, pkt, TcpStrategyId.ColexitCleanDisorder, 9, sni, pkt.PayloadOffset + sniOff, sniLen, null, dummyBatch, dummyAddrs, ref baseAddr, out tb);
+                BuildTcpContinuationDesyncBatch(raw, total, pkt, TcpStrategyId.HostFakeSplitBadAck, 9, sni, -1, 0, dummyBatch, dummyAddrs, ref baseAddr, out tb);
+                BuildTcpContinuationDesyncBatch(raw, total, pkt, TcpStrategyId.ColexitBadSumDisorder, 9, sni, -1, 0, dummyBatch, dummyAddrs, ref baseAddr, out tb);
+                BuildTcpContinuationDesyncBatch(raw, total, pkt, TcpStrategyId.ColexitCleanDisorder, 9, sni, -1, 0, dummyBatch, dummyAddrs, ref baseAddr, out tb);
+            }
+            byte[] quicDummy = new byte[48];
+            quicDummy[0] = 0x45; IpUtil.WriteUInt16Be(quicDummy, 2, 48); quicDummy[8] = 128; quicDummy[9] = 17;
+            IpUtil.WriteUInt16Be(quicDummy, 20, 50001); IpUtil.WriteUInt16Be(quicDummy, 22, 443);
+            IpUtil.WriteUInt16Be(quicDummy, 24, 28);
+            quicDummy[28] = 0xC0; quicDummy[29] = 0; quicDummy[30] = 0; quicDummy[31] = 0; quicDummy[32] = 1; quicDummy[33] = 8;
+            ParsedPacket qpkt;
+            if (ParsedPacket.TryParse(quicDummy, quicDummy.Length, out qpkt))
+                BuildQuicVersionNegotiationReply(quicDummy, quicDummy.Length, qpkt);
+        }
+
+        /// <summary>
+        /// Zero-allocation direct-to-batch TLS ClientHello desync for WinDivertSendEx.
+        /// Hot strategies (HostFakeSplitBadAck, ColexitBadSumDisorder, ColexitCleanDisorder,
+        /// SeqOvlMicroDisorder, SeqOvlSplit, MultiDisorder6) write directly into outBatchBuf/outAddrs with 0 heap allocations.
+        /// </summary>
+        public static int BuildTcpTlsDesyncBatch(
+            byte[] raw, int rawLen, ParsedPacket pkt, TcpStrategyId strat, int fakeTtl,
+            string sni, int sniOff, int sniLen, byte[] dupSid,
+            byte[] outBatchBuf, WinDivertAddress[] outAddrs, ref WinDivertAddress baseAddr,
+            out int totalBytes, ushort overrideTcpWindow = 0)
+        {
+            totalBytes = 0;
+            if (strat == TcpStrategyId.PlainPassthrough || raw == null || outBatchBuf == null ||
+                outAddrs == null || pkt.TotalLen <= 0 || pkt.PayloadLen <= 0)
+                return 0;
+
+            int off = pkt.PayloadOffset;
+            int plen = pkt.PayloadLen;
+            if (off < 0 || off + plen > rawLen || off + plen > raw.Length)
+                return 0;
+
+            byte fullTtl = pkt.Ttl >= 32 ? pkt.Ttl : (byte)128;
+            ushort step = 1;
+            int writeOff = 0;
+            int segIdx = 0;
+            int sniRel = (sniOff >= off && sniLen > 0 && sniOff + sniLen <= off + plen) ? (sniOff - off) : -1;
+            int subMid, midSld, lastDotRel;
+            ComputeLabelCuts(raw, off, plen, sniRel, sniLen, out subMid, out midSld, out lastDotRel);
+
+            WinDivertAddress tmpl = baseAddr;
+            tmpl.Impostor = true;
+            tmpl.IPChecksum = true;
+            tmpl.TCPChecksum = true;
+            tmpl.UDPChecksum = true;
+
+            bool ok = false;
+            switch (strat)
+            {
+                case TcpStrategyId.HostFakeSplitBadAck:
+                {
+                    uint seq = pkt.TcpSeq;
+                    uint badAck = unchecked(pkt.TcpAck + BadAckDelta);
+                    if (sniRel >= 0 && sniLen >= 4 && sniRel + sniLen <= plen && sniLen <= HostFakePadBytes.Length)
                     {
-                        if (lastDotAbs >= 0) prevDotAbs = lastDotAbs;
-                        lastDotAbs = i;
+                        ok = true;
+                        if (sniRel > 0)
+                            ok = WriteRangeChunkedBatch(raw, pkt, 0, sniRel, plen, false, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        if (ok)
+                            ok = WriteTcpPktBatch(raw, pkt, HostFakePadBytes, 0, sniLen, unchecked(seq + (uint)sniRel), badAck,
+                                ParsedPacket.FlagAck, fullTtl, step++, 0, false, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        int sniCut = (midSld > sniRel && midSld < sniRel + sniLen) ? midSld : (sniRel + Math.Max(1, sniLen / 2));
+                        if (sniCut <= sniRel) sniCut = sniRel + 1;
+                        if (sniCut >= plen) sniCut = plen - 1;
+                        if (ok && sniCut > sniRel)
+                            ok = WriteRangeChunkedBatch(raw, pkt, sniRel, sniCut, plen, false, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        if (ok && sniCut < plen)
+                            ok = WriteRangeChunkedBatch(raw, pkt, sniCut, plen, plen, true, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        break;
                     }
+                    // PQ Seg 1 (sniRel < 0): zero-alloc max.ru bad-ack decoy + in-order 2-way split matching EmitHostFakeSplitBadAck.
+                    int fl = Math.Min(MaxRuDecoyTemplate.Length, MaxSegPayload);
+                    ok = WriteTcpPktBatch(raw, pkt, MaxRuDecoyTemplate, 0, fl, seq, badAck,
+                        (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh), fullTtl, step++, 0, false, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl, true);
+                    if (ok)
+                    {
+                        if (plen <= 1)
+                        {
+                            ok = WriteRangeChunkedBatch(raw, pkt, 0, plen, plen, true, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        }
+                        else
+                        {
+                            int cut = Math.Max(1, Math.Min(plen - 1, midSld));
+                            ok = WriteRangeChunkedBatch(raw, pkt, 0, cut, plen, false, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                            if (ok)
+                                ok = WriteRangeChunkedBatch(raw, pkt, cut, plen, plen, true, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        }
+                    }
+                    break;
                 }
-                if (lastDotAbs > sniOff)
+                case TcpStrategyId.SeqOvlMicroDisorder:
                 {
-                    int sldStartAbs = prevDotAbs + 1;
-                    int midSldAbs = sldStartAbs + Math.Max(1, (lastDotAbs - sldStartAbs) / 2);
-                    splitHandshakeOff = midSldAbs - 5;
+                    int cut0 = Math.Min(2, plen);
+                    ok = WriteSeqOvlPrefixBatch(raw, pkt, cut0, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                    if (ok && cut0 < plen)
+                        ok = WriteDualLabelDisorderBatch(raw, pkt, cut0, plen, subMid, midSld, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                    break;
                 }
-                else
+                case TcpStrategyId.SeqOvlSplit:
                 {
-                    splitHandshakeOff = (sniOff - 5) + Math.Max(1, sniLen / 2);
+                    int maxHead = MaxSegPayload - MaxSeqOvlPrefixLen;
+                    int cut = Math.Max(1, Math.Min(plen, Math.Min(midSld > 1 ? midSld : Math.Max(1, plen / 2), maxHead)));
+                    ok = WriteSeqOvlPrefixBatch(raw, pkt, cut, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                    if (ok && cut < plen)
+                    {
+                        if (midSld > cut && midSld < plen)
+                        {
+                            ok = WriteRangeChunkedBatch(raw, pkt, cut, midSld, plen, false, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                            if (ok)
+                                ok = WriteRangeChunkedBatch(raw, pkt, midSld, plen, plen, true, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        }
+                        else
+                        {
+                            ok = WriteRangeChunkedBatch(raw, pkt, cut, plen, plen, true, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        }
+                    }
+                    break;
                 }
-                if (splitHandshakeOff < 2) splitHandshakeOff = 2;
-                if (splitHandshakeOff > recLen - 2) splitHandshakeOff = recLen - 2;
+                case TcpStrategyId.ColexitBadSumDisorder:
+                {
+                    int fl = Math.Min(SeqOvlGoogleTemplate.Length, MaxSegPayload);
+                    ok = WriteTcpPktBatch(raw, pkt, SeqOvlGoogleTemplate, 0, fl, pkt.TcpSeq, pkt.TcpAck,
+                        (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh), fullTtl, 0, 0, true, overrideTcpWindow,
+                        outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl, true, true);
+                    if (ok)
+                    {
+                        if (plen <= 1)
+                        {
+                            ok = WriteRangeChunkedBatch(raw, pkt, 0, plen, plen, true, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        }
+                        else
+                        {
+                            int cut = Math.Max(1, Math.Min(plen - 1, midSld));
+                            ok = WriteRangeChunkedBatch(raw, pkt, cut, plen, plen, true, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                            if (ok)
+                                ok = WriteRangeChunkedBatch(raw, pkt, 0, cut, plen, false, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        }
+                    }
+                    break;
+                }
+                case TcpStrategyId.ColexitCleanDisorder:
+                {
+                    ok = WriteReverse1MidSldSplitBatch(raw, pkt, plen, midSld, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                    break;
+                }
+                case TcpStrategyId.MultiDisorder6:
+                {
+                    EnsureCutArrays();
+                    int[] sc = t_sortedCuts;
+                    int scCount = 0;
+                    InsertSortedCut(sc, ref scCount, 1, plen);
+                    InsertSortedCut(sc, ref scCount, 2, plen);
+                    InsertSortedCut(sc, ref scCount, 5, plen);
+                    InsertSortedCut(sc, ref scCount, sniRel, plen);
+                    InsertSortedCut(sc, ref scCount, subMid, plen);
+                    InsertSortedCut(sc, ref scCount, midSld, plen);
+                    InsertSortedCut(sc, ref scCount, lastDotRel > 0 ? lastDotRel + 1 : -1, plen);
+                    int[] rs = t_cutStarts;
+                    int[] re = t_cutEnds;
+                    int rCount = 0;
+                    int prev = 0;
+                    for (int i = 0; i < scCount; i++)
+                    {
+                        int c = sc[i];
+                        if (c > prev && c < plen)
+                        {
+                            AddChunkedRangesArr(prev, c, rs, re, ref rCount);
+                            prev = c;
+                        }
+                    }
+                    AddChunkedRangesArr(prev, plen, rs, re, ref rCount);
+                    ok = true;
+                    for (int i = 0; i < rCount && ok; i += 2)
+                    {
+                        if (i + 1 < rCount)
+                        {
+                            int s1 = rs[i + 1], e1 = re[i + 1];
+                            bool psh1 = e1 == plen;
+                            ok = WriteTcpPktBatch(raw, pkt, raw, pkt.PayloadOffset + s1, e1 - s1,
+                                unchecked(pkt.TcpSeq + (uint)s1), pkt.TcpAck,
+                                psh1 ? (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh) : ParsedPacket.FlagAck,
+                                fullTtl, step++, 0, false, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                            if (!ok) break;
+                            int s0 = rs[i], e0 = re[i];
+                            bool psh0 = (e0 == plen) || (i + 2 >= rCount);
+                            ok = WriteTcpPktBatch(raw, pkt, raw, pkt.PayloadOffset + s0, e0 - s0,
+                                unchecked(pkt.TcpSeq + (uint)s0), pkt.TcpAck,
+                                psh0 ? (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh) : ParsedPacket.FlagAck,
+                                fullTtl, step++, 0, false, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        }
+                        else
+                        {
+                            int s0 = rs[i], e0 = re[i];
+                            ok = WriteTcpPktBatch(raw, pkt, raw, pkt.PayloadOffset + s0, e0 - s0,
+                                unchecked(pkt.TcpSeq + (uint)s0), pkt.TcpAck,
+                                (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh),
+                                fullTtl, step++, 0, false, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        }
+                    }
+                    break;
+                }
+            }
+
+            if (ok && segIdx > 0)
+            {
+                totalBytes = writeOff;
+                return segIdx;
+            }
+
+            var fallback = BuildTcpTlsDesync(raw, rawLen, pkt, strat, fakeTtl, sni, sniOff, sniLen, dupSid, overrideTcpWindow);
+            writeOff = 0;
+            segIdx = 0;
+            for (int i = 0; i < fallback.Count; i++)
+            {
+                PacketEmission e = fallback[i];
+                if (e == null || e.Data == null || e.Length <= 0) continue;
+                if (segIdx >= outAddrs.Length || writeOff + e.Length > outBatchBuf.Length)
+                {
+                    totalBytes = 0;
+                    return 0;
+                }
+                Buffer.BlockCopy(e.Data, 0, outBatchBuf, writeOff, e.Length);
+                writeOff += e.Length;
+                outAddrs[segIdx++] = tmpl;
+            }
+            totalBytes = writeOff;
+            return segIdx;
+        }
+
+        private static void InsertSortedCut(int[] arr, ref int count, int val, int plen)
+        {
+            if (val <= 0 || val >= plen || count >= arr.Length) return;
+            int idx = count;
+            for (int i = 0; i < count; i++)
+            {
+                if (arr[i] == val) return;
+                if (arr[i] > val) { idx = i; break; }
+            }
+            for (int i = count; i > idx; i--) arr[i] = arr[i - 1];
+            arr[idx] = val;
+            count++;
+        }
+
+        private static void AddChunkedRangesArr(int start, int end, int[] rs, int[] re, ref int count)
+        {
+            int pos = start;
+            while (pos < end && count < rs.Length)
+            {
+                int take = Math.Min(MaxSegPayload, end - pos);
+                rs[count] = pos;
+                re[count] = pos + take;
+                count++;
+                pos += take;
+            }
+        }
+
+        private static bool WriteTcpPktBatch(
+            byte[] raw, ParsedPacket pkt, byte[] payload, int pOff, int pLen,
+            uint seq, uint ack, byte flags, byte ttl, ushort ipIdDelta, int tsDelta, bool forceZeroIpId,
+            ushort overrideTcpWindow, byte[] outBuf, ref int writeOff, WinDivertAddress[] outAddrs,
+            ref int segIdx, ref WinDivertAddress tmpl, bool patchRandomTemplate = false, bool corruptTcpChecksum = false)
+        {
+            int ipLen = pkt.IpHeaderLen;
+            int thl = pkt.L4HeaderLen;
+            int total = ipLen + thl + pLen;
+            if (segIdx >= outAddrs.Length || writeOff + total > outBuf.Length) return false;
+            int baseOff = writeOff;
+            Buffer.BlockCopy(raw, 0, outBuf, baseOff, ipLen);
+            Buffer.BlockCopy(raw, pkt.L4Offset, outBuf, baseOff + ipLen, thl);
+            if (pLen > 0 && payload != null)
+            {
+                Buffer.BlockCopy(payload, pOff, outBuf, baseOff + ipLen + thl, pLen);
+                if (patchRandomTemplate)
+                    PatchTemplateRandomInPlace(outBuf, baseOff + ipLen + thl, pLen);
+            }
+
+            if (!pkt.IsIPv6)
+            {
+                IpUtil.WriteUInt16Be(outBuf, baseOff + 2, (ushort)total);
+                IpUtil.WriteUInt16Be(outBuf, baseOff + 4, forceZeroIpId ? (ushort)0 : (ushort)(pkt.IpId + ipIdDelta));
+                outBuf[baseOff + 8] = ttl;
             }
             else
             {
-                splitHandshakeOff = Math.Max(2, Math.Min(recLen - 2, recLen / 2));
+                IpUtil.WriteUInt16Be(outBuf, baseOff + 4, (ushort)((ipLen - 40) + thl + pLen));
+                outBuf[baseOff + 7] = ttl;
             }
-
-            int len1 = splitHandshakeOff;
-            int len2 = recLen - splitHandshakeOff;
-            int trailingLen = clientHello.Length - firstRecTotal;
-            byte[] outBuf = new byte[clientHello.Length + 5];
-
-            outBuf[0] = 0x16;
-            outBuf[1] = clientHello[1];
-            outBuf[2] = clientHello[2];
-            IpUtil.WriteUInt16Be(outBuf, 3, (ushort)len1);
-            Buffer.BlockCopy(clientHello, 5, outBuf, 5, len1);
-
-            int rec2Off = 5 + len1;
-            outBuf[rec2Off] = 0x16;
-            outBuf[rec2Off + 1] = clientHello[1];
-            outBuf[rec2Off + 2] = clientHello[2];
-            IpUtil.WriteUInt16Be(outBuf, rec2Off + 3, (ushort)len2);
-            Buffer.BlockCopy(clientHello, 5 + len1, outBuf, rec2Off + 5, len2);
-
-            if (trailingLen > 0)
-                Buffer.BlockCopy(clientHello, firstRecTotal, outBuf, rec2Off + 5 + len2, trailingLen);
-
-            splitRecords = outBuf;
+            IpUtil.WriteUInt32Be(outBuf, baseOff + ipLen + 4, seq);
+            IpUtil.WriteUInt32Be(outBuf, baseOff + ipLen + 8, ack);
+            outBuf[baseOff + ipLen + 13] = flags;
+            if (overrideTcpWindow > 0)
+                IpUtil.WriteUInt16Be(outBuf, baseOff + ipLen + 14, overrideTcpWindow);
+            IpUtil.WriteUInt16Be(outBuf, baseOff + ipLen + 18, 0);
+            if (tsDelta != 0 && thl > 20)
+                ApplyTsDelta(outBuf, baseOff + ipLen, thl, tsDelta);
+            Checksums.UpdateIpAndTransportChecksumsAt(outBuf, baseOff, total, pkt.IsIPv6, ipLen, 6, thl + pLen);
+            if (corruptTcpChecksum)
+            {
+                outBuf[baseOff + ipLen + 16] ^= 0xFF;
+                outBuf[baseOff + ipLen + 17] ^= 0x55;
+            }
+            outAddrs[segIdx++] = tmpl;
+            writeOff = baseOff + total;
             return true;
         }
 
         /// <summary>
-        /// Stream-exact, MTU-safe (&lt;=1200B payload), MD5-free TCP TLS desync for ClientHello Segment 1.
-        /// Every real byte at sequence >= pkt.TcpSeq reconstructs byte-for-byte regardless of arrival order.
+        /// Zero-allocation direct-to-batch PQ ClientHello continuation desync (Seg 2/3) for WinDivertSendEx.
         /// </summary>
+        public static int BuildTcpContinuationDesyncBatch(
+            byte[] raw, int rawLen, ParsedPacket pkt, TcpStrategyId strat, int fakeTtl,
+            string sni, int sniOff, int sniLen,
+            byte[] outBatchBuf, WinDivertAddress[] outAddrs, ref WinDivertAddress baseAddr,
+            out int totalBytes)
+        {
+            totalBytes = 0;
+            if (strat == TcpStrategyId.PlainPassthrough || raw == null || outBatchBuf == null ||
+                outAddrs == null || pkt.TotalLen <= 0 || pkt.PayloadLen <= 0)
+                return 0;
+
+            int off = pkt.PayloadOffset;
+            int plen = pkt.PayloadLen;
+            if (off < 0 || off + plen > rawLen || off + plen > raw.Length)
+                return 0;
+
+            byte fullTtl = pkt.Ttl >= 32 ? pkt.Ttl : (byte)128;
+            ushort step = 1;
+            int writeOff = 0;
+            int segIdx = 0;
+            int sniRel = (sniOff >= off && sniLen > 0 && sniOff + sniLen <= off + plen) ? (sniOff - off) : -1;
+            int subMid, midSld, lastDotRel;
+            ComputeLabelCuts(raw, off, plen, sniRel, sniLen, out subMid, out midSld, out lastDotRel);
+
+            WinDivertAddress tmpl = baseAddr;
+            tmpl.Impostor = true;
+            tmpl.IPChecksum = true;
+            tmpl.TCPChecksum = true;
+            tmpl.UDPChecksum = true;
+
+            bool ok = false;
+            switch (strat)
+            {
+                case TcpStrategyId.HostFakeSplitBadAck:
+                {
+                    uint seq = pkt.TcpSeq;
+                    uint badAck = unchecked(pkt.TcpAck + BadAckDelta);
+                    if (sniRel >= 0 && sniLen >= 4 && sniRel + sniLen <= plen && sniLen <= HostFakePadBytes.Length)
+                    {
+                        ok = true;
+                        if (sniRel > 0)
+                            ok = WriteRangeChunkedBatch(raw, pkt, 0, sniRel, plen, false, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        if (ok)
+                            ok = WriteTcpPktBatch(raw, pkt, HostFakePadBytes, 0, sniLen, unchecked(seq + (uint)sniRel), badAck,
+                                ParsedPacket.FlagAck, fullTtl, step++, 0, false, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        int sniCut = (midSld > sniRel && midSld < sniRel + sniLen) ? midSld : (sniRel + Math.Max(1, sniLen / 2));
+                        if (sniCut <= sniRel) sniCut = sniRel + 1;
+                        if (sniCut >= plen) sniCut = plen - 1;
+                        if (ok && sniCut > sniRel)
+                            ok = WriteRangeChunkedBatch(raw, pkt, sniRel, sniCut, plen, false, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        if (ok && sniCut < plen)
+                            ok = WriteRangeChunkedBatch(raw, pkt, sniCut, plen, plen, true, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                    }
+                    else
+                    {
+                        int fl = Math.Min(MaxRuDecoyTemplate.Length, MaxSegPayload);
+                        ok = WriteTcpPktBatch(raw, pkt, MaxRuDecoyTemplate, 0, fl, seq, badAck,
+                            (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh), fullTtl, step++, 0, false, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl, true);
+                        if (ok)
+                        {
+                            if (plen <= 1)
+                                ok = WriteRangeChunkedBatch(raw, pkt, 0, plen, plen, true, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                            else
+                            {
+                                int cut = Math.Max(1, Math.Min(plen - 1, midSld));
+                                ok = WriteRangeChunkedBatch(raw, pkt, 0, cut, plen, false, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                                if (ok)
+                                    ok = WriteRangeChunkedBatch(raw, pkt, cut, plen, plen, true, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                            }
+                        }
+                    }
+                    break;
+                }
+                case TcpStrategyId.SeqOvlMicroDisorder:
+                    ok = WriteDualLabelDisorderBatch(raw, pkt, 0, plen, subMid, midSld, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                    break;
+                case TcpStrategyId.SeqOvlSplit:
+                    if (plen <= 1)
+                        ok = WriteRangeChunkedBatch(raw, pkt, 0, plen, plen, true, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                    else
+                    {
+                        int cut = Math.Max(1, Math.Min(plen - 1, midSld));
+                        ok = WriteRangeChunkedBatch(raw, pkt, 0, cut, plen, false, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        if (ok)
+                            ok = WriteRangeChunkedBatch(raw, pkt, cut, plen, plen, true, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                    }
+                    break;
+                case TcpStrategyId.ColexitBadSumDisorder:
+                {
+                    int fl = Math.Min(SeqOvlGoogleTemplate.Length, MaxSegPayload);
+                    ok = WriteTcpPktBatch(raw, pkt, SeqOvlGoogleTemplate, 0, fl, pkt.TcpSeq, pkt.TcpAck,
+                        (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh), fullTtl, 0, 0, true, 0,
+                        outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl, true, true);
+                    if (ok)
+                    {
+                        if (plen <= 1)
+                            ok = WriteRangeChunkedBatch(raw, pkt, 0, plen, plen, true, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        else
+                        {
+                            int cut = Math.Max(1, Math.Min(plen - 1, midSld));
+                            ok = WriteRangeChunkedBatch(raw, pkt, cut, plen, plen, true, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                            if (ok)
+                                ok = WriteRangeChunkedBatch(raw, pkt, 0, cut, plen, false, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        }
+                    }
+                    break;
+                }
+                case TcpStrategyId.ColexitCleanDisorder:
+                    ok = WriteReverse1MidSldSplitBatch(raw, pkt, plen, midSld, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                    break;
+                case TcpStrategyId.MultiDisorder6:
+                {
+                    EnsureCutArrays();
+                    int[] sc = t_sortedCuts;
+                    int scCount = 0;
+                    InsertSortedCut(sc, ref scCount, 1, plen);
+                    InsertSortedCut(sc, ref scCount, 2, plen);
+                    InsertSortedCut(sc, ref scCount, 5, plen);
+                    InsertSortedCut(sc, ref scCount, sniRel, plen);
+                    InsertSortedCut(sc, ref scCount, subMid, plen);
+                    InsertSortedCut(sc, ref scCount, midSld, plen);
+                    InsertSortedCut(sc, ref scCount, lastDotRel > 0 ? lastDotRel + 1 : -1, plen);
+                    int[] rs = t_cutStarts;
+                    int[] re = t_cutEnds;
+                    int rCount = 0;
+                    int prev = 0;
+                    for (int i = 0; i < scCount; i++)
+                    {
+                        int c = sc[i];
+                        if (c > prev && c < plen)
+                        {
+                            AddChunkedRangesArr(prev, c, rs, re, ref rCount);
+                            prev = c;
+                        }
+                    }
+                    AddChunkedRangesArr(prev, plen, rs, re, ref rCount);
+                    ok = true;
+                    for (int i = 0; i < rCount && ok; i += 2)
+                    {
+                        if (i + 1 < rCount)
+                        {
+                            int s1 = rs[i + 1], e1 = re[i + 1];
+                            bool psh1 = e1 == plen;
+                            ok = WriteTcpPktBatch(raw, pkt, raw, pkt.PayloadOffset + s1, e1 - s1,
+                                unchecked(pkt.TcpSeq + (uint)s1), pkt.TcpAck,
+                                psh1 ? (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh) : ParsedPacket.FlagAck,
+                                fullTtl, step++, 0, false, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                            if (!ok) break;
+                            int s0 = rs[i], e0 = re[i];
+                            bool psh0 = (e0 == plen) || (i + 2 >= rCount);
+                            ok = WriteTcpPktBatch(raw, pkt, raw, pkt.PayloadOffset + s0, e0 - s0,
+                                unchecked(pkt.TcpSeq + (uint)s0), pkt.TcpAck,
+                                psh0 ? (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh) : ParsedPacket.FlagAck,
+                                fullTtl, step++, 0, false, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        }
+                        else
+                        {
+                            int s0 = rs[i], e0 = re[i];
+                            ok = WriteTcpPktBatch(raw, pkt, raw, pkt.PayloadOffset + s0, e0 - s0,
+                                unchecked(pkt.TcpSeq + (uint)s0), pkt.TcpAck,
+                                (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh),
+                                fullTtl, step++, 0, false, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                        }
+                    }
+                    break;
+                }
+            }
+
+            if (ok && segIdx > 0)
+            {
+                totalBytes = writeOff;
+                return segIdx;
+            }
+
+            var fallback = BuildTcpContinuationDesync(raw, rawLen, pkt, strat, fakeTtl, sni, sniOff, sniLen);
+            writeOff = 0;
+            segIdx = 0;
+            for (int i = 0; i < fallback.Count; i++)
+            {
+                PacketEmission e = fallback[i];
+                if (e == null || e.Data == null || e.Length <= 0) continue;
+                if (segIdx >= outAddrs.Length || writeOff + e.Length > outBatchBuf.Length)
+                {
+                    totalBytes = 0;
+                    return 0;
+                }
+                Buffer.BlockCopy(e.Data, 0, outBatchBuf, writeOff, e.Length);
+                writeOff += e.Length;
+                outAddrs[segIdx++] = tmpl;
+            }
+            totalBytes = writeOff;
+            return segIdx;
+        }
+
+        private static bool WriteSeqOvlPrefixBatch(
+            byte[] raw, ParsedPacket pkt, int headLen, byte fullTtl, ref ushort step,
+            ushort overrideTcpWindow, byte[] outBuf, ref int writeOff, WinDivertAddress[] outAddrs,
+            ref int segIdx, ref WinDivertAddress tmpl)
+        {
+            byte[] pat = SeqOvlGoogleTemplate;
+            int prefixLen = Math.Max(64, Math.Min(MaxSeqOvlPrefixLen, pat.Length));
+            int safeHead = Math.Max(0, Math.Min(headLen, MaxSegPayload - prefixLen));
+            int pcopy = Math.Min(prefixLen, pat.Length);
+            int ipLen = pkt.IpHeaderLen;
+            int thl = pkt.L4HeaderLen;
+            int pLen = prefixLen + safeHead;
+            int total = ipLen + thl + pLen;
+            if (segIdx >= outAddrs.Length || writeOff + total > outBuf.Length) return false;
+            int baseOff = writeOff;
+            Buffer.BlockCopy(raw, 0, outBuf, baseOff, ipLen);
+            Buffer.BlockCopy(raw, pkt.L4Offset, outBuf, baseOff + ipLen, thl);
+            if (pcopy > 0)
+            {
+                Buffer.BlockCopy(pat, 0, outBuf, baseOff + ipLen + thl, pcopy);
+                PatchTemplateRandomInPlace(outBuf, baseOff + ipLen + thl, pcopy);
+            }
+            if (safeHead > 0) Buffer.BlockCopy(raw, pkt.PayloadOffset, outBuf, baseOff + ipLen + thl + prefixLen, safeHead);
+            byte flags = (safeHead >= pkt.PayloadLen) ? (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh) : ParsedPacket.FlagAck;
+            if (!pkt.IsIPv6)
+            {
+                IpUtil.WriteUInt16Be(outBuf, baseOff + 2, (ushort)total);
+                IpUtil.WriteUInt16Be(outBuf, baseOff + 4, (ushort)(pkt.IpId + step++));
+                outBuf[baseOff + 8] = fullTtl;
+            }
+            else
+            {
+                IpUtil.WriteUInt16Be(outBuf, baseOff + 4, (ushort)((ipLen - 40) + thl + pLen));
+                outBuf[baseOff + 7] = fullTtl;
+                step++;
+            }
+            IpUtil.WriteUInt32Be(outBuf, baseOff + ipLen + 4, unchecked(pkt.TcpSeq - (uint)prefixLen));
+            IpUtil.WriteUInt32Be(outBuf, baseOff + ipLen + 8, pkt.TcpAck);
+            outBuf[baseOff + ipLen + 13] = flags;
+            if (overrideTcpWindow > 0)
+                IpUtil.WriteUInt16Be(outBuf, baseOff + ipLen + 14, overrideTcpWindow);
+            IpUtil.WriteUInt16Be(outBuf, baseOff + ipLen + 18, 0);
+            Checksums.UpdateIpAndTransportChecksumsAt(outBuf, baseOff, total, pkt.IsIPv6, ipLen, 6, thl + pLen);
+            outAddrs[segIdx++] = tmpl;
+            writeOff = baseOff + total;
+            return true;
+        }
+
+        private static bool WriteRangeChunkedBatch(
+            byte[] raw, ParsedPacket pkt, int start, int end, int realTotalEnd, bool forceLastPsh,
+            byte ttl, ref ushort step, ushort overrideTcpWindow,
+            byte[] outBuf, ref int writeOff, WinDivertAddress[] outAddrs, ref int segIdx, ref WinDivertAddress tmpl)
+        {
+            int pos = start;
+            while (pos < end)
+            {
+                int take = Math.Min(MaxSegPayload, end - pos);
+                int chunkEnd = pos + take;
+                bool isPsh = (chunkEnd == realTotalEnd) || (forceLastPsh && chunkEnd >= end);
+                byte flags = isPsh ? (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh) : ParsedPacket.FlagAck;
+                if (!WriteTcpPktBatch(raw, pkt, raw, pkt.PayloadOffset + pos, take,
+                        unchecked(pkt.TcpSeq + (uint)pos), pkt.TcpAck, flags, ttl, step++, 0, false,
+                        overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                    return false;
+                pos = chunkEnd;
+            }
+            return true;
+        }
+
+        private static bool WriteReverse1MidSldSplitBatch(
+            byte[] raw, ParsedPacket pkt, int plen, int midSld, byte ttl,
+            ref ushort step, ushort overrideTcpWindow,
+            byte[] outBuf, ref int writeOff, WinDivertAddress[] outAddrs, ref int segIdx, ref WinDivertAddress tmpl)
+        {
+            if (plen <= 1)
+                return WriteRangeChunkedBatch(raw, pkt, 0, plen, plen, true, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+            if (plen == 2 || midSld <= 1)
+            {
+                return WriteRangeChunkedBatch(raw, pkt, 1, plen, plen, true, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl)
+                    && WriteRangeChunkedBatch(raw, pkt, 0, 1, plen, false, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+            }
+            int cut = Math.Max(2, Math.Min(plen - 1, midSld));
+            return WriteRangeChunkedBatch(raw, pkt, cut, plen, plen, true, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl)
+                && WriteRangeChunkedBatch(raw, pkt, 1, cut, plen, false, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl)
+                && WriteRangeChunkedBatch(raw, pkt, 0, 1, plen, false, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+        }
+
+        private static bool WriteDualLabelDisorderBatch(
+            byte[] raw, ParsedPacket pkt, int start, int end, int subMid, int midSld, byte ttl,
+            ref ushort step, ushort overrideTcpWindow,
+            byte[] outBuf, ref int writeOff, WinDivertAddress[] outAddrs, ref int segIdx, ref WinDivertAddress tmpl)
+        {
+            int len = end - start;
+            if (len <= 0) return true;
+            if (len <= 2)
+                return WriteRangeChunkedBatch(raw, pkt, start, end, end, true, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+            int cursor = start;
+            if (subMid > cursor && midSld > subMid && midSld + 2 < end)
+            {
+                return WriteRangeChunkedBatch(raw, pkt, subMid, midSld, end, false, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl)
+                    && WriteRangeChunkedBatch(raw, pkt, cursor, subMid, end, false, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl)
+                    && WriteRangeChunkedBatch(raw, pkt, midSld + 2, end, end, false, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl)
+                    && WriteRangeChunkedBatch(raw, pkt, midSld, midSld + 2, end, true, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+            }
+            if (midSld > cursor && midSld + 2 < end)
+            {
+                return WriteRangeChunkedBatch(raw, pkt, midSld + 2, end, end, false, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl)
+                    && WriteRangeChunkedBatch(raw, pkt, cursor, midSld, end, false, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl)
+                    && WriteRangeChunkedBatch(raw, pkt, midSld, midSld + 2, end, true, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+            }
+            int mid = cursor + Math.Max(1, (end - cursor) / 2);
+            if (mid > cursor && mid < end)
+            {
+                return WriteRangeChunkedBatch(raw, pkt, mid, end, end, false, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl)
+                    && WriteRangeChunkedBatch(raw, pkt, cursor, mid, end, true, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+            }
+            return WriteRangeChunkedBatch(raw, pkt, cursor, end, end, true, ttl, ref step, overrideTcpWindow, outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+        }
+
         public static List<PacketEmission> BuildTcpTlsDesync(
             byte[] raw, int rawLen, ParsedPacket pkt, TcpStrategyId strat, int fakeTtl,
             string sni, int sniOff, int sniLen, byte[] dupSid, ushort overrideTcpWindow = 0)
         {
-            if (strat == TcpStrategyId.PlainPassthrough || raw == null || pkt == null || pkt.PayloadLen <= 0)
+            if (strat == TcpStrategyId.PlainPassthrough || raw == null || pkt.TotalLen <= 0 || pkt.PayloadLen <= 0)
                 return new List<PacketEmission>(0);
 
             int off = pkt.PayloadOffset;
@@ -1639,7 +2333,7 @@ namespace NetPulse.V6
 
                 case TcpStrategyId.SeqOvlSplit:
                 {
-                    int maxHead = MaxSegPayload - SeqOvlPrefixLen;
+                    int maxHead = MaxSegPayload - MaxSeqOvlPrefixLen;
                     int cut = Math.Max(1, Math.Min(plen, Math.Min(midSld > 1 ? midSld : Math.Max(1, plen / 2), maxHead)));
                     EmitSeqOvlPrefix(raw, pkt, "www.google.com", cut, fullTtl, ref step, list, overrideTcpWindow);
                     if (cut < plen)
@@ -1664,6 +2358,19 @@ namespace NetPulse.V6
                     EmitBenignFakeAtSeq(raw, pkt, "www.google.com", dupSid, seq, unchecked(ack + BadAckDelta),
                         (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh), fullTtl, 0, ref step, list);
                     EmitDualLabelMicroDisorder(raw, pkt, 0, plen, subMid, midSld, true, fullTtl, ref step, list, overrideTcpWindow);
+                    return list;
+                }
+
+                case TcpStrategyId.ColexitBadSumDisorder:
+                {
+                    EmitBadSumGoogleFakeAtSeq(raw, pkt, seq, ack, (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh), fullTtl, list);
+                    EmitReverseMidSldSplit(raw, pkt, plen, midSld, fullTtl, ref step, list, overrideTcpWindow);
+                    return list;
+                }
+
+                case TcpStrategyId.ColexitCleanDisorder:
+                {
+                    EmitReverse1MidSldSplit(raw, pkt, plen, midSld, fullTtl, ref step, list, overrideTcpWindow);
                     return list;
                 }
 
@@ -1719,7 +2426,7 @@ namespace NetPulse.V6
             byte[] raw, int rawLen, ParsedPacket pkt, TcpStrategyId strat, int fakeTtl,
             string sni, int sniOff, int sniLen)
         {
-            if (strat == TcpStrategyId.PlainPassthrough || raw == null || pkt == null || pkt.PayloadLen <= 0)
+            if (strat == TcpStrategyId.PlainPassthrough || raw == null || pkt.TotalLen <= 0 || pkt.PayloadLen <= 0)
                 return new List<PacketEmission>(0);
 
             int off = pkt.PayloadOffset;
@@ -1783,6 +2490,15 @@ namespace NetPulse.V6
                     return list;
                 }
 
+                case TcpStrategyId.ColexitBadSumDisorder:
+                    EmitBadSumGoogleFakeAtSeq(raw, pkt, seq, ack, (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh), fullTtl, list);
+                    EmitReverseMidSldSplit(raw, pkt, plen, midSld, fullTtl, ref step, list);
+                    return list;
+
+                case TcpStrategyId.ColexitCleanDisorder:
+                    EmitReverse1MidSldSplit(raw, pkt, plen, midSld, fullTtl, ref step, list);
+                    return list;
+
                 case TcpStrategyId.MultiDisorder6:
                     EmitMultiDisorder6(raw, pkt, plen, sniRel, subMid, midSld, lastDotRel, fullTtl, ref step, list);
                     return list;
@@ -1803,15 +2519,10 @@ namespace NetPulse.V6
             uint badAck = unchecked(ack + BadAckDelta);
             if (sniRel >= 0 && sniLen >= 4 && sniRel + sniLen <= plen)
             {
-                byte[] fakeHost = new byte[sniLen];
-                const string decoy = "max.ru";
-                for (int i = 0; i < sniLen; i++)
-                    fakeHost[i] = i < decoy.Length ? (byte)decoy[i] : (byte)'a';
-
                 if (sniRel > 0)
                     EmitRangeChunked(raw, pkt, 0, sniRel, plen, fullTtl, ref step, list, overrideTcpWindow);
 
-                list.Add(BuildTcpPkt(raw, pkt, fakeHost, 0, fakeHost.Length,
+                list.Add(BuildTcpPkt(raw, pkt, HostFakePadBytes, 0, sniLen,
                     unchecked(seq + (uint)sniRel), badAck, ParsedPacket.FlagAck, fullTtl, step++, 0, false, true, overrideTcpWindow));
 
                 int sniCut = (midSld > sniRel && midSld < sniRel + sniLen)
@@ -1849,18 +2560,19 @@ namespace NetPulse.V6
                 : DecoyRings.TryDequeueTlsWhitelist(fakeHost, null);
             if (pat == null) pat = DecoyRings.BuildFakeTlsClientHello(fakeHost, null);
 
-            int safeHead = Math.Max(0, Math.Min(headLen, MaxSegPayload - SeqOvlPrefixLen));
-            byte[] part0 = new byte[SeqOvlPrefixLen + safeHead];
-            int pcopy = Math.Min(SeqOvlPrefixLen, pat.Length);
+            int prefixLen = Math.Max(64, Math.Min(MaxSeqOvlPrefixLen, pat.Length));
+            int safeHead = Math.Max(0, Math.Min(headLen, MaxSegPayload - prefixLen));
+            byte[] part0 = new byte[prefixLen + safeHead];
+            int pcopy = Math.Min(prefixLen, pat.Length);
             if (pcopy > 0) Buffer.BlockCopy(pat, 0, part0, 0, pcopy);
-            if (safeHead > 0) Buffer.BlockCopy(raw, pkt.PayloadOffset, part0, SeqOvlPrefixLen, safeHead);
+            if (safeHead > 0) Buffer.BlockCopy(raw, pkt.PayloadOffset, part0, prefixLen, safeHead);
 
             byte flags = (safeHead >= pkt.PayloadLen)
                 ? (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh)
                 : ParsedPacket.FlagAck;
 
             list.Add(BuildTcpPkt(raw, pkt, part0, 0, part0.Length,
-                unchecked(pkt.TcpSeq - (uint)SeqOvlPrefixLen), pkt.TcpAck,
+                unchecked(pkt.TcpSeq - (uint)prefixLen), pkt.TcpAck,
                 flags, fullTtl, step++, 0, false, true, overrideTcpWindow));
         }
 
@@ -1875,6 +2587,50 @@ namespace NetPulse.V6
             if (fk == null) fk = DecoyRings.BuildFakeTlsClientHello(fakeHost, dupSid);
             int fl = Math.Min(fk.Length, MaxSegPayload);
             list.Add(BuildTcpPkt(raw, pkt, fk, 0, fl, seq, ack, flags, ttl, step++, tsDelta, false, true));
+        }
+
+        private static void EmitBadSumGoogleFakeAtSeq(
+            byte[] raw, ParsedPacket pkt, uint seq, uint ack, byte flags, byte ttl, List<PacketEmission> list)
+        {
+            byte[] fk = DecoyRings.TryDequeueTlsGoogle(null);
+            if (fk == null) fk = DecoyRings.BuildFakeTlsClientHello("www.google.com", null);
+            int fl = Math.Min(fk.Length, MaxSegPayload);
+            list.Add(BuildTcpPkt(raw, pkt, fk, 0, fl, seq, ack, flags, ttl, 0, 0, true, true, 0, true));
+        }
+
+        private static void EmitReverse1MidSldSplit(
+            byte[] raw, ParsedPacket pkt, int plen, int midSld, byte ttl,
+            ref ushort step, List<PacketEmission> list, ushort overrideTcpWindow = 0)
+        {
+            if (plen <= 1)
+            {
+                EmitRangeChunked(raw, pkt, 0, plen, plen, ttl, ref step, list, overrideTcpWindow, true);
+                return;
+            }
+            if (plen == 2 || midSld <= 1)
+            {
+                EmitRangeChunked(raw, pkt, 1, plen, plen, ttl, ref step, list, overrideTcpWindow, true);
+                EmitRangeChunked(raw, pkt, 0, 1, plen, ttl, ref step, list, overrideTcpWindow, false);
+                return;
+            }
+            int cut = Math.Max(2, Math.Min(plen - 1, midSld));
+            EmitRangeChunked(raw, pkt, cut, plen, plen, ttl, ref step, list, overrideTcpWindow, true);
+            EmitRangeChunked(raw, pkt, 1, cut, plen, ttl, ref step, list, overrideTcpWindow, false);
+            EmitRangeChunked(raw, pkt, 0, 1, plen, ttl, ref step, list, overrideTcpWindow, false);
+        }
+
+        private static void EmitReverseMidSldSplit(
+            byte[] raw, ParsedPacket pkt, int plen, int midSld, byte ttl,
+            ref ushort step, List<PacketEmission> list, ushort overrideTcpWindow = 0)
+        {
+            if (plen <= 1)
+            {
+                EmitRangeChunked(raw, pkt, 0, plen, plen, ttl, ref step, list, overrideTcpWindow, true);
+                return;
+            }
+            int cut = Math.Max(1, Math.Min(plen - 1, midSld));
+            EmitRangeChunked(raw, pkt, cut, plen, plen, ttl, ref step, list, overrideTcpWindow, true);
+            EmitRangeChunked(raw, pkt, 0, cut, plen, ttl, ref step, list, overrideTcpWindow, false);
         }
 
         private static void EmitDualLabelMicroDisorder(
@@ -1903,7 +2659,7 @@ namespace NetPulse.V6
                 EmitRangeChunked(raw, pkt, subMid, midSld, end, ttl, ref step, list, overrideTcpWindow);
                 EmitRangeChunked(raw, pkt, cursor, subMid, end, ttl, ref step, list, overrideTcpWindow);
                 EmitRangeChunked(raw, pkt, midSld + 2, end, end, ttl, ref step, list, overrideTcpWindow);
-                EmitRangeChunked(raw, pkt, midSld, midSld + 2, end, ttl, ref step, list, overrideTcpWindow);
+                EmitRangeChunked(raw, pkt, midSld, midSld + 2, end, ttl, ref step, list, overrideTcpWindow, true);
                 return;
             }
 
@@ -1911,7 +2667,7 @@ namespace NetPulse.V6
             {
                 EmitRangeChunked(raw, pkt, midSld + 2, end, end, ttl, ref step, list, overrideTcpWindow);
                 EmitRangeChunked(raw, pkt, cursor, midSld, end, ttl, ref step, list, overrideTcpWindow);
-                EmitRangeChunked(raw, pkt, midSld, midSld + 2, end, ttl, ref step, list, overrideTcpWindow);
+                EmitRangeChunked(raw, pkt, midSld, midSld + 2, end, ttl, ref step, list, overrideTcpWindow, true);
                 return;
             }
 
@@ -1919,11 +2675,11 @@ namespace NetPulse.V6
             if (mid > cursor && mid < end)
             {
                 EmitRangeChunked(raw, pkt, mid, end, end, ttl, ref step, list, overrideTcpWindow);
-                EmitRangeChunked(raw, pkt, cursor, mid, end, ttl, ref step, list, overrideTcpWindow);
+                EmitRangeChunked(raw, pkt, cursor, mid, end, ttl, ref step, list, overrideTcpWindow, true);
             }
             else
             {
-                EmitRangeChunked(raw, pkt, cursor, end, end, ttl, ref step, list, overrideTcpWindow);
+                EmitRangeChunked(raw, pkt, cursor, end, end, ttl, ref step, list, overrideTcpWindow, true);
             }
         }
 
@@ -1932,61 +2688,67 @@ namespace NetPulse.V6
             int sniRel, int subMid, int midSld, int lastDotRel,
             byte ttl, ref ushort step, List<PacketEmission> list, ushort overrideTcpWindow = 0)
         {
-            SortedSet<int> cuts = ThreadBufferPool.AcquireCutSet();
-            int[] cands = { 1, 2, 5, sniRel, subMid, midSld, lastDotRel > 0 ? lastDotRel + 1 : -1 };
-            for (int i = 0; i < cands.Length; i++)
-            {
-                int c = cands[i];
-                if (c > 0 && c < plen) cuts.Add(c);
-            }
+            EnsureCutArrays();
+            int[] sc = t_sortedCuts;
+            int scCount = 0;
+            InsertSortedCut(sc, ref scCount, 1, plen);
+            InsertSortedCut(sc, ref scCount, 2, plen);
+            InsertSortedCut(sc, ref scCount, 5, plen);
+            InsertSortedCut(sc, ref scCount, sniRel, plen);
+            InsertSortedCut(sc, ref scCount, subMid, plen);
+            InsertSortedCut(sc, ref scCount, midSld, plen);
+            InsertSortedCut(sc, ref scCount, lastDotRel > 0 ? lastDotRel + 1 : -1, plen);
 
-            List<int> rangesStart = ThreadBufferPool.AcquireCutList();
-            var rangesEnd = new List<int>(cuts.Count + 4);
+            int[] rs = t_cutStarts;
+            int[] re = t_cutEnds;
+            int rCount = 0;
             int prev = 0;
-            foreach (int c in cuts)
+            for (int i = 0; i < scCount; i++)
             {
+                int c = sc[i];
                 if (c > prev && c < plen)
                 {
-                    AddChunkedRanges(prev, c, rangesStart, rangesEnd);
+                    AddChunkedRangesArr(prev, c, rs, re, ref rCount);
                     prev = c;
                 }
             }
-            AddChunkedRanges(prev, plen, rangesStart, rangesEnd);
+            AddChunkedRangesArr(prev, plen, rs, re, ref rCount);
 
-            for (int i = rangesStart.Count - 1; i >= 0; i--)
+            // Pairwise 2-segment micro-swaps keep SACK holes <= 1 (avoids 3-DupACK Fast Retransmit!).
+            for (int i = 0; i < rCount; i += 2)
             {
-                int s = rangesStart[i];
-                int e = rangesEnd[i];
-                byte flags = (e == plen)
-                    ? (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh)
-                    : ParsedPacket.FlagAck;
-                list.Add(BuildTcpPkt(raw, pkt, raw, pkt.PayloadOffset + s, e - s,
-                    unchecked(pkt.TcpSeq + (uint)s), pkt.TcpAck, flags, ttl, step++, 0, false, true, overrideTcpWindow));
-            }
-        }
-
-        private static void AddChunkedRanges(int start, int end, List<int> starts, List<int> ends)
-        {
-            int pos = start;
-            while (pos < end)
-            {
-                int take = Math.Min(MaxSegPayload, end - pos);
-                starts.Add(pos);
-                ends.Add(pos + take);
-                pos += take;
+                if (i + 1 < rCount)
+                {
+                    int s1 = rs[i + 1], e1 = re[i + 1];
+                    byte f1 = (e1 == plen) ? (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh) : ParsedPacket.FlagAck;
+                    list.Add(BuildTcpPkt(raw, pkt, raw, pkt.PayloadOffset + s1, e1 - s1,
+                        unchecked(pkt.TcpSeq + (uint)s1), pkt.TcpAck, f1, ttl, step++, 0, false, true, overrideTcpWindow));
+                    int s0 = rs[i], e0 = re[i];
+                    byte f0 = (e0 == plen || i + 2 >= rCount) ? (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh) : ParsedPacket.FlagAck;
+                    list.Add(BuildTcpPkt(raw, pkt, raw, pkt.PayloadOffset + s0, e0 - s0,
+                        unchecked(pkt.TcpSeq + (uint)s0), pkt.TcpAck, f0, ttl, step++, 0, false, true, overrideTcpWindow));
+                }
+                else
+                {
+                    int s0 = rs[i], e0 = re[i];
+                    list.Add(BuildTcpPkt(raw, pkt, raw, pkt.PayloadOffset + s0, e0 - s0,
+                        unchecked(pkt.TcpSeq + (uint)s0), pkt.TcpAck, (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh),
+                        ttl, step++, 0, false, true, overrideTcpWindow));
+                }
             }
         }
 
         private static void EmitRangeChunked(
             byte[] raw, ParsedPacket pkt, int start, int end, int realTotalEnd,
-            byte ttl, ref ushort step, List<PacketEmission> list, ushort overrideTcpWindow = 0)
+            byte ttl, ref ushort step, List<PacketEmission> list, ushort overrideTcpWindow = 0, bool forceLastPsh = false)
         {
             int pos = start;
             while (pos < end)
             {
                 int take = Math.Min(MaxSegPayload, end - pos);
                 int chunkEnd = pos + take;
-                byte flags = (chunkEnd == realTotalEnd)
+                bool isPsh = (chunkEnd == realTotalEnd) || (forceLastPsh && chunkEnd >= end);
+                byte flags = isPsh
                     ? (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh)
                     : ParsedPacket.FlagAck;
                 list.Add(BuildTcpPkt(raw, pkt, raw, pkt.PayloadOffset + pos, take,
@@ -2062,7 +2824,7 @@ namespace NetPulse.V6
         public static List<PacketEmission> BuildHttpDesync(byte[] raw, int rawLen, ParsedPacket pkt, int hostValOff, int hostValLen)
         {
             var list = new List<PacketEmission>(4);
-            if (raw == null || pkt == null || pkt.PayloadLen < 8) return list;
+            if (raw == null || pkt.TotalLen <= 0 || pkt.PayloadLen < 8) return list;
             int split = Math.Min(3, pkt.PayloadLen - 1);
             byte ttl = pkt.Ttl >= 32 ? pkt.Ttl : (byte)128;
             ushort step = 1;
@@ -2078,7 +2840,7 @@ namespace NetPulse.V6
         public static List<PacketEmission> BuildQuicDesync(byte[] raw, int rawLen, ParsedPacket pkt, QuicStrategyId strat, int cutoffTtl)
         {
             var list = new List<PacketEmission>(6);
-            if (strat == QuicStrategyId.PlainPassthrough || raw == null || pkt == null || !pkt.IsUdp) return list;
+            if (strat == QuicStrategyId.PlainPassthrough || raw == null || pkt.TotalLen <= 0 || !pkt.IsUdp) return list;
 
             byte[] dcid, scid; uint ver;
             if (!TlsAndQuicParser.TryExtractQuicDcid(raw, pkt.PayloadOffset, pkt.PayloadLen, out dcid, out scid, out ver))
@@ -2111,7 +2873,7 @@ namespace NetPulse.V6
         public static List<PacketEmission> BuildVoiceDecoys(byte[] raw, int rawLen, ParsedPacket pkt, int autoTtl)
         {
             var list = new List<PacketEmission>(2);
-            if (raw == null || pkt == null || !pkt.IsUdp) return list;
+            if (raw == null || pkt.TotalLen <= 0 || !pkt.IsUdp) return list;
             byte fullTtl = pkt.Ttl >= 32 ? pkt.Ttl : (byte)128;
             for (int i = 0; i < 2; i++)
             {
@@ -2152,7 +2914,7 @@ namespace NetPulse.V6
             uint newSrcIp, ushort newSrcPort, uint newDstIp, ushort newDstPort, int maxPayload = 1460, int interfaceMtu = 1500)
         {
             var segments = new List<byte[]>(4);
-            if (orig == null || pkt == null || pkt.IsIPv6 || !pkt.IsTcp || pkt.PayloadLen <= 0)
+            if (orig == null || pkt.TotalLen <= 0 || pkt.IsIPv6 || !pkt.IsTcp || pkt.PayloadLen <= 0)
                 return segments;
 
             int ipHdrLen = pkt.IpHeaderLen;
@@ -2196,6 +2958,85 @@ namespace NetPulse.V6
                 segIdx++;
             }
             return segments;
+        }
+
+        /// <summary>
+        /// Zero-allocation contiguous IPv4/TCP NAT segmentation into a pre-allocated batch buffer for WinDivertSendEx.
+        /// Returns 0 if outBuf or outAddrs cannot fit all segments so caller can fall back to SegmentIpv4TcpNatPacket.
+        /// </summary>
+        public static int SegmentIpv4TcpNatBatch(
+            byte[] orig, int origLen, ParsedPacket pkt,
+            uint newSrcIp, ushort newSrcPort, uint newDstIp, ushort newDstPort,
+            int maxSegPayload, int interfaceMtu,
+            byte[] outBuf, int outBufLen, WinDivertAddress[] outAddrs,
+            ref WinDivertAddress baseAddr, out int totalBytesWritten)
+        {
+            totalBytesWritten = 0;
+            if (orig == null || outBuf == null || outAddrs == null || pkt.TotalLen <= 0 ||
+                pkt.IsIPv6 || !pkt.IsTcp || pkt.PayloadLen <= 0)
+                return 0;
+
+            int ipHdrLen = pkt.IpHeaderLen;
+            int tcpHdrLen = pkt.L4HeaderLen;
+            int hdrLen = ipHdrLen + tcpHdrLen;
+            int payloadOff = pkt.PayloadOffset;
+            int payloadLen = pkt.PayloadLen;
+            if (payloadOff + payloadLen > origLen || payloadOff + payloadLen > orig.Length) return 0;
+
+            int mss = Math.Max(536, Math.Min(maxSegPayload, Math.Max(536, interfaceMtu - ipHdrLen - tcpHdrLen)));
+            int estSegs = (payloadLen + mss - 1) / mss;
+            if (estSegs <= 0 || estSegs > outAddrs.Length) return 0;
+            if (estSegs * hdrLen + payloadLen > outBufLen || estSegs * hdrLen + payloadLen > outBuf.Length) return 0;
+
+            ushort origIpId = pkt.IpId;
+            byte baseFlags = pkt.TcpFlags;
+            int sent = 0;
+            int segIdx = 0;
+            int writeOff = 0;
+
+            WinDivertAddress tmpl = baseAddr;
+            tmpl.Outbound = false;
+            tmpl.Impostor = true;
+            tmpl.IPv6 = false;
+            tmpl.IPChecksum = true;
+            tmpl.TCPChecksum = true;
+
+            while (sent < payloadLen)
+            {
+                int chunk = Math.Min(mss, payloadLen - sent);
+                bool isLast = (sent + chunk >= payloadLen);
+                int totalLen = hdrLen + chunk;
+                if (writeOff + totalLen > outBufLen || segIdx >= outAddrs.Length)
+                {
+                    totalBytesWritten = 0;
+                    return 0;
+                }
+
+                Buffer.BlockCopy(orig, 0, outBuf, writeOff, ipHdrLen);
+                Buffer.BlockCopy(orig, pkt.L4Offset, outBuf, writeOff + ipHdrLen, tcpHdrLen);
+                Buffer.BlockCopy(orig, payloadOff + sent, outBuf, writeOff + hdrLen, chunk);
+
+                IpUtil.WriteUInt16Be(outBuf, writeOff + 2, (ushort)totalLen);
+                IpUtil.WriteUInt16Be(outBuf, writeOff + 4, (ushort)(origIpId + segIdx));
+                IpUtil.WriteUInt32Be(outBuf, writeOff + 12, newSrcIp);
+                IpUtil.WriteUInt32Be(outBuf, writeOff + 16, newDstIp);
+                IpUtil.WriteUInt16Be(outBuf, writeOff + ipHdrLen, newSrcPort);
+                IpUtil.WriteUInt16Be(outBuf, writeOff + ipHdrLen + 2, newDstPort);
+                IpUtil.WriteUInt32Be(outBuf, writeOff + ipHdrLen + 4, unchecked(pkt.TcpSeq + (uint)sent));
+                outBuf[writeOff + ipHdrLen + 13] = isLast
+                    ? baseFlags
+                    : (byte)(baseFlags & ~(ParsedPacket.FlagPsh | ParsedPacket.FlagFin | 0x80));
+
+                Checksums.UpdateIpAndTransportChecksumsAt(outBuf, writeOff, totalLen, ipHdrLen, 6, tcpHdrLen + chunk);
+                outAddrs[segIdx] = tmpl;
+
+                writeOff += totalLen;
+                sent += chunk;
+                segIdx++;
+            }
+
+            totalBytesWritten = writeOff;
+            return segIdx;
         }
 
         /// <summary>
@@ -2247,7 +3088,7 @@ namespace NetPulse.V6
         /// </summary>
         public static byte[] BuildInboundTcpRstForSyn(byte[] origSyn, ParsedPacket pkt)
         {
-            if (origSyn == null || pkt == null || !pkt.IsTcp) return null;
+            if (origSyn == null || pkt.TotalLen <= 0 || !pkt.IsTcp) return null;
             return BuildInboundTcpRstForFlow(
                 pkt.IsIPv6,
                 pkt.IPv4Src, pkt.IPv4Dst,
@@ -2283,7 +3124,7 @@ namespace NetPulse.V6
         /// </summary>
         public static byte[] BuildIpv6UdpDnsPacket(byte[] origRespPkt, ParsedPacket origPkt, byte[] dnsWire)
         {
-            if (origRespPkt == null || origRespPkt.Length < 40 || origPkt == null || dnsWire == null || dnsWire.Length < 12)
+            if (origRespPkt == null || origRespPkt.Length < 40 || origPkt.TotalLen <= 0 || dnsWire == null || dnsWire.Length < 12)
                 return null;
             int udpLen = 8 + dnsWire.Length;
             int total = 40 + udpLen;
@@ -2307,7 +3148,7 @@ namespace NetPulse.V6
         /// </summary>
         public static byte[] BuildIpv6UdpDnsReplyFromQuery(byte[] origQueryHdr40, ParsedPacket queryPkt, byte[] dnsWire)
         {
-            if (origQueryHdr40 == null || origQueryHdr40.Length < 40 || queryPkt == null ||
+            if (origQueryHdr40 == null || origQueryHdr40.Length < 40 || queryPkt.TotalLen <= 0 ||
                 dnsWire == null || dnsWire.Length < 12 || dnsWire.Length > 65000)
                 return null;
             int udpLen = 8 + dnsWire.Length;
@@ -2330,7 +3171,7 @@ namespace NetPulse.V6
 
         public static byte[] BuildQuicVersionNegotiationReply(byte[] req, int reqLen, ParsedPacket pkt)
         {
-            if (req == null || pkt == null || !pkt.IsUdp) return null;
+            if (req == null || pkt.TotalLen <= 0 || !pkt.IsUdp) return null;
             if (reqLen <= 0 || reqLen > req.Length || pkt.PayloadOffset < 0 || pkt.PayloadOffset + pkt.PayloadLen > reqLen)
                 return null;
             byte[] dcid, scid; uint ver;
@@ -2339,7 +3180,7 @@ namespace NetPulse.V6
             if (ver == 0) return null;
             byte[] vn = new byte[1 + 4 + 1 + scid.Length + 1 + dcid.Length + 8];
             int p = 0;
-            vn[p++] = (byte)(0xC0 | DecoyRings.Rng().Next(0, 64));
+            vn[p++] = (byte)(0xC0 | (NextBatchPrng() & 0x3Fu));
             IpUtil.WriteUInt32Be(vn, p, 0); p += 4;
             vn[p++] = (byte)scid.Length;
             if (scid.Length > 0) { Buffer.BlockCopy(scid, 0, vn, p, scid.Length); p += scid.Length; }
@@ -2352,7 +3193,7 @@ namespace NetPulse.V6
 
         public static byte[] BuildIcmpPortUnreachableReply(byte[] req, int reqLen, ParsedPacket pkt, byte icmpCode = 3)
         {
-            if (req == null || pkt == null || pkt.IsIPv6) return null;
+            if (req == null || pkt.TotalLen <= 0 || pkt.IsIPv6) return null;
             int copyLen = Math.Min(reqLen, pkt.IpHeaderLen + 8);
             int total = 20 + 8 + copyLen;
             byte[] outp = new byte[total];
@@ -2372,7 +3213,7 @@ namespace NetPulse.V6
 
         public static byte[] BuildIcmpv6UnreachableReply(byte[] req, int reqLen, ParsedPacket pkt, byte icmpv6Code = 4)
         {
-            if (req == null || pkt == null || !pkt.IsIPv6 || reqLen < 48 || reqLen > req.Length) return null;
+            if (req == null || pkt.TotalLen <= 0 || !pkt.IsIPv6 || reqLen < 48 || reqLen > req.Length) return null;
             int copyLen = Math.Min(reqLen, 120);
             int icmpLen = 8 + copyLen;
             int total = 40 + icmpLen;
@@ -2392,7 +3233,7 @@ namespace NetPulse.V6
 
         public static byte[] BuildTcpRstReply(ParsedPacket pkt, ushort ipId)
         {
-            if (pkt == null || !pkt.IsTcp || pkt.IsIPv6) return null;
+            if (pkt.TotalLen <= 0 || !pkt.IsTcp || pkt.IsIPv6) return null;
             const int total = 40;
             byte[] outp = new byte[total];
             outp[0] = 0x45;
@@ -2423,7 +3264,7 @@ namespace NetPulse.V6
             {
                 outp[0] = 0x45;
                 IpUtil.WriteUInt16Be(outp, 2, (ushort)total);
-                IpUtil.WriteUInt16Be(outp, 4, (ushort)DecoyRings.Rng().Next(1, 65535));
+                IpUtil.WriteUInt16Be(outp, 4, (ushort)(1u + (NextBatchPrng() % 65534u)));
                 outp[8] = ttl;
                 outp[9] = 17;
                 Buffer.BlockCopy(req, 16, outp, 12, 4);
@@ -2478,7 +3319,7 @@ namespace NetPulse.V6
             byte[] raw, ParsedPacket pkt, byte[] payload, int pOff, int pLen,
             uint seq, uint ack, byte flags, byte ttl,
             ushort ipIdDelta, int tsDelta, bool forceZeroIpId, bool isImpostor,
-            ushort overrideTcpWindow = 0)
+            ushort overrideTcpWindow = 0, bool corruptTcpChecksum = false)
         {
             int ipLen = pkt.IpHeaderLen;
             int thl = pkt.L4HeaderLen;
@@ -2510,7 +3351,12 @@ namespace NetPulse.V6
             if (tsDelta != 0 && thl > 20)
                 ApplyTsDelta(outp, ipLen, thl, tsDelta);
             Checksums.UpdateIpAndTransportChecksums(outp, total, pkt.IsIPv6, ipLen, 6, ipLen, thl + pLen);
-            return new PacketEmission { Data = outp, Length = total, IsImpostor = isImpostor };
+            if (corruptTcpChecksum)
+            {
+                outp[ipLen + 16] ^= 0xFF;
+                outp[ipLen + 17] ^= 0x55;
+            }
+            return new PacketEmission { Data = outp, Length = total, IsImpostor = isImpostor, PreserveChecksum = corruptTcpChecksum };
         }
 
         private static void ApplyTsDelta(byte[] pkt, int ipLen, int thl, int tsDelta)

@@ -86,11 +86,11 @@ namespace NetPulse.V6
             run("38. GgcPhantomRacer DialDstIp override + EdgeRedirectFilter", TestEdgeRedirectFilterAndDialOverride);
             run("39. LocalAuthDns TryGetParentApexHost + SeedRescuedHost 0ms", TestParentApexHostAndSeedRescued);
             run("40. NetTuner Yandex VPN ext detection + HKCU policy backup/restore", TestNetTunerYandexExtAndPolicyBackup);
-            run("41. ProbeService www.instagram.com + EngineSnapshot v12.0", TestProbeHostAndVersion11);
+            run("41. ProbeService www.instagram.com + EngineSnapshot v14.5", TestProbeHostAndVersion11);
             run("42. LocalAuthDns ISP UDP:53 root/TLD hijack detector", TestUdpRootTldHijackDetector);
             run("43. MainFilter non-PSH reject + PQ Seg2 accept + HTTP verb gate", TestMainFilterHyperCore);
             run("44. SegmentIpv4TcpNatPacket 32B TCP opts MTU<=1500 + PSH|FIN|CWR", TestNatSegmentationMtuAndCwr);
-            run("45. DesyncBuilder.TryBuildTlsRecordSplit exact reassembly", TestTlsRecordSplit);
+            run("45. GgcPhantomRacer pure Colexit MSS-safe chunked CH (zero L5)", TestTlsRecordSplit);
             run("46. Telegram strict -1 media hosts + DC1/DC4 + split-init safe", TestTelegramStrictMediaAndDcFixes);
             run("47. Phantom-Edge rejects geohide/.ru/VPN/wildcard redirect", TestPhantomEdgeHardening);
             run("48. KernelEngine zero CH retransmit leak + strict PQ CCS guard", TestZeroChLeakAndStrictPqGuard);
@@ -106,6 +106,35 @@ namespace NetPulse.V6
             run("58. FloatingCubeRenderer 6-face quaternions, ray hit-test, and alpha", TestFloatingCubeRenderer);
             run("59. Warsaw EU ECS and TLS-Alert SeqOvlMicroDisorder fallback", TestWarsawEcsAndTlsAlertCleanFallback);
             run("60. Telegram MTProtoStreamSplitter, batched WS frames, dc=0 & DC4 map", TestTelegramMtProtoStreamSplitterAndDc4Map);
+            run("61. SegmentIpv4TcpNatBatch zero-alloc + exact SeqOvlPrefix length", TestNatBatchAndSeqOvlExactPrefix);
+            run("62. Plane 1 strategy stability, fatal-only alert, RST cap & PQ reset", TestPlane1StrategyStabilityAndPqReset);
+            run("63. Google/YouTube Warsaw-ECS immunity, EDNS0 OPT & PPPoE filter", TestDnsCdnImmunityEdns0AndPppoe);
+            run("64. GgcPhantomRacer 1080p Shorts origin-fill & idle H2 survival", TestGgcShortsQualityProtection);
+            run("65. Telegram splitter shrink, sticky host failover & Cube idle", TestTelegramShrinkStickyAndCubeIdle);
+            run("66. Bunny VPN symbiosis (ProxyMode cleanup + HTTP CONNECT bypass)", TestBunnyVpnSymbiosisAndConnectBypass);
+            run("67. GgcPhantomRacer TLS record stall & external POST failover", TestGgcTlsRecordStallAndExternalFailover);
+            run("68. SendEmissions WinDivertSendEx batch packing & overflow fallback", TestSendEmissionsBatchPacking);
+            run("69. Pinned startup Phantom-Edge redirect survival", TestPinnedEdgeRedirectSurvival);
+            run("70. GgcPhantomRacer Zero-RTT warm pool + /24 WinningRecipe", TestGgcZeroRttWarmPoolAndRecipe);
+            run("71. TelegramBridge LIFO pool + O(1) CTR splitter parity", TestTelegramLifoPoolAndO1CtrParity);
+            run("72. LocalAuthDns SWR 0ms TTL=15s + _ecsRequiredZones", TestLocalAuthDnsSwrAndEcsZones);
+            run("73. ParsedPacket struct + BuildTcpTlsDesyncBatch parity + ConcurrentStack pool", TestStructBatchParityAndStackPool);
+            run("74. NetTuner [держит прокси] conflict + WOW6432Node cleanup", TestNetTunerConflictHintAndWow64Cleanup);
+            run("75. GgcPhantomRacer established H2 reply & 13B WINDOW_UPDATE safety", TestGgcEstablishedH2ReplyAndWindowUpdate);
+            run("76. ShouldShieldRst racer guard + continuation batch & PQ Seg1 parity", TestRacerRstShieldAndContBatchParity);
+            run("77. Bunny VPN infra symbiosis (clause.su / bunny-vpn plain-first)", TestTlsRecordSplitClientHelloParser);
+            run("78. GgcPhantomRacer LIFO warm pool + non-GGC PinWarmTarget", TestGgcLifoWarmPoolAndNonGgcPin);
+            run("79. Unified MainFilter LSOv2-safe & PQ ClientHello Seg1+Seg2 desync", TestSplitRecordSniUnblinding);
+            run("80. SABR InitialTlsRecordsCompleted guard + recipe invalidation", TestSabrInitialTlsAndRecipeInvalidation);
+            run("81. DNS HTTPS/SVCB/AAAA 0ms NOERROR empty synthesis", TestDnsSuppressEmptyNoError);
+            run("82. GGC 173.194.220/22 exclusion + TTL 121/122 + unified MainFilter", TestGgcFilterAndMainSplitFilters);
+            run("83. StrategyBandit hops>=1 + prune sync + silent-drop rotation", TestBanditHopsPruneAndSilentDrop);
+            run("84. GgcPhantomRacer idle preconnect survival + non-GGC TTL=121 pin", TestGgcIdlePreconnectSurvival);
+            run("85. GGC proven H2 survival, 2-strike recipe guard & clean GGC filters", TestGgcProvenH2TwoStrikeAndCleanFilters);
+            run("86. ColexitBadSumDisorder + ColexitCleanDisorder wire/batch & mid-SLD split", TestColexitBadSumAndCleanDisorder);
+            run("87. GgcPhantomRacer SNI-safe chunking, TTL penalty & reused-H2 stall abort", TestGgcSniSafeChunkTtlPenaltyAndReusedH2);
+            run("88. KernelEngine _nonGgcSkippedFlows keep-alive survival & no orphan RST", TestNonGgcSkippedFlowSurvival);
+            run("89. Colexit v14.5 external fresh-only blackhole eviction, client-abort eviction & sync local GGC promote", TestColexitV145BlackholeEvictionAndLocalPromote);
 
             swAll.Stop();
             string summary = string.Format("Summary: {0} PASSED, {1} FAILED ({2} ms)", passed, failed, swAll.ElapsedMilliseconds);
@@ -513,8 +542,8 @@ namespace NetPulse.V6
                 TcpStrategyId s1 = bandit.SelectTcpStrategy(dst, BypassMode.Auto, 1, out ft1);
                 Assert(s1 == TcpStrategyId.SeqOvlMicroDisorder && s1 != s0, "attemptIndex=1 must rotate to SeqOvlMicroDisorder");
                 int ftGgc;
-                Assert(bandit.SelectTcpStrategy(IpUtil.ParseIpv4Be("74.125.104.202"), BypassMode.Auto, 0, out ftGgc) == TcpStrategyId.SeqOvlMicroDisorder,
-                    "GGC IP must still default to SeqOvlMicroDisorder");
+                Assert(bandit.SelectTcpStrategy(IpUtil.ParseIpv4Be("74.125.104.202"), BypassMode.Auto, 0, out ftGgc) == TcpStrategyId.ColexitCleanDisorder,
+                    "GGC IP must default to ColexitCleanDisorder");
 
                 bandit.RecordTcpOutcome(dst, s0, false, true);
                 Assert(bandit.SelectTcpStrategy(dst, BypassMode.Auto, 0, out ft0) == s0, "No rotate after 1 drop");
@@ -880,34 +909,47 @@ namespace NetPulse.V6
                 }
 
                 // Lock a verified win on GGC; 3 drops must NOT rotate, 4th drop MUST rotate within TcpGgcRotationOrder
-                bandit.RecordTcpOutcome(ggc, TcpStrategyId.SeqOvlMicroDisorder, true, false);
-                bandit.RecordTcpOutcome(ggc, TcpStrategyId.BadAckMicroDisorder, true, false); // forced back to SeqOvlMicroDisorder
-                Assert(bandit.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft) == TcpStrategyId.SeqOvlMicroDisorder,
-                    "GGC must normalize fake winner back to SeqOvlMicroDisorder");
+                bandit.RecordTcpOutcome(ggc, TcpStrategyId.ColexitCleanDisorder, true, false);
+                bandit.RecordTcpOutcome(ggc, TcpStrategyId.BadAckMicroDisorder, true, false); // forced back to ColexitCleanDisorder
+                Assert(bandit.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitCleanDisorder,
+                    "GGC must normalize fake winner back to ColexitCleanDisorder");
                 for (int d = 1; d <= 3; d++)
                 {
-                    bandit.RecordTcpOutcome(ggc, TcpStrategyId.SeqOvlMicroDisorder, false, true);
-                    Assert(bandit.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft) == TcpStrategyId.SeqOvlMicroDisorder,
+                    bandit.RecordTcpOutcome(ggc, TcpStrategyId.ColexitCleanDisorder, false, true);
+                    Assert(bandit.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitCleanDisorder,
                         "Learned GGC subnet rotated prematurely after " + d + " drops");
                 }
-                bandit.RecordTcpOutcome(ggc, TcpStrategyId.SeqOvlMicroDisorder, false, true);
+                bandit.RecordTcpOutcome(ggc, TcpStrategyId.ColexitCleanDisorder, false, true);
                 TcpStrategyId after4 = bandit.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft);
-                Assert(after4 == TcpStrategyId.MultiDisorder6, "Expected rotation to MultiDisorder6 after 4 drops, got " + after4);
+                Assert(after4 == TcpStrategyId.ColexitBadSumDisorder, "Expected rotation to ColexitBadSumDisorder after 4 drops, got " + after4);
 
                 // Verify Load() normalizes poisoned fake strategy on GGC /24
                 uint ggc24 = IpUtil.Slash24(ggc);
                 File.WriteAllText(tmp, "{\"networkKey\":\"t\",\"quic\":[],\"tcp\":[{\"s24\":" + ggc24 + ",\"strat\":3,\"wins\":5}]}", Encoding.UTF8);
                 var bLoaded = new StrategyBandit();
                 bLoaded.Load();
-                Assert(bLoaded.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft) == TcpStrategyId.SeqOvlMicroDisorder,
+                Assert(bLoaded.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitCleanDisorder,
                     "Load() must normalize poisoned fake GGC strategy");
+
+                // Verify Load() migrates legacy SeqOvlMicroDisorder (1) and v14.3 ColexitBadSumDisorder (9) on GGC /24 to ColexitCleanDisorder
+                File.WriteAllText(tmp, "{\"networkKey\":\"t\",\"quic\":[],\"tcp\":[{\"s24\":" + ggc24 + ",\"strat\":1,\"wins\":5}]}", Encoding.UTF8);
+                var bMig = new StrategyBandit();
+                bMig.Load();
+                Assert(bMig.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitCleanDisorder,
+                    "Load() must migrate legacy GGC SeqOvlMicroDisorder to ColexitCleanDisorder");
+
+                File.WriteAllText(tmp, "{\"networkKey\":\"t\",\"quic\":[],\"tcp\":[{\"s24\":" + ggc24 + ",\"strat\":9,\"wins\":5}]}", Encoding.UTF8);
+                var bMig9 = new StrategyBandit();
+                bMig9.Load();
+                Assert(bMig9.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitCleanDisorder,
+                    "Load() must migrate v14.3 GGC ColexitBadSumDisorder to ColexitCleanDisorder");
 
                 // Verify 1-drop-per-flow guard in KernelEngine.HandleInbound (RST shield + TLS Alert)
                 var flowKey = new FlowKeyUnified(IpUtil.ParseIpv4Be("192.168.0.3"), ggc, 54001, 443, 6);
                 var ftObj = new KernelEngine.FlowTrack
                 {
                     DstIp = ggc, Sni = "redirector.googlevideo.com", BaseSeq = 100,
-                    DesyncActive = true, Strat = TcpStrategyId.SeqOvlMicroDisorder,
+                    DesyncActive = true, Strat = TcpStrategyId.ColexitCleanDisorder,
                     CreatedSw = Stopwatch.GetTimestamp(), LastAttemptSw = Stopwatch.GetTimestamp(), LastSeenSw = Stopwatch.GetTimestamp()
                 };
                 using (var ke = new KernelEngine(new NetPulseConfig { EnableRstShield = true }, bLoaded, new LocalAuthDns()))
@@ -1295,11 +1337,11 @@ namespace NetPulse.V6
         // 29. Adaptive Fast-Race RTT + ICMPv4/v6 unreachable builders
         private static void TestFastRaceAndIcmpBuilders()
         {
-            Assert(KernelEngine.ComputeFastRaceGapMs(0) == 190, "ComputeFastRaceGapMs(0) must be 190");
-            Assert(KernelEngine.ComputeFastRaceGapMs(10) == 140, "ComputeFastRaceGapMs(10) must be clamped to 140");
-            Assert(KernelEngine.ComputeFastRaceGapMs(70) == 190, "ComputeFastRaceGapMs(70) must be 190");
-            Assert(KernelEngine.ComputeFastRaceGapMs(250) == 550, "ComputeFastRaceGapMs(250) must be 550");
-            Assert(KernelEngine.ComputeFastRaceGapMs(500) == 550, "ComputeFastRaceGapMs(500) must be clamped to 550");
+            Assert(KernelEngine.ComputeFastRaceGapMs(0) == 300, "ComputeFastRaceGapMs(0) must be 300");
+            Assert(KernelEngine.ComputeFastRaceGapMs(10) == 260, "ComputeFastRaceGapMs(10) must be clamped to 260");
+            Assert(KernelEngine.ComputeFastRaceGapMs(70) == 330, "ComputeFastRaceGapMs(70) must be 330");
+            Assert(KernelEngine.ComputeFastRaceGapMs(250) == 700, "ComputeFastRaceGapMs(250) must be clamped to 700");
+            Assert(KernelEngine.ComputeFastRaceGapMs(500) == 700, "ComputeFastRaceGapMs(500) must be clamped to 700");
 
             byte[] syn4 = BuildIpv4Tcp(IpUtil.ParseIpv4Be("192.168.0.3"), IpUtil.ParseIpv4Be("142.251.150.4"),
                 51234, 443, 1, 0, 0x02, 128, new byte[0], null);
@@ -1589,10 +1631,11 @@ namespace NetPulse.V6
                    StrategyBandit.TcpRotationOrder[2] == TcpStrategyId.MultiDisorder6 &&
                    StrategyBandit.TcpRotationOrder[3] == TcpStrategyId.SeqOvlSplit,
                 "HostFakeSplitBadAck must lead TcpRotationOrder followed by zero-fake-at-seq strategies");
-            Assert(StrategyBandit.TcpGgcRotationOrder[0] == TcpStrategyId.SeqOvlMicroDisorder &&
-                   StrategyBandit.TcpGgcRotationOrder[1] == TcpStrategyId.MultiDisorder6 &&
-                   StrategyBandit.TcpGgcRotationOrder[2] == TcpStrategyId.SeqOvlSplit,
-                "GGC rotation order must remain zero-fake-at-seq");
+            Assert(StrategyBandit.TcpGgcRotationOrder[0] == TcpStrategyId.ColexitCleanDisorder &&
+                   StrategyBandit.TcpGgcRotationOrder[1] == TcpStrategyId.ColexitBadSumDisorder &&
+                   StrategyBandit.TcpGgcRotationOrder[2] == TcpStrategyId.SeqOvlMicroDisorder &&
+                   StrategyBandit.TcpGgcRotationOrder[3] == TcpStrategyId.MultiDisorder6,
+                "GGC rotation order must lead with ColexitCleanDisorder -> ColexitBadSumDisorder -> SeqOvlMicroDisorder -> MultiDisorder6");
 
             string tmp = Path.Combine(Path.GetTempPath(), "netpulse-v90-b-" + Guid.NewGuid().ToString("N") + ".json");
             StrategyBandit.StatePathOverrideForTest = tmp;
@@ -1829,14 +1872,14 @@ namespace NetPulse.V6
             }
         }
 
-        // 41. ProbeService www.instagram.com + EngineSnapshot v12.0
+        // 41. ProbeService www.instagram.com + EngineSnapshot v14.5
         private static void TestProbeHostAndVersion11()
         {
             Assert(ProbeService.InstagramProbeHost == "www.instagram.com",
                 "InstagramProbeHost must be www.instagram.com, got " + ProbeService.InstagramProbeHost);
             var snap = new EngineSnapshot();
-            Assert(snap.Version == "12.0.1.0", "EngineSnapshot.Version must be 12.0.1.0, got " + snap.Version);
-            Assert(snap.EngineModeTag.Contains("12.0"), "EngineModeTag must reference 12.0, got " + snap.EngineModeTag);
+            Assert(snap.Version == "14.5.0.0", "EngineSnapshot.Version must be 14.5.0.0, got " + snap.Version);
+            Assert(snap.EngineModeTag.Contains("14.5"), "EngineModeTag must reference 14.5, got " + snap.EngineModeTag);
             Assert(snap.EdgeRedirects != null, "EdgeRedirects list must be initialized");
         }
 
@@ -1927,26 +1970,48 @@ namespace NetPulse.V6
             Assert(reasmLen == payload.Length, "Segmented payload length mismatch: " + reasmLen);
         }
 
-        // 45. DesyncBuilder.TryBuildTlsRecordSplit exact handshake reassembly
+        // 45. GgcPhantomRacer pure Colexit MSS-safe chunked ClientHello (zero L5)
         private static void TestTlsRecordSplit()
         {
-            byte[] ch = DecoyRings.BuildFakeTlsClientHello("rr1---sn-test.googlevideo.com", null);
-            byte[] split;
-            Assert(DesyncBuilder.TryBuildTlsRecordSplit(ch, out split) && split != null, "TryBuildTlsRecordSplit failed");
-            Assert(split.Length == ch.Length + 5, "Expected output len +5, got " + split.Length);
-            Assert(split[0] == 0x16 && split[1] == 0x03, "Record 1 header invalid");
-            int len1 = (split[3] << 8) | split[4];
-            int rec2Off = 5 + len1;
-            Assert(rec2Off + 5 < split.Length && split[rec2Off] == 0x16 && split[rec2Off + 1] == 0x03, "Record 2 header invalid");
-            int len2 = (split[rec2Off + 3] << 8) | split[rec2Off + 4];
-            int origLen = (ch[3] << 8) | ch[4];
-            Assert(len1 > 0 && len2 > 0 && len1 + len2 == origLen, "Split record lengths must sum to original");
+            Assert(typeof(DesyncBuilder).GetMethod("TryBuildTlsRecordSplit") == null,
+                "L5 TryBuildTlsRecordSplit must be completely removed from DesyncBuilder");
 
-            byte[] reasm = new byte[len1 + len2];
-            Buffer.BlockCopy(split, 5, reasm, 0, len1);
-            Buffer.BlockCopy(split, rec2Off + 5, reasm, len1, len2);
-            for (int i = 0; i < reasm.Length; i++)
-                Assert(reasm[i] == ch[5 + i], "Split payload mismatch at byte " + i);
+            byte[] basePq = BuildPqClientHello("rr1---sn-5goeen7y.googlevideo.com");
+            byte[] tx = new byte[1750];
+            Buffer.BlockCopy(basePq, 0, tx, 0, Math.Min(basePq.Length, tx.Length));
+            for (int i = basePq.Length; i < tx.Length; i++) tx[i] = (byte)(i & 0xFF);
+
+            var l = new TcpListener(IPAddress.Loopback, 0);
+            l.Start();
+            try
+            {
+                int port = ((IPEndPoint)l.LocalEndpoint).Port;
+                using (var cli = new TcpClient())
+                {
+                    var ac = l.AcceptTcpClientAsync();
+                    cli.NoDelay = true;
+                    cli.Connect(IPAddress.Loopback, port);
+                    using (var srv = ac.Result)
+                    using (var cts = new CancellationTokenSource(3000))
+                    {
+                        srv.Client.ReceiveTimeout = 2000;
+                        Task sendTask = GgcPhantomRacer.SendClientHelloNoLsoAsync(cli.Client, tx, tx.Length, cts.Token);
+                        byte[] rx = new byte[tx.Length];
+                        int got = 0;
+                        while (got < tx.Length)
+                        {
+                            int n = srv.Client.Receive(rx, got, tx.Length - got, SocketFlags.None);
+                            if (n <= 0) break;
+                            got += n;
+                        }
+                        Assert(sendTask.Wait(2000), "SendClientHelloNoLsoAsync did not finish");
+                        Assert(got == tx.Length, "Expected exact 1750B rx, got " + got);
+                        for (int i = 0; i < tx.Length; i++)
+                            Assert(rx[i] == tx[i], "Chunked PQ ClientHello byte mismatch at " + i);
+                    }
+                }
+            }
+            finally { l.Stop(); }
         }
 
         // 46. Telegram strict -1 media arrays + DC1/DC4 fixes + split-init safety
@@ -2294,10 +2359,13 @@ namespace NetPulse.V6
                 });
             }
 
-            // Case F1: Default production local GGC (0, 0) receiving a 671B SABR redirect reply within 30ms -> NO abort
+            Assert(GgcPhantomRacer.LocalPostStallTimeoutMs == 500,
+                "LocalPostStallTimeoutMs must be 500 (fast failover on dead local 9.2s 503 hangs), got " + GgcPhantomRacer.LocalPostStallTimeoutMs);
+
+            // Case F1: Local GGC (explicit 450ms override) receiving a 671B SABR redirect reply within 30ms -> NO abort
             using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
             {
-                RunLoopbackSpliceCase(racer, true, 6, 0, 0, (cPeer, sPeer, spliceTask) =>
+                RunLoopbackSpliceCase(racer, true, 6, 450, 0, (cPeer, sPeer, spliceTask) =>
                 {
                     cPeer.Client.Send(new byte[3600]);
                     Thread.Sleep(30);
@@ -2307,18 +2375,18 @@ namespace NetPulse.V6
                     byte[] rx = new byte[1024];
                     while (total < 671) total += cPeer.Client.Receive(rx);
                     Assert(total == 671, "Case F1 expected 671B SABR reply");
-                    Thread.Sleep(850);
-                    Assert(racer.StalledResets == 0, "Case F1 default local GGC must NOT abort 671B SABR redirect");
+                    Thread.Sleep(600);
+                    Assert(racer.StalledResets == 0, "Case F1 local GGC must NOT abort 671B SABR redirect");
                     cPeer.Close();
                     sPeer.Close();
                     Assert(spliceTask.Wait(1500), "Case F1 splice task did not exit");
                 });
             }
 
-            // Case F2: Default production local GGC (0, 0) receiving 0 bytes after 3600B POST -> aborts cleanly (~650ms)
+            // Case F2: Local GGC (explicit 450ms override) receiving 0 bytes after 3600B POST -> aborts cleanly (~450ms)
             using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
             {
-                RunLoopbackSpliceCase(racer, true, 6, 0, 0, (cPeer, sPeer, spliceTask) =>
+                RunLoopbackSpliceCase(racer, true, 6, 450, 0, (cPeer, sPeer, spliceTask) =>
                 {
                     var sw = Stopwatch.StartNew();
                     cPeer.Client.Send(new byte[3600]);
@@ -2333,8 +2401,8 @@ namespace NetPulse.V6
                     catch (SocketException) { resetSeen = true; }
                     sw.Stop();
                     Assert(resetSeen, "Case F2 expected RST/abort on 0-byte silent local GGC POST");
-                    Assert(sw.ElapsedMilliseconds >= 380 && sw.ElapsedMilliseconds <= 1000,
-                        "Case F2 local GGC abort expected ~500ms, got " + sw.ElapsedMilliseconds + "ms");
+                    Assert(sw.ElapsedMilliseconds >= 350 && sw.ElapsedMilliseconds <= 1100,
+                        "Case F2 local GGC abort expected ~450ms, got " + sw.ElapsedMilliseconds + "ms");
                     Assert(spliceTask.Wait(1500), "Case F2 splice task did not exit");
                     Assert(racer.StalledResets == 1, "Case F2 expected StalledResets==1, got " + racer.StalledResets);
                 });
@@ -2542,10 +2610,10 @@ namespace NetPulse.V6
                         var t = TelegramBridge.RunSingleWsSessionAsync(
                             cSide.GetStream(), cSide.Client, wSide.GetStream(), init64, 64, 0x11223344u,
                             srvBytes, new TelegramBridge.ClientReplayBuffer(), null, new TelegramBridge.WsSessionState(), true, cts.Token);
-                        Assert(t.Wait(2400), "Dead pooled socket must fail over promptly (~1.2s), took " + sw.ElapsedMilliseconds + "ms");
+                        Assert(t.Wait(2500), "Dead pooled socket must fail over promptly (~950ms), took " + sw.ElapsedMilliseconds + "ms");
                         sw.Stop();
-                        Assert(sw.ElapsedMilliseconds >= 850 && sw.ElapsedMilliseconds <= 2300,
-                            "Pooled zero-reply failover expected ~1200ms, got " + sw.ElapsedMilliseconds + "ms");
+                        Assert(sw.ElapsedMilliseconds >= 850 && sw.ElapsedMilliseconds <= 1800,
+                            "Pooled zero-reply failover expected ~950ms, got " + sw.ElapsedMilliseconds + "ms");
                     }
                 }
             }
@@ -2965,6 +3033,1785 @@ namespace NetPulse.V6
                 }
             }
             finally { lClient.Stop(); lWs.Stop(); }
+        }
+
+        // 61. SegmentIpv4TcpNatBatch zero-alloc contiguous batching + exact SeqOvlPrefix length
+        private static void TestNatBatchAndSeqOvlExactPrefix()
+        {
+            uint cli = IpUtil.ParseIpv4Be("192.168.0.3");
+            uint dst = IpUtil.ParseIpv4Be("149.154.167.51");
+            byte[] opts32 = new byte[32];
+            opts32[0] = 1; opts32[1] = 1; opts32[2] = 8; opts32[3] = 10;
+            for (int i = 12; i < 32; i++) opts32[i] = 1;
+
+            byte[] payload = new byte[4000];
+            for (int i = 0; i < payload.Length; i++) payload[i] = (byte)((i * 3) & 0xFF);
+            byte[] jumbo = BuildIpv4Tcp(cli, dst, 55110, 443, 50000, 60000, 0x99, 128, payload, opts32);
+            ParsedPacket pj;
+            Assert(ParsedPacket.TryParse(jumbo, jumbo.Length, out pj), "Jumbo NAT parse failed");
+
+            byte[] outBuf = new byte[16384];
+            WinDivertAddress[] outAddrs = new WinDivertAddress[16];
+            var baseAddr = new WinDivertAddress { Outbound = true, NetworkIfIdx = 7 };
+            int totalBytes;
+            int count = DesyncBuilder.SegmentIpv4TcpNatBatch(
+                jumbo, jumbo.Length, pj, dst, 55110, cli, 10810, 1460, 1500,
+                outBuf, outBuf.Length, outAddrs, ref baseAddr, out totalBytes);
+            Assert(count >= 3 && totalBytes > payload.Length, "Expected >=3 batch segments");
+
+            int off = 0, reasmLen = 0;
+            for (int i = 0; i < count; i++)
+            {
+                int pLen = (outBuf[off + 2] << 8) | outBuf[off + 3];
+                Assert(pLen <= 1500 && off + pLen <= totalBytes, "Batch seg MTU/bounds invalid");
+                byte[] single = new byte[pLen];
+                Buffer.BlockCopy(outBuf, off, single, 0, pLen);
+                Assert(VerifyTcpChecksumValid(single, pLen), "Batch seg " + i + " checksum invalid");
+                Assert(!outAddrs[i].Outbound && outAddrs[i].Impostor && outAddrs[i].IPChecksum && outAddrs[i].TCPChecksum,
+                    "Batch addr flags invalid on seg " + i);
+                int ihl = (single[0] & 0x0F) * 4;
+                int thl = ((single[ihl + 12] >> 4) & 0x0F) * 4;
+                byte flags = single[ihl + 13];
+                if (i < count - 1)
+                    Assert((flags & 0x89) == 0, "Non-final batch seg must clear PSH|FIN|CWR");
+                else
+                    Assert((flags & 0x99) == 0x99, "Final batch seg must preserve ACK|PSH|FIN|CWR");
+                reasmLen += pLen - ihl - thl;
+                off += pLen;
+            }
+            Assert(off == totalBytes && reasmLen == payload.Length, "Batch byte count mismatch");
+
+            // Too-small addr array must return 0 cleanly so caller falls back
+            int ignoredBytes;
+            Assert(DesyncBuilder.SegmentIpv4TcpNatBatch(
+                jumbo, jumbo.Length, pj, dst, 55110, cli, 10810, 1460, 1500,
+                outBuf, outBuf.Length, new WinDivertAddress[1], ref baseAddr, out ignoredBytes) == 0,
+                "Tiny addr buffer must return 0");
+
+            // SeqOvlMicroDisorder prefix must be exact (no trailing zeros padding short fake ClientHello)
+            byte[] ch = DecoyRings.BuildFakeTlsClientHello("www.youtube.com", null);
+            byte[] raw = BuildIpv4Tcp(cli, IpUtil.ParseIpv4Be("172.217.16.206"), 55111, 443, 10000, 20000, 0x18, 128, ch, null);
+            ParsedPacket pch; Assert(ParsedPacket.TryParse(raw, raw.Length, out pch), "Parse CH");
+            var ems = DesyncBuilder.BuildTcpTlsDesync(raw, raw.Length, pch, TcpStrategyId.SeqOvlMicroDisorder, 10, "www.youtube.com", pch.PayloadOffset + 100, 15, null);
+            Assert(ems.Count > 0, "SeqOvlMicroDisorder must emit");
+            ParsedPacket ep0; Assert(ParsedPacket.TryParse(ems[0].Data, ems[0].Length, out ep0), "Parse em0");
+            int prefixLen = unchecked((int)(pch.TcpSeq - ep0.TcpSeq));
+            Assert(prefixLen >= 64 && prefixLen <= 256, "SeqOvl prefixLen out of dynamic bounds: " + prefixLen);
+            Assert(ems[0].Data[ep0.PayloadOffset] == 0x16 && ems[0].Data[ep0.PayloadOffset + 1] == 0x03,
+                "SeqOvl prefix must start with valid TLS record header");
+        }
+
+        // 62. Plane 1 strategy stability, fatal-only alert, RST cap, SYN retransmit preserve & PQ reset
+        private static void TestPlane1StrategyStabilityAndPqReset()
+        {
+            string tmp = Path.Combine(Path.GetTempPath(), "netpulse-v121-stab-" + Guid.NewGuid().ToString("N") + ".json");
+            StrategyBandit.StatePathOverrideForTest = tmp;
+            try
+            {
+                var bandit = new StrategyBandit();
+                bandit.ResetCache();
+                uint cfIp = IpUtil.ParseIpv4Be("162.159.140.230");
+                uint cliIp = IpUtil.ParseIpv4Be("192.168.0.3");
+                ushort cPort = 55600;
+                int ftOut;
+
+                // Stale-strategy drop must NOT rotate active strategy
+                bandit.RecordTcpOutcome(cfIp, TcpStrategyId.HostFakeSplitBadAck, true, false);
+                for (int i = 0; i < 6; i++)
+                    bandit.RecordTcpOutcome(cfIp, TcpStrategyId.MultiDisorder6, false, true);
+                Assert(bandit.SelectTcpStrategy(cfIp, BypassMode.Auto, 0, out ftOut) == TcpStrategyId.HostFakeSplitBadAck,
+                    "Stale-strategy drops MUST be ignored");
+
+                // Warning close_notify (0x01, 0x00) must NOT trigger IsFatalHandshakeTlsAlert or downgrade /24
+                byte[] closeNotify = { 0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00 };
+                Assert(!TlsAndQuicParser.IsFatalHandshakeTlsAlert(closeNotify, 0, closeNotify.Length),
+                    "close_notify warning must NOT be classified as fatal handshake alert");
+                byte[] fatalAlert = { 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x2F };
+                Assert(TlsAndQuicParser.IsFatalHandshakeTlsAlert(fatalAlert, 0, fatalAlert.Length),
+                    "illegal_parameter fatal alert must match");
+
+                using (var ke = new KernelEngine(new NetPulseConfig { EnableRstShield = true }, bandit, new LocalAuthDns()))
+                {
+                    var outKey = new FlowKeyUnified(cliIp, cfIp, cPort, 443, 6);
+                    long t0 = Stopwatch.GetTimestamp() - (long)(0.1 * Stopwatch.Frequency);
+                    var ft = new KernelEngine.FlowTrack
+                    {
+                        DstIpV4 = cfIp, LocalV4 = cliIp, LocalPort = cPort, RemotePort = 443,
+                        Sni = "x.com", BaseSeq = 1001, Strat = TcpStrategyId.HostFakeSplitBadAck,
+                        FirstAttemptStrat = TcpStrategyId.HostFakeSplitBadAck,
+                        DesyncActive = true, CreatedSw = t0, LastAttemptSw = t0, LastSeenSw = t0
+                    };
+                    ke.SeedFlowForTest(outKey, ft);
+
+                    // Send close_notify -> strategy stays HostFakeSplitBadAck
+                    byte[] cnPkt = BuildIpv4Tcp(cfIp, cliIp, 443, cPort, 5001, 1001, 0x18, 55, closeNotify, null);
+                    ParsedPacket pCn; Assert(ParsedPacket.TryParse(cnPkt, cnPkt.Length, out pCn), "Parse CN");
+                    ke.HandleInboundForTest(cnPkt, cnPkt.Length, pCn);
+                    Assert(bandit.SelectTcpStrategy(cfIp, BypassMode.Auto, 0, out ftOut) == TcpStrategyId.HostFakeSplitBadAck,
+                        "close_notify must NOT downgrade /24 off HostFakeSplitBadAck");
+
+                    // SYN retransmit with same seq MUST preserve CreatedSw
+                    byte[] synRetx = BuildIpv4Tcp(cliIp, cfIp, cPort, 443, 1000, 0, 0x02, 128, new byte[0], null);
+                    ParsedPacket pSyn; Assert(ParsedPacket.TryParse(synRetx, synRetx.Length, out pSyn), "Parse SYN");
+                    var aOut = new WinDivertAddress { Outbound = true };
+                    ke.HandleOutboundForTest(IntPtr.Zero, synRetx, synRetx.Length, pSyn, ref aOut);
+                    Assert(ke.GetFlowForTest(outKey).CreatedSw == t0, "SYN retransmit must preserve original CreatedSw");
+
+                    // Fast-Race late ServerHello arriving immediately (<3/4 RTT) must credit FirstAttemptStrat
+                    ft.TcpRttMs = 80;
+                    ft.RaceReemits = 1;
+                    ft.Strat = TcpStrategyId.SeqOvlMicroDisorder;
+                    ft.RaceReemitSw = Stopwatch.GetTimestamp();
+                    byte[] shRec = BuildServerHelloRecord();
+                    byte[] shPkt = BuildIpv4Tcp(cfIp, cliIp, 443, cPort, 5001, 1001, 0x18, 55, shRec, null);
+                    ParsedPacket pSh; Assert(ParsedPacket.TryParse(shPkt, shPkt.Length, out pSh), "Parse SH");
+                    ke.HandleInboundForTest(shPkt, shPkt.Length, pSh);
+                    Assert(bandit.SelectTcpStrategy(cfIp, BypassMode.Auto, 0, out ftOut) == TcpStrategyId.HostFakeSplitBadAck,
+                        "Fast-Race late SH must credit FirstAttemptStrat (HostFakeSplitBadAck)");
+
+                    // RST shield caps at 4 RSTs
+                    var ftRst = new KernelEngine.FlowTrack { DesyncActive = true, LastAttemptSw = Stopwatch.GetTimestamp(), ShieldedRstCount = 4 };
+                    Assert(!KernelEngine.ShouldShieldRst(ftRst, Stopwatch.GetTimestamp(), true),
+                        "ShouldShieldRst must stop shielding after 4 RSTs");
+
+                    // SetL4Paused clears _activePqPending
+                    ke.SetL4Paused(true);
+                    Assert(ke.ActivePqPendingCountForTest == 0, "SetL4Paused must reset _activePqPending to 0");
+                }
+            }
+            finally
+            {
+                StrategyBandit.StatePathOverrideForTest = null;
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+
+        // 63. LocalAuthDns Google/YouTube Warsaw-ECS immunity, EDNS0 OPT & NetTuner PPPoE non-VPN
+        private static void TestDnsCdnImmunityEdns0AndPppoe()
+        {
+            string[] googleCdn = { "rr1---sn-xapbiu-ov1e.googlevideo.com", "www.youtube.com", "i.ytimg.com", "yt3.ggpht.com", "youtubei.googleapis.com" };
+            foreach (string h in googleCdn)
+            {
+                Assert(LocalAuthDns.IsGoogleOrYouTubeCdnHost(h), "Must classify Google/YT CDN: " + h);
+                Assert(!LocalAuthDns.IsEligibleForApexEdgeDiscovery(h), "Must exclude Google/YT CDN from apex discovery: " + h);
+            }
+
+            // BuildQueryWire with ecsPrefix3 == null MUST still emit ARCOUNT=1 EDNS0 OPT (type 41, UDP size 1232)
+            byte[] q = LocalAuthDns.BuildQueryWire("example.com", 1, 0x1234, null);
+            Assert(q != null && q.Length > 20, "BuildQueryWire returned short buffer");
+            Assert(IpUtil.ToUInt16Be(q, 10) == 1, "ARCOUNT must be 1 even without ECS");
+            int optOff = q.Length - 11;
+            Assert(q[optOff] == 0 && IpUtil.ToUInt16Be(q, optOff + 1) == 41 && IpUtil.ToUInt16Be(q, optOff + 3) == 1232 && IpUtil.ToUInt16Be(q, optOff + 9) == 0,
+                "EDNS0 OPT record invalid when ECS is null");
+
+            // Broadband PPPoE must NOT trigger VPN symbiosis pause; real VPN adapters MUST trigger it
+            Assert(!NetTuner.IsFullTunnelVpnNameForTest(System.Net.NetworkInformation.NetworkInterfaceType.Ppp, "PPPoE Rostelecom", "WAN Miniport (PPPOE)"),
+                "Broadband PPPoE must NOT be treated as full-tunnel VPN");
+            Assert(NetTuner.IsFullTunnelVpnNameForTest(System.Net.NetworkInformation.NetworkInterfaceType.Ppp, "Corp L2TP VPN", "WAN Miniport (L2TP)"),
+                "L2TP VPN PPP must be detected as full-tunnel VPN");
+            Assert(NetTuner.IsFullTunnelVpnNameForTest(System.Net.NetworkInformation.NetworkInterfaceType.Tunnel, "AmneziaWG", "WireGuard Tunnel"),
+                "WireGuard/Amnezia tunnel must be detected as full-tunnel VPN");
+        }
+
+        // 64. GgcPhantomRacer 1080p Shorts origin-fill & idle H2 keep-alive survival vs genuine freeze
+        private static void TestGgcShortsQualityProtection()
+        {
+            // (a) Local GGC 300ms cached origin-fill survives without false RST (LocalPostStallTimeoutMs == 500)
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                RunLoopbackSpliceCase(racer, true, 6, 0, 0, (cPeer, sPeer, spliceTask) =>
+                {
+                    cPeer.Client.Send(new byte[3600]);
+                    Thread.Sleep(300);
+                    sPeer.Client.Send(new byte[2000]);
+                    cPeer.Client.ReceiveTimeout = 1200;
+                    int got = 0;
+                    byte[] rx = new byte[2048];
+                    while (got < 2000) got += cPeer.Client.Receive(rx);
+                    Assert(got == 2000 && racer.StalledResets == 0, "Local GGC 300ms origin-fill must survive without RST");
+                    cPeer.Close();
+                    sPeer.Close();
+                    Assert(spliceTask.Wait(1500), "Origin-fill splice task did not exit");
+                });
+            }
+
+            // (b) Idle pooled external H2 connection (18KB total, small trailing frame <512B, no pending client write) survives
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                var lCli = new TcpListener(IPAddress.Loopback, 0);
+                var lSrv = new TcpListener(IPAddress.Loopback, 0);
+                lCli.Start(); lSrv.Start();
+                try
+                {
+                    int cp = ((IPEndPoint)lCli.LocalEndpoint).Port;
+                    int sp = ((IPEndPoint)lSrv.LocalEndpoint).Port;
+                    using (var cPeer = new TcpClient())
+                    using (var sPeer = new TcpClient())
+                    {
+                        var ac = lCli.AcceptTcpClientAsync();
+                        var asrv = lSrv.AcceptTcpClientAsync();
+                        cPeer.NoDelay = true; sPeer.NoDelay = true;
+                        cPeer.Connect(IPAddress.Loopback, cp);
+                        sPeer.Connect(IPAddress.Loopback, sp);
+                        using (var cSide = ac.Result)
+                        using (var sSide = asrv.Result)
+                        using (var cts = new CancellationTokenSource(3000))
+                        {
+                            Task splice = racer.SpliceBidirectionalAsync(
+                                cSide.Client, sSide.Client, 17500, true, false, 80, cts.Token, 0, 0, 250);
+                            sPeer.Client.Send(new byte[200]); // small trailing H2 frame
+                            byte[] rx = new byte[512];
+                            cPeer.Client.ReceiveTimeout = 1000;
+                            int got = cPeer.Client.Receive(rx);
+                            Assert(got == 200, "Expected 200B trailing H2 frame");
+                            Thread.Sleep(550);
+                            Assert(racer.StalledResets == 0, "Idle external H2 connection must NOT be killed by StallWatch");
+                            cPeer.Close(); sPeer.Close();
+                            Assert(splice.Wait(1500), "Idle H2 splice task did not exit");
+                        }
+                    }
+                }
+                finally { lCli.Stop(); lSrv.Stop(); }
+            }
+
+            // (c) Genuine mid-flight 16KB TSPU freeze (last chunk >=1300B on external GGC) still aborts cleanly
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                var lCli = new TcpListener(IPAddress.Loopback, 0);
+                var lSrv = new TcpListener(IPAddress.Loopback, 0);
+                lCli.Start(); lSrv.Start();
+                try
+                {
+                    int cp = ((IPEndPoint)lCli.LocalEndpoint).Port;
+                    int sp = ((IPEndPoint)lSrv.LocalEndpoint).Port;
+                    using (var cPeer = new TcpClient())
+                    using (var sPeer = new TcpClient())
+                    {
+                        var ac = lCli.AcceptTcpClientAsync();
+                        var asrv = lSrv.AcceptTcpClientAsync();
+                        cPeer.NoDelay = true; sPeer.NoDelay = true;
+                        cPeer.Connect(IPAddress.Loopback, cp);
+                        sPeer.Connect(IPAddress.Loopback, sp);
+                        using (var cSide = ac.Result)
+                        using (var sSide = asrv.Result)
+                        using (var cts = new CancellationTokenSource(3000))
+                        {
+                            Task splice = racer.SpliceBidirectionalAsync(
+                                cSide.Client, sSide.Client, 15500, true, false, 80, cts.Token, 0, 0, 250);
+                            sPeer.Client.Send(new byte[1400]); // mid-flight 1400B chunk then freeze
+                            byte[] rx = new byte[2048];
+                            cPeer.Client.ReceiveTimeout = 1200;
+                            int got = 0; while (got < 1400) got += cPeer.Client.Receive(rx);
+                            bool resetSeen = false;
+                            try { if (cPeer.Client.Receive(rx) == 0) resetSeen = true; }
+                            catch (SocketException) { resetSeen = true; }
+                            Assert(resetSeen && racer.StalledResets == 1, "Mid-flight external 16KB TSPU freeze must still trigger StallWatch RST");
+                            Assert(splice.Wait(1500), "Freeze splice task did not exit");
+                        }
+                    }
+                }
+                finally { lCli.Stop(); lSrv.Stop(); }
+            }
+        }
+
+        // 65. TelegramBridge MtProtoStreamSplitter buffer shrink, sticky host index & CubePhysics idle
+        private static void TestTelegramShrinkStickyAndCubeIdle()
+        {
+            byte[] key = new byte[32];
+            byte[] iv = new byte[16];
+            for (int i = 0; i < 32; i++) key[i] = (byte)(i + 1);
+            for (int i = 0; i < 16; i++) iv[i] = (byte)(i + 33);
+
+            // Feed a 70KB partial Intermediate packet (hdr + 70000B body), then finish -> buffer must shrink to 4096B
+            byte[] plain = new byte[4 + 70000];
+            uint len = 70000;
+            plain[0] = (byte)(len & 0xFF);
+            plain[1] = (byte)((len >> 8) & 0xFF);
+            plain[2] = (byte)((len >> 16) & 0xFF);
+            plain[3] = (byte)((len >> 24) & 0xFF);
+            byte[] ctr = (byte[])iv.Clone();
+            int carry = 4;
+            for (int i = 15; i >= 0 && carry > 0; i--) { int s = ctr[i] + carry; ctr[i] = (byte)(s & 0xFF); carry = s >> 8; }
+            byte[] cipher = new byte[plain.Length];
+            byte[] ks = new byte[16]; int ksPos = 16;
+            using (var aes = new System.Security.Cryptography.RijndaelManaged { KeySize = 256, BlockSize = 128, Mode = System.Security.Cryptography.CipherMode.ECB, Padding = System.Security.Cryptography.PaddingMode.None })
+            using (var enc = aes.CreateEncryptor(key, null))
+            {
+                for (int i = 0; i < plain.Length; i++)
+                {
+                    if (ksPos >= 16)
+                    {
+                        enc.TransformBlock(ctr, 0, 16, ks, 0);
+                        int c = 1;
+                        for (int j = 15; j >= 0 && c > 0; j--) { int s = ctr[j] + c; ctr[j] = (byte)(s & 0xFF); c = s >> 8; }
+                        ksPos = 0;
+                    }
+                    cipher[i] = (byte)(plain[i] ^ ks[ksPos++]);
+                }
+            }
+
+            using (var sp = new TelegramBridge.MtProtoStreamSplitter(TelegramBridge.MtProtoStreamSplitter.ProtoIntermediate, key, iv))
+            {
+                var p1 = sp.Feed(cipher, 0, 68000);
+                Assert(p1.Count == 0 && sp.BufferCapacityForTest > 65536, "Splitter should grow above 64KB during large upload");
+                var p2 = sp.Feed(cipher, 68000, cipher.Length - 68000);
+                Assert(p2.Count == 1 && p2[0].Length == cipher.Length, "Splitter must emit complete 70004B packet");
+                Assert(sp.BufferCapacityForTest == 4096, "Splitter must shrink back to 4096B when empty, got " + sp.BufferCapacityForTest);
+            }
+
+            using (var tb = new TelegramBridge(new NetPulseConfig(), new LocalAuthDns(), () => new EngineSnapshot()))
+            {
+                tb.SetHostIndexForTest(2, false, 1);
+                Assert(tb.GetHostIndexForTest(2, false) == 1, "Sticky host index setter/getter mismatch");
+                tb.SetVpnSymbiosisPaused(true);
+                tb.SetVpnSymbiosisPaused(false);
+            }
+
+            var phys = new CubePhysics();
+            phys.Appearing = false;
+            phys.Disappearing = false;
+            phys.Snapping = false;
+            phys.Dragging = false;
+            phys.ActiveFace = 1;
+            phys.DockPillX = 1f;
+            phys.Orientation = CubeLayout.Faces[1].TargetRotation;
+            phys.TargetOrientation = CubeLayout.Faces[1].TargetRotation;
+            phys.PulseBoost = 0f;
+            Assert(phys.IsSettledIdle(), "CubePhysics must report settled idle when resting on target face");
+            phys.PulseBoost = 0.5f;
+            Assert(!phys.IsSettledIdle(), "CubePhysics must NOT report idle while pulsing");
+        }
+
+        // 66. Bunny VPN symbiosis (ProxyMode cleanup + HTTP CONNECT bypass)
+        private static void TestBunnyVpnSymbiosisAndConnectBypass()
+        {
+            string testKey = @"Software\NetPulseSelfTestProxy_" + Guid.NewGuid().ToString("N");
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(testKey))
+                {
+                    k.SetValue("ProxyMode", "system", Microsoft.Win32.RegistryValueKind.String);
+                }
+                Assert(NetTuner.CleanupStaleSystemProxyModePolicy(Microsoft.Win32.Registry.CurrentUser, testKey),
+                    "CleanupStaleSystemProxyModePolicy must remove legacy ProxyMode=system");
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(testKey, false))
+                {
+                    Assert(k != null && k.GetValue("ProxyMode") == null,
+                        "ProxyMode=system must be deleted after cleanup");
+                }
+
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(testKey, true))
+                {
+                    k.SetValue("ProxyMode", "fixed_servers", Microsoft.Win32.RegistryValueKind.String);
+                }
+                Assert(!NetTuner.CleanupStaleSystemProxyModePolicy(Microsoft.Win32.Registry.CurrentUser, testKey),
+                    "CleanupStaleSystemProxyModePolicy must NOT delete non-system admin ProxyMode");
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(testKey, false))
+                {
+                    Assert(k != null && string.Equals((string)k.GetValue("ProxyMode"), "fixed_servers", StringComparison.Ordinal),
+                        "ProxyMode=fixed_servers must remain untouched");
+                }
+            }
+            finally
+            {
+                try { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(testKey, false); } catch { }
+            }
+
+            byte[] connectReq = Encoding.ASCII.GetBytes("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n");
+            byte[] getReq = Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+            int hOff, hLen;
+            Assert(!TlsAndQuicParser.IsHttpRequest(connectReq, 0, connectReq.Length, out hOff, out hLen),
+                "IsHttpRequest must NOT match HTTP CONNECT proxy tunnel");
+            Assert(TlsAndQuicParser.IsHttpRequest(getReq, 0, getReq.Length, out hOff, out hLen),
+                "IsHttpRequest must still match HTTP GET");
+
+            AssertFilterCompiles(KernelEngine.MainFilter, "MainFilter_NoConnect");
+            uint cli = IpUtil.ParseIpv4Be("192.168.0.3");
+            uint srv = IpUtil.ParseIpv4Be("172.217.16.206");
+            var aOut = new WinDivertAddress { Outbound = true };
+            byte[] conn80 = BuildIpv4Tcp(cli, srv, 55300, 80, 100, 200, 0x18, 128, connectReq, null);
+            byte[] conn8080 = BuildIpv4Tcp(cli, srv, 55301, 8080, 100, 200, 0x18, 128, connectReq, null);
+            byte[] get80 = BuildIpv4Tcp(cli, srv, 55302, 80, 100, 200, 0x18, 128, getReq, null);
+            Assert(!WinDivertNative.WinDivertHelperEvalFilter(KernelEngine.MainFilter, conn80, (uint)conn80.Length, ref aOut),
+                "MainFilter must skip outbound HTTP CONNECT on port 80");
+            Assert(!WinDivertNative.WinDivertHelperEvalFilter(KernelEngine.MainFilter, conn8080, (uint)conn8080.Length, ref aOut),
+                "MainFilter must skip outbound HTTP CONNECT on port 8080");
+            Assert(WinDivertNative.WinDivertHelperEvalFilter(KernelEngine.MainFilter, get80, (uint)get80.Length, ref aOut),
+                "MainFilter must still match outbound HTTP GET on port 80");
+        }
+
+        // 67. GgcPhantomRacer TLS record stall & external POST failover
+        private static void TestGgcTlsRecordStallAndExternalFailover()
+        {
+            Assert(GgcPhantomRacer.ExternalPostStallTimeoutMs == 3800,
+                "ExternalPostStallTimeoutMs must be 3800ms (fresh-socket-only 0B blackhole recovery), got " + GgcPhantomRacer.ExternalPostStallTimeoutMs);
+            Assert(GgcPhantomRacer.PartialTlsRecordStallTimeoutMs == 3200,
+                "PartialTlsRecordStallTimeoutMs must be 3200ms, got " + GgcPhantomRacer.PartialTlsRecordStallTimeoutMs);
+
+            byte[] shRec = new byte[5 + 64];
+            shRec[0] = 0x16; shRec[1] = 0x03; shRec[2] = 0x03; shRec[3] = 0x00; shRec[4] = 64;
+            byte[] app800 = new byte[5 + 800];
+            app800[0] = 0x17; app800[1] = 0x03; app800[2] = 0x03; app800[3] = 0x03; app800[4] = 0x20;
+
+            var tr = new GgcPhantomRacer.TlsRecordTracker();
+            tr.Feed(shRec, 0, shRec.Length);
+            tr.Feed(app800, 0, app800.Length);
+            Assert(!tr.Desynced && !tr.HasIncompleteRecord && tr.RecordsCompleted == 2 && tr.LastCompleteLen == 800,
+                "TlsRecordTracker complete SH+800B AppData mismatch");
+
+            byte[] app16kHdr = { 0x17, 0x03, 0x03, 0x3E, 0x80 }; // 16000B
+            tr.Feed(app16kHdr, 0, 5);
+            tr.Feed(new byte[4000], 0, 4000);
+            Assert(!tr.Desynced && tr.HasIncompleteRecord,
+                "TlsRecordTracker must flag truncated 16000B TLS record as incomplete");
+
+            var trZero = new GgcPhantomRacer.TlsRecordTracker();
+            trZero.Feed(new byte[64], 0, 64);
+            Assert(trZero.Desynced && !trZero.HasIncompleteRecord,
+                "TlsRecordTracker must auto-desync on synthetic all-zero traffic");
+
+            // Loopback truncated 16000B TLS 1.3 record on external GGC -> RST abort (~300ms override)
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                var lCli = new TcpListener(IPAddress.Loopback, 0);
+                var lSrv = new TcpListener(IPAddress.Loopback, 0);
+                lCli.Start(); lSrv.Start();
+                try
+                {
+                    int cp = ((IPEndPoint)lCli.LocalEndpoint).Port;
+                    int sp = ((IPEndPoint)lSrv.LocalEndpoint).Port;
+                    using (var cPeer = new TcpClient())
+                    using (var sPeer = new TcpClient())
+                    {
+                        var ac = lCli.AcceptTcpClientAsync();
+                        var asrv = lSrv.AcceptTcpClientAsync();
+                        cPeer.NoDelay = true; sPeer.NoDelay = true;
+                        cPeer.Connect(IPAddress.Loopback, cp);
+                        sPeer.Connect(IPAddress.Loopback, sp);
+                        using (var cSide = ac.Result)
+                        using (var sSide = asrv.Result)
+                        using (var cts = new CancellationTokenSource(4000))
+                        {
+                            Task splice = racer.SpliceBidirectionalAsync(
+                                cSide.Client, sSide.Client, shRec.Length, true, true, 75, cts.Token,
+                                0, 0, 0, shRec, 300, 0);
+                            var sw = Stopwatch.StartNew();
+                            byte[] trunc = new byte[5 + 4000];
+                            trunc[0] = 0x17; trunc[1] = 0x03; trunc[2] = 0x03; trunc[3] = 0x3E; trunc[4] = 0x80; // expects 16000B
+                            sPeer.Client.Send(trunc);
+                            byte[] rx = new byte[8192];
+                            cPeer.Client.ReceiveTimeout = 1500;
+                            bool resetSeen = false;
+                            try
+                            {
+                                while (cPeer.Client.Receive(rx) > 0) { }
+                                resetSeen = true;
+                            }
+                            catch (SocketException) { resetSeen = true; }
+                            sw.Stop();
+                            Assert(resetSeen, "Truncated TLS 1.3 record must trigger RST abort");
+                            Assert(sw.ElapsedMilliseconds >= 200 && sw.ElapsedMilliseconds <= 1100,
+                                "Truncated TLS 1.3 abort timing out of bounds: " + sw.ElapsedMilliseconds + "ms");
+                            Assert(splice.Wait(1500), "Truncated TLS splice task did not exit");
+                            Assert(racer.StalledResets == 1 && racer.StalledPartialTlsResets == 1,
+                                "Expected StalledResets==1 and StalledPartialTlsResets==1, got " + racer.StalledResets + "/" + racer.StalledPartialTlsResets);
+                        }
+                    }
+                }
+                finally { lCli.Stop(); lSrv.Stop(); }
+            }
+
+            // Loopback healthy complete 16384B TLS 1.3 record ALONE (pause at exact 16KB boundary!) -> survives 600ms idle cleanly
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                var lCli = new TcpListener(IPAddress.Loopback, 0);
+                var lSrv = new TcpListener(IPAddress.Loopback, 0);
+                lCli.Start(); lSrv.Start();
+                try
+                {
+                    int cp = ((IPEndPoint)lCli.LocalEndpoint).Port;
+                    int sp = ((IPEndPoint)lSrv.LocalEndpoint).Port;
+                    using (var cPeer = new TcpClient())
+                    using (var sPeer = new TcpClient())
+                    {
+                        var ac = lCli.AcceptTcpClientAsync();
+                        var asrv = lSrv.AcceptTcpClientAsync();
+                        cPeer.NoDelay = true; sPeer.NoDelay = true;
+                        cPeer.Connect(IPAddress.Loopback, cp);
+                        sPeer.Connect(IPAddress.Loopback, sp);
+                        using (var cSide = ac.Result)
+                        using (var sSide = asrv.Result)
+                        using (var cts = new CancellationTokenSource(4000))
+                        {
+                            Task splice = racer.SpliceBidirectionalAsync(
+                                cSide.Client, sSide.Client, shRec.Length, true, true, 75, cts.Token,
+                                0, 0, 0, shRec, 300, 0);
+                            byte[] full16k = new byte[5 + 16384];
+                            full16k[0] = 0x17; full16k[1] = 0x03; full16k[2] = 0x03; full16k[3] = 0x40; full16k[4] = 0x00;
+                            sPeer.Client.Send(full16k);
+                            byte[] rx = new byte[8192];
+                            cPeer.Client.ReceiveTimeout = 1000;
+                            int total = 0;
+                            while (total < full16k.Length) total += cPeer.Client.Receive(rx);
+                            Thread.Sleep(600);
+                            Assert(racer.StalledResets == 0, "Healthy complete 16384B TLS boundary pause must NOT be reset");
+                            cPeer.Close(); sPeer.Close();
+                            Assert(splice.Wait(1500), "Healthy TLS splice task did not exit");
+                        }
+                    }
+                }
+                finally { lCli.Stop(); lSrv.Stop(); }
+            }
+        }
+
+        // 68. SendEmissions WinDivertSendEx batch packing & overflow fallback
+        private static void TestSendEmissionsBatchPacking()
+        {
+            byte[] ch = DecoyRings.BuildFakeTlsClientHello("www.youtube.com", null);
+            string sni; int sOff, sLen, sidOff, sidLen, total; bool multi;
+            Assert(TlsAndQuicParser.TryParseTlsClientHello(ch, 0, ch.Length, out sni, out sOff, out sLen, out sidOff, out sidLen, out total, out multi),
+                "Parse ClientHello");
+            uint cli = IpUtil.ParseIpv4Be("192.168.0.3");
+            uint srv = IpUtil.ParseIpv4Be("172.217.16.206");
+            byte[] raw = BuildIpv4Tcp(cli, srv, 55400, 443, 300000u, 900000u, 0x18, 128, ch, null);
+            ParsedPacket pkt;
+            Assert(ParsedPacket.TryParse(raw, raw.Length, out pkt), "Parse IPv4/TCP");
+            var emissions = DesyncBuilder.BuildTcpTlsDesync(raw, raw.Length, pkt, TcpStrategyId.HostFakeSplitBadAck, 10, sni, pkt.PayloadOffset + sOff, sLen, null);
+            Assert(emissions != null && emissions.Count == 4, "Expected 4 HostFakeSplitBadAck segments");
+
+            var baseAddr = new WinDivertAddress { Outbound = true, NetworkIfIdx = 7 };
+            byte[] batchBuf = new byte[16384];
+            var batchAddrs = new WinDivertAddress[16];
+            int totalBytes;
+            int packed = KernelEngine.PackEmissionsBatchForTest(emissions, ref baseAddr, batchBuf, batchAddrs, out totalBytes);
+            Assert(packed == 4, "Expected packed==4, got " + packed);
+
+            int expectOff = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                var em = emissions[i];
+                for (int b = 0; b < em.Length; b++)
+                    Assert(batchBuf[expectOff + b] == em.Data[b], "Packed byte mismatch at seg " + i + " byte " + b);
+                expectOff += em.Length;
+                Assert(batchAddrs[i].Impostor && batchAddrs[i].IPChecksum && batchAddrs[i].TCPChecksum && batchAddrs[i].UDPChecksum,
+                    "Batch addr flags missing on seg " + i);
+                Assert(batchAddrs[i].NetworkIfIdx == 7 && batchAddrs[i].Outbound, "Batch addr metadata lost on seg " + i);
+            }
+            Assert(totalBytes == expectOff, "totalBytes mismatch");
+
+            byte[] tinyBuf = new byte[32];
+            int tinyTotal;
+            Assert(KernelEngine.PackEmissionsBatchForTest(emissions, ref baseAddr, tinyBuf, batchAddrs, out tinyTotal) == 0 && tinyTotal == 0,
+                "Overflow buffer must return 0 for safe single-send fallback");
+        }
+
+        // 69. Pinned startup Phantom-Edge redirect survival
+        private static void TestPinnedEdgeRedirectSurvival()
+        {
+            using (var ke = new KernelEngine(new NetPulseConfig(), new StrategyBandit(), new LocalAuthDns()))
+            {
+                uint deadIp = IpUtil.ParseIpv4Be("157.240.205.174");
+                uint healthyIp = IpUtil.ParseIpv4Be("57.144.222.34");
+                Assert(ke.RegisterSynBlackholeEdgeRedirect("www.instagram.com", deadIp, healthyIp, true),
+                    "Pinned www.instagram.com redirect must register");
+                Assert(ke.GetEdgeRedirectExpiryForTest(deadIp) == long.MaxValue,
+                    "Pinned edge redirect must store long.MaxValue expiry");
+                var snap = new EngineSnapshot();
+                ke.FillSnapshot(snap);
+                Assert(snap.EdgeRedirects != null && snap.EdgeRedirects.Exists(s => s.Contains("www.instagram.com -> 57.144.222.34")),
+                    "Snapshot EdgeRedirects must include pinned redirect");
+            }
+        }
+
+        // 70. GgcPhantomRacer Zero-RTT warm pool (IsPooledSocketAlive, preserved ConnectRttMs, DrainWarmPool, /24 WinningRecipe fallback)
+        private static void TestGgcZeroRttWarmPoolAndRecipe()
+        {
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint ipA = IpUtil.ParseIpv4Be("173.194.160.129");
+                uint ipSibling = IpUtil.ParseIpv4Be("173.194.160.200");
+                racer.RecordWinningRecipeForTest(ipA, 119, 76);
+                short rTtl; long rRtt;
+                Assert(racer.TryGetRecipeForTest(ipSibling, out rTtl, out rRtt) && rTtl == 119 && rRtt == 76,
+                    "/24 WinningRecipe fallback must return sibling's ttl=119, rtt=76");
+
+                var l = new TcpListener(IPAddress.Loopback, 0);
+                l.Start();
+                try
+                {
+                    int port = ((IPEndPoint)l.LocalEndpoint).Port;
+                    using (var c1 = new TcpClient())
+                    {
+                        var ac1 = l.AcceptTcpClientAsync();
+                        c1.Connect(IPAddress.Loopback, port);
+                        using (var s1 = ac1.Result)
+                        {
+                            Assert(GgcPhantomRacer.IsPooledSocketAlive(c1.Client), "Fresh idle loopback socket must be alive");
+                            racer.SeedWarmSocketForTest(ipA, 443, c1.Client, 119, 83);
+                            Assert(racer.WarmPoolReady == 1, "Expected WarmPoolReady==1");
+                            Socket got; long keptRtt;
+                            Assert(racer.TryCheckoutWarmForTest(ipA, 443, 119, out got, out keptRtt) && ReferenceEquals(got, c1.Client) && keptRtt == 83,
+                                "Checkout must return seeded socket and preserve real ConnectRttMs=83");
+                            Assert(racer.WarmPoolReady == 0, "Expected WarmPoolReady==0 after checkout");
+
+                            s1.Close();
+                            Thread.Sleep(50);
+                            Assert(!GgcPhantomRacer.IsPooledSocketAlive(c1.Client), "Closed peer socket must report dead");
+                        }
+                    }
+
+                    using (var c2 = new TcpClient())
+                    {
+                        var ac2 = l.AcceptTcpClientAsync();
+                        c2.Connect(IPAddress.Loopback, port);
+                        using (var s2 = ac2.Result)
+                        {
+                            racer.SeedWarmSocketForTest(ipA, 443, c2.Client, 118, 12);
+                            Assert(racer.WarmPoolReady == 1, "Expected WarmPoolReady==1 before drain");
+                            racer.DrainWarmPool();
+                            Assert(racer.WarmPoolReady == 0, "DrainWarmPool must clear WarmPoolReady to 0");
+                        }
+                    }
+                }
+                finally { l.Stop(); }
+            }
+        }
+
+        // 71. TelegramBridge LIFO pool checkout + O(1) CTR MtProtoStreamSplitter exact parity
+        private static void TestTelegramLifoPoolAndO1CtrParity()
+        {
+            using (var tb = new TelegramBridge(new NetPulseConfig(), new LocalAuthDns(), () => new EngineSnapshot()))
+            {
+                var l = new TcpListener(IPAddress.Loopback, 0);
+                l.Start();
+                try
+                {
+                    int port = ((IPEndPoint)l.LocalEndpoint).Port;
+                    using (var cOld = new TcpClient())
+                    using (var cNew = new TcpClient())
+                    {
+                        var a1 = l.AcceptTcpClientAsync(); cOld.Connect(IPAddress.Loopback, port); var s1 = a1.Result;
+                        var a2 = l.AcceptTcpClientAsync(); cNew.Connect(IPAddress.Loopback, port); var s2 = a2.Result;
+                        try
+                        {
+                            long now = DateTime.UtcNow.Ticks;
+                            tb.PushPoolForTest(2, false, cOld.Client, now - TimeSpan.FromSeconds(10).Ticks);
+                            tb.PushPoolForTest(2, false, cNew.Client, now);
+                            var popped = tb.TryPopFreshSocketForTest(2, false, now - TimeSpan.FromSeconds(30).Ticks);
+                            Assert(popped != null && ReferenceEquals(popped, cNew.Client), "LIFO pool must return newest socket first");
+                            var popped2 = tb.TryPopFreshSocketForTest(2, false, now - TimeSpan.FromSeconds(30).Ticks);
+                            Assert(popped2 != null && ReferenceEquals(popped2, cOld.Client), "Second pop must return older socket");
+                        }
+                        finally { s1.Close(); s2.Close(); }
+                    }
+                }
+                finally { l.Stop(); }
+            }
+
+            // Test O(1) CTR skip across multi-chunk unaligned splits spanning 1B, 0x7F 4B, Intermediate, and Padded headers.
+            byte[] key = new byte[32]; byte[] iv = new byte[16];
+            for (int i = 0; i < 32; i++) key[i] = (byte)(i * 7 + 3);
+            for (int i = 0; i < 16; i++) iv[i] = (byte)(i * 11 + 5);
+
+            Func<byte[], byte[]> ctrEnc = plain =>
+            {
+                byte[] ctr = (byte[])iv.Clone();
+                int carry = 4;
+                for (int i = 15; i >= 0 && carry > 0; i--) { int s = ctr[i] + carry; ctr[i] = (byte)(s & 0xFF); carry = s >> 8; }
+                byte[] outb = new byte[plain.Length];
+                byte[] ks = new byte[16]; int ksPos = 16;
+                using (var aes = new System.Security.Cryptography.RijndaelManaged { KeySize = 256, BlockSize = 128, Mode = System.Security.Cryptography.CipherMode.ECB, Padding = System.Security.Cryptography.PaddingMode.None })
+                using (var enc = aes.CreateEncryptor(key, null))
+                {
+                    for (int i = 0; i < plain.Length; i++)
+                    {
+                        if (ksPos >= 16)
+                        {
+                            enc.TransformBlock(ctr, 0, 16, ks, 0);
+                            int c = 1;
+                            for (int j = 15; j >= 0 && c > 0; j--) { int s = ctr[j] + c; ctr[j] = (byte)(s & 0xFF); c = s >> 8; }
+                            ksPos = 0;
+                        }
+                        outb[i] = (byte)(plain[i] ^ ks[ksPos++]);
+                    }
+                }
+                return outb;
+            };
+
+            uint[] tags =
+            {
+                TelegramBridge.MtProtoStreamSplitter.ProtoAbridged,
+                TelegramBridge.MtProtoStreamSplitter.ProtoIntermediate,
+                TelegramBridge.MtProtoStreamSplitter.ProtoPadded
+            };
+            foreach (uint tag in tags)
+            {
+                var pkts = new List<byte[]>();
+                if (tag == TelegramBridge.MtProtoStreamSplitter.ProtoAbridged)
+                {
+                    // 1B header (12B), 0x7F 4B header (520B), 1B header crossing block boundary (60B), 0x7F 4B header (1600B)
+                    int[] wordsList = { 3, 130, 15, 400 };
+                    foreach (int w in wordsList)
+                    {
+                        if (w < 127)
+                        {
+                            byte[] p = new byte[1 + w * 4]; p[0] = (byte)w;
+                            for (int k = 1; k < p.Length; k++) p[k] = (byte)(k & 0xFF);
+                            pkts.Add(p);
+                        }
+                        else
+                        {
+                            byte[] p = new byte[4 + w * 4];
+                            p[0] = 0x7F; p[1] = (byte)(w & 0xFF); p[2] = (byte)((w >> 8) & 0xFF); p[3] = (byte)((w >> 16) & 0xFF);
+                            for (int k = 4; k < p.Length; k++) p[k] = (byte)((k * 3) & 0xFF);
+                            pkts.Add(p);
+                        }
+                    }
+                }
+                else
+                {
+                    int[] lens = { 17, 513, 32, 1601 };
+                    foreach (int pl in lens)
+                    {
+                        byte[] p = new byte[4 + pl];
+                        p[0] = (byte)(pl & 0xFF); p[1] = (byte)((pl >> 8) & 0xFF); p[2] = (byte)((pl >> 16) & 0xFF); p[3] = (byte)((pl >> 24) & 0xFF);
+                        for (int k = 4; k < p.Length; k++) p[k] = (byte)((k * 5) & 0xFF);
+                        pkts.Add(p);
+                    }
+                }
+
+                int total = 0; foreach (var p in pkts) total += p.Length;
+                byte[] allPlain = new byte[total];
+                int wp = 0; foreach (var p in pkts) { Buffer.BlockCopy(p, 0, allPlain, wp, p.Length); wp += p.Length; }
+                byte[] allCipher = ctrEnc(allPlain);
+
+                var emitted = new List<byte[]>();
+                int[] cuts = { 1, 1, 2, 1, 1, 5, 13, 17, 3, 2, 64 };
+                using (var sp = new TelegramBridge.MtProtoStreamSplitter(tag, key, iv))
+                {
+                    int pos = 0, ci = 0;
+                    while (pos < allCipher.Length)
+                    {
+                        int take = Math.Min(cuts[ci++ % cuts.Length], allCipher.Length - pos);
+                        var list = sp.Feed(allCipher, pos, take);
+                        for (int k = 0; k < list.Count; k++) emitted.Add(list[k]);
+                        pos += take;
+                    }
+                    Assert(sp.FlushRemaining() == null, "Zero remaining bytes expected for tag " + tag.ToString("X8"));
+                }
+                Assert(emitted.Count == pkts.Count, "Packet count mismatch for tag " + tag.ToString("X8"));
+                int off = 0;
+                for (int i = 0; i < pkts.Count; i++)
+                {
+                    byte[] exp = new byte[pkts[i].Length];
+                    Buffer.BlockCopy(allCipher, off, exp, 0, exp.Length);
+                    Assert(BytesEqual(emitted[i], exp), "O(1) CTR split mismatch on packet " + i + " tag " + tag.ToString("X8"));
+                    off += exp.Length;
+                }
+            }
+        }
+
+        // 72. LocalAuthDns SWR (0ms stale reply wire TTL 15s + Test #34 IsRescued-only preserved) + _ecsRequiredZones
+        private static void TestLocalAuthDnsSwrAndEcsZones()
+        {
+            var dns = new LocalAuthDns();
+            dns.SeedStaleCacheForTest("stale-nonrescued.example", 1, new[] { IPAddress.Parse("1.2.3.4") }, false);
+            byte[] qNon = BuildDnsQuery(0x7201, "stale-nonrescued.example", 1);
+            byte[] reply;
+            Assert(!dns.TryBuildCachedReplyWire(qNon, 0, qNon.Length, null, out reply),
+                "Stale non-rescued entry must NEVER hijack normal ISP DNS (Test #34 rule)");
+
+            dns.SeedStaleCacheForTest("stale-rescued.example", 1, new[] { IPAddress.Parse("57.144.222.34") }, true);
+            byte[] qRes = BuildDnsQuery(0x7202, "stale-rescued.example", 1);
+            Assert(dns.TryBuildCachedReplyWire(qRes, 0, qRes.Length, null, out reply) && reply != null && reply.Length >= 17,
+                "Stale rescued entry must be served immediately via SWR");
+            // Answer RR starts at end-16: 2B ptr, 2B type, 2B class, 4B TTL, 2B rdlen, 4B IP
+            uint wireTtl = IpUtil.ToUInt32Be(reply, reply.Length - 10);
+            Assert(wireTtl == 15u, "SWR stale reply wire TTL must be 15s, got " + wireTtl);
+
+            Assert(!dns.IsEcsZoneCachedForTest("sub.example-ecs.com"), "ECS zone must start uncached");
+            dns.RecordEcsZoneForTest("sub.example-ecs.com");
+            Assert(dns.IsEcsZoneCachedForTest("other.example-ecs.com"), "ECS zone must be keyed by 2-label zone");
+            dns.RecordEcsZoneForTest("rr1---sn-test.googlevideo.com");
+            Assert(!dns.IsEcsZoneCachedForTest("rr1---sn-test.googlevideo.com"), "Google/YouTube CDN must never enter _ecsRequiredZones");
+            dns.ClearCache();
+            Assert(!dns.IsEcsZoneCachedForTest("sub.example-ecs.com"), "ClearCache must clear _ecsRequiredZones");
+        }
+
+        // 73. ParsedPacket struct + BuildTcpTlsDesyncBatch byte-for-byte parity + FlagPsh + ConcurrentStack ByteBufferPool
+        private static void TestStructBatchParityAndStackPool()
+        {
+            Assert(typeof(ParsedPacket).IsValueType, "ParsedPacket must be a value type (struct)");
+            byte[] ch = DecoyRings.BuildFakeTlsClientHello("www.youtube.com", null);
+            string sni; int sOff, sLen, sidOff, sidLen, total; bool multi;
+            Assert(TlsAndQuicParser.TryParseTlsClientHello(ch, 0, ch.Length, out sni, out sOff, out sLen, out sidOff, out sidLen, out total, out multi), "Parse CH");
+            uint cli = IpUtil.ParseIpv4Be("192.168.0.3");
+            uint srv = IpUtil.ParseIpv4Be("172.217.16.206");
+            byte[] raw = BuildIpv4Tcp(cli, srv, 55700, 443, 400000u, 800000u, 0x18, 128, ch, null);
+            ParsedPacket pkt;
+            Assert(ParsedPacket.TryParse(raw, raw.Length, out pkt), "Parse pkt");
+
+            var baseAddr = new WinDivertAddress { Outbound = true, NetworkIfIdx = 5 };
+            byte[] batchBuf = new byte[16384];
+            var batchAddrs = new WinDivertAddress[24];
+            foreach (TcpStrategyId st in new[] { TcpStrategyId.HostFakeSplitBadAck, TcpStrategyId.MultiDisorder6, TcpStrategyId.SeqOvlSplit })
+            {
+                var list = DesyncBuilder.BuildTcpTlsDesync(raw, raw.Length, pkt, st, 10, sni, pkt.PayloadOffset + sOff, sLen, null);
+                int totalBytes;
+                int count = DesyncBuilder.BuildTcpTlsDesyncBatch(
+                    raw, raw.Length, pkt, st, 10, sni, pkt.PayloadOffset + sOff, sLen, null,
+                    batchBuf, batchAddrs, ref baseAddr, out totalBytes);
+                Assert(count == list.Count && count > 0, "Batch count mismatch for " + st + ": " + count + " vs " + list.Count);
+                int off = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    if (st == TcpStrategyId.HostFakeSplitBadAck || st == TcpStrategyId.MultiDisorder6)
+                    {
+                        for (int b = 0; b < list[i].Length; b++)
+                            Assert(batchBuf[off + b] == list[i].Data[b], "Byte mismatch in " + st + " seg " + i + " byte " + b);
+                    }
+                    off += list[i].Length;
+                }
+                if (st == TcpStrategyId.MultiDisorder6)
+                {
+                    int lastPktOff = totalBytes - list[count - 1].Length;
+                    int ihl = (batchBuf[lastPktOff] & 0x0F) * 4;
+                    Assert((batchBuf[lastPktOff + ihl + 13] & ParsedPacket.FlagPsh) != 0,
+                        "Final MultiDisorder6 segment must carry FlagPsh");
+                }
+            }
+
+            var poolTasks = new Task[8];
+            for (int t = 0; t < poolTasks.Length; t++)
+            {
+                poolTasks[t] = Task.Run(() =>
+                {
+                    for (int i = 0; i < 500; i++)
+                    {
+                        byte[] b4 = ByteBufferPool.Rent(2048);
+                        byte[] b32 = ByteBufferPool.Rent(16384);
+                        byte[] b64 = ByteBufferPool.Rent(65536);
+                        Assert(b4.Length == ByteBufferPool.Bucket4K && b32.Length == ByteBufferPool.Bucket32K && b64.Length == ByteBufferPool.Bucket64K,
+                            "ByteBufferPool bucket mismatch");
+                        ByteBufferPool.Return(b4);
+                        ByteBufferPool.Return(b32);
+                        ByteBufferPool.Return(b64);
+                    }
+                });
+            }
+            Assert(Task.WaitAll(poolTasks, 5000), "ConcurrentStack ByteBufferPool stress timed out");
+        }
+
+        // 74. NetTuner [держит прокси] conflict annotation + WOW6432Node ProxyMode cleanup
+        private static void TestNetTunerConflictHintAndWow64Cleanup()
+        {
+            string conflictJson =
+                "{\"extensions\":{\"settings\":{" +
+                "\"eppi\":{\"disable_reasons\":[],\"preferences\":{\"proxy\":{\"mode\":\"direct\"}},\"manifest\":{\"name\":\"Urban VPN Proxy\",\"permissions\":[\"proxy\",\"webRequest\"]}}," +
+                "\"lkli\":{\"disable_reasons\":[],\"manifest\":{\"name\":\"Bunny VPN\",\"permissions\":[\"proxy\"]}}" +
+                "}}}";
+            List<string> found = NetTuner.ParseBrowserVpnExtensionsFromJsonForTest("Yandex", conflictJson);
+            Assert(found.Contains("Yandex: Urban VPN Proxy [держит прокси]"),
+                "Conflicting extension holding preferences.proxy must be annotated [держит прокси]");
+            Assert(found.Contains("Yandex: Bunny VPN"), "Other enabled VPN must remain listed cleanly");
+
+            string testKey = @"Software\NetPulseSelfTestWow_" + Guid.NewGuid().ToString("N");
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(testKey))
+                    k.SetValue("ProxyMode", "system", Microsoft.Win32.RegistryValueKind.String);
+                Assert(NetTuner.CleanupStaleSystemProxyModePolicy(Microsoft.Win32.Registry.CurrentUser, testKey),
+                    "CleanupStaleSystemProxyModePolicy must delete ProxyMode=system");
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(testKey, false))
+                    Assert(k != null && k.GetValue("ProxyMode") == null, "ProxyMode must be absent after cleanup");
+            }
+            finally
+            {
+                try { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(testKey, false); } catch { }
+            }
+        }
+
+        // 75. GgcPhantomRacer established H2 reply (>=64B), initial 400B abort, and 13B WINDOW_UPDATE safety
+        private static void TestGgcEstablishedH2ReplyAndWindowUpdate()
+        {
+            // Case 1: Established stream (>1024B after initialServerBytes) -> 200B reply disarms PostWaiting (no abort)
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                RunLoopbackSpliceCase(racer, true, 6, 250, 1200, (cPeer, sPeer, spliceTask) =>
+                {
+                    byte[] rx = new byte[2048];
+                    cPeer.Client.ReceiveTimeout = 1000;
+                    sPeer.Client.Send(new byte[1500]);
+                    int gotInit = 0;
+                    while (gotInit < 1500) gotInit += cPeer.Client.Receive(rx);
+
+                    cPeer.Client.Send(new byte[3600]);
+                    Thread.Sleep(30);
+                    sPeer.Client.Send(new byte[200]);
+                    int gotAck = 0;
+                    while (gotAck < 200) gotAck += cPeer.Client.Receive(rx);
+
+                    Thread.Sleep(450);
+                    Assert(racer.StalledPostResets == 0 && racer.StalledResets == 0,
+                        "Established H2 200B reply must disarm PostWaiting without abort");
+                    cPeer.Close();
+                    sPeer.Close();
+                    Assert(spliceTask.Wait(1500), "Case 1 splice task did not exit");
+                });
+            }
+
+            // Case 2: Initial handshake/exchange 400B NST + hang -> still aborts cleanly
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                RunLoopbackSpliceCase(racer, true, 6, 250, 1200, (cPeer, sPeer, spliceTask) =>
+                {
+                    cPeer.Client.Send(new byte[3600]);
+                    sPeer.Client.Send(new byte[400]);
+                    byte[] rx = new byte[1024];
+                    int got = cPeer.Client.Receive(rx);
+                    Assert(got == 400, "Case 2 expected 400B NST, got " + got);
+
+                    bool resetSeen = false;
+                    cPeer.Client.ReceiveTimeout = 1500;
+                    try
+                    {
+                        if (cPeer.Client.Receive(rx) == 0) resetSeen = true;
+                    }
+                    catch (SocketException) { resetSeen = true; }
+                    Assert(resetSeen, "Case 2 expected RST/abort on initial 400B reply + hang");
+                    Assert(spliceTask.Wait(1500), "Case 2 splice task did not exit");
+                    Assert(racer.StalledPostResets == 1, "Case 2 expected StalledPostResets==1, got " + racer.StalledPostResets);
+                });
+            }
+
+            // Case 3: 13B H2 WINDOW_UPDATE at 15000B with complete TLS record never fires StallWatch (w:)
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                var lCli = new TcpListener(IPAddress.Loopback, 0);
+                var lSrv = new TcpListener(IPAddress.Loopback, 0);
+                lCli.Start();
+                lSrv.Start();
+                try
+                {
+                    int cp = ((IPEndPoint)lCli.LocalEndpoint).Port;
+                    int sp = ((IPEndPoint)lSrv.LocalEndpoint).Port;
+                    byte[] initRec = new byte[15000];
+                    initRec[0] = 0x17; initRec[1] = 0x03; initRec[2] = 0x03;
+                    initRec[3] = (byte)((14995 >> 8) & 0xFF); initRec[4] = (byte)(14995 & 0xFF);
+                    using (var cPeer = new TcpClient())
+                    using (var sPeer = new TcpClient())
+                    {
+                        var ac = lCli.AcceptTcpClientAsync();
+                        var asrv = lSrv.AcceptTcpClientAsync();
+                        cPeer.NoDelay = true;
+                        sPeer.NoDelay = true;
+                        cPeer.Connect(IPAddress.Loopback, cp);
+                        sPeer.Connect(IPAddress.Loopback, sp);
+                        using (var cSide = ac.Result)
+                        using (var sSide = asrv.Result)
+                        using (var cts = new CancellationTokenSource(4000))
+                        {
+                            Task splice = racer.SpliceBidirectionalAsync(
+                                cSide.Client, sSide.Client, initRec.Length, true, false, 75, cts.Token, 0, 0, 250, initRec, 0, 0);
+                            cPeer.Client.Send(new byte[13]);
+                            Thread.Sleep(450);
+                            Assert(racer.StalledWindowResets == 0 && racer.StalledResets == 0,
+                                "13B H2 WINDOW_UPDATE must never trigger StallWatch reset");
+                            cPeer.Close();
+                            sPeer.Close();
+                            Assert(splice.Wait(1500), "Case 3 splice task did not exit");
+                        }
+                    }
+                }
+                finally
+                {
+                    lCli.Stop();
+                    lSrv.Stop();
+                }
+            }
+        }
+
+        // 76. ShouldShieldRst racer guard + BuildTcpContinuationDesyncBatch parity + PQ Seg1 batch no-fallback
+        private static void TestRacerRstShieldAndContBatchParity()
+        {
+            long baseSw = Stopwatch.GetTimestamp();
+            var ftRacer = new KernelEngine.FlowTrack
+            {
+                IsRacerChild = true,
+                DesyncActive = true,
+                VerifiedWin = false,
+                TcpRttMs = 90,
+                LastAttemptSw = baseSw
+            };
+            Assert(KernelEngine.ShouldShieldRst(ftRacer, baseSw + (15 * Stopwatch.Frequency / 1000), true),
+                "ShouldShieldRst must shield early forged TSPU RST (15ms) on external GGC (RTT=90ms)");
+            Assert(!KernelEngine.ShouldShieldRst(ftRacer, baseSw + (80 * Stopwatch.Frequency / 1000), true),
+                "ShouldShieldRst must NOT shield late stale-pool RST (80ms) on external GGC (RTT=90ms)");
+            ftRacer.TcpRttMs = 6;
+            Assert(!KernelEngine.ShouldShieldRst(ftRacer, baseSw + (10 * Stopwatch.Frequency / 1000), true),
+                "ShouldShieldRst must return false for local GGC racer flow (RTT=6ms)");
+            ftRacer.IsRacerChild = false;
+            Assert(KernelEngine.ShouldShieldRst(ftRacer, Stopwatch.GetTimestamp(), true),
+                "ShouldShieldRst must return true for non-racer active desync flows");
+
+            byte[] pq = BuildPqClientHello("www.youtube.com");
+            Assert(pq.Length > 1448, "PQ ClientHello must exceed 1448B");
+            byte[] seg1 = new byte[1448];
+            byte[] seg2 = new byte[pq.Length - 1448];
+            Buffer.BlockCopy(pq, 0, seg1, 0, 1448);
+            Buffer.BlockCopy(pq, 1448, seg2, 0, seg2.Length);
+
+            uint cli = IpUtil.ParseIpv4Be("192.168.0.3");
+            uint srv = IpUtil.ParseIpv4Be("142.251.150.4");
+            byte[] raw1 = BuildIpv4Tcp(cli, srv, 55800, 443, 100000u, 200000u, 0x10, 128, seg1, null);
+            byte[] raw2 = BuildIpv4Tcp(cli, srv, 55800, 443, 101448u, 200000u, 0x18, 128, seg2, null);
+            ParsedPacket p1, p2;
+            Assert(ParsedPacket.TryParse(raw1, raw1.Length, out p1), "Parse PQ Seg1");
+            Assert(ParsedPacket.TryParse(raw2, raw2.Length, out p2), "Parse PQ Seg2");
+
+            string contSni;
+            int[] span = TlsAndQuicParser.FindSniSpanInContinuation(raw2, p2.PayloadOffset, p2.PayloadLen, out contSni);
+            Assert(span != null && contSni == "www.youtube.com", "Expected SNI in PQ Seg2");
+            int sniOff2 = span[0];
+            int sniLen2 = span[1] - span[0];
+
+            var baseAddr = new WinDivertAddress { Outbound = true, NetworkIfIdx = 5 };
+            byte[] batchBuf = new byte[16384];
+            var batchAddrs = new WinDivertAddress[24];
+
+            foreach (TcpStrategyId st in new[] { TcpStrategyId.HostFakeSplitBadAck, TcpStrategyId.SeqOvlMicroDisorder, TcpStrategyId.SeqOvlSplit, TcpStrategyId.MultiDisorder6, TcpStrategyId.ColexitCleanDisorder, TcpStrategyId.ColexitBadSumDisorder })
+            {
+                var list = DesyncBuilder.BuildTcpContinuationDesync(raw2, raw2.Length, p2, st, 9, contSni, sniOff2, sniLen2);
+                int totalBytes;
+                int count = DesyncBuilder.BuildTcpContinuationDesyncBatch(
+                    raw2, raw2.Length, p2, st, 9, contSni, sniOff2, sniLen2,
+                    batchBuf, batchAddrs, ref baseAddr, out totalBytes);
+                Assert(count == list.Count && count > 0, "Continuation batch count mismatch for " + st + ": " + count + " vs " + list.Count);
+                int off = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    if (st == TcpStrategyId.HostFakeSplitBadAck || st == TcpStrategyId.MultiDisorder6 || st == TcpStrategyId.SeqOvlMicroDisorder || st == TcpStrategyId.SeqOvlSplit || st == TcpStrategyId.ColexitCleanDisorder)
+                    {
+                        for (int b = 0; b < list[i].Length; b++)
+                            Assert(batchBuf[off + b] == list[i].Data[b], "Continuation byte mismatch in " + st + " seg " + i + " byte " + b);
+                    }
+                    else if (st == TcpStrategyId.ColexitBadSumDisorder)
+                    {
+                        Assert(list[i].Length > 0 && batchAddrs[i].IPChecksum && batchAddrs[i].TCPChecksum,
+                            "ColexitBadSumDisorder batch addr must preserve IPChecksum & TCPChecksum");
+                        if (i == 0)
+                        {
+                            Assert(list[i].PreserveChecksum, "ColexitBadSumDisorder decoy must set PreserveChecksum=true");
+                            Assert(IpUtil.ToUInt16Be(batchBuf, off + 4) == 0, "ColexitBadSumDisorder batch decoy must have ip_id=0");
+                            Assert(!VerifyTcpChecksumValidSlice(batchBuf, off, list[i].Length),
+                                "ColexitBadSumDisorder batch decoy must have corrupted TCP checksum");
+                        }
+                        else
+                        {
+                            for (int b = 0; b < list[i].Length; b++)
+                                Assert(batchBuf[off + b] == list[i].Data[b], "ColexitBadSumDisorder real seg byte mismatch in seg " + i + " byte " + b);
+                        }
+                    }
+                    off += list[i].Length;
+                }
+            }
+
+            // PQ Seg1 (sniOff=-1) HostFakeSplitBadAck zero-fallback batch path must emit >= 3 segments
+            int seg1Total;
+            int seg1Count = DesyncBuilder.BuildTcpTlsDesyncBatch(
+                raw1, raw1.Length, p1, TcpStrategyId.HostFakeSplitBadAck, 9, "www.youtube.com", -1, 0, null,
+                batchBuf, batchAddrs, ref baseAddr, out seg1Total);
+            Assert(seg1Count >= 3 && seg1Total > 0,
+                "PQ Seg1 HostFakeSplitBadAck batch must emit >= 3 segments, got " + seg1Count);
+        }
+
+        // 77. Bunny VPN infrastructure symbiosis (clause.su / bunny-vpn plain-first)
+        private static void TestTlsRecordSplitClientHelloParser()
+        {
+            Assert(IpUtil.IsVpnOrProxyInfrastructureHost("api.clause.su"), "api.clause.su must be VPN infra host");
+            Assert(IpUtil.IsVpnOrProxyInfrastructureHost("bal.clause.su"), "bal.clause.su must be VPN infra host");
+            Assert(IpUtil.IsVpnOrProxyInfrastructureHost("bunny-vpn.net"), "bunny-vpn.net must be VPN infra host");
+
+            string tmp = Path.Combine(Path.GetTempPath(), "netpulse-bunny-" + Guid.NewGuid().ToString("N") + ".json");
+            StrategyBandit.StatePathOverrideForTest = tmp;
+            try
+            {
+                using (var ke = new KernelEngine(new NetPulseConfig(), new StrategyBandit(), new LocalAuthDns()))
+                {
+                    uint cli = IpUtil.ParseIpv4Be("192.168.0.3");
+                    uint srv = IpUtil.ParseIpv4Be("185.100.87.10");
+                    ushort cPort = 55901;
+                    byte[] ch = DecoyRings.BuildFakeTlsClientHello("api.clause.su", null);
+                    byte[] raw = BuildIpv4Tcp(cli, srv, cPort, 443, 10000u, 20000u, 0x18, 128, ch, null);
+                    ParsedPacket pkt;
+                    Assert(ParsedPacket.TryParse(raw, raw.Length, out pkt), "Parse api.clause.su CH");
+                    var aOut = new WinDivertAddress { Outbound = true };
+                    bool consumed = ke.HandleOutboundForTest(IntPtr.Zero, raw, raw.Length, pkt, ref aOut);
+                    Assert(!consumed, "api.clause.su ClientHello must pass plain-first without desync");
+                    KernelEngine.FlowTrack ft = ke.GetFlowForTest(new FlowKeyUnified(cli, srv, cPort, 443, 6));
+                    Assert(ft != null && ft.PlainPending && !ft.DesyncActive,
+                        "api.clause.su flow must be PlainPending=true and DesyncActive=false");
+                }
+            }
+            finally
+            {
+                StrategyBandit.StatePathOverrideForTest = null;
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+
+        // 78. GgcPhantomRacer LIFO warm pool checkout + non-GGC PinWarmTarget preserves IsGgc==false
+        private static void TestGgcLifoWarmPoolAndNonGgcPin()
+        {
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint ggcIp = IpUtil.ParseIpv4Be("173.194.164.83");
+                var l = new TcpListener(IPAddress.Loopback, 0);
+                l.Start();
+                try
+                {
+                    int port = ((IPEndPoint)l.LocalEndpoint).Port;
+                    using (var oldSock = new TcpClient())
+                    using (var newSock = new TcpClient())
+                    {
+                        var ac1 = l.AcceptTcpClientAsync();
+                        oldSock.Connect(IPAddress.Loopback, port);
+                        using (var s1 = ac1.Result)
+                        {
+                            var ac2 = l.AcceptTcpClientAsync();
+                            newSock.Connect(IPAddress.Loopback, port);
+                            using (var s2 = ac2.Result)
+                            {
+                                racer.SeedWarmSocketForTest(ggcIp, 443, oldSock.Client, 118, 95);
+                                racer.SeedWarmSocketForTest(ggcIp, 443, newSock.Client, 118, 82);
+                                Socket got1, got2; long rtt1, rtt2;
+                                Assert(racer.TryCheckoutWarmForTest(ggcIp, 443, 118, out got1, out rtt1) &&
+                                       ReferenceEquals(got1, newSock.Client) && rtt1 == 82,
+                                    "LIFO warm pool must return newest socket first");
+                                Assert(racer.TryCheckoutWarmForTest(ggcIp, 443, 118, out got2, out rtt2) &&
+                                       ReferenceEquals(got2, oldSock.Client) && rtt2 == 95,
+                                    "Second checkout must return older socket");
+                            }
+                        }
+                    }
+                }
+                finally { l.Stop(); }
+
+                uint edgeIp = IpUtil.ParseIpv4Be("57.144.112.34");
+                uint ggcPinIp = IpUtil.ParseIpv4Be("173.194.164.85");
+                racer.PinWarmTarget(edgeIp, 443, false);
+                racer.PinWarmTarget(ggcPinIp, 443);
+                bool isGgcEdge, isGgcPin;
+                Assert(racer.TryGetWarmTargetIsGgcForTest(edgeIp, 443, out isGgcEdge) && !isGgcEdge,
+                    "PinWarmTarget(edgeIp, 443, false) must preserve IsGgc==false");
+                Assert(racer.TryGetWarmTargetIsGgcForTest(ggcPinIp, 443, out isGgcPin) && isGgcPin,
+                    "Default PinWarmTarget must set IsGgc==true");
+            }
+        }
+
+        // 79. Unified MainFilter LSOv2-safe & PQ ClientHello Seg1+Seg2 desync
+        private static void TestSplitRecordSniUnblinding()
+        {
+            const string host = "rr1---sn-5goeen7y.googlevideo.com";
+            AssertFilterCompiles(KernelEngine.MainFilter, "MainFilter_Unified_v142");
+            Assert(!KernelEngine.MainFilter.Contains("ip.Length"),
+                "Unified MainFilter must NOT partition on ip.Length");
+
+            byte[] pqCh = BuildPqClientHello(host);
+            Assert(pqCh.Length > 1448, "Expected PQ ClientHello > 1448B, got " + pqCh.Length);
+            byte[] seg1 = new byte[1448];
+            byte[] seg2 = new byte[pqCh.Length - 1448];
+            Buffer.BlockCopy(pqCh, 0, seg1, 0, seg1.Length);
+            Buffer.BlockCopy(pqCh, 1448, seg2, 0, seg2.Length);
+
+            uint cli = IpUtil.ParseIpv4Be("192.168.0.3");
+            uint srv = IpUtil.ParseIpv4Be("74.125.110.134");
+            byte[] pkt1 = BuildIpv4Tcp(cli, srv, 55900, 443, 10000u, 20000u, 0x10, 128, seg1, null);
+            byte[] pkt2 = BuildIpv4Tcp(cli, srv, 55900, 443, 11448u, 20000u, 0x18, 128, seg2, null);
+            var aOut = new WinDivertAddress { Outbound = true };
+            Assert(WinDivertNative.WinDivertHelperEvalFilter(KernelEngine.MainFilter, pkt1, (uint)pkt1.Length, ref aOut),
+                "Unified MainFilter must match PQ ClientHello Seg 1");
+            Assert(WinDivertNative.WinDivertHelperEvalFilter(KernelEngine.MainFilter, pkt2, (uint)pkt2.Length, ref aOut),
+                "Unified MainFilter must match PQ ClientHello Seg 2 (PSH=1, non-0x17)");
+
+            string contSni;
+            int[] span = TlsAndQuicParser.FindSniSpanInContinuation(seg2, 0, seg2.Length, out contSni);
+            Assert(span != null && span[1] > span[0] && string.Equals(contSni, host, StringComparison.OrdinalIgnoreCase),
+                "FindSniSpanInContinuation must extract " + host + " from PQ Seg 2, got '" + contSni + "'");
+        }
+
+        // 80. SABR InitialTlsRecordsCompleted disarm guard + recipe invalidation on stall
+        private static void TestSabrInitialTlsAndRecipeInvalidation()
+        {
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                // Build fake 3-record TLS 1.3 server flight (SH + CCS + AppData)
+                var ms = new MemoryStream(1200);
+                ms.Write(new byte[] { 0x16, 0x03, 0x03, 0x00, 0x40 }, 0, 5); ms.Write(new byte[64], 0, 64);
+                ms.Write(new byte[] { 0x14, 0x03, 0x03, 0x00, 0x01, 0x01 }, 0, 6);
+                ms.Write(new byte[] { 0x17, 0x03, 0x03, 0x04, 0x00 }, 0, 5); ms.Write(new byte[1024], 0, 1024);
+                byte[] initFlight = ms.ToArray();
+
+                uint ip = IpUtil.ParseIpv4Be("173.194.164.85");
+                racer.RecordWinningRecipeForTest(ip, 118, 85);
+                bool stalledCalled = false;
+
+                var lCli = new TcpListener(IPAddress.Loopback, 0);
+                var lSrv = new TcpListener(IPAddress.Loopback, 0);
+                lCli.Start(); lSrv.Start();
+                try
+                {
+                    int cp = ((IPEndPoint)lCli.LocalEndpoint).Port;
+                    int sp = ((IPEndPoint)lSrv.LocalEndpoint).Port;
+                    using (var cPeer = new TcpClient())
+                    using (var sPeer = new TcpClient())
+                    {
+                        var ac = lCli.AcceptTcpClientAsync();
+                        var asrv = lSrv.AcceptTcpClientAsync();
+                        cPeer.NoDelay = true; sPeer.NoDelay = true;
+                        cPeer.Connect(IPAddress.Loopback, cp);
+                        sPeer.Connect(IPAddress.Loopback, sp);
+                        using (var cSide = ac.Result)
+                        using (var sSide = asrv.Result)
+                        using (var cts = new CancellationTokenSource(4000))
+                        {
+                            Task splice = racer.SpliceBidirectionalAsync(
+                                cSide.Client, sSide.Client, initFlight.Length, true, true, 75, cts.Token,
+                                0, 250, 0, initFlight, 0, 0, () => { stalledCalled = true; racer.OnFlowStalled(ip, 443, 118); });
+                            cPeer.Client.Send(new byte[2600]); // >= 2400B SABR POST
+                            sPeer.Client.Send(new byte[300]);  // < 450B NST/SETTINGS must NOT disarm PostWaiting!
+                            byte[] rx = new byte[1024];
+                            int got = cPeer.Client.Receive(rx);
+                            Assert(got == 300, "Expected 300B NST/SETTINGS");
+                            cPeer.Client.ReceiveTimeout = 1500;
+                            bool resetSeen = false;
+                            try { if (cPeer.Client.Receive(rx) == 0) resetSeen = true; }
+                            catch (SocketException) { resetSeen = true; }
+                            Assert(resetSeen && stalledCalled && racer.StalledPostResets == 1,
+                                "3-record initial TLS flight must NOT prematurely disarm PostWaiting on 300B reply");
+                            short rt; long rr;
+                            Assert(!racer.TryGetRecipeForTest(ip, out rt, out rr),
+                                "OnFlowStalled must invalidate cached WinningRecipe");
+                            Assert(splice.Wait(1500), "Splice task did not exit");
+                        }
+                    }
+                }
+                finally { lCli.Stop(); lSrv.Stop(); }
+            }
+        }
+
+        // 81. DNS HTTPS/SVCB/AAAA 0ms NOERROR empty synthesis
+        private static void TestDnsSuppressEmptyNoError()
+        {
+            Assert(IpUtil.IsYoutubeMediaOrBlockedDnsSuppressHost("rr1---sn-xapbiu-ov1e.googlevideo.com"), "googlevideo must match");
+            Assert(IpUtil.IsYoutubeMediaOrBlockedDnsSuppressHost("yt3.googleusercontent.com"), "googleusercontent must match");
+            Assert(IpUtil.IsYoutubeMediaOrBlockedDnsSuppressHost("www.youtube.com"), "youtube must match");
+            Assert(!IpUtil.IsYoutubeMediaOrBlockedDnsSuppressHost("yandex.ru"), "yandex.ru must NOT match");
+
+            // Build DNS query for rr1.googlevideo.com TYPE=65 (HTTPS)
+            byte[] q = BuildDnsQuery(0x4321, "rr1.googlevideo.com", 65);
+            byte[] reply = LocalAuthDns.BuildEmptyNoErrorReplyWire(q, 0, q.Length, 60);
+            Assert(reply != null && reply.Length == q.Length, "Empty NOERROR reply length must match single-question query");
+            Assert(reply[0] == 0x43 && reply[1] == 0x21, "TxId must be preserved");
+            Assert(reply[2] == 0x81 && reply[3] == 0x80, "Flags must be QR=1 RD=1 RA=1 NOERROR");
+            Assert(reply[6] == 0 && reply[7] == 0 && reply[8] == 0 && reply[9] == 0, "AN/NS counts must be 0");
+        }
+
+        // 82. GGC 173.194.220/22 exclusion + TTL 121/122 guard + unified MainFilter compile
+        private static void TestGgcFilterAndMainSplitFilters()
+        {
+            Assert(!IpUtil.IsGoogleVideoIp(IpUtil.ParseIpv4Be("173.194.220.198")), "studio.youtube.com 173.194.220.198 must NOT be GGC");
+            Assert(IpUtil.IsGoogleVideoIp(IpUtil.ParseIpv4Be("173.194.164.83")), "173.194.164.83 must remain GGC");
+
+            string ggcF = KernelEngine.BuildCombinedGgcAndRedirectFilter(10811, null);
+            AssertFilterCompiles(ggcF, "GgcFilter_v14");
+            uint cli = IpUtil.ParseIpv4Be("192.168.0.3");
+            byte[] synFe = BuildIpv4Tcp(cli, IpUtil.ParseIpv4Be("173.194.220.198"), 55910, 443, 1, 0, 0x02, 128, new byte[0], null);
+            byte[] synGgc = BuildIpv4Tcp(cli, IpUtil.ParseIpv4Be("173.194.164.83"), 55911, 443, 1, 0, 0x02, 128, new byte[0], null);
+            byte[] synT121 = BuildIpv4Tcp(cli, IpUtil.ParseIpv4Be("173.194.164.83"), 55912, 443, 1, 0, 0x02, 121, new byte[0], null);
+            byte[] synT122 = BuildIpv4Tcp(cli, IpUtil.ParseIpv4Be("173.194.164.83"), 55913, 443, 1, 0, 0x02, 122, new byte[0], null);
+            var aOut = new WinDivertAddress { Outbound = true };
+            Assert(!WinDivertNative.WinDivertHelperEvalFilter(ggcF, synFe, (uint)synFe.Length, ref aOut), "GGC filter must skip 173.194.220.198");
+            Assert(WinDivertNative.WinDivertHelperEvalFilter(ggcF, synGgc, (uint)synGgc.Length, ref aOut), "GGC filter must match 173.194.164.83");
+            Assert(!WinDivertNative.WinDivertHelperEvalFilter(ggcF, synT121, (uint)synT121.Length, ref aOut), "GGC filter must skip TTL=121");
+            Assert(!WinDivertNative.WinDivertHelperEvalFilter(ggcF, synT122, (uint)synT122.Length, ref aOut), "GGC filter must skip TTL=122");
+
+            AssertFilterCompiles(KernelEngine.MainFilter, "MainFilter_Unified");
+            Assert(typeof(KernelEngine).GetField("MainFilterBatched") == null &&
+                   typeof(KernelEngine).GetField("MainFilterLso") == null,
+                "Split MainFilterBatched/MainFilterLso must be completely removed");
+            byte[] ch = DecoyRings.BuildFakeTlsClientHello("www.youtube.com", null);
+            byte[] chNormal = BuildIpv4Tcp(cli, IpUtil.ParseIpv4Be("142.251.150.4"), 55914, 443, 1, 0, 0x18, 128, ch, null);
+            Assert(WinDivertNative.WinDivertHelperEvalFilter(KernelEngine.MainFilter, chNormal, (uint)chNormal.Length, ref aOut),
+                "Unified MainFilter must match normal ClientHello");
+        }
+
+        // 83. StrategyBandit hops>=1 + prune sync + silent-drop rotation
+        private static void TestBanditHopsPruneAndSilentDrop()
+        {
+            var bandit = new StrategyBandit();
+            try
+            {
+                uint s24 = IpUtil.Slash24(IpUtil.ParseIpv4Be("95.181.16.12"));
+                bandit.UpdateServerHopEstimateByKey(s24, 62); // 64 - 62 = 2 hops
+                Assert(bandit.EstimateServerHopsByKey(s24) == 2, "hops=2 must be accepted, got " + bandit.EstimateServerHopsByKey(s24));
+                int ft;
+                TcpStrategyId st0 = bandit.SelectTcpStrategyByKey(s24, BypassMode.Auto, 0, out ft, false);
+                bandit.RecordTcpOutcomeByKey(s24, st0, false, true, false);
+                bandit.RecordTcpOutcomeByKey(s24, st0, false, true, false);
+                TcpStrategyId st1 = bandit.SelectTcpStrategyByKey(s24, BypassMode.Auto, 0, out ft, false);
+                Assert(st1 != st0, "Two consecutive drops on FirstAttemptStrat must rotate strategy");
+                bandit.PruneStaleEntries();
+            }
+            catch { throw; }
+        }
+
+        // 84. GgcPhantomRacer idle preconnect survival + non-GGC TTL=121 pin
+        private static void TestGgcIdlePreconnectSurvival()
+        {
+            var cfg = new NetPulseConfig { GgcRacePort = 10829 };
+            using (var racer = new GgcPhantomRacer(cfg))
+            {
+                uint edgeIp = IpUtil.ParseIpv4Be("57.144.34.34");
+                racer.PinWarmTarget(edgeIp, 443, false);
+                bool isGgc;
+                Assert(racer.TryGetWarmTargetIsGgcForTest(edgeIp, 443, out isGgc) && !isGgc,
+                    "PinWarmTarget(edgeIp, 443, false) must preserve IsGgc==false");
+
+                racer.Start();
+                try
+                {
+                    int port = cfg.GgcRacePort;
+                    Assert(port > 0, "Racer listener must bind");
+                    using (var cli = new TcpClient())
+                    {
+                        cli.Connect(IPAddress.Loopback, port);
+                        // Register a dummy NAT port pointing at an unreachable local port (idle socket closes before sending CH)
+                        ushort lp = (ushort)((IPEndPoint)cli.Client.LocalEndPoint).Port;
+                        racer.RegisterNatClientPort(lp, IpUtil.ParseIpv4Be("127.0.0.1"), 443, IpUtil.ParseIpv4Be("127.0.0.1"), true);
+                        Thread.Sleep(450);
+                        cli.Close();
+                        Thread.Sleep(150);
+                        Assert(racer.RaceFlows == 0, "Idle preconnect sending 0 bytes must NOT increment RaceFlows, got " + racer.RaceFlows);
+                    }
+                }
+                finally { racer.Stop(); }
+            }
+        }
+
+        // 85. GGC proven H2 survival, 2-strike post-stall recipe guard & clean GGC split filters
+        private static void TestGgcProvenH2TwoStrikeAndCleanFilters()
+        {
+            // (a) Proven H2 stream (>16 KB delivered after initialServerBytes) must NEVER arm PostWaiting or reset on slow POST
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                RunLoopbackSpliceCase(racer, true, 6, 200, 0, (cPeer, sPeer, spliceTask) =>
+                {
+                    byte[] rx = new byte[8192];
+                    cPeer.Client.ReceiveTimeout = 1500;
+                    sPeer.Client.Send(new byte[17000]);
+                    int got = 0;
+                    while (got < 17000) got += cPeer.Client.Receive(rx);
+                    cPeer.Client.Send(new byte[3000]);
+                    Thread.Sleep(500);
+                    Assert(racer.StalledPostResets == 0 && racer.StalledResets == 0,
+                        "Proven H2 stream (>16KB) must NEVER fire PostWaiting RST on slow origin-fill");
+                    cPeer.Close();
+                    sPeer.Close();
+                    Assert(spliceTask.Wait(1500), "Case (a) splice task did not exit");
+                });
+            }
+
+            // (b) 2-strike post-stall recipe guard: 1st strike keeps cached recipe; 2nd strike within 30s invalidates it
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint ip = IpUtil.ParseIpv4Be("173.194.164.86");
+                racer.RecordWinningRecipeForTest(ip, 118, 88);
+                racer.OnPostStallCandidate(ip, 443, 118);
+                short rt; long rr;
+                Assert(racer.TryGetRecipeForTest(ip, out rt, out rr) && rt == 118,
+                    "1st OnPostStallCandidate strike must preserve cached WinningRecipe");
+                racer.OnPostStallCandidate(ip, 443, 118);
+                Assert(!racer.TryGetRecipeForTest(ip, out rt, out rr),
+                    "2nd OnPostStallCandidate strike within 30s must invalidate cached WinningRecipe");
+            }
+
+            // (c) Clean GGC Out/In filters: zero ip.Length split, match intended directions, reject local ISP GGC 95.181.16.12
+            string outF = KernelEngine.BuildGgcOutFilterForTest(10811, null);
+            string inF = KernelEngine.BuildGgcInFilterForTest(10811);
+            Assert(!outF.Contains("ip.Length"), "GgcOut filter must not split on ip.Length: " + outF);
+            Assert(!inF.Contains("ip.Length"), "GgcIn filter must not split on ip.Length: " + inF);
+            AssertFilterCompiles(outF, "GgcOutFilter_v141");
+            AssertFilterCompiles(inF, "GgcInFilter_v141");
+
+            uint cli = IpUtil.ParseIpv4Be("192.168.0.3");
+            byte[] synExt = BuildIpv4Tcp(cli, IpUtil.ParseIpv4Be("173.194.164.83"), 55920, 443, 1, 0, 0x02, 128, new byte[0], null);
+            byte[] synLoc = BuildIpv4Tcp(cli, IpUtil.ParseIpv4Be("95.181.16.12"), 55921, 443, 1, 0, 0x02, 128, new byte[0], null);
+            byte[] rep10811 = BuildIpv4Tcp(IpUtil.ParseIpv4Be("173.194.164.83"), cli, 10811, 55920, 1, 1, 0x10, 128, new byte[0], null);
+            var aOut = new WinDivertAddress { Outbound = true };
+            Assert(WinDivertNative.WinDivertHelperEvalFilter(outF, synExt, (uint)synExt.Length, ref aOut),
+                "GgcOut must match outbound 173.194.164.83:443 TTL=128");
+            Assert(!WinDivertNative.WinDivertHelperEvalFilter(outF, synLoc, (uint)synLoc.Length, ref aOut),
+                "GgcOut must NOT match unpromoted local ISP GGC 95.181.16.12");
+            Assert(!WinDivertNative.WinDivertHelperEvalFilter(outF, rep10811, (uint)rep10811.Length, ref aOut),
+                "GgcOut must NOT match SrcPort=10811 bridge reply");
+            Assert(WinDivertNative.WinDivertHelperEvalFilter(inF, rep10811, (uint)rep10811.Length, ref aOut),
+                "GgcIn must match SrcPort=10811 bridge reply");
+            Assert(!WinDivertNative.WinDivertHelperEvalFilter(inF, synExt, (uint)synExt.Length, ref aOut),
+                "GgcIn must NOT match outbound 173.194.164.83:443");
+        }
+
+        // 86. ColexitBadSumDisorder + ColexitCleanDisorder wire/batch validation & mid-SLD split fallback
+        private static void TestColexitBadSumAndCleanDisorder()
+        {
+            uint cli = IpUtil.ParseIpv4Be("192.168.0.3");
+            uint srv = IpUtil.ParseIpv4Be("95.181.16.12");
+            string host = "rr1---sn-xapbiu-ov1e.googlevideo.com";
+            byte[] ch = DecoyRings.BuildFakeTlsClientHello(host, null);
+            string sni; int sOff, sLen, sidOff, sidLen, total; bool multi;
+            Assert(TlsAndQuicParser.TryParseTlsClientHello(ch, 0, ch.Length, out sni, out sOff, out sLen, out sidOff, out sidLen, out total, out multi), "Parse CH");
+            byte[] raw = BuildIpv4Tcp(cli, srv, 56001, 443, 500000u, 900000u, 0x18, 128, ch, null);
+            ParsedPacket pkt;
+            Assert(ParsedPacket.TryParse(raw, raw.Length, out pkt), "Parse pkt");
+
+            var baseAddr = new WinDivertAddress { Outbound = true, NetworkIfIdx = 5 };
+            byte[] batchBuf = new byte[16384];
+            var batchAddrs = new WinDivertAddress[16];
+
+            // Seg 1 ColexitBadSumDisorder: 1 bad-sum decoy (ip_id=0, valid IPv4 csum, invalid TCP csum) + reverse midSld split
+            var listBad = DesyncBuilder.BuildTcpTlsDesync(raw, raw.Length, pkt, TcpStrategyId.ColexitBadSumDisorder, 9, sni, pkt.PayloadOffset + sOff, sLen, null);
+            int tb;
+            int cntBad = DesyncBuilder.BuildTcpTlsDesyncBatch(raw, raw.Length, pkt, TcpStrategyId.ColexitBadSumDisorder, 9, sni, pkt.PayloadOffset + sOff, sLen, null, batchBuf, batchAddrs, ref baseAddr, out tb);
+            Assert(listBad.Count == 3 && cntBad == 3, "ColexitBadSumDisorder must emit 3 segments (decoy + 2 reverse real)");
+            Assert(listBad[0].PreserveChecksum && IpUtil.ToUInt16Be(listBad[0].Data, 4) == 0, "List decoy must have ip_id=0 and PreserveChecksum=true");
+            Assert(VerifyIpv4HeaderChecksumValid(listBad[0].Data, 0), "List decoy IPv4 checksum must be valid");
+            Assert(!VerifyTcpChecksumValid(listBad[0].Data, listBad[0].Length), "List decoy TCP checksum must be corrupted");
+            Assert(IpUtil.ToUInt16Be(batchBuf, 4) == 0 && VerifyIpv4HeaderChecksumValid(batchBuf, 0) && !VerifyTcpChecksumValidSlice(batchBuf, 0, listBad[0].Length),
+                "Batch decoy must have ip_id=0, valid IPv4 csum, corrupted TCP csum");
+            Assert(batchAddrs[0].IPChecksum && batchAddrs[0].TCPChecksum, "Batch decoy must keep IPChecksum & TCPChecksum flags");
+
+            byte[] reasm = new byte[pkt.PayloadLen];
+            bool[] have = new bool[pkt.PayloadLen];
+            for (int i = 1; i < listBad.Count; i++)
+            {
+                ParsedPacket ep; Assert(ParsedPacket.TryParse(listBad[i].Data, listBad[i].Length, out ep), "Parse real seg");
+                Assert(VerifyTcpChecksumValid(listBad[i].Data, listBad[i].Length), "Real seg TCP csum must be valid");
+                int rel = unchecked((int)(ep.TcpSeq - pkt.TcpSeq));
+                Buffer.BlockCopy(listBad[i].Data, ep.PayloadOffset, reasm, rel, ep.PayloadLen);
+                for (int k = 0; k < ep.PayloadLen; k++) have[rel + k] = true;
+            }
+            ParsedPacket ep1, ep2;
+            ParsedPacket.TryParse(listBad[1].Data, listBad[1].Length, out ep1);
+            ParsedPacket.TryParse(listBad[2].Data, listBad[2].Length, out ep2);
+            Assert(ep1.TcpSeq > ep2.TcpSeq, "ColexitBadSumDisorder must emit tail segment first (reverse disorder)");
+            for (int k = 0; k < pkt.PayloadLen; k++) Assert(have[k] && reasm[k] == ch[k], "Reassembly mismatch at byte " + k);
+
+            // Seg 1 ColexitCleanDisorder (disorder_1_mid): 3 reverse segments ([midSld..end], [1..midSld], [0..1]), byte-for-byte batch parity & full reassembly
+            var listClean = DesyncBuilder.BuildTcpTlsDesync(raw, raw.Length, pkt, TcpStrategyId.ColexitCleanDisorder, 9, sni, pkt.PayloadOffset + sOff, sLen, null);
+            int cntClean = DesyncBuilder.BuildTcpTlsDesyncBatch(raw, raw.Length, pkt, TcpStrategyId.ColexitCleanDisorder, 9, sni, pkt.PayloadOffset + sOff, sLen, null, batchBuf, batchAddrs, ref baseAddr, out tb);
+            Assert(listClean.Count == 3 && cntClean == 3, "ColexitCleanDisorder (disorder_1_mid) must emit 3 segments, got " + listClean.Count + "/" + cntClean);
+            int off = 0;
+            for (int i = 0; i < 3; i++)
+            {
+                for (int b = 0; b < listClean[i].Length; b++)
+                    Assert(batchBuf[off + b] == listClean[i].Data[b], "ColexitCleanDisorder batch mismatch in seg " + i + " byte " + b);
+                off += listClean[i].Length;
+            }
+            ParsedPacket cp0, cp1, cp2;
+            Assert(ParsedPacket.TryParse(listClean[0].Data, listClean[0].Length, out cp0), "Parse clean seg 0");
+            Assert(ParsedPacket.TryParse(listClean[1].Data, listClean[1].Length, out cp1), "Parse clean seg 1");
+            Assert(ParsedPacket.TryParse(listClean[2].Data, listClean[2].Length, out cp2), "Parse clean seg 2");
+            Assert(cp0.TcpSeq > cp1.TcpSeq && cp1.TcpSeq > cp2.TcpSeq, "ColexitCleanDisorder must emit strictly reverse disorder");
+            Assert(cp2.TcpSeq == pkt.TcpSeq && cp2.PayloadLen == 1, "ColexitCleanDisorder final segment must be 1-byte head at base seq");
+            byte[] reasmClean = new byte[pkt.PayloadLen];
+            bool[] haveClean = new bool[pkt.PayloadLen];
+            for (int i = 0; i < listClean.Count; i++)
+            {
+                ParsedPacket ep; Assert(ParsedPacket.TryParse(listClean[i].Data, listClean[i].Length, out ep), "Parse clean seg");
+                Assert(VerifyTcpChecksumValid(listClean[i].Data, listClean[i].Length), "Clean seg TCP csum must be valid");
+                int rel = unchecked((int)(ep.TcpSeq - pkt.TcpSeq));
+                Buffer.BlockCopy(listClean[i].Data, ep.PayloadOffset, reasmClean, rel, ep.PayloadLen);
+                for (int k = 0; k < ep.PayloadLen; k++) haveClean[rel + k] = true;
+            }
+            for (int k = 0; k < pkt.PayloadLen; k++) Assert(haveClean[k] && reasmClean[k] == ch[k], "Clean reassembly mismatch at byte " + k);
+
+            // Mid-SLD split fallback in SplitBoundaryTargetSuffixes
+            byte[] midEv = Encoding.ASCII.GetBytes("evideo.com\x00\x00\x00\x00");
+            string foundSni;
+            int[] sp1 = TlsAndQuicParser.FindSplitBoundarySniTailInContinuation(midEv, 0, midEv.Length, out foundSni);
+            Assert(sp1 != null && foundSni == "evideo.com", "FindSplitBoundarySniTailInContinuation must match evideo.com");
+            byte[] midVid = Encoding.ASCII.GetBytes("video.com\x00\x00\x00\x00");
+            int[] sp2 = TlsAndQuicParser.FindSplitBoundarySniTailInContinuation(midVid, 0, midVid.Length, out foundSni);
+            Assert(sp2 != null && foundSni == "video.com", "FindSplitBoundarySniTailInContinuation must match video.com");
+        }
+
+        // 87. GgcPhantomRacer SNI-safe chunking, TTL penalty rotation & zero blind external RST
+        private static void TestGgcSniSafeChunkTtlPenaltyAndReusedH2()
+        {
+            Assert(GgcPhantomRacer.ExternalPostStallTimeoutMs == 3800,
+                "ExternalPostStallTimeoutMs must be 3800, got " + GgcPhantomRacer.ExternalPostStallTimeoutMs);
+            Assert(GgcPhantomRacer.LocalPostStallTimeoutMs == 500,
+                "LocalPostStallTimeoutMs must be 500, got " + GgcPhantomRacer.LocalPostStallTimeoutMs);
+            Assert(GgcPhantomRacer.LocalReusedH2PostStallTimeoutMs == 750,
+                "LocalReusedH2PostStallTimeoutMs must be 750, got " + GgcPhantomRacer.LocalReusedH2PostStallTimeoutMs);
+            Assert(GgcPhantomRacer.LocalGgcRttCutoffMs == 25,
+                "LocalGgcRttCutoffMs must be 25, got " + GgcPhantomRacer.LocalGgcRttCutoffMs);
+
+            // (a) Synthetic PQ ClientHello with SNI straddling byte 1400 -> chunk 1 shifts before sniOff
+            byte[] host = Encoding.ASCII.GetBytes("rr1---sn-aj5go5-5i.googlevideo.com");
+            byte[] pq;
+            using (var exts = new MemoryStream(1600))
+            {
+                WriteExt(exts, 0x0033, ms =>
+                {
+                    WriteU16(ms, 1256);
+                    WriteU16(ms, 0x11EC); WriteU16(ms, 1216); ms.Write(new byte[1216], 0, 1216);
+                    WriteU16(ms, 0x001D); WriteU16(ms, 32); ms.Write(new byte[32], 0, 32);
+                });
+                WriteExt(exts, 0x0015, ms => ms.Write(new byte[36], 0, 36));
+                WriteExt(exts, 0x0000, ms =>
+                {
+                    WriteU16(ms, 3 + host.Length); ms.WriteByte(0); WriteU16(ms, host.Length); ms.Write(host, 0, host.Length);
+                });
+                byte[] eb = exts.ToArray();
+                using (var body = new MemoryStream(1700))
+                {
+                    body.WriteByte(0x03); body.WriteByte(0x03);
+                    body.Write(new byte[32], 0, 32);
+                    body.WriteByte(32); body.Write(new byte[32], 0, 32);
+                    WriteU16(body, 6); WriteU16(body, 0x1301); WriteU16(body, 0x1302); WriteU16(body, 0x1303);
+                    body.WriteByte(1); body.WriteByte(0);
+                    WriteU16(body, eb.Length); body.Write(eb, 0, eb.Length);
+                    byte[] bb = body.ToArray();
+                    pq = new byte[5 + 4 + bb.Length];
+                    pq[0] = 0x16; pq[1] = 0x03; pq[2] = 0x01; IpUtil.WriteUInt16Be(pq, 3, (ushort)(4 + bb.Length));
+                    pq[5] = 0x01; pq[6] = (byte)((bb.Length >> 16) & 0xFF); pq[7] = (byte)((bb.Length >> 8) & 0xFF); pq[8] = (byte)(bb.Length & 0xFF);
+                    Buffer.BlockCopy(bb, 0, pq, 9, bb.Length);
+                }
+            }
+            string sni; int sOff, sLen, sidOff, sidLen, total; bool multi;
+            Assert(TlsAndQuicParser.TryParseTlsClientHello(pq, 0, pq.Length, out sni, out sOff, out sLen, out sidOff, out sidLen, out total, out multi), "Parse synthetic straddling PQ CH");
+            Assert(sOff < 1400 && sOff + sLen > 1400, "Synthetic SNI must straddle byte 1400, got off=" + sOff + " len=" + sLen);
+            int firstChunk = GgcPhantomRacer.ComputeSafeFirstChunkLen(pq, pq.Length);
+            Assert(firstChunk >= 900 && firstChunk <= sOff - 16, "First chunk must shift before SNI extension, got " + firstChunk + " (sOff=" + sOff + ")");
+
+            // (b) TTL penalty rotation on OnFlowStalled
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint extIp = IpUtil.ParseIpv4Be("74.125.110.38");
+                racer.RecordWinningRecipeForTest(extIp, 118, 85);
+                racer.OnFlowStalled(extIp, 443, 118);
+                short[] ord = racer.SelectOrderedGgcTtls(extIp, 118, DateTime.UtcNow.Ticks);
+                Assert(ord.Length == 4 && ord[3] == 118 && ord[0] != 118,
+                    "Stalled TTL 118 must be demoted to last slot, got [" + string.Join(",", ord) + "]");
+            }
+
+            // (c) External GGC (winRttMs=80) with production defaults (0, 0) survives 800ms silent external SABR POST (no RST storm!)
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                RunLoopbackSpliceCase(racer, true, 80, 0, 0, (cPeer, sPeer, spliceTask) =>
+                {
+                    byte[] rx = new byte[8192];
+                    cPeer.Client.ReceiveTimeout = 1500;
+                    sPeer.Client.Send(new byte[17000]);
+                    int got = 0;
+                    while (got < 17000) got += cPeer.Client.Receive(rx);
+                    cPeer.Client.Send(new byte[3000]);
+                    Thread.Sleep(800);
+                    Assert(racer.StalledPostResets == 0 && racer.StalledResets == 0,
+                        "External GGC with default timeouts must survive 800ms silent SABR POST without RST storm");
+                    cPeer.Close();
+                    sPeer.Close();
+                    Assert(spliceTask.Wait(1500), "External GGC survival splice task did not exit");
+                });
+            }
+        }
+
+        // 88. KernelEngine _nonGgcSkippedFlows prevents forged RST after _flows eviction
+        private static void TestNonGgcSkippedFlowSurvival()
+        {
+            using (var ke = new KernelEngine(new NetPulseConfig(), new StrategyBandit(), new LocalAuthDns()))
+            {
+                uint cli = IpUtil.ParseIpv4Be("192.168.0.3");
+                uint dst = IpUtil.ParseIpv4Be("173.194.164.83");
+                long now = DateTime.UtcNow.Ticks;
+                ke.RegisterNonGgcSkippedFlowForTest(cli, dst, 55999, 443, now);
+                Assert(ke.NonGgcSkippedFlowCountForTest == 1, "Expected 1 registered skipped flow");
+                Assert(ke.CheckAndUpdateNonGgcSkippedFlowForTest(cli, dst, 55999, 443, false, now + TimeSpan.FromSeconds(5).Ticks),
+                    "Skipped non-GGC keep-alive flow must survive past 2s _flows eviction");
+                Assert(ke.CheckAndUpdateNonGgcSkippedFlowForTest(cli, dst, 55999, 443, true, now + TimeSpan.FromSeconds(6).Ticks),
+                    "FIN/RST packet should match once and clean up skipped flow");
+                Assert(ke.NonGgcSkippedFlowCountForTest == 0, "FIN/RST must remove skipped flow from dictionary");
+            }
+        }
+
+        // 89. Colexit v14.5 external fresh-only blackhole eviction, client-abort eviction & sync local GGC promote
+        private static void TestColexitV145BlackholeEvictionAndLocalPromote()
+        {
+            // (a) TTL ordering puts 118 -> 120 -> 122 -> 119 (MultiDisorder6 last)
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint extIp = IpUtil.ParseIpv4Be("74.125.110.167");
+                short[] ord = racer.SelectOrderedGgcTtls(extIp, 118, DateTime.UtcNow.Ticks);
+                Assert(ord.Length == 4 && ord[0] == 118 && ord[1] == 120 && ord[2] == 122 && ord[3] == 119,
+                    "Expected TTL order [118,120,122,119], got [" + string.Join(",", ord) + "]");
+            }
+
+            // (b) Fresh external GGC (0B reply after 2600B POST) triggers 1-strike onStall eviction
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint extIp = IpUtil.ParseIpv4Be("173.194.164.82");
+                racer.RecordWinningRecipeForTest(extIp, 120, 85);
+                bool evicted = false;
+                var lCli = new TcpListener(IPAddress.Loopback, 0);
+                var lSrv = new TcpListener(IPAddress.Loopback, 0);
+                lCli.Start(); lSrv.Start();
+                try
+                {
+                    int cp = ((IPEndPoint)lCli.LocalEndpoint).Port;
+                    int sp = ((IPEndPoint)lSrv.LocalEndpoint).Port;
+                    using (var cPeer = new TcpClient())
+                    using (var sPeer = new TcpClient())
+                    {
+                        var ac = lCli.AcceptTcpClientAsync();
+                        var asrv = lSrv.AcceptTcpClientAsync();
+                        cPeer.NoDelay = true; sPeer.NoDelay = true;
+                        cPeer.Connect(IPAddress.Loopback, cp);
+                        sPeer.Connect(IPAddress.Loopback, sp);
+                        using (var cSide = ac.Result)
+                        using (var sSide = asrv.Result)
+                        using (var cts = new CancellationTokenSource(3000))
+                        {
+                            Task splice = racer.SpliceBidirectionalAsync(
+                                cSide.Client, sSide.Client, 1024, true, true, 80, cts.Token,
+                                0, 250, 0, null, 0, 0,
+                                () => { evicted = true; racer.OnFlowStalled(extIp, 443, 120); },
+                                () => { });
+                            cPeer.Client.Send(new byte[2600]);
+                            byte[] rx = new byte[1024];
+                            cPeer.Client.ReceiveTimeout = 1500;
+                            bool resetSeen = false;
+                            try { if (cPeer.Client.Receive(rx) == 0) resetSeen = true; }
+                            catch (SocketException) { resetSeen = true; }
+                            Assert(resetSeen && evicted && racer.StalledPostResets == 1,
+                                "Fresh external 0B blackhole must trigger 1-strike onStall and StalledPostResets==1");
+                            short rt; long rr;
+                            Assert(!racer.TryGetRecipeForTest(extIp, out rt, out rr),
+                                "1-strike onStall must evict cached WinningRecipe");
+                            Assert(splice.Wait(1500), "Fresh external blackhole splice task did not exit");
+                        }
+                    }
+                }
+                finally { lCli.Stop(); lSrv.Stop(); }
+            }
+
+            // (c) Proven/reused external GGC (17000B received -> 3000B POST -> 450ms wait) has zero false RSTs
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                RunLoopbackSpliceCase(racer, true, 80, 0, 250, (cPeer, sPeer, spliceTask) =>
+                {
+                    byte[] rx = new byte[8192];
+                    cPeer.Client.ReceiveTimeout = 1500;
+                    sPeer.Client.Send(new byte[17000]);
+                    int got = 0;
+                    while (got < 17000) got += cPeer.Client.Receive(rx);
+                    cPeer.Client.Send(new byte[3000]);
+                    Thread.Sleep(450);
+                    Assert(racer.StalledPostResets == 0 && racer.StalledResets == 0,
+                        "Reused/proven external GGC must NOT trigger PostWaiting RST");
+                    cPeer.Close();
+                    sPeer.Close();
+                    Assert(spliceTask.Wait(1500), "Reused external splice task did not exit");
+                });
+            }
+
+            // (d) Client-abort-while-silent on fresh external GGC evicts WinningRecipe
+            int prevEvictMs = GgcPhantomRacer.ClientSilentAbortEvictMsForTest;
+            GgcPhantomRacer.ClientSilentAbortEvictMsForTest = 120;
+            try
+            {
+                using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+                {
+                    uint extIp = IpUtil.ParseIpv4Be("173.194.164.81");
+                    racer.RecordWinningRecipeForTest(extIp, 118, 82);
+                    bool evicted = false;
+                    var lCli = new TcpListener(IPAddress.Loopback, 0);
+                    var lSrv = new TcpListener(IPAddress.Loopback, 0);
+                    lCli.Start(); lSrv.Start();
+                    try
+                    {
+                        int cp = ((IPEndPoint)lCli.LocalEndpoint).Port;
+                        int sp = ((IPEndPoint)lSrv.LocalEndpoint).Port;
+                        using (var cPeer = new TcpClient())
+                        using (var sPeer = new TcpClient())
+                        {
+                            var ac = lCli.AcceptTcpClientAsync();
+                            var asrv = lSrv.AcceptTcpClientAsync();
+                            cPeer.NoDelay = true; sPeer.NoDelay = true;
+                            cPeer.Connect(IPAddress.Loopback, cp);
+                            sPeer.Connect(IPAddress.Loopback, sp);
+                            using (var cSide = ac.Result)
+                            using (var sSide = asrv.Result)
+                            using (var cts = new CancellationTokenSource(3000))
+                            {
+                                Task splice = racer.SpliceBidirectionalAsync(
+                                    cSide.Client, sSide.Client, 1024, true, true, 80, cts.Token,
+                                    0, 0, 0, null, 0, 0,
+                                    () => { evicted = true; racer.OnFlowStalled(extIp, 443, 118); },
+                                    () => { });
+                                cPeer.Client.Send(new byte[2600]);
+                                Thread.Sleep(200);
+                                cPeer.Close();
+                                sPeer.Close();
+                                Assert(splice.Wait(1500), "Client-abort splice task did not exit");
+                                Assert(evicted, "Client abort while silent on fresh external GGC must invoke onStall");
+                                short rt; long rr;
+                                Assert(!racer.TryGetRecipeForTest(extIp, out rt, out rr),
+                                    "Client silent abort must evict WinningRecipe");
+                            }
+                        }
+                    }
+                    finally { lCli.Stop(); lSrv.Stop(); }
+                }
+            }
+            finally
+            {
+                GgcPhantomRacer.ClientSilentAbortEvictMsForTest = prevEvictMs;
+            }
+
+            // (e) Sync RegisterLocalGgcIp marks IP registered and deduplicates subsequent calls
+            using (var ke = new KernelEngine(new NetPulseConfig(), new StrategyBandit(), new LocalAuthDns()))
+            {
+                uint localGgc = IpUtil.ParseIpv4Be("95.181.16.13");
+                Assert(ke.RegisterLocalGgcIp(localGgc, awaitHotSwap: true), "First RegisterLocalGgcIp must return true");
+                Assert(ke.IsLocalGgcIp(localGgc), "IsLocalGgcIp must return true after promotion");
+                Assert(!ke.RegisterLocalGgcIp(localGgc, awaitHotSwap: true), "Second RegisterLocalGgcIp must return false");
+            }
+        }
+
+        private static bool VerifyIpv4HeaderChecksumValid(byte[] buf, int off)
+        {
+            int ihl = (buf[off] & 0x0F) * 4;
+            if (ihl < 20 || off + ihl > buf.Length) return false;
+            uint sum = 0;
+            for (int i = 0; i < ihl; i += 2) sum += (uint)((buf[off + i] << 8) | buf[off + i + 1]);
+            while ((sum >> 16) != 0) sum = (sum & 0xFFFFu) + (sum >> 16);
+            return sum == 0xFFFFu;
+        }
+
+        private static bool VerifyTcpChecksumValidSlice(byte[] buf, int off, int len)
+        {
+            int ihl = (buf[off] & 0x0F) * 4;
+            int thl = (buf[off + ihl + 12] >> 4) * 4;
+            int tcpLen = len - ihl;
+            if (thl < 20 || ihl + tcpLen > len) return false;
+            uint sum = 0;
+            for (int i = 12; i < 20; i += 2) sum += (uint)((buf[off + i] << 8) | buf[off + i + 1]);
+            sum += 6 + (uint)tcpLen;
+            for (int i = ihl; i + 1 < ihl + tcpLen; i += 2) sum += (uint)((buf[off + i] << 8) | buf[off + i + 1]);
+            if ((tcpLen & 1) != 0) sum += (uint)(buf[off + ihl + tcpLen - 1] << 8);
+            while ((sum >> 16) != 0) sum = (sum & 0xFFFFu) + (sum >> 16);
+            return sum == 0xFFFFu;
         }
 
         private static bool BytesEqual(byte[] a, byte[] b)

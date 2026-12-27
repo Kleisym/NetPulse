@@ -162,9 +162,8 @@ namespace NetPulse.V6
                                 if (k == null) continue;
                                 object gw = k.GetValue("DhcpDefaultGateway") ?? k.GetValue("DefaultGateway");
                                 if (gw == null) continue;
-                                SaveAndSetDword(Registry.LocalMachine, TcpIfKey + "\\" + sub, "TcpAckFrequency", 1);
                                 SaveAndSetDword(Registry.LocalMachine, TcpIfKey + "\\" + sub, "TCPNoDelay", 1);
-                                SaveAndSetDword(Registry.LocalMachine, TcpIfKey + "\\" + sub, "TcpDelAckTicks", 0);
+                                SaveAndSetDword(Registry.LocalMachine, TcpIfKey + "\\" + sub, "TcpAckFrequency", 1);
                             }
                         }
                     }
@@ -173,14 +172,20 @@ namespace NetPulse.V6
             catch { }
 
             bool bg1 = SaveAndSetPolicyDword(Registry.CurrentUser, "HKCU", @"Software\Policies\YandexBrowser", "QuicAllowed", 0);
-            bool bg2 = SaveAndSetPolicyString(Registry.CurrentUser, "HKCU", @"Software\Policies\YandexBrowser", "ProxyMode", "system");
             SaveAndSetPolicyDword(Registry.LocalMachine, "HKLM", @"Software\Policies\YandexBrowser", "QuicAllowed", 0);
-            SaveAndSetPolicyString(Registry.LocalMachine, "HKLM", @"Software\Policies\YandexBrowser", "ProxyMode", "system");
             SaveAndSetPolicyDword(Registry.CurrentUser, "HKCU", @"Software\Policies\Google\Chrome", "QuicAllowed", 0);
-            SaveAndSetPolicyString(Registry.CurrentUser, "HKCU", @"Software\Policies\Google\Chrome", "ProxyMode", "system");
+            SaveAndSetPolicyDword(Registry.LocalMachine, "HKLM", @"Software\Policies\Google\Chrome", "QuicAllowed", 0);
             SaveAndSetPolicyDword(Registry.CurrentUser, "HKCU", @"Software\Policies\Microsoft\Edge", "QuicAllowed", 0);
-            SaveAndSetPolicyString(Registry.CurrentUser, "HKCU", @"Software\Policies\Microsoft\Edge", "ProxyMode", "system");
-            IsBrowserGuardApplied = bg1 || bg2;
+            SaveAndSetPolicyDword(Registry.LocalMachine, "HKLM", @"Software\Policies\Microsoft\Edge", "QuicAllowed", 0);
+            // Unlock browser VPN extensions (Bunny VPN, Urban VPN, etc.) by removing legacy ProxyMode="system" locks.
+            CleanupStaleSystemProxyModePolicy(Registry.CurrentUser, @"Software\Policies\YandexBrowser");
+            CleanupStaleSystemProxyModePolicy(Registry.LocalMachine, @"Software\Policies\YandexBrowser");
+            CleanupStaleSystemProxyModePolicy(Registry.LocalMachine, @"Software\WOW6432Node\Policies\YandexBrowser");
+            CleanupStaleSystemProxyModePolicy(Registry.CurrentUser, @"Software\Policies\Google\Chrome");
+            CleanupStaleSystemProxyModePolicy(Registry.LocalMachine, @"Software\Policies\Google\Chrome");
+            CleanupStaleSystemProxyModePolicy(Registry.CurrentUser, @"Software\Policies\Microsoft\Edge");
+            CleanupStaleSystemProxyModePolicy(Registry.LocalMachine, @"Software\Policies\Microsoft\Edge");
+            IsBrowserGuardApplied = bg1;
 
             PersistBackup();
             _applied = true;
@@ -196,7 +201,7 @@ namespace NetPulse.V6
                     if (!_applied) return;
                     RunNetshQuiet("int tcp set global ecncapability=disabled");
                     if (!_applied) return;
-                    RunNetshQuiet("int tcp set global initialRto=300");
+                    RunNetshQuiet("int tcp set global initialRto=1000");
                 }
             });
         }
@@ -319,17 +324,17 @@ namespace NetPulse.V6
                     }
                 }
 
-                if (bestVpn != null)
-                {
-                    ifIndex = TryGetIpv4Index(bestVpn);
-                    isVpnTunnel = true;
-                    return FormatAdapterName(bestVpn);
-                }
                 if (bestAny != null)
                 {
                     ifIndex = TryGetIpv4Index(bestAny);
                     isVpnTunnel = IsFullTunnelVpnAdapter(bestAny);
                     return FormatAdapterName(bestAny);
+                }
+                if (bestVpn != null)
+                {
+                    ifIndex = TryGetIpv4Index(bestVpn);
+                    isVpnTunnel = true;
+                    return FormatAdapterName(bestVpn);
                 }
             }
             catch { }
@@ -360,23 +365,29 @@ namespace NetPulse.V6
             return false;
         }
 
+        internal static bool IsFullTunnelVpnNameForTest(NetworkInterfaceType niType, string name, string description)
+        {
+            if (niType == NetworkInterfaceType.Loopback) return false;
+            string combined = ((name ?? "") + " " + (description ?? "")).ToLowerInvariant();
+            for (int i = 0; i < ExcludedAdapterKeywords.Length; i++)
+                if (combined.Contains(ExcludedAdapterKeywords[i])) return false;
+            for (int i = 0; i < VpnAdapterKeywords.Length; i++)
+                if (combined.Contains(VpnAdapterKeywords[i])) return true;
+            if (niType == NetworkInterfaceType.Tunnel) return true;
+            if (niType == NetworkInterfaceType.Ppp)
+            {
+                if (combined.Contains("pppoe")) return false;
+                return combined.Contains("vpn") || combined.Contains("l2tp") ||
+                       combined.Contains("pptp") || combined.Contains("sstp") ||
+                       combined.Contains("ikev2");
+            }
+            return false;
+        }
+
         private static bool IsFullTunnelVpnAdapter(NetworkInterface ni)
         {
             if (ni == null || ni.OperationalStatus != OperationalStatus.Up) return false;
-            if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) return false;
-            if (IsExcludedNonInternetAdapter(ni)) return false;
-
-            string combined = ((ni.Name ?? "") + " " + (ni.Description ?? "")).ToLowerInvariant();
-            for (int i = 0; i < VpnAdapterKeywords.Length; i++)
-            {
-                if (combined.Contains(VpnAdapterKeywords[i])) return true;
-            }
-
-            if (ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
-                ni.NetworkInterfaceType == NetworkInterfaceType.Ppp)
-                return true;
-
-            return false;
+            return IsFullTunnelVpnNameForTest(ni.NetworkInterfaceType, ni.Name, ni.Description);
         }
 
         private static int TryGetIpv4Index(NetworkInterface ni)
@@ -551,22 +562,25 @@ namespace NetPulse.V6
             if (report.OtherNetPulseApps.Count > 0)
                 report.ActiveHints.Add("Другие NetPulse: " + report.OtherNetPulseApps.Count);
 
+            var vpnRunning = CheckServicesRunning(VpnServices);
             for (int i = 0; i < VpnServices.Length; i++)
             {
-                if (IsServiceRunning(VpnServices[i]))
+                if (vpnRunning[i])
                     report.ActiveHints.Add(VpnServices[i]);
             }
 
+            var drvRunning = CheckServicesRunning(DriverServices);
             for (int i = 0; i < DriverServices.Length; i++)
             {
                 string svc = DriverServices[i];
-                if (IsServiceRunning(svc)) report.ActiveHints.Add(svc);
+                if (drvRunning[i]) report.ActiveHints.Add(svc);
                 else if (IsServiceInstalled(svc)) report.InstalledInactive.Add(svc);
             }
 
+            var acRunning = CheckServicesRunning(AntiCheatServices);
             for (int i = 0; i < AntiCheatServices.Length; i++)
             {
-                if (IsServiceRunning(AntiCheatServices[i]))
+                if (acRunning[i])
                 {
                     report.KernelAntiCheatActive = true;
                     report.ActiveAntiCheatName = AntiCheatServices[i];
@@ -630,6 +644,25 @@ namespace NetPulse.V6
                     });
                     key.SetValue(name, newVal, RegistryValueKind.DWord);
                     return true;
+                }
+            }
+            catch { return false; }
+        }
+
+        internal static bool CleanupStaleSystemProxyModePolicy(RegistryKey root, string path)
+        {
+            try
+            {
+                using (var key = root.OpenSubKey(path, true))
+                {
+                    if (key == null) return false;
+                    object val = key.GetValue("ProxyMode");
+                    if (val is string && string.Equals((string)val, "system", StringComparison.OrdinalIgnoreCase))
+                    {
+                        key.DeleteValue("ProxyMode", false);
+                        return true;
+                    }
+                    return false;
                 }
             }
             catch { return false; }
@@ -904,25 +937,49 @@ namespace NetPulse.V6
             return "Устаревший кэш ServiceWorker не найден";
         }
 
-        private static bool IsServiceRunning(string name)
+        private static bool[] CheckServicesRunning(string[] names)
         {
-            IntPtr scm = IntPtr.Zero, svc = IntPtr.Zero;
+            var results = new bool[names != null ? names.Length : 0];
+            if (names == null || names.Length == 0) return results;
+            IntPtr scm = IntPtr.Zero;
             try
             {
                 scm = OpenSCManagerW(null, null, 0x0001u);
-                if (scm == IntPtr.Zero) return false;
-                svc = OpenServiceW(scm, name, 0x0004u);
-                if (svc == IntPtr.Zero) return false;
-                SERVICE_STATUS st;
-                return QueryServiceStatus(svc, out st) && st.dwCurrentState == 4u;
+                if (scm == IntPtr.Zero) return results;
+                for (int i = 0; i < names.Length; i++)
+                {
+                    IntPtr svc = IntPtr.Zero;
+                    try
+                    {
+                        svc = OpenServiceW(scm, names[i], 0x0004u);
+                        if (svc == IntPtr.Zero) continue;
+                        SERVICE_STATUS st;
+                        results[i] = QueryServiceStatus(svc, out st) && st.dwCurrentState == 4u;
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (svc != IntPtr.Zero) try { CloseServiceHandle(svc); } catch { }
+                    }
+                }
             }
-            catch { return false; }
+            catch { }
             finally
             {
-                if (svc != IntPtr.Zero) try { CloseServiceHandle(svc); } catch { }
                 if (scm != IntPtr.Zero) try { CloseServiceHandle(scm); } catch { }
             }
+            return results;
         }
+
+        private sealed class ExtScanCacheEntry
+        {
+            public long LastWriteTicks;
+            public long Length;
+            public List<string> Results;
+        }
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, ExtScanCacheEntry> _extScanCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, ExtScanCacheEntry>(StringComparer.OrdinalIgnoreCase);
 
         private static bool IsServiceInstalled(string name)
         {
@@ -976,15 +1033,31 @@ namespace NetPulse.V6
                 if (!File.Exists(path)) continue;
                 try
                 {
+                    var fi = new FileInfo(path);
+                    if (!fi.Exists || fi.Length > 8 * 1024 * 1024) continue;
+                    long mtime = fi.LastWriteTimeUtc.Ticks;
+                    long flen = fi.Length;
+                    ExtScanCacheEntry cached;
+                    if (_extScanCache.TryGetValue(path, out cached) && cached != null &&
+                        cached.LastWriteTicks == mtime && cached.Length == flen)
+                    {
+                        for (int k = 0; k < cached.Results.Count; k++)
+                            if (!results.Contains(cached.Results[k])) results.Add(cached.Results[k]);
+                        continue;
+                    }
+                    var localFound = new List<string>();
                     using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                     {
                         if (fs.Length > 8 * 1024 * 1024) continue;
                         using (var sr = new StreamReader(fs, Encoding.UTF8))
                         {
                             string txt = sr.ReadToEnd();
-                            InspectBrowserProxyExtensions(browsers[i][0], txt, ExtModeRx, ExtManifestNameRx, ExtFallbackNameRx, results);
+                            InspectBrowserProxyExtensions(browsers[i][0], txt, ExtModeRx, ExtManifestNameRx, ExtFallbackNameRx, localFound);
                         }
                     }
+                    _extScanCache[path] = new ExtScanCacheEntry { LastWriteTicks = mtime, Length = flen, Results = localFound };
+                    for (int k = 0; k < localFound.Count; k++)
+                        if (!results.Contains(localFound[k])) results.Add(localFound[k]);
                 }
                 catch { }
             }
@@ -998,6 +1071,8 @@ namespace NetPulse.V6
             int settingsEnd = FindMatchingBrace(json, settingsStart);
             if (settingsEnd <= settingsStart) return;
 
+            var foundLabels = new List<string>(6);
+            var holdsProxyFlags = new List<bool>(6);
             int pos = settingsStart + 1;
             while (pos < settingsEnd)
             {
@@ -1011,6 +1086,9 @@ namespace NetPulse.V6
 
                 bool isDisabled = ExtDisableReasonsNonEmptyRx.IsMatch(extObj) ||
                                   Regex.IsMatch(extObj, "\"state\"\\s*:\\s*0\\b");
+                bool holdsProxyPref = !isDisabled &&
+                                      extObj.IndexOf("\"preferences\"", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                                      ExtModeRx.IsMatch(extObj);
 
                 bool added = false;
                 if (extObj.IndexOf("\"proxy\"", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -1025,7 +1103,11 @@ namespace NetPulse.V6
                             string extName = ExtractExtName(extObj, manifestNameRx, fallbackNameRx);
                             string label = browserName + ": " +
                                 (!string.IsNullOrWhiteSpace(extName) ? extName : ("proxy:" + mode));
-                            if (!results.Contains(label)) results.Add(label);
+                            if (!foundLabels.Contains(label))
+                            {
+                                foundLabels.Add(label);
+                                holdsProxyFlags.Add(holdsProxyPref);
+                            }
                             added = true;
                         }
                     }
@@ -1054,13 +1136,26 @@ namespace NetPulse.V6
                                     perms.IndexOf("\"webRequest\"", StringComparison.OrdinalIgnoreCase) >= 0)
                                 {
                                     string label = browserName + ": " + extName;
-                                    if (!results.Contains(label)) results.Add(label);
+                                    if (!foundLabels.Contains(label))
+                                    {
+                                        foundLabels.Add(label);
+                                        holdsProxyFlags.Add(holdsProxyPref);
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 pos = objEnd + 1;
+            }
+
+            bool hasConflict = foundLabels.Count >= 2;
+            for (int i = 0; i < foundLabels.Count; i++)
+            {
+                string lbl = (hasConflict && holdsProxyFlags[i])
+                    ? (foundLabels[i] + " [держит прокси]")
+                    : foundLabels[i];
+                if (!results.Contains(lbl)) results.Add(lbl);
             }
         }
 

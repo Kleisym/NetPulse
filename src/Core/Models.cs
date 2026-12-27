@@ -6,11 +6,11 @@ using System.Reflection;
 using System.Text;
 using System.Threading;
 
-[assembly: AssemblyTitle("NetPulse v12.0.1 — Colexit QuantumCube")]
-[assembly: AssemblyDescription("Proprietary Colexit v12.0 QuantumCube DPI bypass, RFC-793 future-ACK HostFakeSplitBadAck engine, Warsaw-EU IANA GeoDNS-ECS rescue, GGC fast-failover, NetBoost accelerator, Phantom-Edge failover, and transparent Telegram Auto-WSS NAT for Windows")]
+[assembly: AssemblyTitle("NetPulse v14.5.0 — Colexit HyperFlow")]
+[assembly: AssemblyDescription("Proprietary Colexit v14.5 HyperFlow DPI bypass, single-packet LSOv2-safe PQ desync, disorder_1_mid + badsum_disorder primary GGC bypass, sync local GGC promotion before DNS SendRaw & pre-HotSwap RST re-route, fast 500ms/750ms local GGC 503 failover, fresh-socket-only 3800ms external 0B blackhole & client-abort TTL eviction, 4+3+3 ECMP Phantom-Race, LIFO Zero-RTT pre-connected pool, direction-split batched NAT, zero-alloc WinDivertSendEx kernel, 0ms HTTPS/SVCB/AAAA suppression, SWR IANA GeoDNS-ECS rescue, paced Telegram Auto-WSS NAT, NetBoost with TCP AckFrequency=1 & Bunny VPN symbiosis, and pinned Phantom-Edge failover for Windows")]
 [assembly: AssemblyProduct("NetPulse Colexit")]
-[assembly: AssemblyVersion("12.0.1.0")]
-[assembly: AssemblyFileVersion("12.0.1.0")]
+[assembly: AssemblyVersion("14.5.0.0")]
+[assembly: AssemblyFileVersion("14.5.0.0")]
 
 namespace NetPulse.V6
 {
@@ -32,7 +32,9 @@ namespace NetPulse.V6
         FakeAutoTtlDisorder = 5,
         FakeBadTsDisorder = 6,
         WhitelistSniPhantom = 7,
-        HostFakeSplitBadAck = 8
+        HostFakeSplitBadAck = 8,
+        ColexitBadSumDisorder = 9,
+        ColexitCleanDisorder = 10
     }
 
     public enum QuicStrategyId
@@ -138,8 +140,8 @@ namespace NetPulse.V6
         public bool VpnSymbiosisActive;
         public string VpnSymbiosisName = "";
         public string ActiveDefaultInterface = "";
-        public string Version = "12.0.1.0";
-        public string EngineModeTag = "Colexit v12.0 · QuantumCube";
+        public string Version = "14.5.0.0";
+        public string EngineModeTag = "Colexit v14.5 · HyperFlow";
         public bool NetBoostActive;
         public bool BrowserGuardActive;
         public bool BrowserRestartHint;
@@ -482,9 +484,23 @@ namespace NetPulse.V6
             uint b = (ipBe >> 16) & 0xFF;
             if (a == 74 && b == 125) return true;
             if (a == 209 && b == 85 && ((ipBe >> 8) & 0xFF) >= 128) return true;
-            if (a == 173 && b == 194) return true;
+            if (a == 173 && b == 194)
+            {
+                uint c = (ipBe >> 8) & 0xFF;
+                return c < 220 || c > 223; // Exclude Google Frontend 173.194.220.0/22 (e.g., studio.youtube.com)
+            }
             if (a == 87 && b == 245 && ((ipBe >> 8) & 0xFF) >= 192) return true;
             return false;
+        }
+
+        public static bool IsYoutubeMediaOrBlockedDnsSuppressHost(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            return IsGoogleVideoHost(host) ||
+                   IsTargetBlockedDomain(host) ||
+                   IsAsciiHostSuffix(host, "googleusercontent.com") ||
+                   IsAsciiHostSuffix(host, "ytimg.com") ||
+                   IsAsciiHostSuffix(host, "ggpht.com");
         }
 
         public static bool IsGoogleFrontendIp(uint ipBe)
@@ -751,7 +767,7 @@ namespace NetPulse.V6
 
         private static readonly string[] VpnOrProxyHostTokens =
         {
-            "geohide", "urban-vpn", "urbanvpn", "bunnyvpn", "1vpn", "browsec",
+            "geohide", "urban-vpn", "urbanvpn", "bunnyvpn", "bunny-vpn", "clause.su", "1vpn", "browsec",
             "veepn", "planetvpn", "hotspotshield", "hidemy", "vpn-free", "resilix",
             "mangoproxy", "adguard-vpn", "nordvpn", "surfshark", "mullvad", "protonvpn"
         };
@@ -779,9 +795,9 @@ namespace NetPulse.V6
         public const int Bucket64K = 65536;
         private const int MaxPerBucket = 256;
 
-        private static readonly ConcurrentBag<byte[]> _bag4 = new ConcurrentBag<byte[]>();
-        private static readonly ConcurrentBag<byte[]> _bag32 = new ConcurrentBag<byte[]>();
-        private static readonly ConcurrentBag<byte[]> _bag64 = new ConcurrentBag<byte[]>();
+        private static readonly ConcurrentStack<byte[]> _stack4 = new ConcurrentStack<byte[]>();
+        private static readonly ConcurrentStack<byte[]> _stack32 = new ConcurrentStack<byte[]>();
+        private static readonly ConcurrentStack<byte[]> _stack64 = new ConcurrentStack<byte[]>();
         private static int _c4;
         private static int _c32;
         private static int _c64;
@@ -791,7 +807,7 @@ namespace NetPulse.V6
             byte[] buf;
             if (minSize <= Bucket4K)
             {
-                if (_bag4.TryTake(out buf))
+                if (_stack4.TryPop(out buf))
                 {
                     Interlocked.Decrement(ref _c4);
                     return buf;
@@ -800,7 +816,7 @@ namespace NetPulse.V6
             }
             if (minSize <= Bucket32K)
             {
-                if (_bag32.TryTake(out buf))
+                if (_stack32.TryPop(out buf))
                 {
                     Interlocked.Decrement(ref _c32);
                     return buf;
@@ -809,7 +825,7 @@ namespace NetPulse.V6
             }
             if (minSize <= Bucket64K)
             {
-                if (_bag64.TryTake(out buf))
+                if (_stack64.TryPop(out buf))
                 {
                     Interlocked.Decrement(ref _c64);
                     return buf;
@@ -826,21 +842,21 @@ namespace NetPulse.V6
             if (len == Bucket4K)
             {
                 if (Interlocked.Increment(ref _c4) <= MaxPerBucket)
-                    _bag4.Add(buf);
+                    _stack4.Push(buf);
                 else
                     Interlocked.Decrement(ref _c4);
             }
             else if (len == Bucket32K)
             {
                 if (Interlocked.Increment(ref _c32) <= MaxPerBucket)
-                    _bag32.Add(buf);
+                    _stack32.Push(buf);
                 else
                     Interlocked.Decrement(ref _c32);
             }
             else if (len == Bucket64K)
             {
                 if (Interlocked.Increment(ref _c64) <= MaxPerBucket)
-                    _bag64.Add(buf);
+                    _stack64.Push(buf);
                 else
                     Interlocked.Decrement(ref _c64);
             }
