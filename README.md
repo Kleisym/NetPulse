@@ -1,6 +1,6 @@
-# NetPulse v18.1.0 — Colexit OmniWave
+# NetPulse v19.0.0 — Colexit NullGate
 
-Автономная утилита для Windows в **одном `.exe`** (`requireAdministrator`, без упаковщиков, обфускации и сторонних служб) с плавающим 3D-интерфейсом **QuantumCube**, локальным авторитативным DNS (без сторонних DNS/DoH серверов), ядром **Colexit v18.1.0 OmniWave** на базе встроенного драйвера WinDivert 2.2.2, гонкой `Phantom-Race GGC` и прозрачным мостом Telegram Auto-WSS.
+Автономная утилита для Windows в **одном `.exe`** (`requireAdministrator`, без упаковщиков, обфускации и сторонних служб) с плавающим 3D-интерфейсом **QuantumCube**, локальным авторитативным DNS (без сторонних DNS/DoH серверов), ядром **Colexit v19.0.0 NullGate** на базе встроенного драйвера WinDivert 2.2.2, гонкой `Phantom-Race GGC` и прозрачным мостом Telegram Auto-WSS.
 
 ## Интерфейс QuantumCube
 
@@ -8,19 +8,20 @@
 - **6 интерактивных граней**: вращение мышью, переключение кликом или колесом, сворачивание в трей (`—`) и выход (`×`) прямо на гранях либо через компактный док под кубом.
 - **Нулевая нагрузка в фоне**: при сворачивании в системный трей отрисовка останавливается.
 
-## Архитектура Colexit v18.1.0 OmniWave (единый прозрачный режим)
+## Архитектура Colexit v19.0.0 NullGate (единый прозрачный режим)
 
 1. **Plane 1 — Main (WinDivert 2.2.2, inline zero-alloc)**
-   - Единый LSOv2-безопасный фильтр, `struct ParsedPacket`, `BuildTcpTlsDesyncBatch -> WinDivertSendEx` и пулы `ConcurrentStack`.
-   - Ведущая стратегия `ColexitDualWave` (2× 517B `www.google.com` + 7-cut обратный `ChronoWave` для основных и Cloudflare-доменов); для GGC — 4-профильный временной обратный десинк (`Paced3Seg`, `ChronoWave`, `Paced5Seg`, `Dup2`) без L5 split-record мутаций.
-   - 3-чанк пересборка PQ ML-KEM `ClientHello` (до 6144B), `RST Shield` на время рукопожатия, строгая защита `0x17` AppData, `Initial RTO = 1000 мс`.
-   - **QUIC MirageWave v3.1**: статический 1200B `www.google.com` Initial со специальным `Magic-SCID` (отбрасывает эхо-ответы приманок без ложного `QuicInboundOk`), низкая лестница TTL без `TTL=128` и быстрый 0 мс ICMP-переход на TCP для локальных GGC при блокировке.
+   - Единый LSOv2-безопасный фильтр, `struct ParsedPacket`, пакетная отправка `WinDivertSendEx` (до 24 пакетов за один системный вызов) и пулы `ConcurrentStack`.
+   - Ведущая стратегия **`ColexitNullGate`** (`6×` 4B Null-Prelude + `6×` 681B/664B синтетический TLS 1.3 Mirage Anchor с `ack-66000`, RFC 7323 PAWS `tsVal-600000`, перестановкой `TS` вперёд, ненулевым инкрементирующимся `IP.ID`, `seqovl=681` и SNI-cut) во всех 3 вариантах (`ColexitNullGate`, `ColexitNullGateInOrder`, `ColexitNullGateBadAck`), без L5 split-record мутаций и TCP Option 19.
+   - Пересборка PQ ML-KEM `ClientHello` (до 6144B, таймаут `35 мс`), `RST Shield` на время рукопожатия, строгая защита `0x17` AppData, `Initial RTO = 1000 мс`.
+   - 3× 64B voice-приманки (`0x80..`, валидная UDP-контрольная сумма) на полном TTL (`128`) для надёжного прохождения Discord Voice / STUN через ТСПУ на любой глубине хопов.
+   - **QUIC MirageWave v3.1** + **0 мс GGC handoff**: статический 1200B `www.google.com` Initial со специальным `Magic-SCID`, низкая лестница TTL без `TTL=128`, 0 мс подавление `HTTPS(65)` DNS и 0 мс ICMP-перевод QUIC→TCP для локальных и статических GGC.
    - После получения `ServerHello` поток фиксируется и идёт напрямую через стек Windows (`tcpip.sys`).
 
 2. **Phantom-Race GGC (`:10811`)**
-   - Волновой ECMP-рейс (`TTL 118/119/122/120`, 4 профиля Colexit OmniWave) с LIFO Zero-RTT пулом предподключённых сокетов и персистентным сохранением `localGgcIps` в `colexit-v18-state.json`.
-   - Синхронный промоушен новых локальных ISP GGC IP в `DnsLoop` и пре-`HotSwap` `RST|ACK` re-route для сокетов из браузерного HostCache.
-   - Асимметричный таймаут зависших `POST`: `850 мс` / `950 мс` на локальных GGC, адаптивный `8500–11000 мс` на внешних (4-strike защита `WinningRecipe`) и `client-abort` TTL eviction без ложных сбросов на повторно используемых H2-сокетах.
+   - Облегчённый LIFO Zero-RTT пул (`2/2/20`) и персистентное сохранение `localGgcIps` в `colexit-v19-state.json` (с чистой миграцией только `localGgcIps` из v18).
+   - Волновой ECMP-рейс (`TTL 118/119/120/122`, все профили `ColexitNullGate` с `seqovl=681`): `4 + 3 + 2` на внешних GGC (`180 мс / 220 мс`) и `2 + 2` на локальных (`120 мс`).
+   - Быстрый уход с пустого локального кэша (`950 мс / 1100 мс`) и запас на холодное заполнение на внешних GGC (`6500 мс`, адаптивно `6000–8000 мс`) без ложных сбросов на повторно используемых H2-сокетах.
 
 3. **Plane 2 — Telegram Auto-WSS NAT (`:10810`)**
    - Прозрачная маршрутизация MTProto-over-WSS для `DC1–DC5` (`185.76.151.0/24` и `91.108.4–23.x` отнесены к `DC4`) и батчевый `WinDivertRecvEx` в `TelegramLoop`.
@@ -44,7 +45,7 @@ src/
   Core/     KernelEngine.cs, PacketCodec.cs, GgcPhantomRacer.cs, LocalAuthDns.cs,
             TelegramBridge.cs, StrategyBandit.cs, NetTuner.cs, ProbeService.cs, Models.cs
   Native/   WinDivertNative.cs
-  Tests/    SelfTestSuite.cs (97 автоматических тестов)
+  Tests/    SelfTestSuite.cs (98 автоматических тестов)
 native/     Встроенные бинарники WinDivert 2.2.2 (x64/x86) и Wintun
 build.ps1   Сборка единого EXE, Portable ZIP, SHA256SUMS.txt и запуск тестов
 ```
@@ -61,9 +62,9 @@ build.ps1   Сборка единого EXE, Portable ZIP, SHA256SUMS.txt и з�
 
 ```powershell
 .\build.ps1               # собрать dist\NetPulse.exe, Portable ZIP и SHA256SUMS.txt
-.\build.ps1 -RunSelfTest  # то же + прогон 97 автотестов (dist\selftest-report.txt)
+.\build.ps1 -RunSelfTest  # то же + прогон 98 автотестов (dist\selftest-report.txt)
 ```
 
 ## Запуск
 
-Запустите `NetPulse.exe` от имени администратора (подтвердив запрос UAC). Портативный архив `NetPulse-v18.1.0-Portable.zip` включает `NetPulse.exe` и краткую инструкцию `HOW_TO_USE_RU.txt`.
+Запустите `NetPulse.exe` от имени администратора (подтвердив запрос UAC). Портативный архив `NetPulse-v19.0.0-Portable.zip` включает `NetPulse.exe` и краткую инструкцию `HOW_TO_USE_RU.txt`.

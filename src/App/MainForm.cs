@@ -765,7 +765,7 @@ namespace NetPulse.V6
             EngineSnapshot s = _snap ?? (_cb.GetSnapshot != null ? _cb.GetSnapshot() : null);
             if (s == null) return;
             var sb = new StringBuilder(1024);
-            sb.AppendLine("=== NetPulse v18.1 Colexit OmniWave (" + s.Version + ") ===");
+            sb.AppendLine("=== NetPulse v19.0 Colexit NullGate (" + s.Version + ") ===");
             sb.AppendLine(string.Format("running={0} netBoost={1} vpn={2} iface={3} kernelUs={4:F1} sh={5} wins={6} qFallback={7} stalledReset={8} tgNat={9} tgPool={10} tgFo={11} dns={12}/{13} ram={14}/{15}MB",
                 s.Running, s.NetBoostActive, s.VpnSymbiosisActive ? s.VpnSymbiosisName : "no", s.ActiveDefaultInterface,
                 s.AvgKernelProcessUs, s.ServerHellosSeen, s.TotalWins, s.QuicTcpFallbacks, s.StalledGgcResets,

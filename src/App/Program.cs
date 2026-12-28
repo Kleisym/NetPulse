@@ -30,8 +30,8 @@ namespace NetPulse.V6
     {
         private const string SingleInstanceMutexName = @"Global\NetPulseV7SingleInstance";
         private const string FocusEventName = @"Global\NetPulseV7FocusEvent";
-        private const string AppVersion = "18.1.0.0";
-        private const string EngineTag = "Colexit v18.1 · OmniWave";
+        private const string AppVersion = "19.0.0.0";
+        private const string EngineTag = "Colexit v19.0 · NullGate";
         private const int AttachParentProcess = -1;
 
         private static readonly string AppDataDir = Path.Combine(
@@ -148,7 +148,7 @@ namespace NetPulse.V6
                 try { _config.AutoStart = NetTuner.IsWindowsAutoStartEnabled(); } catch { }
                 NetTuner.EnableHighResTimers();
 
-                RingLog.AppendStartupLog("Starting NetPulse v18.1 Colexit OmniWave (" + AppVersion + ", pid=" + Process.GetCurrentProcess().Id +
+                RingLog.AppendStartupLog("Starting NetPulse v19.0 Colexit NullGate (" + AppVersion + ", pid=" + Process.GetCurrentProcess().Id +
                     ", mode=" + _config.Mode + ", min=" + _config.StartMinimized + ")");
 
                 _bandit = new StrategyBandit();
@@ -410,7 +410,7 @@ namespace NetPulse.V6
                 }
             }
 
-            RingLog.Info(string.Format("Colexit v18.1 · OmniWave {0} · Единый прозрачный режим (без прокси)",
+            RingLog.Info(string.Format("Colexit v19.0 · NullGate {0} · Единый прозрачный режим (без прокси)",
                 _running ? "активен" : "ожидание"));
         }
 
@@ -433,7 +433,7 @@ namespace NetPulse.V6
                         _conflictPaused = 1;
                         _kernel.SetL4Paused(true);
                     }
-                    RingLog.Info(_running ? "Защита включена (Colexit v18.1 · OmniWave)" : "Запуск ядра не удался");
+                    RingLog.Info(_running ? "Защита включена (Colexit v19.0 · NullGate)" : "Запуск ядра не удался");
                 }
                 else
                 {
@@ -452,7 +452,7 @@ namespace NetPulse.V6
             _config.Mode = BypassMode.Auto;
             try { _kernel.UpdateMode(BypassMode.Auto); } catch { }
             SaveConfig(_config);
-            RingLog.Info("Единый авто-режим Colexit v18.1 · OmniWave активен");
+            RingLog.Info("Единый авто-режим Colexit v19.0 · NullGate активен");
         }
 
         private static void SetNetBoost(bool enabled)
@@ -638,7 +638,7 @@ namespace NetPulse.V6
             CoexistenceScanTick();
             if (count > 0)
             {
-                RingLog.Info("Закрыто других экземпляров NetPulse: " + count + " — трафик на v18.1");
+                RingLog.Info("Закрыто других экземпляров NetPulse: " + count + " — трафик на v19.0");
                 TriggerProbesAsync(false);
             }
             return count;
@@ -871,7 +871,7 @@ namespace NetPulse.V6
                 }
                 catch { }
             }
-            Console.Error.WriteLine("Status unavailable (NetPulse v18.1 not running)");
+            Console.Error.WriteLine("Status unavailable (NetPulse v19.0 not running)");
             return 1;
         }
 

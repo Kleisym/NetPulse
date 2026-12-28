@@ -36,17 +36,17 @@ namespace NetPulse.V6
         private const int MinClientPostFlightBytes = 1150;
         private const int PostReplyAckMinBytes = 96;
         private const int PostFailoverEstablishedCutoffBytes = 16384;
-        internal const int LocalPostStallTimeoutMs = 850;
-        internal const int LocalReusedH2PostStallTimeoutMs = 950;
-        internal const int ExternalPostStallTimeoutMs = 8500;
+        internal const int LocalPostStallTimeoutMs = 950;
+        internal const int LocalReusedH2PostStallTimeoutMs = 1100;
+        internal const int ExternalPostStallTimeoutMs = 6500;
         internal const int PartialTlsRecordStallTimeoutMs = 4500;
 
         internal static long ComputeAdaptiveExternalPostStallMs(long winTcpRttMs)
         {
             if (winTcpRttMs <= 0) return ExternalPostStallTimeoutMs;
-            long adapt = winTcpRttMs * 25L + 7000L;
-            if (adapt < 8000L) return 8000L;
-            if (adapt > 11000L) return 11000L;
+            long adapt = winTcpRttMs * 15L + 5500L;
+            if (adapt < 6000L) return 6000L;
+            if (adapt > 8000L) return 8000L;
             return adapt;
         }
         internal static int ClientSilentAbortEvictMsForTest = 2000;
@@ -57,13 +57,13 @@ namespace NetPulse.V6
         private const int PoolMaxIdleMs = 25000;
         private const int NonGgcPoolMaxIdleMs = 5000;
         private const int PoolMaintIntervalMs = 2000;
-        private const int PoolPerIpTarget = 4;
+        private const int PoolPerIpTarget = 2;
         private const int PoolPinnedTarget = 2;
-        private const int PoolPinnedGgcTarget = 3;
+        private const int PoolPinnedGgcTarget = 2;
         private const int MaxActiveWarmIps = 10;
         private const int ActiveTargetTtlSec = 90;
         private const int MaxPinnedWarmIps = 8;
-        private const int MaxTotalPooledSockets = 32;
+        private const int MaxTotalPooledSockets = 20;
         private const int MaxBgPoolConcurrentDials = 8;
         private const int BgPoolDialTimeoutMs = 1500;
 
@@ -1514,61 +1514,60 @@ namespace NetPulse.V6
                 }
                 else
                 {
-                    // Pure Colexit OmniWave v18.1 GGC Wave 1: 4 warm-pooled slots (cycling unpenalized profiles when <4 remain),
-                    // 0ms stagger on 118/119/122 (only 5ms stagger on 120 when non-primary), never <5 dials (6 when cold external GGC).
+                    // Colexit v19.0 NullGate GGC wave schedule: avoids 10-14 socket storms while keeping high ECMP Path-A hit rate.
                     long nowRaceTicks = DateTime.UtcNow.Ticks;
                     short prefTtl = cachedRecipe != null ? cachedRecipe.Ttl : (short)118;
                     short[] ord = SelectOrderedGgcTtls(targetIpBe, prefTtl, nowRaceTicks);
-                    var unpenalized = new List<short>(4);
-                    for (int i = 0; i < ord.Length; i++)
-                    {
-                        if (!IsTtlPenalized(targetIpBe, ord[i], nowRaceTicks))
-                            unpenalized.Add(ord[i]);
-                    }
-                    short[] baseWave = unpenalized.Count > 0 ? unpenalized.ToArray() : ord;
-                    short[] wave1 = new short[4];
-                    for (int i = 0; i < 4; i++)
-                        wave1[i] = baseWave[i % baseWave.Length];
-
                     bool isLocalGgcTarget = !IpUtil.IsGoogleVideoIp(targetIpBe);
-                    for (int i = 0; i < 4; i++)
-                    {
-                        short t = wave1[i];
-                        int stMs = (!isLocalGgcTarget && t == 120 && wave1[0] != 120) ? 5 : 0;
-                        launchOneStaggered(t, true, true, stMs);
-                    }
-                    launchOneStaggered(wave1[0], true, false, 0);
-                    if (IpUtil.IsGoogleVideoIp(targetIpBe) && Volatile.Read(ref wave1PoolHits) == 0)
-                        launchOneStaggered(wave1[1], true, false, 0);
 
-                    long baseRtt = (cachedRecipe != null && cachedRecipe.LastRttMs > 0) ? cachedRecipe.LastRttMs : 80;
-                    int wave2DelayMs = Volatile.Read(ref wave1PoolHits) > 0
-                        ? (int)Math.Max(80L, Math.Min(140L, baseRtt + 25))
-                        : (int)Math.Max(110L, Math.Min(190L, baseRtt * 2 + 15));
-                    await WaitWaveAsync(tcs.Task, wave2DelayMs, loseCts.Token).ConfigureAwait(false);
-
-                    // Wave 2: 4 parallel fallback dials across wave1[0..3]
-                    if (!tcs.Task.IsCompleted && !loseCts.IsCancellationRequested)
+                    if (isLocalGgcTarget)
                     {
-                        launchOne(wave1[0], false, false);
-                        launchOne(wave1[1], false, false);
-                        launchOne(wave1[2], false, false);
-                        launchOne(wave1[3], false, false);
-                        await WaitWaveAsync(tcs.Task, 180, loseCts.Token).ConfigureAwait(false);
-                    }
+                        // Local GGC: Wave 1 (t=0ms) = 2 sockets; Wave 2 (t=120ms) = 2 sockets only if needed (no Wave 3).
+                        launchOne(ord[0], true, true);
+                        launchOne(ord[1], true, true);
+                        await WaitWaveAsync(tcs.Task, 120, loseCts.Token).ConfigureAwait(false);
 
-                    // Wave 3: final 3-dial diversity sweep with 1800ms wait
-                    if (!tcs.Task.IsCompleted && !loseCts.IsCancellationRequested)
-                    {
-                        launchOne(ord[0], false, false);
-                        launchOne(ord[2], false, false);
-                        launchOne(ord[3], false, false);
-                        Task allDone = allTasks.Count > 0 ? Task.WhenAll(allTasks.ToArray()) : Task.FromResult(0);
-                        using (var delayCts = CancellationTokenSource.CreateLinkedTokenSource(loseCts.Token))
+                        if (!tcs.Task.IsCompleted && !loseCts.IsCancellationRequested)
                         {
-                            Task timeout = Task.Delay(1800, delayCts.Token);
-                            await Task.WhenAny(tcs.Task, allDone, timeout).ConfigureAwait(false);
-                            try { delayCts.Cancel(); } catch { }
+                            launchOne(ord[2], false, false);
+                            launchOne(ord[3], false, false);
+                            Task allDoneLocal = allTasks.Count > 0 ? Task.WhenAll(allTasks.ToArray()) : Task.FromResult(0);
+                            using (var delayCts = CancellationTokenSource.CreateLinkedTokenSource(loseCts.Token))
+                            {
+                                Task timeout = Task.Delay(1800, delayCts.Token);
+                                await Task.WhenAny(tcs.Task, allDoneLocal, timeout).ConfigureAwait(false);
+                                try { delayCts.Cancel(); } catch { }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // External GGC: Wave 1 (t=0ms) = 4 sockets; Wave 2 (t=180ms) = 3 sockets; Wave 3 (t=400ms) = 2 sockets.
+                        launchOne(ord[0], true, true);
+                        launchOne(ord[1], true, true);
+                        launchOne(ord[2], true, true);
+                        launchOne(ord[3], true, true);
+                        await WaitWaveAsync(tcs.Task, 180, loseCts.Token).ConfigureAwait(false);
+
+                        if (!tcs.Task.IsCompleted && !loseCts.IsCancellationRequested)
+                        {
+                            launchOne(ord[0], false, false);
+                            launchOne(ord[1], false, false);
+                            launchOne(ord[2], false, false);
+                            await WaitWaveAsync(tcs.Task, 220, loseCts.Token).ConfigureAwait(false);
+                        }
+
+                        if (!tcs.Task.IsCompleted && !loseCts.IsCancellationRequested)
+                        {
+                            launchOne(ord[0], false, false);
+                            launchOne(ord[3], false, false);
+                            Task allDone = allTasks.Count > 0 ? Task.WhenAll(allTasks.ToArray()) : Task.FromResult(0);
+                            using (var delayCts = CancellationTokenSource.CreateLinkedTokenSource(loseCts.Token))
+                            {
+                                Task timeout = Task.Delay(1800, delayCts.Token);
+                                await Task.WhenAny(tcs.Task, allDone, timeout).ConfigureAwait(false);
+                                try { delayCts.Cancel(); } catch { }
+                            }
                         }
                     }
                 }

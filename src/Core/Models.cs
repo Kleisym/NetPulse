@@ -6,11 +6,11 @@ using System.Reflection;
 using System.Text;
 using System.Threading;
 
-[assembly: AssemblyTitle("NetPulse v18.1.0 — Colexit OmniWave")]
-[assembly: AssemblyDescription("Proprietary Colexit v18.1 OmniWave: DualWave 100% core/Cloudflare bypass, 4-way temporal GGC reverse shred (Paced3Seg/ChronoWave/Paced5Seg/Dup2), 3-chunk PQ-safe reassembly, NSDI HTTPS(65) NXDOMAIN sanitizer, low-TTL Magic-SCID decoy-echo-immune QUIC MirageWave v3, zero-false-reset GGC racer")]
+[assembly: AssemblyTitle("NetPulse v19.0.0 — Colexit NullGate")]
+[assembly: AssemblyDescription("Proprietary Colexit v19.0 NullGate: Null-Prelude + 681B/664B synthetic TLS 1.3 Mirage Anchor + PAWS/BadAck/tsUp + seqovl=681 + 3-socket ECMP-resilient GGC racer + 0ms GGC DNS/QUIC handoff")]
 [assembly: AssemblyProduct("NetPulse Colexit")]
-[assembly: AssemblyVersion("18.1.0.0")]
-[assembly: AssemblyFileVersion("18.1.0.0")]
+[assembly: AssemblyVersion("19.0.0.0")]
+[assembly: AssemblyFileVersion("19.0.0.0")]
 
 namespace NetPulse.V6
 {
@@ -37,7 +37,10 @@ namespace NetPulse.V6
         ColexitCleanDisorder = 10,
         ColexitFakeBadSeqDisorder = 11,
         ColexitChronoWave = 12,
-        ColexitDualWave = 13
+        ColexitDualWave = 13,
+        ColexitNullGate = 14,
+        ColexitNullGateInOrder = 15,
+        ColexitNullGateBadAck = 16
     }
 
     public enum QuicStrategyId
@@ -144,8 +147,8 @@ namespace NetPulse.V6
         public bool VpnSymbiosisActive;
         public string VpnSymbiosisName = "";
         public string ActiveDefaultInterface = "";
-        public string Version = "18.1.0.0";
-        public string EngineModeTag = "Colexit v18.1 · OmniWave";
+        public string Version = "19.0.0.0";
+        public string EngineModeTag = "Colexit v19.0 · NullGate";
         public bool NetBoostActive;
         public bool BrowserGuardActive;
         public bool BrowserRestartHint;

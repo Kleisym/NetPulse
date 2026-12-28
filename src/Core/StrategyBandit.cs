@@ -14,19 +14,19 @@ using System.Threading.Tasks;
 namespace NetPulse.V6
 {
     /// <summary>
-    /// Per-/24 adaptive strategy selector for NetPulse Colexit v18.0 ("OmniWave"):
+    /// Per-/24 adaptive strategy selector for NetPulse Colexit v19.0 ("NullGate"):
     /// - 4096-subnet capacity with lock-synchronized subnet state reads/writes and off-hot-path reaper pruning.
-    /// - New non-GGC flows start with ColexitDualWave; GGC flows start with ColexitChronoWave.
+    /// - New non-GGC and GGC flows start with ColexitNullGate.
     /// - Retransmissions of an unanswered ClientHello rotate immediately via attemptIndex.
     /// - Consecutive verified SH drops on a subnet advance its default strategy (4-drop anti-thrash once learned).
     /// - fakeTtl is derived from observed per-/24 SYN-ACK TTL without cloning global IspTopology on hot packets.
-    /// - Persists to colexit-v18-state.json.
+    /// - Persists to colexit-v19-state.json (importing only localGgcIps from legacy colexit-v18-state.json).
     /// </summary>
     public sealed class StrategyBandit
     {
         private sealed class TcpSubnetState
         {
-            public TcpStrategyId Active = TcpStrategyId.ColexitDualWave;
+            public TcpStrategyId Active = TcpStrategyId.ColexitNullGate;
             public int ConsecDrops;
             public int VerifiedWins;
             public long LastUsedTicks;
@@ -46,6 +46,9 @@ namespace NetPulse.V6
 
         public static readonly TcpStrategyId[] TcpRotationOrder =
         {
+            TcpStrategyId.ColexitNullGate,
+            TcpStrategyId.ColexitNullGateInOrder,
+            TcpStrategyId.ColexitNullGateBadAck,
             TcpStrategyId.ColexitDualWave,
             TcpStrategyId.HostFakeSplitBadAck,
             TcpStrategyId.ColexitChronoWave,
@@ -58,9 +61,12 @@ namespace NetPulse.V6
             TcpStrategyId.WhitelistSniPhantom
         };
 
-        // Empirically proven winners on local & external GGC nodes (Colexit ChronoWave full-PQ reverse shred leads).
+        // Empirically proven winners on local & external GGC nodes (Colexit NullGate leads).
         public static readonly TcpStrategyId[] TcpGgcRotationOrder =
         {
+            TcpStrategyId.ColexitNullGate,
+            TcpStrategyId.ColexitNullGateInOrder,
+            TcpStrategyId.ColexitNullGateBadAck,
             TcpStrategyId.ColexitChronoWave,
             TcpStrategyId.ColexitCleanDisorder,
             TcpStrategyId.ColexitBadSumDisorder,
@@ -122,7 +128,22 @@ namespace NetPulse.V6
         private static string StatePath =>
             !string.IsNullOrEmpty(StatePathOverrideForTest)
                 ? StatePathOverrideForTest
-                : Path.Combine(DefaultStateDir, "colexit-v18-state.json");
+                : Path.Combine(DefaultStateDir, "colexit-v19-state.json");
+
+        private static string LegacyV18StatePath
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(StatePathOverrideForTest))
+                {
+                    string dir = Path.GetDirectoryName(StatePathOverrideForTest);
+                    if (string.IsNullOrEmpty(dir)) return null;
+                    string sibling = Path.Combine(dir, "colexit-v18-state.json");
+                    return File.Exists(sibling) ? sibling : null;
+                }
+                return Path.Combine(DefaultStateDir, "colexit-v18-state.json");
+            }
+        }
 
         private static string LegacyV61StatePath =>
             Path.Combine(DefaultStateDir, "v61-state.json");
@@ -138,7 +159,10 @@ namespace NetPulse.V6
 
         private static bool IsFakeAtSeqStrategy(TcpStrategyId s)
         {
-            return s == TcpStrategyId.ColexitDualWave ||
+            return s == TcpStrategyId.ColexitNullGate ||
+                   s == TcpStrategyId.ColexitNullGateInOrder ||
+                   s == TcpStrategyId.ColexitNullGateBadAck ||
+                   s == TcpStrategyId.ColexitDualWave ||
                    s == TcpStrategyId.HostFakeSplitBadAck ||
                    s == TcpStrategyId.BadAckMicroDisorder ||
                    s == TcpStrategyId.FakeAutoTtlDisorder ||
@@ -337,7 +361,10 @@ namespace NetPulse.V6
                 chosen = attemptIndex <= 0 ? order[0] : order[attemptIndex % order.Length];
             }
 
-            if (chosen != TcpStrategyId.ColexitDualWave &&
+            if (chosen != TcpStrategyId.ColexitNullGate &&
+                chosen != TcpStrategyId.ColexitNullGateInOrder &&
+                chosen != TcpStrategyId.ColexitNullGateBadAck &&
+                chosen != TcpStrategyId.ColexitDualWave &&
                 chosen != TcpStrategyId.HostFakeSplitBadAck &&
                 chosen != TcpStrategyId.SeqOvlMicroDisorder &&
                 chosen != TcpStrategyId.SeqOvlSplit &&
@@ -637,7 +664,7 @@ namespace NetPulse.V6
                             tVal = (int)st.Active;
                             wins = st.VerifiedWins;
                         }
-                        if (wins <= 0 || tVal < 1 || tVal > 13) continue;
+                        if (wins <= 0 || tVal < 1 || tVal > (int)TcpStrategyId.ColexitNullGateBadAck) continue;
                         if (!first) sb.Append(",\n");
                         first = false;
                         sb.AppendFormat(CultureInfo.InvariantCulture, "    {{\"s24\":{0},\"strat\":{1},\"wins\":{2}}}", kv.Key, tVal, wins);
@@ -664,9 +691,16 @@ namespace NetPulse.V6
                 {
                     string path = StatePath;
                     bool isLegacy = false;
+                    bool isLegacyV18 = false;
                     if (!File.Exists(path))
                     {
-                        if (string.IsNullOrEmpty(StatePathOverrideForTest) && File.Exists(LegacyV61StatePath))
+                        string v18Path = LegacyV18StatePath;
+                        if (!string.IsNullOrEmpty(v18Path) && File.Exists(v18Path))
+                        {
+                            path = v18Path;
+                            isLegacyV18 = true;
+                        }
+                        else if (string.IsNullOrEmpty(StatePathOverrideForTest) && File.Exists(LegacyV61StatePath))
                         {
                             path = LegacyV61StatePath;
                             isLegacy = true;
@@ -675,6 +709,28 @@ namespace NetPulse.V6
                     }
 
                     string json = File.ReadAllText(path, Encoding.UTF8);
+                    if (isLegacyV18)
+                    {
+                        // Import ONLY localGgcIps from legacy v18 state; do not carry over stale v18 strategy wins.
+                        string legacyGgcCsv = ReadJsonString(json, "localGgcIps", "");
+                        if (!string.IsNullOrEmpty(legacyGgcCsv))
+                        {
+                            IspTopology cur = Topology ?? new IspTopology();
+                            if (cur.LocalGgcIps == null) cur.LocalGgcIps = new List<string>();
+                            string[] parts = legacyGgcCsv.Split(',');
+                            for (int i = 0; i < parts.Length && cur.LocalGgcIps.Count < 4; i++)
+                            {
+                                uint ipBe = IpUtil.ParseIpv4Be(parts[i].Trim());
+                                if (ipBe == 0 || IpUtil.IsPrivateOrLoopback(ipBe) || IpUtil.IsGoogleVideoIp(ipBe) ||
+                                    IpUtil.IsGoogleFrontendIp(ipBe) || IpUtil.IsTelegramDcIpv4(ipBe))
+                                    continue;
+                                string norm = IpUtil.FormatIpv4Be(ipBe);
+                                if (!cur.LocalGgcIps.Contains(norm)) cur.LocalGgcIps.Add(norm);
+                            }
+                            Volatile.Write(ref _topology, cur);
+                        }
+                        return;
+                    }
                     var t = new IspTopology
                     {
                         NetworkKey = ReadJsonString(json, "networkKey", "default"),
@@ -728,11 +784,12 @@ namespace NetPulse.V6
                             uint s24 = (uint)ReadJsonLong(obj, "s24", 0);
                             int strat = ReadJsonInt(obj, "strat", 1);
                             int wins = ReadJsonInt(obj, "wins", 1);
-                            if (s24 != 0 && strat >= 1 && strat <= 13)
+                            if (s24 != 0 && strat >= 1 && strat <= (int)TcpStrategyId.ColexitNullGateBadAck)
                             {
                                 TcpStrategyId active = (TcpStrategyId)strat;
-                                if (IpUtil.IsGoogleVideoIp(s24) && Array.IndexOf(TcpGgcRotationOrder, active) < 0)
-                                    active = TcpGgcRotationOrder[0];
+                                if (IpUtil.IsGoogleVideoIp(s24) &&
+                                    (active == TcpStrategyId.ColexitDualWave || Array.IndexOf(TcpGgcRotationOrder, active) < 0))
+                                    active = TcpStrategyId.ColexitNullGate;
                                 _tcpBySlash24[s24] = new TcpSubnetState { Active = active, VerifiedWins = wins, LastUsedTicks = nowTicks, LastRotatedTicks = nowTicks };
                             }
                         }

@@ -266,6 +266,8 @@ namespace NetPulse.V6
                     RunNetshQuiet("int tcp set global ecncapability=disabled");
                     if (!_applied) return;
                     RunNetshQuiet("int tcp set global initialRto=1000");
+                    if (!_applied) return;
+                    RunNetshQuiet("int tcp set global timestamps=enabled");
                 }
             });
         }

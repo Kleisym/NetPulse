@@ -86,7 +86,7 @@ namespace NetPulse.V6
             run("38. GgcPhantomRacer DialDstIp override + EdgeRedirectFilter", TestEdgeRedirectFilterAndDialOverride);
             run("39. LocalAuthDns TryGetParentApexHost + SeedRescuedHost 0ms", TestParentApexHostAndSeedRescued);
             run("40. NetTuner Yandex VPN ext detection + HKCU policy backup/restore", TestNetTunerYandexExtAndPolicyBackup);
-            run("41. ProbeService www.instagram.com + EngineSnapshot v18.1", TestProbeHostAndVersion11);
+            run("41. ProbeService www.instagram.com + EngineSnapshot v19.0", TestProbeHostAndVersion11);
             run("42. LocalAuthDns ISP UDP:53 root/TLD hijack detector", TestUdpRootTldHijackDetector);
             run("43. MainFilter non-PSH reject + PQ Seg2 accept + HTTP verb gate", TestMainFilterHyperCore);
             run("44. SegmentIpv4TcpNatPacket 32B TCP opts MTU<=1500 + PSH|FIN|CWR", TestNatSegmentationMtuAndCwr);
@@ -143,6 +143,7 @@ namespace NetPulse.V6
             run("95. Colexit v17.0 ChronoWave (PQ SNI cuts, 7-cut reverse shred, MirageWave v2, zero orphan RST, cold-origin survival)", TestColexitV170ChronoWave);
             run("96. Colexit v18.0 OmniWave (DualWave, 4-way GGC, 0x17 guard, DNS HTTPS NXDOMAIN, Mirage v3, Bandit v18)", TestColexitV180OmniWave);
             run("97. Colexit v18.1 OmniWave (Magic-SCID QUIC v3.1, 5-tuple cooldown, RFC2308 SOA, 0x17 filter, pool/TG)", TestColexitV181ZeroLatencyAndQuicV31);
+            run("98. Colexit v19.0 NullGate (Null-Prelude, Mirage 681/664, TS-front, IP.ID, v19 Bandit, Voice TTL, GGC QUIC)", TestColexitV190NullGate);
 
             swAll.Stop();
             string summary = string.Format("Summary: {0} PASSED, {1} FAILED ({2} ms)", passed, failed, swAll.ElapsedMilliseconds);
@@ -545,12 +546,12 @@ namespace NetPulse.V6
 
                 int ft0, ft1;
                 TcpStrategyId s0 = bandit.SelectTcpStrategy(dst, BypassMode.Auto, 0, out ft0);
-                Assert(s0 == TcpStrategyId.ColexitDualWave, "Default must be ColexitDualWave, got " + s0);
+                Assert(s0 == TcpStrategyId.ColexitNullGate, "Default must be ColexitNullGate, got " + s0);
                 TcpStrategyId s1 = bandit.SelectTcpStrategy(dst, BypassMode.Auto, 1, out ft1);
-                Assert(s1 == TcpStrategyId.HostFakeSplitBadAck && s1 != s0, "attemptIndex=1 must rotate to HostFakeSplitBadAck");
+                Assert(s1 == TcpStrategyId.ColexitNullGateInOrder && s1 != s0, "attemptIndex=1 must rotate to ColexitNullGateInOrder");
                 int ftGgc;
-                Assert(bandit.SelectTcpStrategy(IpUtil.ParseIpv4Be("74.125.104.202"), BypassMode.Auto, 0, out ftGgc) == TcpStrategyId.ColexitChronoWave,
-                    "GGC IP must default to ColexitChronoWave");
+                Assert(bandit.SelectTcpStrategy(IpUtil.ParseIpv4Be("74.125.104.202"), BypassMode.Auto, 0, out ftGgc) == TcpStrategyId.ColexitNullGate,
+                    "GGC IP must default to ColexitNullGate");
 
                 bandit.RecordTcpOutcome(dst, s0, false, true);
                 Assert(bandit.SelectTcpStrategy(dst, BypassMode.Auto, 0, out ft0) == s0, "No rotate after 1 drop");
@@ -920,26 +921,26 @@ namespace NetPulse.V6
                 }
 
                 // Lock a verified win on GGC; 3 drops must NOT rotate, 4th drop MUST rotate within TcpGgcRotationOrder
-                bandit.RecordTcpOutcome(ggc, TcpStrategyId.ColexitChronoWave, true, false);
-                bandit.RecordTcpOutcome(ggc, TcpStrategyId.BadAckMicroDisorder, true, false); // forced back to ColexitChronoWave
-                Assert(bandit.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitChronoWave,
-                    "GGC must normalize fake winner back to ColexitChronoWave");
+                bandit.RecordTcpOutcome(ggc, TcpStrategyId.ColexitNullGate, true, false);
+                bandit.RecordTcpOutcome(ggc, TcpStrategyId.BadAckMicroDisorder, true, false); // forced back to ColexitNullGate
+                Assert(bandit.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitNullGate,
+                    "GGC must normalize fake winner back to ColexitNullGate");
                 for (int d = 1; d <= 3; d++)
                 {
-                    bandit.RecordTcpOutcome(ggc, TcpStrategyId.ColexitChronoWave, false, true);
-                    Assert(bandit.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitChronoWave,
+                    bandit.RecordTcpOutcome(ggc, TcpStrategyId.ColexitNullGate, false, true);
+                    Assert(bandit.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitNullGate,
                         "Learned GGC subnet rotated prematurely after " + d + " drops");
                 }
-                bandit.RecordTcpOutcome(ggc, TcpStrategyId.ColexitChronoWave, false, true);
+                bandit.RecordTcpOutcome(ggc, TcpStrategyId.ColexitNullGate, false, true);
                 TcpStrategyId after4 = bandit.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft);
-                Assert(after4 == TcpStrategyId.ColexitCleanDisorder, "Expected rotation to ColexitCleanDisorder after 4 drops, got " + after4);
+                Assert(after4 == TcpStrategyId.ColexitNullGateInOrder, "Expected rotation to ColexitNullGateInOrder after 4 drops, got " + after4);
 
                 // Verify Load() normalizes poisoned fake strategy on GGC /24
                 uint ggc24 = IpUtil.Slash24(ggc);
                 File.WriteAllText(tmp, "{\"networkKey\":\"t\",\"quic\":[],\"tcp\":[{\"s24\":" + ggc24 + ",\"strat\":3,\"wins\":5}]}", Encoding.UTF8);
                 var bLoaded = new StrategyBandit();
                 bLoaded.Load();
-                Assert(bLoaded.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitChronoWave,
+                Assert(bLoaded.SelectTcpStrategy(ggc, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitNullGate,
                     "Load() must normalize poisoned fake GGC strategy");
 
                 // Verify Load() preserves valid learned GGC strategies (SeqOvlMicroDisorder=1, ColexitBadSumDisorder=9, ColexitFakeBadSeqDisorder=11)
@@ -1637,20 +1638,26 @@ namespace NetPulse.V6
             Assert(DesyncBuilder.BadAckDeltaForTest == 0x40000000u,
                 "BadAckDelta must be 0x40000000u (1GB), got 0x" + DesyncBuilder.BadAckDeltaForTest.ToString("X"));
 
-            Assert(StrategyBandit.TcpRotationOrder[0] == TcpStrategyId.ColexitDualWave &&
-                   StrategyBandit.TcpRotationOrder[1] == TcpStrategyId.HostFakeSplitBadAck &&
-                   StrategyBandit.TcpRotationOrder[2] == TcpStrategyId.ColexitChronoWave &&
-                   StrategyBandit.TcpRotationOrder[3] == TcpStrategyId.SeqOvlMicroDisorder &&
-                   StrategyBandit.TcpRotationOrder[4] == TcpStrategyId.MultiDisorder6 &&
-                   StrategyBandit.TcpRotationOrder[5] == TcpStrategyId.SeqOvlSplit,
-                "ColexitDualWave must lead TcpRotationOrder followed by HostFakeSplitBadAck, ColexitChronoWave, and zero-fake-at-seq strategies");
-            Assert(StrategyBandit.TcpGgcRotationOrder[0] == TcpStrategyId.ColexitChronoWave &&
-                   StrategyBandit.TcpGgcRotationOrder[1] == TcpStrategyId.ColexitCleanDisorder &&
-                   StrategyBandit.TcpGgcRotationOrder[2] == TcpStrategyId.ColexitBadSumDisorder &&
-                   StrategyBandit.TcpGgcRotationOrder[3] == TcpStrategyId.SeqOvlMicroDisorder &&
-                   StrategyBandit.TcpGgcRotationOrder[4] == TcpStrategyId.MultiDisorder6 &&
-                   StrategyBandit.TcpGgcRotationOrder[5] == TcpStrategyId.ColexitFakeBadSeqDisorder,
-                "GGC rotation order must lead with ColexitChronoWave -> ColexitCleanDisorder -> ColexitBadSumDisorder -> SeqOvlMicroDisorder -> MultiDisorder6 -> ColexitFakeBadSeqDisorder");
+            Assert(StrategyBandit.TcpRotationOrder[0] == TcpStrategyId.ColexitNullGate &&
+                   StrategyBandit.TcpRotationOrder[1] == TcpStrategyId.ColexitNullGateInOrder &&
+                   StrategyBandit.TcpRotationOrder[2] == TcpStrategyId.ColexitNullGateBadAck &&
+                   StrategyBandit.TcpRotationOrder[3] == TcpStrategyId.ColexitDualWave &&
+                   StrategyBandit.TcpRotationOrder[4] == TcpStrategyId.HostFakeSplitBadAck &&
+                   Array.IndexOf(StrategyBandit.TcpRotationOrder, TcpStrategyId.ColexitChronoWave) >= 0 &&
+                   Array.IndexOf(StrategyBandit.TcpRotationOrder, TcpStrategyId.SeqOvlMicroDisorder) >= 0 &&
+                   Array.IndexOf(StrategyBandit.TcpRotationOrder, TcpStrategyId.MultiDisorder6) >= 0 &&
+                   Array.IndexOf(StrategyBandit.TcpRotationOrder, TcpStrategyId.SeqOvlSplit) >= 0,
+                "ColexitNullGate trio must lead TcpRotationOrder followed by ColexitDualWave and HostFakeSplitBadAck");
+            Assert(StrategyBandit.TcpGgcRotationOrder[0] == TcpStrategyId.ColexitNullGate &&
+                   StrategyBandit.TcpGgcRotationOrder[1] == TcpStrategyId.ColexitNullGateInOrder &&
+                   StrategyBandit.TcpGgcRotationOrder[2] == TcpStrategyId.ColexitNullGateBadAck &&
+                   StrategyBandit.TcpGgcRotationOrder[3] == TcpStrategyId.ColexitChronoWave &&
+                   Array.IndexOf(StrategyBandit.TcpGgcRotationOrder, TcpStrategyId.ColexitCleanDisorder) >= 0 &&
+                   Array.IndexOf(StrategyBandit.TcpGgcRotationOrder, TcpStrategyId.ColexitBadSumDisorder) >= 0 &&
+                   Array.IndexOf(StrategyBandit.TcpGgcRotationOrder, TcpStrategyId.SeqOvlMicroDisorder) >= 0 &&
+                   Array.IndexOf(StrategyBandit.TcpGgcRotationOrder, TcpStrategyId.MultiDisorder6) >= 0 &&
+                   Array.IndexOf(StrategyBandit.TcpGgcRotationOrder, TcpStrategyId.ColexitFakeBadSeqDisorder) >= 0,
+                "GGC rotation order must lead with ColexitNullGate -> ColexitNullGateInOrder -> ColexitNullGateBadAck -> ColexitChronoWave");
 
             string tmp = Path.Combine(Path.GetTempPath(), "netpulse-v90-b-" + Guid.NewGuid().ToString("N") + ".json");
             StrategyBandit.StatePathOverrideForTest = tmp;
@@ -1887,14 +1894,14 @@ namespace NetPulse.V6
             }
         }
 
-        // 41. ProbeService www.instagram.com + EngineSnapshot v18.1
+        // 41. ProbeService www.instagram.com + EngineSnapshot v19.0
         private static void TestProbeHostAndVersion11()
         {
             Assert(ProbeService.InstagramProbeHost == "www.instagram.com",
                 "InstagramProbeHost must be www.instagram.com, got " + ProbeService.InstagramProbeHost);
             var snap = new EngineSnapshot();
-            Assert(snap.Version == "18.1.0.0", "EngineSnapshot.Version must be 18.1.0.0, got " + snap.Version);
-            Assert(snap.EngineModeTag.Contains("18.1"), "EngineModeTag must reference 18.1, got " + snap.EngineModeTag);
+            Assert(snap.Version == "19.0.0.0", "EngineSnapshot.Version must be 19.0.0.0, got " + snap.Version);
+            Assert(snap.EngineModeTag.Contains("19.0"), "EngineModeTag must reference 19.0, got " + snap.EngineModeTag);
             Assert(snap.EdgeRedirects != null, "EdgeRedirects list must be initialized");
         }
 
@@ -2374,8 +2381,8 @@ namespace NetPulse.V6
                 });
             }
 
-            Assert(GgcPhantomRacer.LocalPostStallTimeoutMs == 850,
-                "LocalPostStallTimeoutMs must be 850 (local GGC cache-miss fast-switch), got " + GgcPhantomRacer.LocalPostStallTimeoutMs);
+            Assert(GgcPhantomRacer.LocalPostStallTimeoutMs == 950,
+                "LocalPostStallTimeoutMs must be 950 (fast uncached local GGC failover), got " + GgcPhantomRacer.LocalPostStallTimeoutMs);
 
             // Case F1: Local GGC (explicit 450ms override) receiving a 671B SABR redirect reply within 30ms -> NO abort
             using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
@@ -3113,7 +3120,7 @@ namespace NetPulse.V6
             Assert(ems.Count > 0, "SeqOvlMicroDisorder must emit");
             ParsedPacket ep0; Assert(ParsedPacket.TryParse(ems[0].Data, ems[0].Length, out ep0), "Parse em0");
             int prefixLen = unchecked((int)(pch.TcpSeq - ep0.TcpSeq));
-            Assert(prefixLen >= 64 && prefixLen <= 256, "SeqOvl prefixLen out of dynamic bounds: " + prefixLen);
+            Assert(prefixLen >= 64 && prefixLen <= 681, "SeqOvl prefixLen out of dynamic bounds: " + prefixLen);
             Assert(ems[0].Data[ep0.PayloadOffset] == 0x16 && ems[0].Data[ep0.PayloadOffset + 1] == 0x03,
                 "SeqOvl prefix must start with valid TLS record header");
         }
@@ -3460,8 +3467,8 @@ namespace NetPulse.V6
         // 67. GgcPhantomRacer TLS record stall & external POST failover
         private static void TestGgcTlsRecordStallAndExternalFailover()
         {
-            Assert(GgcPhantomRacer.ExternalPostStallTimeoutMs == 8500,
-                "ExternalPostStallTimeoutMs must be 8500ms (cold Shorts origin-fill safe), got " + GgcPhantomRacer.ExternalPostStallTimeoutMs);
+            Assert(GgcPhantomRacer.ExternalPostStallTimeoutMs == 6500,
+                "ExternalPostStallTimeoutMs must be 6500ms (cold external GGC origin-fill headroom), got " + GgcPhantomRacer.ExternalPostStallTimeoutMs);
             Assert(GgcPhantomRacer.PartialTlsRecordStallTimeoutMs == 4500,
                 "PartialTlsRecordStallTimeoutMs must be 4500ms, got " + GgcPhantomRacer.PartialTlsRecordStallTimeoutMs);
 
@@ -4582,12 +4589,12 @@ namespace NetPulse.V6
         // 87. GgcPhantomRacer SNI-safe chunking, TTL penalty rotation & zero blind external RST
         private static void TestGgcSniSafeChunkTtlPenaltyAndReusedH2()
         {
-            Assert(GgcPhantomRacer.ExternalPostStallTimeoutMs == 8500,
-                "ExternalPostStallTimeoutMs must be 8500, got " + GgcPhantomRacer.ExternalPostStallTimeoutMs);
-            Assert(GgcPhantomRacer.LocalPostStallTimeoutMs == 850,
-                "LocalPostStallTimeoutMs must be 850, got " + GgcPhantomRacer.LocalPostStallTimeoutMs);
-            Assert(GgcPhantomRacer.LocalReusedH2PostStallTimeoutMs == 950,
-                "LocalReusedH2PostStallTimeoutMs must be 950, got " + GgcPhantomRacer.LocalReusedH2PostStallTimeoutMs);
+            Assert(GgcPhantomRacer.ExternalPostStallTimeoutMs == 6500,
+                "ExternalPostStallTimeoutMs must be 6500, got " + GgcPhantomRacer.ExternalPostStallTimeoutMs);
+            Assert(GgcPhantomRacer.LocalPostStallTimeoutMs == 950,
+                "LocalPostStallTimeoutMs must be 950, got " + GgcPhantomRacer.LocalPostStallTimeoutMs);
+            Assert(GgcPhantomRacer.LocalReusedH2PostStallTimeoutMs == 1100,
+                "LocalReusedH2PostStallTimeoutMs must be 1100, got " + GgcPhantomRacer.LocalReusedH2PostStallTimeoutMs);
             Assert(GgcPhantomRacer.LocalGgcRttCutoffMs == 35,
                 "LocalGgcRttCutoffMs must be 35, got " + GgcPhantomRacer.LocalGgcRttCutoffMs);
 
@@ -5178,12 +5185,13 @@ namespace NetPulse.V6
         // 93. Colexit v15.1 HyperCore fast recovery (adaptive external stall, TLS cert-safe PostWatch, 1250B GET)
         private static void TestColexitV151HyperCoreFastRecovery()
         {
-            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(0) == 8500, "RTT 0 fallback must be 8500");
-            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(40) == 8000, "RTT 40 must clamp to 8000");
-            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(70) == 8750, "RTT 70 must give 8750");
-            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(75) == 8875, "RTT 75 must give 8875");
-            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(85) == 9125, "RTT 85 must give 9125");
-            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(200) == 11000, "RTT 200 must clamp to 11000");
+            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(0) == 6500, "RTT 0 fallback must be 6500");
+            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(20) == 6000, "RTT 20 must clamp to 6000");
+            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(40) == 6100, "RTT 40 must give 6100");
+            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(70) == 6550, "RTT 70 must give 6550");
+            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(75) == 6625, "RTT 75 must give 6625");
+            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(85) == 6775, "RTT 85 must give 6775");
+            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(200) == 8000, "RTT 200 must clamp to 8000");
             Assert(GgcPhantomRacer.PartialTlsRecordStallTimeoutMs == 4500,
                 "PartialTlsRecordStallTimeoutMs must be 4500, got " + GgcPhantomRacer.PartialTlsRecordStallTimeoutMs);
 
@@ -5965,8 +5973,8 @@ namespace NetPulse.V6
                 var bNorm = new StrategyBandit();
                 bNorm.Load();
                 Assert(bNorm.HasLearnedTcpStrategy(ggcIp) &&
-                       bNorm.SelectTcpStrategy(ggcIp, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitChronoWave,
-                    "ColexitDualWave (13) saved on GGC /24 must normalize back to ColexitChronoWave on Load()");
+                       bNorm.SelectTcpStrategy(ggcIp, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitNullGate,
+                    "ColexitDualWave (13) saved on GGC /24 must normalize to ColexitNullGate on Load()");
             }
             finally
             {
@@ -6289,6 +6297,377 @@ namespace NetPulse.V6
                 StrategyBandit.StatePathOverrideForTest = prevOverride;
                 try { if (File.Exists(tmpBanditPath)) File.Delete(tmpBanditPath); } catch { }
             }
+        }
+
+        // 98. Colexit v19.0 NullGate (Null-Prelude, Mirage 681/664, TS-front, IP.ID, v19 Bandit, Voice TTL, GGC QUIC)
+        private static void TestColexitV190NullGate()
+        {
+            // (1) Static Mirage decoys: 681B www.google.com and 664B max.ru
+            byte[] g681 = DecoyRings.GetStaticTlsGoogle681();
+            Assert(g681 != null && g681.Length == 681,
+                "GetStaticTlsGoogle681 must return 681B buffer, got " + (g681 != null ? g681.Length : -1));
+            string gSni; int gSo, gSl, gSido, gSidl, gTot; bool gMpq;
+            Assert(TlsAndQuicParser.TryParseTlsClientHello(g681, 0, g681.Length,
+                    out gSni, out gSo, out gSl, out gSido, out gSidl, out gTot, out gMpq) &&
+                   gSni == "www.google.com",
+                "GetStaticTlsGoogle681 must be parseable TLS ClientHello with SNI=www.google.com, got " + gSni);
+
+            byte[] m664 = DecoyRings.GetStaticTlsMax664();
+            Assert(m664 != null && m664.Length == 664,
+                "GetStaticTlsMax664 must return 664B buffer, got " + (m664 != null ? m664.Length : -1));
+            string mSni; int mSo, mSl, mSido, mSidl, mTot; bool mMpq;
+            Assert(TlsAndQuicParser.TryParseTlsClientHello(m664, 0, m664.Length,
+                    out mSni, out mSo, out mSl, out mSido, out mSidl, out mTot, out mMpq) &&
+                   mSni == "max.ru",
+                "GetStaticTlsMax664 must be parseable TLS ClientHello with SNI=max.ru, got " + mSni);
+
+            // (2) MoveTcpTimestampOptionToFront: NOP, NOP, TS(10B) -> TS(10B), NOP, NOP
+            uint cli = IpUtil.ParseIpv4Be("192.168.0.3");
+            uint srv = IpUtil.ParseIpv4Be("104.18.26.10");
+            uint origTsVal = 0x12345678u;
+            uint origTsEcr = 0x9ABCDEF0u;
+            byte[] tsOpts = new byte[]
+            {
+                1, 1, 8, 10,
+                0x12, 0x34, 0x56, 0x78,
+                0x9A, 0xBC, 0xDE, 0xF0
+            };
+            byte pshAck = (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh);
+            byte[] optPkt = BuildIpv4Tcp(cli, srv, 54800, 443, 100000u, 200000u, pshAck, 128, new byte[0], tsOpts);
+            DesyncBuilder.MoveTcpTimestampOptionToFront(optPkt, 20, 32);
+            int thlAfter = ((optPkt[20 + 12] >> 4) & 0x0F) * 4;
+            Assert(thlAfter == 32, "MoveTcpTimestampOptionToFront must preserve tcpHdrLen=32, got " + thlAfter);
+            Assert(optPkt[20 + 20] == 8 && optPkt[20 + 21] == 10,
+                "MoveTcpTimestampOptionToFront must place Kind=8 Len=10 at tcpOff+20");
+            Assert(IpUtil.ToUInt32Be(optPkt, 20 + 22) == origTsVal &&
+                   IpUtil.ToUInt32Be(optPkt, 20 + 26) == origTsEcr,
+                "MoveTcpTimestampOptionToFront must preserve exact TSval and TSecr");
+            Assert(optPkt[20 + 30] == 1 && optPkt[20 + 31] == 1,
+                "MoveTcpTimestampOptionToFront must trail NOP, NOP at tcpOff+30..31");
+
+            // (3) BuildNullGate across all 3 modes x (IPv4+TS, IPv4 no-TS, IPv6+TS) on 1850B PQ ClientHello
+            string targetSni = "www.youtube.com";
+            byte[] sniBytes = Encoding.ASCII.GetBytes(targetSni);
+            byte[] pqCh;
+            using (var exts = new MemoryStream(1800))
+            {
+                WriteExt(exts, 0x0033, ms =>
+                {
+                    WriteU16(ms, 1256);
+                    WriteU16(ms, 0x11EC); WriteU16(ms, 1216); ms.Write(new byte[1216], 0, 1216);
+                    WriteU16(ms, 0x001D); WriteU16(ms, 32); ms.Write(new byte[32], 0, 32);
+                });
+                WriteExt(exts, 0x0000, ms =>
+                {
+                    WriteU16(ms, 3 + sniBytes.Length);
+                    ms.WriteByte(0);
+                    WriteU16(ms, sniBytes.Length);
+                    ms.Write(sniBytes, 0, sniBytes.Length);
+                });
+                int curFixed = 5 + 4 + 2 + 32 + 1 + 32 + 2 + 6 + 2 + 2;
+                int padLen = 1850 - curFixed - (int)exts.Length - 4;
+                Assert(padLen > 0, "Expected positive padding for 1850B PQ CH, got " + padLen);
+                WriteExt(exts, 0x0015, ms => ms.Write(new byte[padLen], 0, padLen));
+                byte[] extArr = exts.ToArray();
+                using (var body = new MemoryStream(1850))
+                {
+                    body.WriteByte(0x03); body.WriteByte(0x03);
+                    body.Write(new byte[32], 0, 32);
+                    body.WriteByte(32); body.Write(new byte[32], 0, 32);
+                    WriteU16(body, 6); WriteU16(body, 0x1301); WriteU16(body, 0x1302); WriteU16(body, 0x1303);
+                    body.WriteByte(1); body.WriteByte(0);
+                    WriteU16(body, extArr.Length);
+                    body.Write(extArr, 0, extArr.Length);
+                    byte[] bb = body.ToArray();
+                    pqCh = new byte[5 + 4 + bb.Length];
+                    pqCh[0] = 0x16; pqCh[1] = 0x03; pqCh[2] = 0x01;
+                    IpUtil.WriteUInt16Be(pqCh, 3, (ushort)(4 + bb.Length));
+                    pqCh[5] = 0x01;
+                    pqCh[6] = (byte)((bb.Length >> 16) & 0xFF);
+                    pqCh[7] = (byte)((bb.Length >> 8) & 0xFF);
+                    pqCh[8] = (byte)(bb.Length & 0xFF);
+                    Buffer.BlockCopy(bb, 0, pqCh, 9, bb.Length);
+                }
+            }
+            Assert(pqCh.Length == 1850, "Expected 1850B PQ CH, got " + pqCh.Length);
+
+            uint baseSeq = 400000u;
+            uint baseAck = 900000u;
+            uint badAck = unchecked(baseAck - 66000u);
+            uint pawsTsVal = unchecked(origTsVal - 600000u);
+
+            byte[] tmplV4Ts = BuildIpv4Tcp(cli, srv, 54801, 443, baseSeq, baseAck, pshAck, 128, new byte[0], tsOpts);
+            byte[] tmplV4NoTs = BuildIpv4Tcp(cli, srv, 54802, 443, baseSeq, baseAck, pshAck, 128, new byte[0], null);
+            byte[] tmplV6Ts = BuildIpv6TcpWithOpts(54803, 443, baseSeq, baseAck, pshAck, new byte[0], tsOpts);
+
+            string[] modeNames = { "ColexitNullGate", "ColexitNullGateInOrder", "ColexitNullGateBadAck" };
+            bool[] modeInOrder = { false, true, false };
+            bool[] modeUsePaws = { true, true, false };
+
+            string[] tmplNames = { "IPv4+TS", "IPv4-noTS", "IPv6+TS" };
+            byte[][] tmpls = { tmplV4Ts, tmplV4NoTs, tmplV6Ts };
+            bool[] tmplHasTs = { true, false, true };
+            bool[] tmplIsV6 = { false, false, true };
+
+            for (int m = 0; m < 3; m++)
+            {
+                for (int t = 0; t < 3; t++)
+                {
+                    string label = modeNames[m] + "/" + tmplNames[t];
+                    ParsedPacket tp;
+                    Assert(ParsedPacket.TryParse(tmpls[t], tmpls[t].Length, out tp), label + " template parse failed");
+
+                    var pkts = DesyncBuilder.BuildNullGate(
+                        tmpls[t], tmpls[t].Length, tp, pqCh, 0, pqCh.Length,
+                        modeInOrder[m], modeUsePaws[m], 6, "www.google.com");
+                    Assert(pkts != null && pkts.Count >= 14,
+                        label + " expected >= 14 packets, got " + (pkts != null ? pkts.Count : -1));
+
+                    int nullPreludes = 0;
+                    int mirageAnchors = 0;
+                    int realCount = 0;
+                    uint prevRealSeq = 0;
+                    ushort prevIpId = 0;
+                    byte[] reasm = new byte[pqCh.Length];
+                    bool[] have = new bool[pqCh.Length];
+
+                    for (int i = 0; i < pkts.Count; i++)
+                    {
+                        PacketEmission em = pkts[i];
+                        ParsedPacket ep;
+                        Assert(ParsedPacket.TryParse(em.Data, em.Length, out ep), label + " emit parse failed at " + i);
+
+                        if (!tmplIsV6[t])
+                        {
+                            Assert(VerifyIpv4HeaderChecksumValid(em.Data, 0) &&
+                                   VerifyTcpChecksumValidSlice(em.Data, 0, em.Length),
+                                label + " IPv4/TCP checksum invalid at " + i);
+                            ushort ipId = IpUtil.ToUInt16Be(em.Data, 4);
+                            Assert(ipId != 0, label + " IPv4 IP.ID must be non-zero at " + i);
+                            if (i > 0)
+                                Assert(unchecked((short)(ipId - prevIpId)) > 0,
+                                    label + " IPv4 IP.ID must increment at " + i + " (prev=" + prevIpId + ", cur=" + ipId + ")");
+                            prevIpId = ipId;
+                        }
+                        else
+                        {
+                            Assert(VerifyIpv6TcpChecksumValid(em.Data, em.Length),
+                                label + " IPv6/TCP checksum invalid at " + i);
+                        }
+
+                        if (ep.TcpAck == badAck)
+                        {
+                            if (tmplHasTs[t] && modeUsePaws[m])
+                            {
+                                Assert(em.Data[ep.L4Offset + 20] == 8 && em.Data[ep.L4Offset + 21] == 10,
+                                    label + " PAWS fake must place TS Kind=8 Len=10 at L4Offset+20 at " + i);
+                                uint gotTs = IpUtil.ToUInt32Be(em.Data, ep.L4Offset + 22);
+                                Assert(gotTs == pawsTsVal,
+                                    label + " PAWS TSval mismatch at " + i + ": got 0x" + gotTs.ToString("X8") +
+                                    ", expected 0x" + pawsTsVal.ToString("X8"));
+                            }
+
+                            if (ep.PayloadLen == 4)
+                            {
+                                bool allZero = em.Data[ep.PayloadOffset] == 0 &&
+                                               em.Data[ep.PayloadOffset + 1] == 0 &&
+                                               em.Data[ep.PayloadOffset + 2] == 0 &&
+                                               em.Data[ep.PayloadOffset + 3] == 0;
+                                Assert(allZero, label + " 4B Null-Prelude must be {0,0,0,0} at " + i);
+                                nullPreludes++;
+                            }
+                            else if (ep.PayloadLen == 681)
+                            {
+                                Assert(ep.TcpSeq == baseSeq,
+                                    label + " 681B Mirage Anchor must sit at baseSeq at " + i);
+                                mirageAnchors++;
+                            }
+                            else
+                            {
+                                Assert(false, label + " unexpected fake payload len " + ep.PayloadLen + " at " + i);
+                            }
+                        }
+                        else
+                        {
+                            Assert(ep.TcpAck == baseAck,
+                                label + " real segment must have baseAck at " + i);
+                            Assert(ep.PayloadLen > 0 && ep.PayloadLen <= DesyncBuilder.MaxNullGateChunk,
+                                label + " real chunk exceeds MaxNullGateChunk (" + ep.PayloadLen + " > " + DesyncBuilder.MaxNullGateChunk + ") at " + i);
+
+                            if (modeInOrder[m] && realCount > 0)
+                            {
+                                Assert(unchecked((int)(ep.TcpSeq - prevRealSeq)) > 0,
+                                    label + " InOrder real segments must have strictly ascending SEQ at " + i);
+                            }
+                            prevRealSeq = ep.TcpSeq;
+                            realCount++;
+
+                            int rel = unchecked((int)(ep.TcpSeq - baseSeq));
+                            for (int k = 0; k < ep.PayloadLen; k++)
+                            {
+                                int pos = rel + k;
+                                if (pos < 0) continue; // trim seqovl prefix below baseSeq
+                                Assert(pos < pqCh.Length, label + " real segment writes past CH end at pos " + pos);
+                                byte b = em.Data[ep.PayloadOffset + k];
+                                if (!have[pos]) { have[pos] = true; reasm[pos] = b; }
+                                else Assert(reasm[pos] == b, label + " conflicting byte at " + pos);
+                            }
+                        }
+                    }
+
+                    Assert(nullPreludes == 6, label + " expected 6 Null-Preludes, got " + nullPreludes);
+                    Assert(mirageAnchors == 6, label + " expected 6 Mirage Anchors, got " + mirageAnchors);
+                    Assert(realCount > 0, label + " must emit real segments");
+                    for (int k = 0; k < pqCh.Length; k++)
+                        Assert(have[k], label + " missing byte at " + k);
+                    Assert(BytesEqual(reasm, pqCh), label + " reassembled CH mismatch");
+                }
+            }
+
+            // (4) StrategyBandit v19: lead order, enum 14/15/16, Save/Load round-trip, v18 localGgcIps-only import
+            Assert((int)TcpStrategyId.ColexitNullGate == 14 &&
+                   (int)TcpStrategyId.ColexitNullGateInOrder == 15 &&
+                   (int)TcpStrategyId.ColexitNullGateBadAck == 16,
+                "ColexitNullGate enum values must be 14/15/16");
+            Assert(StrategyBandit.TcpRotationOrder[0] == TcpStrategyId.ColexitNullGate &&
+                   StrategyBandit.TcpGgcRotationOrder[0] == TcpStrategyId.ColexitNullGate,
+                "ColexitNullGate must lead both TcpRotationOrder and TcpGgcRotationOrder");
+
+            string prevOverride = StrategyBandit.StatePathOverrideForTest;
+            string tmpDir = Path.Combine(Path.GetTempPath(), "netpulse-test-v190-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            string v19Path = Path.Combine(tmpDir, "colexit-v19-state.json");
+            string v18Path = Path.Combine(tmpDir, "colexit-v18-state.json");
+            try
+            {
+                StrategyBandit.StatePathOverrideForTest = v19Path;
+                uint ip14 = IpUtil.ParseIpv4Be("104.18.27.10");
+                uint ip15 = IpUtil.ParseIpv4Be("104.18.28.10");
+                uint ip16 = IpUtil.ParseIpv4Be("104.18.29.10");
+                var bSave = new StrategyBandit();
+                bSave.ResetCache();
+                bSave.RecordTcpOutcome(ip14, TcpStrategyId.ColexitNullGate, true, false);
+                bSave.RecordTcpOutcome(ip15, TcpStrategyId.ColexitNullGateInOrder, true, false);
+                bSave.RecordTcpOutcome(ip16, TcpStrategyId.ColexitNullGateBadAck, true, false);
+                bSave.Save();
+                Assert(File.Exists(v19Path), "Bandit v19 state file must be written");
+
+                var bLoad = new StrategyBandit();
+                bLoad.Load();
+                int ft;
+                Assert(bLoad.SelectTcpStrategy(ip14, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitNullGate,
+                    "Load() must preserve ColexitNullGate (14)");
+                Assert(bLoad.SelectTcpStrategy(ip15, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitNullGateInOrder,
+                    "Load() must preserve ColexitNullGateInOrder (15)");
+                Assert(bLoad.SelectTcpStrategy(ip16, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitNullGateBadAck,
+                    "Load() must preserve ColexitNullGateBadAck (16)");
+
+                // Import ONLY localGgcIps from sibling colexit-v18-state.json when v19 file does not exist
+                File.Delete(v19Path);
+                uint staleIp = IpUtil.ParseIpv4Be("104.18.30.10");
+                uint staleS24 = IpUtil.Slash24(staleIp);
+                File.WriteAllText(v18Path,
+                    "{\"networkKey\":\"v18\",\"localGgcIps\":\"95.181.16.44,95.181.16.45\",\"tcpSavedTicks\":" +
+                    DateTime.UtcNow.Ticks + ",\"quic\":[],\"tcp\":[{\"s24\":" + staleS24 + ",\"strat\":3,\"wins\":9}]}",
+                    Encoding.UTF8);
+                var bImport = new StrategyBandit();
+                bImport.Load();
+                Assert(bImport.Topology != null && bImport.Topology.LocalGgcIps != null &&
+                       bImport.Topology.LocalGgcIps.Count == 2 &&
+                       bImport.Topology.LocalGgcIps[0] == "95.181.16.44" &&
+                       bImport.Topology.LocalGgcIps[1] == "95.181.16.45",
+                    "v19 Load() must import localGgcIps from sibling colexit-v18-state.json");
+                Assert(!bImport.HasLearnedTcpStrategy(staleIp) &&
+                       bImport.SelectTcpStrategy(staleIp, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitNullGate,
+                    "v19 Load() must NOT import stale v18 strategy wins");
+            }
+            finally
+            {
+                StrategyBandit.StatePathOverrideForTest = prevOverride;
+                try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); } catch { }
+            }
+
+            // (5) BuildVoiceDecoys emits 3 full-TTL 64B UDP decoys (reaches TSPU at any hop count) with valid checksum
+            byte[] voicePayload = new byte[74];
+            voicePayload[0] = 0x00; voicePayload[1] = 0x01; voicePayload[2] = 0x00; voicePayload[3] = 0x46;
+            byte[] voiceRaw = BuildIpv4Udp(cli, IpUtil.ParseIpv4Be("66.22.196.1"), 54810, 50000, 128, voicePayload);
+            ParsedPacket vp;
+            Assert(ParsedPacket.TryParse(voiceRaw, voiceRaw.Length, out vp), "Voice UDP parse failed");
+            var vDecoys = DesyncBuilder.BuildVoiceDecoys(voiceRaw, voiceRaw.Length, vp, 10);
+            Assert(vDecoys != null && vDecoys.Count == 3, "BuildVoiceDecoys must emit 3 decoys, got " + (vDecoys == null ? 0 : vDecoys.Count));
+            for (int i = 0; i < vDecoys.Count; i++)
+            {
+                ParsedPacket vdp;
+                Assert(ParsedPacket.TryParse(vDecoys[i].Data, vDecoys[i].Length, out vdp), "Voice decoy parse failed at " + i);
+                Assert(vdp.IsUdp && vdp.Ttl == 128 && vdp.Ttl >= 32,
+                    "BuildVoiceDecoys TTL must be full (128), got " + vdp.Ttl);
+                Assert(VerifyUdpChecksumValid(vDecoys[i].Data, vdp),
+                    "BuildVoiceDecoys UDP checksum must be valid at " + i);
+                Assert(vdp.PayloadLen == 64 && (vDecoys[i].Data[vdp.PayloadOffset] & 0xC0) == 0x80,
+                    "BuildVoiceDecoys payload must be 64B with top bits 10 at " + i);
+            }
+
+            // (6) KernelEngine.ShouldRejectGgcQuic
+            using (var ke = new KernelEngine(new NetPulseConfig(), new StrategyBandit(), new LocalAuthDns()))
+            {
+                ke.SeedLocalGgcIps(new List<string> { "95.181.16.55" });
+                byte[] qBody = new byte[1200];
+                qBody[0] = 0xC1;
+                IpUtil.WriteUInt32Be(qBody, 1, TlsAndQuicParser.QuicVersion1);
+
+                byte[] pStaticRaw = BuildIpv4Udp(cli, IpUtil.ParseIpv4Be("74.125.108.132"), 54820, 443, 128, qBody);
+                byte[] pLocalRaw = BuildIpv4Udp(cli, IpUtil.ParseIpv4Be("95.181.16.55"), 54821, 443, 128, qBody);
+                byte[] pNonGgcRaw = BuildIpv4Udp(cli, IpUtil.ParseIpv4Be("142.251.156.4"), 54822, 443, 128, qBody);
+
+                ParsedPacket pStatic, pLocal, pNonGgc;
+                Assert(ParsedPacket.TryParse(pStaticRaw, pStaticRaw.Length, out pStatic), "Parse static GGC QUIC failed");
+                Assert(ParsedPacket.TryParse(pLocalRaw, pLocalRaw.Length, out pLocal), "Parse local GGC QUIC failed");
+                Assert(ParsedPacket.TryParse(pNonGgcRaw, pNonGgcRaw.Length, out pNonGgc), "Parse non-GGC QUIC failed");
+
+                Assert(ke.ShouldRejectGgcQuic(pStatic), "ShouldRejectGgcQuic must return true for static GGC 74.125.108.132");
+                Assert(ke.ShouldRejectGgcQuic(pLocal), "ShouldRejectGgcQuic must return true for registered local GGC 95.181.16.55");
+                Assert(!ke.ShouldRejectGgcQuic(pNonGgc), "ShouldRejectGgcQuic must return false for non-GGC 142.251.156.4");
+            }
+        }
+
+        private static bool VerifyIpv6TcpChecksumValid(byte[] buf, int len)
+        {
+            if (buf == null || len < 60 || ((buf[0] >> 4) & 0x0F) != 6) return false;
+            int tcpLen = len - 40;
+            int thl = ((buf[40 + 12] >> 4) & 0x0F) * 4;
+            if (thl < 20 || 40 + thl > len) return false;
+            uint sum = 0;
+            for (int i = 8; i < 40; i += 2) sum += (uint)((buf[i] << 8) | buf[i + 1]);
+            sum += (uint)tcpLen + 6u;
+            for (int i = 40; i + 1 < len; i += 2) sum += (uint)((buf[i] << 8) | buf[i + 1]);
+            if ((tcpLen & 1) != 0) sum += (uint)(buf[len - 1] << 8);
+            while ((sum >> 16) != 0) sum = (sum & 0xFFFFu) + (sum >> 16);
+            return sum == 0xFFFFu;
+        }
+
+        private static byte[] BuildIpv6TcpWithOpts(ushort sp, ushort dp, uint seq, uint ack, byte flags, byte[] payload, byte[] opts)
+        {
+            int plen = payload != null ? payload.Length : 0;
+            int olen = opts != null ? opts.Length : 0;
+            int thl = 20 + olen;
+            byte[] b = new byte[40 + thl + plen];
+            b[0] = 0x60;
+            IpUtil.WriteUInt16Be(b, 4, (ushort)(thl + plen));
+            b[6] = 6; b[7] = 64;
+            // src: 2001:db8::1, dst: 2606:4700:4700::1111
+            b[8] = 0x20; b[9] = 0x01; b[10] = 0x0D; b[11] = 0xB8; b[23] = 0x01;
+            b[24] = 0x26; b[25] = 0x06; b[26] = 0x47; b[27] = 0x00; b[28] = 0x47; b[29] = 0x00; b[38] = 0x11; b[39] = 0x11;
+            IpUtil.WriteUInt16Be(b, 40, sp);
+            IpUtil.WriteUInt16Be(b, 42, dp);
+            IpUtil.WriteUInt32Be(b, 44, seq);
+            IpUtil.WriteUInt32Be(b, 48, ack);
+            b[52] = (byte)((thl / 4) << 4);
+            b[53] = flags;
+            IpUtil.WriteUInt16Be(b, 54, 64240);
+            if (olen > 0) Buffer.BlockCopy(opts, 0, b, 60, olen);
+            if (plen > 0) Buffer.BlockCopy(payload, 0, b, 40 + thl, plen);
+            Checksums.UpdateIpAndTransportChecksums(b, b.Length, true, 40, 6, 40, thl + plen);
+            return b;
         }
 
         private static bool VerifyIpv4HeaderChecksumValid(byte[] buf, int off)
