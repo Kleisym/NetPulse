@@ -28,6 +28,7 @@ namespace NetPulse.V6
             public bool IsAuthNx;
             public bool IsNoData;
             public bool IsRescued;
+            public bool IsPinnedSeed;
         }
 
         private sealed class NsHealth
@@ -114,11 +115,11 @@ namespace NetPulse.V6
         private const int SwrHardTtlMin = 30;
         private const int SwrWireTtlSec = 15;
         private const int EcsZoneTtlSec = 1800;
-        private const int UdpDegradedSec = 300;
+        private const int UdpDegradedSec = 1800;
         private const int NsCooldownSec = 30;
         private const int RealNxTtlSec = 60;
-        private const int FailCooldownSec = 3;
-        private const int UdpHopBudgetMs = 180;
+        private const int FailCooldownSec = 8;
+        private const int UdpHopBudgetMs = 95;
         private const int TcpHopBudgetMs = 550;
         private const short OwnSocketTtl = 117;
 
@@ -163,6 +164,8 @@ namespace NetPulse.V6
         private byte[] _localIspSlash24;
         private long _rescuedCount;
         private int _evicting;
+        private int _evictingZoneNs;
+        private int _evictingNsIps;
         private int _evictingNx;
         private int _pruningPorts;
         private int _preWarmed;
@@ -170,6 +173,7 @@ namespace NetPulse.V6
         private int _udpConsecFails;
         private long _udp53DegradedUntilSw;
         private long _lastTldRefreshSw;
+        private long _lastStunSw;
         private int _tldRefreshing;
         private bool _disposed;
 
@@ -185,6 +189,10 @@ namespace NetPulse.V6
             if (string.IsNullOrEmpty(host)) return false;
             return IpUtil.IsGoogleVideoHost(host) ||
                    IpUtil.IsAsciiHostSuffix(host, "youtube.com") ||
+                   IpUtil.IsAsciiHostSuffix(host, "youtu.be") ||
+                   IpUtil.IsAsciiHostSuffix(host, "youtube-nocookie.com") ||
+                   IpUtil.IsAsciiHostSuffix(host, "googleusercontent.com") ||
+                   IpUtil.IsAsciiHostSuffix(host, "l.google.com") ||
                    IpUtil.IsAsciiHostSuffix(host, "ytimg.com") ||
                    IpUtil.IsAsciiHostSuffix(host, "ggpht.com") ||
                    IpUtil.IsAsciiHostSuffix(host, "googleapis.com");
@@ -204,34 +212,99 @@ namespace NetPulse.V6
             {
                 try
                 {
-                    long refreshCutoff = DateTime.UtcNow.Ticks + TimeSpan.FromMinutes(15).Ticks;
-                    var stale = new List<string>(WarmTlds.Length);
+                    long nowSwLoop = Stopwatch.GetTimestamp();
+                    long lastStun = Interlocked.Read(ref _lastStunSw);
+                    if (lastStun == 0 || ((nowSwLoop - lastStun) * 1000L / Stopwatch.Frequency) >= 3600000L)
+                        DetectPublicIspPrefixAsync();
+
+                    // Prune expired ECS zones and cap _nsHealth at 512 entries.
+                    foreach (var ek in _ecsRequiredZones)
+                    {
+                        if (ek.Value <= nowSwLoop) { long ig; _ecsRequiredZones.TryRemove(ek.Key, out ig); }
+                    }
+                    int nhCount = _nsHealth.Count;
+                    if (nhCount > 512)
+                    {
+                        foreach (var hk in _nsHealth)
+                        {
+                            if (hk.Value == null || (hk.Value.CooldownUntilSw > 0 && hk.Value.CooldownUntilSw <= nowSwLoop))
+                            {
+                                NsHealth ig;
+                                if (_nsHealth.TryRemove(hk.Key, out ig)) nhCount--;
+                            }
+                            if (nhCount <= 384) break;
+                        }
+                        if (nhCount > 512)
+                        {
+                            foreach (var hk in _nsHealth)
+                            {
+                                NsHealth ig;
+                                if (_nsHealth.TryRemove(hk.Key, out ig)) nhCount--;
+                                if (nhCount <= 384) break;
+                            }
+                        }
+                    }
+
+                    long refreshCutoff = DateTime.UtcNow.Ticks + TimeSpan.FromMinutes(30).Ticks;
+                    var staleTlds = new List<string>(WarmTlds.Length);
                     for (int i = 0; i < WarmTlds.Length; i++)
                     {
                         NsEntry e;
                         if (!_zoneNs.TryGetValue(WarmTlds[i], out e) || e == null || e.ExpiresUtcTicks <= refreshCutoff)
-                            stale.Add("a." + WarmTlds[i]);
+                            staleTlds.Add("a." + WarmTlds[i]);
                     }
-                    if (stale.Count == 0) return;
-                    var tasks = new Task[stale.Count];
-                    for (int i = 0; i < stale.Count; i++)
+                    var staleZones = new List<string>(WarmServiceZones.Length);
+                    for (int i = 0; i < WarmServiceZones.Length; i++)
                     {
-                        string tldHost = stale[i];
-                        tasks[i] = Task.Run(() =>
-                        {
-                            if (_disposed) return;
-                            try
-                            {
-                                long deadlineSw = Stopwatch.GetTimestamp() + (long)(1200 * (Stopwatch.Frequency / 1000.0));
-                                bool pref = Volatile.Read(ref _udp53DegradedUntilSw) > Stopwatch.GetTimestamp();
-                                ParsedDns msg = QueryHop(RootServers, tldHost, 1, null, deadlineSw, ref pref);
-                                if (msg != null && !string.IsNullOrEmpty(msg.DelegatedZone) && msg.NsNames.Count > 0)
-                                    CollectReferralServers(msg, msg.DelegatedZone, deadlineSw, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase), ref pref);
-                            }
-                            catch { }
-                        });
+                        NsEntry e;
+                        if (!_zoneNs.TryGetValue(WarmServiceZones[i], out e) || e == null || e.ExpiresUtcTicks <= refreshCutoff)
+                            staleZones.Add(WarmServiceZones[i]);
                     }
-                    try { Task.WaitAll(tasks, 1800); } catch { }
+                    if (staleTlds.Count == 0 && staleZones.Count == 0) return;
+
+                    using (var gate = new SemaphoreSlim(4, 4))
+                    {
+                        var tasks = new List<Task>(staleTlds.Count + staleZones.Count);
+                        for (int i = 0; i < staleTlds.Count; i++)
+                        {
+                            string tldHost = staleTlds[i];
+                            tasks.Add(Task.Run(() =>
+                            {
+                                if (_disposed || !gate.Wait(2000)) return;
+                                try
+                                {
+                                    if (_disposed) return;
+                                    long deadlineSw = Stopwatch.GetTimestamp() + (long)(1200 * (Stopwatch.Frequency / 1000.0));
+                                    bool pref = Volatile.Read(ref _udp53DegradedUntilSw) > Stopwatch.GetTimestamp();
+                                    ParsedDns msg = QueryHop(RootServers, tldHost, 1, null, deadlineSw, ref pref);
+                                    if (msg != null && !string.IsNullOrEmpty(msg.DelegatedZone) && msg.NsNames.Count > 0)
+                                        CollectReferralServers(msg, msg.DelegatedZone, deadlineSw, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase), ref pref);
+                                }
+                                catch { }
+                                finally { try { gate.Release(); } catch { } }
+                            }));
+                        }
+                        for (int i = 0; i < staleZones.Count; i++)
+                        {
+                            string zoneHost = staleZones[i];
+                            tasks.Add(Task.Run(() =>
+                            {
+                                if (_disposed || !gate.Wait(2500)) return;
+                                try
+                                {
+                                    if (_disposed) return;
+                                    long dl = Stopwatch.GetTimestamp() + (long)(1600 * (Stopwatch.Frequency / 1000.0));
+                                    bool pref = Volatile.Read(ref _udp53DegradedUntilSw) > Stopwatch.GetTimestamp();
+                                    uint igTtl; bool igNx, igNoData;
+                                    WalkIterative(zoneHost, 1, dl, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                                        out igTtl, out igNx, out igNoData, ref pref, null);
+                                }
+                                catch { }
+                                finally { try { gate.Release(); } catch { } }
+                            }));
+                        }
+                        try { Task.WaitAll(tasks.ToArray(), 5000); } catch { }
+                    }
                 }
                 finally
                 {
@@ -366,9 +439,35 @@ namespace NetPulse.V6
             _nsIps.Clear();
             _nsHealth.Clear();
             _ecsRequiredZones.Clear();
+            long seedExp = Stopwatch.GetTimestamp() + EcsZoneTtlSec * Stopwatch.Frequency;
+            _ecsRequiredZones["rbxcdn.com"] = seedExp;
+            _ecsRequiredZones["workbuddy.ai"] = seedExp;
             _ownUdpPorts.Clear();
+            Interlocked.Exchange(ref _preWarmed, 0);
+            Interlocked.Exchange(ref _serviceZonesWarmed, 0);
             Volatile.Write(ref _udpConsecFails, 0);
             Interlocked.Exchange(ref _udp53DegradedUntilSw, 0);
+        }
+
+        internal bool IsCacheEntryPinnedForTest(string host, ushort qtype)
+        {
+            CacheEntry e;
+            return _cache.TryGetValue(NormalizeHost(host) + ":" + qtype, out e) && e != null && e.IsPinnedSeed;
+        }
+
+        internal int PreWarmedFlagForTest => Volatile.Read(ref _preWarmed);
+        internal int ServiceZonesWarmedFlagForTest => Volatile.Read(ref _serviceZonesWarmed);
+        internal bool HasEcsZoneForTest(string zone) => _ecsRequiredZones.ContainsKey(zone);
+        internal bool HasPositiveCacheForTest(string host, ushort qtype)
+        {
+            CacheEntry e;
+            return _cache.TryGetValue(NormalizeHost(host) + ":" + qtype, out e) &&
+                   e != null && !e.IsFailed && e.Addresses != null && e.Addresses.Length > 0;
+        }
+        internal void ApplyBackgroundSwrResultForTest(string host, ushort qtype, IPAddress[] ips, bool walkAuthNx)
+        {
+            string norm = NormalizeHost(host);
+            ApplyWalkResult(norm + ":" + qtype, norm, qtype, ips, 120u, walkAuthNx, false, true, isBackgroundSwr: true);
         }
 
         public void Dispose()
@@ -710,13 +809,27 @@ namespace NetPulse.V6
             }
             if (pos + 4 > end) return null;
             int qWireLen = (pos + 4) - qOff;
-            byte[] reply = new byte[qWireLen];
+            byte[] reply = new byte[qWireLen + 36];
             Buffer.BlockCopy(queryBuf, qOff, reply, 0, qWireLen);
             reply[2] = 0x81; reply[3] = 0x80; // QR=1 RD=1 RA=1 NOERROR
             reply[4] = 0; reply[5] = 1;       // QD=1
             reply[6] = 0; reply[7] = 0;       // AN=0
-            reply[8] = 0; reply[9] = 0;       // NS=0
+            reply[8] = 0; reply[9] = 1;       // NS=1 (RFC 2308 negative-cache SOA)
             reply[10] = 0; reply[11] = 0;     // AR=0
+
+            int p = qWireLen;
+            reply[p++] = 0xC0; reply[p++] = 0x0C; // Owner name pointer -> question name
+            reply[p++] = 0x00; reply[p++] = 0x06; // TYPE = SOA (6)
+            reply[p++] = 0x00; reply[p++] = 0x01; // CLASS = IN (1)
+            IpUtil.WriteUInt32Be(reply, p, ttlSec); p += 4;
+            reply[p++] = 0x00; reply[p++] = 0x18; // RDLENGTH = 24
+            reply[p++] = 0xC0; reply[p++] = 0x0C; // MNAME -> question name
+            reply[p++] = 0xC0; reply[p++] = 0x0C; // RNAME -> question name
+            IpUtil.WriteUInt32Be(reply, p, 1u); p += 4;      // SERIAL = 1
+            IpUtil.WriteUInt32Be(reply, p, 3600u); p += 4;   // REFRESH = 3600
+            IpUtil.WriteUInt32Be(reply, p, 600u); p += 4;    // RETRY = 600
+            IpUtil.WriteUInt32Be(reply, p, 86400u); p += 4;  // EXPIRE = 86400
+            IpUtil.WriteUInt32Be(reply, p, ttlSec);          // MINIMUM = ttlSec
             return reply;
         }
 
@@ -743,7 +856,8 @@ namespace NetPulse.V6
             if (isStale)
             {
                 if (cached.HardExpiresUtcTicks <= now) return false;
-                TriggerBackgroundSwrRefresh(host + ":" + qtype, host, qtype, true, cached);
+                if (!cached.IsPinnedSeed)
+                    TriggerBackgroundSwrRefresh(host + ":" + qtype, host, qtype, true, cached);
             }
 
             Interlocked.Exchange(ref cached.LastUsedUtcTicks, now);
@@ -788,7 +902,7 @@ namespace NetPulse.V6
             {
                 try
                 {
-                    if (!_disposed) ExecuteAuthoritativeWalk(key, host, qtype, 2200, markRescued);
+                    if (!_disposed) ExecuteAuthoritativeWalk(key, host, qtype, 2200, markRescued, isBackgroundSwr: true);
                 }
                 catch { }
                 finally { Interlocked.Exchange(ref entry.Refreshing, 0); }
@@ -872,7 +986,7 @@ namespace NetPulse.V6
             if (norm.Length == 0 || ips == null || ips.Length == 0) return;
             uint safeTtl = Math.Max((uint)MinSuccessTtlSec, Math.Min(1800u, ttlSec));
             long now = DateTime.UtcNow.Ticks;
-            if (_cache.Count >= MaxCacheEntries) EvictOldestQuarter(_cache, e => e != null ? e.LastUsedUtcTicks : 0L);
+            if (_cache.Count >= MaxCacheEntries) EvictOldestQuarter(_cache, ref _evicting, e => e != null ? e.LastUsedUtcTicks : 0L, e => e != null ? e.ExpiresUtcTicks : 0L);
             _cache[norm + ":1"] = new CacheEntry
             {
                 Addresses = ips,
@@ -883,7 +997,8 @@ namespace NetPulse.V6
                 IsFailed = false,
                 IsAuthNx = false,
                 IsNoData = false,
-                IsRescued = true
+                IsRescued = true,
+                IsPinnedSeed = true
             };
         }
 
@@ -1013,7 +1128,7 @@ namespace NetPulse.V6
                 if (first == 0 && t0.Status == TaskStatus.RanToCompletion && t0.Result)
                 {
                     healthyEdgeIp = sorted[0];
-                    SeedRescuedHost(normBlocked, new[] { healthyEdgeIp }, 900);
+                    SeedRescuedHost(normBlocked, new[] { healthyEdgeIp }, 1800);
                     Interlocked.Increment(ref _rescuedCount);
                     return true;
                 }
@@ -1022,7 +1137,7 @@ namespace NetPulse.V6
                     // Prefer lowest-RTT sorted[0] if it confirms within 350ms
                     try { t0.Wait(350); } catch { }
                     healthyEdgeIp = (t0.Status == TaskStatus.RanToCompletion && t0.Result) ? sorted[0] : sorted[1];
-                    SeedRescuedHost(normBlocked, new[] { healthyEdgeIp }, 900);
+                    SeedRescuedHost(normBlocked, new[] { healthyEdgeIp }, 1800);
                     Interlocked.Increment(ref _rescuedCount);
                     return true;
                 }
@@ -1033,7 +1148,7 @@ namespace NetPulse.V6
                 if (rem.Status == TaskStatus.RanToCompletion && rem.Result)
                 {
                     healthyEdgeIp = remIp;
-                    SeedRescuedHost(normBlocked, new[] { healthyEdgeIp }, 900);
+                    SeedRescuedHost(normBlocked, new[] { healthyEdgeIp }, 1800);
                     Interlocked.Increment(ref _rescuedCount);
                     return true;
                 }
@@ -1046,7 +1161,7 @@ namespace NetPulse.V6
                 if (VerifyTlsEdgeMatchesHost(cand, normBlocked, 2000))
                 {
                     healthyEdgeIp = cand;
-                    SeedRescuedHost(normBlocked, new[] { cand }, 900);
+                    SeedRescuedHost(normBlocked, new[] { cand }, 1800);
                     Interlocked.Increment(ref _rescuedCount);
                     return true;
                 }
@@ -1071,11 +1186,18 @@ namespace NetPulse.V6
                             s.NoDelay = true;
                             var sw = Stopwatch.StartNew();
                             var ar = s.BeginConnect(ip, 443, null, null);
-                            if (ar.AsyncWaitHandle.WaitOne(timeoutMs, false))
+                            try
                             {
-                                s.EndConnect(ar);
-                                sw.Stop();
-                                return new KeyValuePair<IPAddress, long>(ip, Math.Max(1L, sw.ElapsedMilliseconds));
+                                if (ar.AsyncWaitHandle.WaitOne(timeoutMs, false))
+                                {
+                                    s.EndConnect(ar);
+                                    sw.Stop();
+                                    return new KeyValuePair<IPAddress, long>(ip, Math.Max(1L, sw.ElapsedMilliseconds));
+                                }
+                            }
+                            finally
+                            {
+                                try { ar.AsyncWaitHandle.Close(); } catch { }
                             }
                         }
                     }
@@ -1114,8 +1236,15 @@ namespace NetPulse.V6
                 sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                 sock.NoDelay = true;
                 var ar = sock.BeginConnect(edgeIp, 443, null, null);
-                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs, false)) return false;
-                sock.EndConnect(ar);
+                try
+                {
+                    if (!ar.AsyncWaitHandle.WaitOne(timeoutMs, false)) return false;
+                    sock.EndConnect(ar);
+                }
+                finally
+                {
+                    try { ar.AsyncWaitHandle.Close(); } catch { }
+                }
                 int remMs = Math.Max(400, timeoutMs - (int)sw.ElapsedMilliseconds);
                 sock.ReceiveTimeout = remMs;
                 sock.SendTimeout = remMs;
@@ -1562,10 +1691,17 @@ namespace NetPulse.V6
                     s.Ttl = OwnSocketTtl;
                     s.NoDelay = true;
                     var ar = s.BeginConnect(firstV4, 443, null, null);
-                    if (ar.AsyncWaitHandle.WaitOne(Math.Max(500, synTimeoutMs), false))
+                    try
                     {
-                        s.EndConnect(ar);
-                        synOk = true;
+                        if (ar.AsyncWaitHandle.WaitOne(Math.Max(500, synTimeoutMs), false))
+                        {
+                            s.EndConnect(ar);
+                            synOk = true;
+                        }
+                    }
+                    finally
+                    {
+                        try { ar.AsyncWaitHandle.Close(); } catch { }
                     }
                 }
             }
@@ -2061,7 +2197,7 @@ namespace NetPulse.V6
                 _ecsRequiredZones[z] = Stopwatch.GetTimestamp() + EcsZoneTtlSec * Stopwatch.Frequency;
         }
 
-        private SingleflightResult ExecuteAuthoritativeWalk(string key, string host, ushort qtype, int budgetMs, bool markRescued)
+        private SingleflightResult ExecuteAuthoritativeWalk(string key, string host, ushort qtype, int budgetMs, bool markRescued, bool isBackgroundSwr = false)
         {
             long deadlineSw = Stopwatch.GetTimestamp() + (long)(budgetMs * (Stopwatch.Frequency / 1000.0));
             uint minTtl;
@@ -2106,6 +2242,13 @@ namespace NetPulse.V6
                 }
             }
 
+            return ApplyWalkResult(key, host, qtype, ips, minTtl, walkAuthNx, walkNoData, markRescued, isBackgroundSwr);
+        }
+
+        private SingleflightResult ApplyWalkResult(
+            string key, string host, ushort qtype, IPAddress[] ips, uint minTtl,
+            bool walkAuthNx, bool walkNoData, bool markRescued, bool isBackgroundSwr)
+        {
             uint remTtl = ClampTtl(minTtl);
 
             if (walkAuthNx)
@@ -2125,7 +2268,24 @@ namespace NetPulse.V6
                 return new SingleflightResult { Ips = new IPAddress[0], AuthNx = false, IsNoData = true, RemTtl = remTtl };
             }
 
-            StoreCache(key, null, FailCooldownSec, false, false);
+            if (!isBackgroundSwr)
+            {
+                StoreCache(key, null, FailCooldownSec, false, false);
+            }
+            else
+            {
+                CacheEntry swrPrev;
+                long nowTicks = DateTime.UtcNow.Ticks;
+                if (_cache.TryGetValue(key, out swrPrev) && swrPrev != null &&
+                    !swrPrev.IsFailed && swrPrev.Addresses != null && swrPrev.Addresses.Length > 0 &&
+                    swrPrev.ExpiresUtcTicks <= nowTicks)
+                {
+                    long bumped = nowTicks + TimeSpan.FromSeconds(30).Ticks;
+                    if (swrPrev.HardExpiresUtcTicks > 0 && bumped > swrPrev.HardExpiresUtcTicks)
+                        bumped = swrPrev.HardExpiresUtcTicks;
+                    Interlocked.Exchange(ref swrPrev.ExpiresUtcTicks, bumped);
+                }
+            }
             return new SingleflightResult { Ips = new IPAddress[0], AuthNx = false, IsNoData = false, RemTtl = remTtl };
         }
 
@@ -2217,21 +2377,23 @@ namespace NetPulse.V6
 
         private IPAddress[] WalkIterative(
             string startHost, ushort qtype, long deadlineSw, int depth,
-            HashSet<string> active, out uint outTtl, out bool authNx, out bool isNoData, ref bool preferTcp, byte[] ecsOverride = null)
+            HashSet<string> active, out uint outTtl, out bool authNx, out bool isNoData, ref bool preferTcp, byte[] ecsOverride = null,
+            CancellationToken cancel = default(CancellationToken))
         {
             bool igCname;
-            return WalkIterative(startHost, qtype, deadlineSw, depth, active, out outTtl, out authNx, out isNoData, out igCname, ref preferTcp, ecsOverride);
+            return WalkIterative(startHost, qtype, deadlineSw, depth, active, out outTtl, out authNx, out isNoData, out igCname, ref preferTcp, ecsOverride, cancel);
         }
 
         private IPAddress[] WalkIterative(
             string startHost, ushort qtype, long deadlineSw, int depth,
-            HashSet<string> active, out uint outTtl, out bool authNx, out bool isNoData, out bool cnameChased, ref bool preferTcp, byte[] ecsOverride = null)
+            HashSet<string> active, out uint outTtl, out bool authNx, out bool isNoData, out bool cnameChased, ref bool preferTcp, byte[] ecsOverride = null,
+            CancellationToken cancel = default(CancellationToken))
         {
             outTtl = MinSuccessTtlSec;
             authNx = false;
             isNoData = false;
             cnameChased = false;
-            if (depth > MaxHops || !active.Add(startHost + ":" + qtype)) return null;
+            if (cancel.IsCancellationRequested || depth > MaxHops || !active.Add(startHost + ":" + qtype)) return null;
             try
             {
                 string target = startHost;
@@ -2239,18 +2401,21 @@ namespace NetPulse.V6
                 IPAddress[] servers = DeepestCachedZone(target, out zone);
                 bool sendRealEcs = qtype == 1 && Volatile.Read(ref _localIspSlash24) != null &&
                                    (IpUtil.IsAsciiHostSuffix(target, "googlevideo.com") ||
-                                    IpUtil.IsAsciiHostSuffix(target, "youtube.com"));
+                                    IpUtil.IsAsciiHostSuffix(target, "youtube.com") ||
+                                    IpUtil.IsAsciiHostSuffix(target, "l.google.com"));
                 var visitedZones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 int cnameHops = 0;
 
                 for (int hop = 0; hop < MaxHops; hop++)
                 {
+                    if (cancel.IsCancellationRequested) break;
                     int rem = RemainingMs(deadlineSw);
                     if (rem <= 60 || servers == null || servers.Length == 0) break;
 
+                    // Never send EDNS0 Client Subnet to Root (".") or top-level TLD servers (e.g. "com").
                     byte[] hopEcs = ecsOverride != null
                         ? (zone != "." ? ecsOverride : null)
-                        : (sendRealEcs ? Volatile.Read(ref _localIspSlash24) : null);
+                        : (sendRealEcs && zone != "." && zone.IndexOf('.') > 0 ? Volatile.Read(ref _localIspSlash24) : null);
                     bool cfClearedEcs = false;
                     if (ecsOverride != null && IpUtil.IsAsciiHostSuffix(target, "cloudfront.net"))
                     {
@@ -2298,7 +2463,8 @@ namespace NetPulse.V6
                             servers = DeepestCachedZone(target, out zone);
                             sendRealEcs = qtype == 1 && Volatile.Read(ref _localIspSlash24) != null &&
                                           (IpUtil.IsAsciiHostSuffix(target, "googlevideo.com") ||
-                                           IpUtil.IsAsciiHostSuffix(target, "youtube.com"));
+                                           IpUtil.IsAsciiHostSuffix(target, "youtube.com") ||
+                                           IpUtil.IsAsciiHostSuffix(target, "l.google.com"));
                             continue;
                         }
                     }
@@ -2373,8 +2539,14 @@ namespace NetPulse.V6
                 }
             }
 
-            bool needSubResolve = (found.Count == 0 && depth < 3) ||
-                                  (found.Count > 0 && AllSameSlash16(found) && depth < 2 && orderedNs.Count > 1);
+            if (found.Count > 0)
+            {
+                IPAddress[] fastArr = OrderIpsBySlash16Diversity(found, 6);
+                if (!string.IsNullOrEmpty(zone) && zone != ".") StoreNs(_zoneNs, zone, fastArr, DateTime.UtcNow.Ticks);
+                return fastArr;
+            }
+
+            bool needSubResolve = depth < 3;
             if (needSubResolve && RemainingMs(deadlineSw) > 150)
             {
                 var subNames = new List<string>(3);
@@ -2386,63 +2558,69 @@ namespace NetPulse.V6
                 }
                 if (subNames.Count > 0)
                 {
-                    bool localPreferTcp = preferTcp;
-                    object mergeLock = new object();
-                    var subTasks = new Task[subNames.Count];
-                    for (int i = 0; i < subNames.Count; i++)
+                    using (var subCts = new CancellationTokenSource())
                     {
-                        string ns = subNames[i];
-                        var branchActive = new HashSet<string>(active, StringComparer.OrdinalIgnoreCase);
-                        subTasks[i] = Task.Run(() =>
+                        CancellationToken subTok = subCts.Token;
+                        bool localPreferTcp = preferTcp;
+                        object mergeLock = new object();
+                        var subTasks = new Task[subNames.Count];
+                        for (int i = 0; i < subNames.Count; i++)
                         {
-                            try
+                            string ns = subNames[i];
+                            var branchActive = new HashSet<string>(active, StringComparer.OrdinalIgnoreCase);
+                            subTasks[i] = Task.Run(() =>
                             {
-                                uint igTtl;
-                                bool igNx, igNoData;
-                                bool pTcp = localPreferTcp;
-                                IPAddress[] sub = WalkIterative(ns, 1, deadlineSw, depth + 1, branchActive, out igTtl, out igNx, out igNoData, ref pTcp, null);
-                                if (sub != null && sub.Length > 0)
+                                try
                                 {
-                                    StoreNs(_nsIps, ns, sub, DateTime.UtcNow.Ticks);
-                                    lock (mergeLock)
+                                    if (subTok.IsCancellationRequested) return;
+                                    uint igTtl;
+                                    bool igNx, igNoData;
+                                    bool pTcp = localPreferTcp;
+                                    IPAddress[] sub = WalkIterative(ns, 1, deadlineSw, depth + 1, branchActive, out igTtl, out igNx, out igNoData, ref pTcp, null, subTok);
+                                    if (sub != null && sub.Length > 0)
                                     {
-                                        resolvedNs.Add(ns);
-                                        for (int k = 0; k < sub.Length; k++)
+                                        StoreNs(_nsIps, ns, sub, DateTime.UtcNow.Ticks);
+                                        lock (mergeLock)
                                         {
-                                            if (!IsSinkholeIp(sub[k]) && seen.Add(sub[k])) found.Add(sub[k]);
+                                            resolvedNs.Add(ns);
+                                            for (int k = 0; k < sub.Length; k++)
+                                            {
+                                                if (!IsSinkholeIp(sub[k]) && seen.Add(sub[k])) found.Add(sub[k]);
+                                            }
                                         }
                                     }
                                 }
+                                catch { }
+                            });
+                        }
+                        int waitMs = Math.Max(100, RemainingMs(deadlineSw));
+                        long endSw = Stopwatch.GetTimestamp() + (long)(waitMs * (Stopwatch.Frequency / 1000.0));
+                        var pending = new List<Task>(subTasks);
+                        long firstFoundSw = 0;
+                        while (pending.Count > 0)
+                        {
+                            long remTicks = endSw - Stopwatch.GetTimestamp();
+                            int sliceMs = (int)(remTicks * 1000L / Stopwatch.Frequency);
+                            if (firstFoundSw > 0)
+                            {
+                                int graceLeft = 150 - (int)((Stopwatch.GetTimestamp() - firstFoundSw) * 1000L / Stopwatch.Frequency);
+                                if (graceLeft <= 0) break;
+                                if (graceLeft < sliceMs) sliceMs = graceLeft;
                             }
-                            catch { }
-                        });
-                    }
-                    int waitMs = Math.Max(100, RemainingMs(deadlineSw));
-                    long endSw = Stopwatch.GetTimestamp() + (long)(waitMs * (Stopwatch.Frequency / 1000.0));
-                    var pending = new List<Task>(subTasks);
-                    long firstFoundSw = 0;
-                    while (pending.Count > 0)
-                    {
-                        long remTicks = endSw - Stopwatch.GetTimestamp();
-                        int sliceMs = (int)(remTicks * 1000L / Stopwatch.Frequency);
-                        if (firstFoundSw > 0)
-                        {
-                            int graceLeft = 150 - (int)((Stopwatch.GetTimestamp() - firstFoundSw) * 1000L / Stopwatch.Frequency);
-                            if (graceLeft <= 0) break;
-                            if (graceLeft < sliceMs) sliceMs = graceLeft;
+                            if (sliceMs <= 0) break;
+                            int doneIdx;
+                            try { doneIdx = Task.WaitAny(pending.ToArray(), sliceMs); }
+                            catch { break; }
+                            if (doneIdx < 0) break;
+                            pending.RemoveAt(doneIdx);
+                            lock (mergeLock)
+                            {
+                                if (found.Count >= 2 && !AllSameSlash16(found)) break;
+                                if (found.Count >= 1 && firstFoundSw == 0)
+                                    firstFoundSw = Stopwatch.GetTimestamp();
+                            }
                         }
-                        if (sliceMs <= 0) break;
-                        int doneIdx;
-                        try { doneIdx = Task.WaitAny(pending.ToArray(), sliceMs); }
-                        catch { break; }
-                        if (doneIdx < 0) break;
-                        pending.RemoveAt(doneIdx);
-                        lock (mergeLock)
-                        {
-                            if (found.Count >= 2 && !AllSameSlash16(found)) break;
-                            if (found.Count >= 1 && firstFoundSw == 0)
-                                firstFoundSw = Stopwatch.GetTimestamp();
-                        }
+                        try { subCts.Cancel(); } catch { }
                     }
                 }
             }
@@ -2543,6 +2721,7 @@ namespace NetPulse.V6
                     }
                     if (!truncated)
                     {
+                        RecordNsOutcome(ordered[0], false, udpSw.ElapsedMilliseconds);
                         preferTcp = true;
                         if (Interlocked.Increment(ref _udpConsecFails) >= 2)
                             MarkUdpDegraded();
@@ -2725,8 +2904,15 @@ namespace NetPulse.V6
                     s.NoDelay = true;
                     s.Ttl = OwnSocketTtl;
                     var ar = s.BeginConnect(server, 53, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(Math.Min(350, timeoutMs), false) || ct.IsCancellationRequested) return null;
-                    s.EndConnect(ar);
+                    try
+                    {
+                        if (!ar.AsyncWaitHandle.WaitOne(Math.Min(350, timeoutMs), false) || ct.IsCancellationRequested) return null;
+                        s.EndConnect(ar);
+                    }
+                    finally
+                    {
+                        try { ar.AsyncWaitHandle.Close(); } catch { }
+                    }
                     if (ct.IsCancellationRequested) return null;
                     s.SendTimeout = timeoutMs;
                     s.ReceiveTimeout = timeoutMs;
@@ -3212,8 +3398,17 @@ namespace NetPulse.V6
         /// </summary>
         public void DetectPublicIspPrefixAsync()
         {
+            Interlocked.Exchange(ref _lastStunSw, Stopwatch.GetTimestamp());
             Task.Run(() =>
             {
+                try
+                {
+                    int defIdx;
+                    bool isVpn;
+                    NetTuner.GetActiveDefaultInterfaceName(out defIdx, out isVpn);
+                    if (isVpn) return; // Never cache a VPN tunnel exit /24 as the local ISP ECS prefix.
+                }
+                catch { }
                 var endpoints = new IPEndPoint[]
                 {
                     new IPEndPoint(IPAddress.Parse("74.125.250.129"), 19302),
@@ -3272,7 +3467,8 @@ namespace NetPulse.V6
         private void StoreCache(string key, IPAddress[] ips, uint ttlSec, bool isAuthNx, bool isNoData, bool isRescued = false)
         {
             long now = DateTime.UtcNow.Ticks;
-            if (_cache.Count >= MaxCacheEntries) EvictOldestQuarter(_cache, e => e != null ? e.LastUsedUtcTicks : 0L);
+            if (_cache.Count >= MaxCacheEntries)
+                EvictOldestQuarter(_cache, ref _evicting, e => e != null ? e.LastUsedUtcTicks : 0L, e => e != null ? e.ExpiresUtcTicks : 0L);
             bool ok = ips != null && ips.Length > 0;
             bool keepRescued = ok && isRescued;
             if (ok && !keepRescued)
@@ -3282,12 +3478,19 @@ namespace NetPulse.V6
                     keepRescued = true;
             }
             uint safeTtl = ok ? ClampTtl(ttlSec) : (isAuthNx ? (uint)RealNxTtlSec : (isNoData ? ClampTtl(ttlSec) : (uint)FailCooldownSec));
+            int colon = key.IndexOf(':');
+            string keyHost = colon > 0 ? key.Substring(0, colon) : key;
+            bool isGgcHost = ok && IpUtil.IsGoogleVideoHost(keyHost);
+            if (isGgcHost) safeTtl = Math.Min(safeTtl, 60u);
+            long hardExp = ok
+                ? (now + (isGgcHost ? TimeSpan.FromMinutes(3).Ticks : TimeSpan.FromMinutes(SwrHardTtlMin).Ticks))
+                : 0L;
             _cache[key] = new CacheEntry
             {
                 Addresses = ok ? ips : new IPAddress[0],
                 TtlSeconds = safeTtl,
                 ExpiresUtcTicks = now + TimeSpan.FromSeconds(safeTtl).Ticks,
-                HardExpiresUtcTicks = ok ? (now + TimeSpan.FromMinutes(SwrHardTtlMin).Ticks) : 0L,
+                HardExpiresUtcTicks = hardExp,
                 LastUsedUtcTicks = now,
                 IsFailed = !ok,
                 IsAuthNx = isAuthNx,
@@ -3298,22 +3501,41 @@ namespace NetPulse.V6
 
         private void StoreNs(ConcurrentDictionary<string, NsEntry> map, string zone, IPAddress[] ips, long now)
         {
-            if (map.Count >= MaxNsCacheEntries) EvictOldestQuarter(map, e => e != null ? e.LastUsedUtcTicks : 0L);
+            if (map.Count >= MaxNsCacheEntries)
+            {
+                if (ReferenceEquals(map, _zoneNs))
+                    EvictOldestQuarter(map, ref _evictingZoneNs, e => e != null ? e.LastUsedUtcTicks : 0L, e => e != null ? e.ExpiresUtcTicks : 0L);
+                else
+                    EvictOldestQuarter(map, ref _evictingNsIps, e => e != null ? e.LastUsedUtcTicks : 0L, e => e != null ? e.ExpiresUtcTicks : 0L);
+            }
             map[zone] = new NsEntry { Addresses = ips, ExpiresUtcTicks = now + TimeSpan.FromHours(4).Ticks, LastUsedUtcTicks = now };
         }
 
-        private void EvictOldestQuarter<TVal>(ConcurrentDictionary<string, TVal> map, Func<TVal, long> ts)
+        private static void EvictOldestQuarter<TVal>(
+            ConcurrentDictionary<string, TVal> map, ref int evictFlag,
+            Func<TVal, long> ts, Func<TVal, long> expiresTs = null)
         {
-            if (Interlocked.CompareExchange(ref _evicting, 1, 0) != 0) return;
+            if (Interlocked.CompareExchange(ref evictFlag, 1, 0) != 0) return;
             try
             {
-                var snap = new List<KeyValuePair<string, long>>(map.Count);
+                if (expiresTs != null)
+                {
+                    long now = DateTime.UtcNow.Ticks;
+                    foreach (var kv in map)
+                    {
+                        long exp = expiresTs(kv.Value);
+                        if (exp > 0 && exp <= now) { TVal ig; map.TryRemove(kv.Key, out ig); }
+                    }
+                }
+                int count = map.Count;
+                if (count < MaxNsCacheEntries / 2) return;
+                var snap = new List<KeyValuePair<string, long>>(count);
                 foreach (var kv in map) snap.Add(new KeyValuePair<string, long>(kv.Key, ts(kv.Value)));
                 snap.Sort((a, b) => a.Value.CompareTo(b.Value));
                 int drop = Math.Max(1, snap.Count / 4);
                 for (int i = 0; i < drop; i++) { TVal ig; map.TryRemove(snap[i].Key, out ig); }
             }
-            finally { Interlocked.Exchange(ref _evicting, 0); }
+            finally { Interlocked.Exchange(ref evictFlag, 0); }
         }
 
         private static bool IsDeeperZone(string delegated, string current, string target)

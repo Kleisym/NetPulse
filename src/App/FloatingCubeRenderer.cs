@@ -572,7 +572,7 @@ namespace NetPulse.V6
             "Сворачивать в трей",
             "Тихий старт в трее",
             "GeoDNS Colexit (IANA)",
-            "QUIC → HTTP/2",
+            "QUIC HTTP/3",
             "Ускоритель NetBoost",
             "Telegram без прокси"
         };
@@ -583,7 +583,7 @@ namespace NetPulse.V6
             "Не останавливать защиту",
             "Сразу скрывать куб",
             "Корневые NS · без чужих DNS",
-            "Мгновенный сброс битого H3",
+            "OmniWave · DualWave + Mirage v3",
             "TCPNoDelay · AutoTune",
             "Auto-WSS DC2/DC4 NAT"
         };
@@ -1199,8 +1199,8 @@ namespace NetPulse.V6
             string sub = (s == null || !s.Running)
                 ? "Нажмите на ядро · вращайте куб"
                 : (s.AvgKernelProcessUs < 1.0
-                    ? string.Format("Colexit v14.5 · {0:F2} мкс · потоки {1}", s.AvgKernelProcessUs, s.TrackedFlows)
-                    : string.Format("Colexit v14.5 · {0:F1} мкс · потоки {1}", s.AvgKernelProcessUs, s.TrackedFlows));
+                    ? string.Format("Colexit v18.1 · {0:F2} мкс · потоки {1}", s.AvgKernelProcessUs, s.TrackedFlows)
+                    : string.Format("Colexit v18.1 · {0:F1} мкс · потоки {1}", s.AvgKernelProcessUs, s.TrackedFlows));
 
             using (var tbr = new SolidBrush(st.VisualState > 0 ? Color.FromArgb(248, 250, 252) : Color.FromArgb(182, 186, 196)))
                 g.DrawString(title, _heroFont, tbr, new RectangleF(16, 236, sz - 32, 28), _centerMid);
@@ -1396,7 +1396,7 @@ namespace NetPulse.V6
             if (learned == null || learned.Count == 0)
             {
                 using (var br = new SolidBrush(Color.FromArgb(132, 138, 152)))
-                    g.DrawString("Все сайты работают через Colexit v14.5\nбез эскалации.", _smallFont, br, new RectangleF(24, 164, sz - 48, 116), _centerMid);
+                    g.DrawString("Все сайты работают через Colexit v18.1\nбез эскалации.", _smallFont, br, new RectangleF(24, 164, sz - 48, 116), _centerMid);
             }
             else
             {

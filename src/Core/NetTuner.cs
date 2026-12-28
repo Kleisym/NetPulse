@@ -72,6 +72,67 @@ namespace NetPulse.V6
         [DllImport("winmm.dll")]
         private static extern uint timeEndPeriod(uint uPeriod);
 
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetProcessInformation(
+            IntPtr hProcess,
+            int ProcessInformationClass,
+            ref PROCESS_POWER_THROTTLING_STATE ProcessInformation,
+            int ProcessInformationSize);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROCESS_POWER_THROTTLING_STATE
+        {
+            public uint Version;
+            public uint ControlMask;
+            public uint StateMask;
+        }
+
+        private static readonly object _highResTimerLock = new object();
+        private static bool _highResTimerEnabled;
+
+        public static void EnableHighResTimers()
+        {
+            lock (_highResTimerLock)
+            {
+                if (!_highResTimerEnabled)
+                {
+                    try
+                    {
+                        if (timeBeginPeriod(1) == 0)
+                            _highResTimerEnabled = true;
+                    }
+                    catch { }
+                }
+            }
+            try
+            {
+                var ppt = new PROCESS_POWER_THROTTLING_STATE
+                {
+                    Version = 1u,
+                    ControlMask = 0x5u, // PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+                    StateMask = 0u
+                };
+                SetProcessInformation(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, ref ppt, Marshal.SizeOf(typeof(PROCESS_POWER_THROTTLING_STATE)));
+            }
+            catch { }
+        }
+
+        public static void DisableHighResTimers()
+        {
+            lock (_highResTimerLock)
+            {
+                if (_highResTimerEnabled)
+                {
+                    try { timeEndPeriod(1); } catch { }
+                    _highResTimerEnabled = false;
+                }
+            }
+        }
+
         [DllImport("iphlpapi.dll", SetLastError = true)]
         private static extern int GetBestInterface(uint dwDestAddr, out uint pdwBestIfIndex);
 
@@ -130,6 +191,7 @@ namespace NetPulse.V6
                 {
                     LoadBackup();
                     RestoreRegistryItems();
+                    RunNetshQuiet("int tcp set global initialRto=3000");
                     File.Delete(BackupPath);
                 }
                 catch { }
@@ -171,13 +233,15 @@ namespace NetPulse.V6
             }
             catch { }
 
-            bool bg1 = SaveAndSetPolicyDword(Registry.CurrentUser, "HKCU", @"Software\Policies\YandexBrowser", "QuicAllowed", 0);
-            SaveAndSetPolicyDword(Registry.LocalMachine, "HKLM", @"Software\Policies\YandexBrowser", "QuicAllowed", 0);
-            SaveAndSetPolicyDword(Registry.CurrentUser, "HKCU", @"Software\Policies\Google\Chrome", "QuicAllowed", 0);
-            SaveAndSetPolicyDword(Registry.LocalMachine, "HKLM", @"Software\Policies\Google\Chrome", "QuicAllowed", 0);
-            SaveAndSetPolicyDword(Registry.CurrentUser, "HKCU", @"Software\Policies\Microsoft\Edge", "QuicAllowed", 0);
-            SaveAndSetPolicyDword(Registry.LocalMachine, "HKLM", @"Software\Policies\Microsoft\Edge", "QuicAllowed", 0);
-            // Unlock browser VPN extensions (Bunny VPN, Urban VPN, etc.) by removing legacy ProxyMode="system" locks.
+            // Colexit v16.0 QuantumWave unlocks native HTTP/3 (QUIC) across browsers by clearing legacy QuicAllowed=0
+            // and legacy ProxyMode="system" locks (which also unblocks browser VPN extensions like Bunny/Urban VPN).
+            CleanupStaleQuicDisabledPolicy(Registry.CurrentUser, @"Software\Policies\YandexBrowser");
+            CleanupStaleQuicDisabledPolicy(Registry.LocalMachine, @"Software\Policies\YandexBrowser");
+            CleanupStaleQuicDisabledPolicy(Registry.LocalMachine, @"Software\WOW6432Node\Policies\YandexBrowser");
+            CleanupStaleQuicDisabledPolicy(Registry.CurrentUser, @"Software\Policies\Google\Chrome");
+            CleanupStaleQuicDisabledPolicy(Registry.LocalMachine, @"Software\Policies\Google\Chrome");
+            CleanupStaleQuicDisabledPolicy(Registry.CurrentUser, @"Software\Policies\Microsoft\Edge");
+            CleanupStaleQuicDisabledPolicy(Registry.LocalMachine, @"Software\Policies\Microsoft\Edge");
             CleanupStaleSystemProxyModePolicy(Registry.CurrentUser, @"Software\Policies\YandexBrowser");
             CleanupStaleSystemProxyModePolicy(Registry.LocalMachine, @"Software\Policies\YandexBrowser");
             CleanupStaleSystemProxyModePolicy(Registry.LocalMachine, @"Software\WOW6432Node\Policies\YandexBrowser");
@@ -185,7 +249,7 @@ namespace NetPulse.V6
             CleanupStaleSystemProxyModePolicy(Registry.LocalMachine, @"Software\Policies\Google\Chrome");
             CleanupStaleSystemProxyModePolicy(Registry.CurrentUser, @"Software\Policies\Microsoft\Edge");
             CleanupStaleSystemProxyModePolicy(Registry.LocalMachine, @"Software\Policies\Microsoft\Edge");
-            IsBrowserGuardApplied = bg1;
+            IsBrowserGuardApplied = true;
 
             PersistBackup();
             _applied = true;
@@ -515,7 +579,8 @@ namespace NetPulse.V6
         {
             var report = new CoexistenceReport();
             var runningProcs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            int selfPid = Process.GetCurrentProcess().Id;
+            int selfPid;
+            using (var cur = Process.GetCurrentProcess()) selfPid = cur.Id;
 
             try
             {
@@ -644,6 +709,25 @@ namespace NetPulse.V6
                     });
                     key.SetValue(name, newVal, RegistryValueKind.DWord);
                     return true;
+                }
+            }
+            catch { return false; }
+        }
+
+        internal static bool CleanupStaleQuicDisabledPolicy(RegistryKey root, string path)
+        {
+            try
+            {
+                using (var key = root.OpenSubKey(path, true))
+                {
+                    if (key == null) return false;
+                    object val = key.GetValue("QuicAllowed");
+                    if (val is int && (int)val == 0)
+                    {
+                        key.DeleteValue("QuicAllowed", false);
+                        return true;
+                    }
+                    return false;
                 }
             }
             catch { return false; }
@@ -1063,6 +1147,14 @@ namespace NetPulse.V6
             }
         }
 
+        private static bool IsActiveBrowserProxyMode(string mode)
+        {
+            if (string.IsNullOrEmpty(mode)) return false;
+            return mode.Equals("fixed_servers", StringComparison.OrdinalIgnoreCase) ||
+                   mode.Equals("pac_script", StringComparison.OrdinalIgnoreCase) ||
+                   mode.Equals("auto_detect", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static void InspectBrowserProxyExtensions(
             string browserName, string json, Regex modeRx, Regex manifestNameRx, Regex fallbackNameRx, List<string> results)
         {
@@ -1086,19 +1178,30 @@ namespace NetPulse.V6
 
                 bool isDisabled = ExtDisableReasonsNonEmptyRx.IsMatch(extObj) ||
                                   Regex.IsMatch(extObj, "\"state\"\\s*:\\s*0\\b");
-                bool holdsProxyPref = !isDisabled &&
-                                      extObj.IndexOf("\"preferences\"", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                                      ExtModeRx.IsMatch(extObj);
+                bool holdsProxyPref = false;
+                if (!isDisabled && extObj.IndexOf("\"preferences\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    MatchCollection prefMatches = ExtModeRx.Matches(extObj);
+                    for (int mIdx = 0; mIdx < prefMatches.Count; mIdx++)
+                    {
+                        if (IsActiveBrowserProxyMode(prefMatches[mIdx].Groups["m"].Value))
+                        {
+                            holdsProxyPref = true;
+                            break;
+                        }
+                    }
+                }
 
                 bool added = false;
-                if (extObj.IndexOf("\"proxy\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (!isDisabled && extObj.IndexOf("\"proxy\"", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     Match mm = modeRx.Match(extObj);
                     if (mm.Success)
                     {
                         string mode = mm.Groups["m"].Value;
-                        if (!mode.Equals("direct", StringComparison.OrdinalIgnoreCase) &&
-                            !mode.Equals("system", StringComparison.OrdinalIgnoreCase))
+                        if (IsActiveBrowserProxyMode(mode) ||
+                            (!mode.Equals("direct", StringComparison.OrdinalIgnoreCase) &&
+                             !mode.Equals("system", StringComparison.OrdinalIgnoreCase)))
                         {
                             string extName = ExtractExtName(extObj, manifestNameRx, fallbackNameRx);
                             string label = browserName + ": " +

@@ -22,9 +22,9 @@ namespace NetPulse.V6
         private const int TargetWarmPerDc = 3;
         private const int TargetWarmMediaPerDc = 2;
         private const int MaxPoolSize = 16;
-        private const int PoolMaxAgeMs = 45000;
+        private const int PoolMaxAgeMs = 25000;
         private const int PoolMaintIntervalMs = 5000;
-        private const int PooledZeroReplyTimeoutMs = 950;
+        private const int PooledZeroReplyTimeoutMs = 450;
         private const int DirectZeroReplyTimeoutMs = 8000;
         private const int StreamBufBytes = 32768;
         private const int MaxConcurrentDials = 64;
@@ -95,6 +95,7 @@ namespace NetPulse.V6
         private long _activePipes;
         private long _natFlows;
         private int _poolRrCursor = -1;
+        private int _poolMaintRunning;
         private volatile bool _running;
         private volatile bool _proxyEnabled = true;
         private volatile bool _vpnSymbiosisPaused;
@@ -387,6 +388,7 @@ namespace NetPulse.V6
                     NetworkStream ns = client.GetStream();
                     string header;
                     using (var hdrCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    using (hdrCts.Token.Register(() => { try { client.Close(); } catch { } }))
                     {
                         hdrCts.CancelAfter(10000);
                         header = await ReadHeaderBlockAsync(ns, 8192, hdrCts.Token).ConfigureAwait(false);
@@ -534,6 +536,7 @@ namespace NetPulse.V6
                     string host;
                     int port;
                     using (var hdrCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    using (hdrCts.Token.Register(() => { try { client.Close(); } catch { } }))
                     {
                         hdrCts.CancelAfter(10000);
                         CancellationToken hct = hdrCts.Token;
@@ -1948,44 +1951,52 @@ namespace NetPulse.V6
         private void MaintainPoolAsync()
         {
             if (!_running || !_proxyEnabled || _cts == null || _cts.IsCancellationRequested) return;
-            if (!_natByKey.IsEmpty)
+            if (Interlocked.CompareExchange(ref _poolMaintRunning, 1, 0) != 0) return;
+            try
             {
-                long staleCutoff = DateTime.UtcNow.Ticks - TimeSpan.FromMinutes(60).Ticks;
-                foreach (var kv in _natByKey)
+                if (!_natByKey.IsEmpty)
                 {
-                    if (kv.Value != null && kv.Value.CreatedTicks < staleCutoff)
-                    { NatTarget ig; _natByKey.TryRemove(kv.Key, out ig); }
+                    long staleCutoff = DateTime.UtcNow.Ticks - TimeSpan.FromMinutes(60).Ticks;
+                    foreach (var kv in _natByKey)
+                    {
+                        if (kv.Value != null && kv.Value.CreatedTicks < staleCutoff)
+                        { NatTarget ig; _natByKey.TryRemove(kv.Key, out ig); }
+                    }
                 }
-            }
-            if (_vpnSymbiosisPaused) return;
-            CancellationToken ct = _cts.Token;
-            for (int dc = 1; dc <= 5; dc++)
-            {
-                PrunePool(_dcPools[dc]);
-                PrunePool(_dcMediaPools[dc]);
-            }
+                if (_vpnSymbiosisPaused) return;
+                CancellationToken ct = _cts.Token;
+                for (int dc = 1; dc <= 5; dc++)
+                {
+                    PrunePool(_dcPools[dc]);
+                    PrunePool(_dcMediaPools[dc]);
+                }
 
-            // Round-robin starting bucket so DC2/DC4 chat & media share refill permits fairly under congestion.
-            int[] dcs = { 2, 4, 2, 4 };
-            bool[] medias = { false, false, true, true };
-            int[] targets = { TargetWarmPerDc, TargetWarmPerDc, TargetWarmMediaPerDc, TargetWarmMediaPerDc };
-            int start = (Interlocked.Increment(ref _poolRrCursor) & 0x7FFFFFFF) % 4;
-            bool progressed = true;
-            while (progressed && (PoolReady + TotalInFlight()) < MaxPoolSize && !ct.IsCancellationRequested && !_vpnSymbiosisPaused)
-            {
-                progressed = false;
-                for (int i = 0; i < 4; i++)
+                // Round-robin starting bucket so DC2/DC4 chat & media share refill permits fairly under congestion.
+                int[] dcs = { 2, 4, 2, 4 };
+                bool[] medias = { false, false, true, true };
+                int[] targets = { TargetWarmPerDc, TargetWarmPerDc, TargetWarmMediaPerDc, TargetWarmMediaPerDc };
+                int start = (Interlocked.Increment(ref _poolRrCursor) & 0x7FFFFFFF) % 4;
+                bool progressed = true;
+                while (progressed && (PoolReady + TotalInFlight()) < MaxPoolSize && !ct.IsCancellationRequested && !_vpnSymbiosisPaused)
                 {
-                    if ((PoolReady + TotalInFlight()) >= MaxPoolSize) break;
-                    int slot = (start + i) % 4;
-                    int dc = dcs[slot];
-                    bool isMed = medias[slot];
-                    int cur = isMed
-                        ? (_dcMediaPools[dc].Count + Volatile.Read(ref _inFlightMediaByDc[dc]))
-                        : (_dcPools[dc].Count + Volatile.Read(ref _inFlightByDc[dc]));
-                    if (cur < targets[slot] && TryReplenishOne(dc, isMed, ct))
-                        progressed = true;
+                    progressed = false;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        if ((PoolReady + TotalInFlight()) >= MaxPoolSize) break;
+                        int slot = (start + i) % 4;
+                        int dc = dcs[slot];
+                        bool isMed = medias[slot];
+                        int cur = isMed
+                            ? (_dcMediaPools[dc].Count + Volatile.Read(ref _inFlightMediaByDc[dc]))
+                            : (_dcPools[dc].Count + Volatile.Read(ref _inFlightByDc[dc]));
+                        if (cur < targets[slot] && TryReplenishOne(dc, isMed, ct))
+                            progressed = true;
+                    }
                 }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _poolMaintRunning, 0);
             }
         }
 
@@ -2022,7 +2033,7 @@ namespace NetPulse.V6
                     dialedOk = true;
                     Interlocked.Exchange(ref _poolFailStreak[bIdx], 0);
                     Interlocked.Exchange(ref _poolRetryAfterSw[bIdx], 0);
-                    if (!_running || !_proxyEnabled || ct.IsCancellationRequested || PoolReady >= MaxPoolSize)
+                    if (!_running || !_proxyEnabled || _vpnSymbiosisPaused || ct.IsCancellationRequested || PoolReady >= MaxPoolSize)
                     {
                         DisposeWs(ws);
                         return;
@@ -2034,10 +2045,12 @@ namespace NetPulse.V6
                     Interlocked.Decrement(ref flightArr[dcId]);
                     _dialGate.Release();
                     _bgPoolDialGate.Release();
+                    int bucketTarget = isMedia ? TargetWarmMediaPerDc : TargetWarmPerDc;
                     if (dialedOk && _running && _proxyEnabled && !_vpnSymbiosisPaused && !ct.IsCancellationRequested &&
-                        (PoolReady + TotalInFlight()) < MaxPoolSize)
+                        (dcId == 2 || dcId == 4) &&
+                        (targetPool.Count + Volatile.Read(ref flightArr[dcId])) < bucketTarget)
                     {
-                        MaintainPoolAsync();
+                        TryReplenishOne(dcId, isMedia, ct);
                     }
                 }
             });
@@ -2276,36 +2289,49 @@ namespace NetPulse.V6
         {
             if (cert == null) return false;
             if ((errors & ~SslPolicyErrors.RemoteCertificateNameMismatch) != SslPolicyErrors.None) return false;
-            var c2 = cert as X509Certificate2 ?? new X509Certificate2(cert);
+            X509Certificate2 owned = null;
+            var c2 = cert as X509Certificate2;
+            if (c2 == null)
+            {
+                owned = new X509Certificate2(cert);
+                c2 = owned;
+            }
             try
             {
-                string dnsName = c2.GetNameInfo(X509NameType.DnsName, false);
-                if (IsAllowedTelegramHost(dnsName)) return true;
-            }
-            catch { }
-
-            foreach (X509Extension ext in c2.Extensions)
-            {
-                if (ext.Oid != null && ext.Oid.Value == "2.5.29.17" && ext.RawData != null)
+                try
                 {
-                    byte[] raw = ext.RawData;
-                    for (int i = 0; i + 2 <= raw.Length; i++)
+                    string dnsName = c2.GetNameInfo(X509NameType.DnsName, false);
+                    if (IsAllowedTelegramHost(dnsName)) return true;
+                }
+                catch { }
+
+                foreach (X509Extension ext in c2.Extensions)
+                {
+                    if (ext.Oid != null && ext.Oid.Value == "2.5.29.17" && ext.RawData != null)
                     {
-                        // ASN.1 GeneralName dNSName [2] IMPLICIT IA5String (tag 0x82)
-                        if (raw[i] == 0x82)
+                        byte[] raw = ext.RawData;
+                        for (int i = 0; i + 2 <= raw.Length; i++)
                         {
-                            int len = raw[i + 1];
-                            if (len > 0 && len < 128 && i + 2 + len <= raw.Length)
+                            // ASN.1 GeneralName dNSName [2] IMPLICIT IA5String (tag 0x82)
+                            if (raw[i] == 0x82)
                             {
-                                string san = Encoding.ASCII.GetString(raw, i + 2, len);
-                                if (IsAllowedTelegramHost(san)) return true;
-                                i += 1 + len;
+                                int len = raw[i + 1];
+                                if (len > 0 && len < 128 && i + 2 + len <= raw.Length)
+                                {
+                                    string san = Encoding.ASCII.GetString(raw, i + 2, len);
+                                    if (IsAllowedTelegramHost(san)) return true;
+                                    i += 1 + len;
+                                }
                             }
                         }
                     }
                 }
+                return false;
             }
-            return false;
+            finally
+            {
+                if (owned != null) { try { owned.Dispose(); } catch { } }
+            }
         }
 
         private static async Task SpliceAsync(Stream a, Stream b, CancellationToken ct)
@@ -2395,14 +2421,19 @@ namespace NetPulse.V6
             while (stack.TryPop(out ws)) DisposeWs(ws);
         }
 
+        internal static bool IsSocketAliveForTest(Socket s)
+        {
+            return IsAlive(s);
+        }
+
         private static bool IsAlive(Socket s)
         {
             if (s == null) return false;
             try
             {
                 return s.Connected &&
-                       !(s.Poll(0, SelectMode.SelectRead) && s.Available == 0) &&
-                       !s.Poll(0, SelectMode.SelectError);
+                       !s.Poll(0, SelectMode.SelectError) &&
+                       !s.Poll(0, SelectMode.SelectRead);
             }
             catch { return false; }
         }

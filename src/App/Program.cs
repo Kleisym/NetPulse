@@ -30,8 +30,8 @@ namespace NetPulse.V6
     {
         private const string SingleInstanceMutexName = @"Global\NetPulseV7SingleInstance";
         private const string FocusEventName = @"Global\NetPulseV7FocusEvent";
-        private const string AppVersion = "14.5.0.0";
-        private const string EngineTag = "Colexit v14.5 · HyperFlow";
+        private const string AppVersion = "18.1.0.0";
+        private const string EngineTag = "Colexit v18.1 · OmniWave";
         private const int AttachParentProcess = -1;
 
         private static readonly string AppDataDir = Path.Combine(
@@ -69,6 +69,7 @@ namespace NetPulse.V6
         private static int _initialTab;
         private static int _conflictPaused;
         private static int _conflictTicks;
+        private static int _coexistGuardRunning;
         private static int _coexScanRunning;
         private static volatile bool _browserRestartHint = true;
         private static volatile bool _browserRestartLatchedOff;
@@ -86,7 +87,7 @@ namespace NetPulse.V6
         {
             try
             {
-                int minT = Math.Max(256, Environment.ProcessorCount * 32);
+                int minT = Math.Max(32, Math.Min(64, Environment.ProcessorCount * 4));
                 ThreadPool.SetMinThreads(minT, minT);
                 ServicePointManager.DefaultConnectionLimit = 1024;
                 ServicePointManager.Expect100Continue = false;
@@ -145,8 +146,9 @@ namespace NetPulse.V6
                 IpUtil.SetCustomDomainRules(_config.CustomBypassDomains, _config.CustomExcludeDomains);
 
                 try { _config.AutoStart = NetTuner.IsWindowsAutoStartEnabled(); } catch { }
+                NetTuner.EnableHighResTimers();
 
-                RingLog.AppendStartupLog("Starting NetPulse v14.5 Colexit HyperFlow (" + AppVersion + ", pid=" + Process.GetCurrentProcess().Id +
+                RingLog.AppendStartupLog("Starting NetPulse v18.1 Colexit OmniWave (" + AppVersion + ", pid=" + Process.GetCurrentProcess().Id +
                     ", mode=" + _config.Mode + ", min=" + _config.StartMinimized + ")");
 
                 _bandit = new StrategyBandit();
@@ -175,8 +177,8 @@ namespace NetPulse.V6
                 StartFocusListener();
                 StartServices();
 
-                // Background coexistence scan (45s) and conflict auto-mutex guard (2.5s) off the UI thread.
-                _coexistGuardTimer = new System.Threading.Timer(_ => CoexistenceGuardTick(), null, 1200, 2500);
+                // Background coexistence scan (45s) and conflict auto-mutex guard (5s) off the UI thread.
+                _coexistGuardTimer = new System.Threading.Timer(_ => CoexistenceGuardTick(), null, 1200, 5000);
                 _coexScanTimer = new System.Threading.Timer(_ => CoexistenceScanTick(), null, 2000, 45000);
 
                 Application.EnableVisualStyles();
@@ -345,14 +347,16 @@ namespace NetPulse.V6
 
         private static void StartServices()
         {
+            NetTuner.EnableHighResTimers();
             if (_config.EnableNetBoost)
             {
                 try { _tuner.Apply(); } catch (Exception ex) { RingLog.Info("NetBoost: " + ex.Message); }
             }
             try { DecoyRings.WarmSync(8, 4); } catch { }
+            IspTopology topo = null;
             try
             {
-                var topo = _bandit.DetectTopology(false);
+                topo = _bandit.DetectTopology(false);
                 if (topo != null && !string.IsNullOrEmpty(topo.LocalIp))
                 {
                     uint ip = IpUtil.ParseIpv4Be(topo.LocalIp);
@@ -371,6 +375,7 @@ namespace NetPulse.V6
             {
                 try { _ggcRacer.Start(); } catch (Exception ex) { RingLog.Info("GgcPhantomRacer: " + ex.Message); }
             }
+            try { if (_kernel != null) _kernel.SeedLocalGgcIps(topo != null ? topo.LocalGgcIps : null); } catch { }
             try { _running = _kernel.Start(); } catch (Exception ex) { _running = false; RingLog.Info("KernelEngine: " + ex.Message); }
 
             try { _dns.PreWarmTldsAsync(); } catch { }
@@ -405,7 +410,7 @@ namespace NetPulse.V6
                 }
             }
 
-            RingLog.Info(string.Format("Colexit v14.5 · HyperFlow {0} · Единый прозрачный режим (без прокси)",
+            RingLog.Info(string.Format("Colexit v18.1 · OmniWave {0} · Единый прозрачный режим (без прокси)",
                 _running ? "активен" : "ожидание"));
         }
 
@@ -428,7 +433,7 @@ namespace NetPulse.V6
                         _conflictPaused = 1;
                         _kernel.SetL4Paused(true);
                     }
-                    RingLog.Info(_running ? "Защита включена (Colexit v14.5 · HyperFlow)" : "Запуск ядра не удался");
+                    RingLog.Info(_running ? "Защита включена (Colexit v18.1 · OmniWave)" : "Запуск ядра не удался");
                 }
                 else
                 {
@@ -447,7 +452,7 @@ namespace NetPulse.V6
             _config.Mode = BypassMode.Auto;
             try { _kernel.UpdateMode(BypassMode.Auto); } catch { }
             SaveConfig(_config);
-            RingLog.Info("Единый авто-режим Colexit v14.5 · HyperFlow активен");
+            RingLog.Info("Единый авто-режим Colexit v18.1 · OmniWave активен");
         }
 
         private static void SetNetBoost(bool enabled)
@@ -495,6 +500,9 @@ namespace NetPulse.V6
         private static void ResetCaches()
         {
             try { _dns.ClearCache(); } catch { }
+            try { _dns.PreWarmTldsAsync(); } catch { }
+            try { _dns.PreWarmServiceZonesAsync(); } catch { }
+            try { _dns.DetectPublicIspPrefixAsync(); } catch { }
             try { _bandit.ResetCache(); } catch { }
             try { _bandit.DetectTopology(true); } catch { }
             int swRemoved, swLocked;
@@ -506,7 +514,8 @@ namespace NetPulse.V6
 
         private static int CountOtherNetpulses()
         {
-            int selfPid = Process.GetCurrentProcess().Id;
+            int selfPid;
+            using (var cur = Process.GetCurrentProcess()) selfPid = cur.Id;
             int count = 0;
             DateTime nowUtc = DateTime.UtcNow;
             Process[] all;
@@ -537,6 +546,7 @@ namespace NetPulse.V6
         private static void CoexistenceGuardTick()
         {
             if (Volatile.Read(ref _shutdownDone) != 0) return;
+            if (Interlocked.CompareExchange(ref _coexistGuardRunning, 1, 0) != 0) return;
             try
             {
                 int others = CountOtherNetpulses();
@@ -556,6 +566,7 @@ namespace NetPulse.V6
                 }
             }
             catch { }
+            finally { Interlocked.Exchange(ref _coexistGuardRunning, 0); }
         }
 
         private static void CoexistenceScanTick()
@@ -588,7 +599,8 @@ namespace NetPulse.V6
 
         private static int CloseOtherNetpulses()
         {
-            int selfPid = Process.GetCurrentProcess().Id;
+            int selfPid;
+            using (var cur = Process.GetCurrentProcess()) selfPid = cur.Id;
             var list = new List<Process>();
             Process[] all;
             try { all = Process.GetProcesses(); } catch { return 0; }
@@ -626,7 +638,7 @@ namespace NetPulse.V6
             CoexistenceScanTick();
             if (count > 0)
             {
-                RingLog.Info("Закрыто других экземпляров NetPulse: " + count + " — трафик на v14.5");
+                RingLog.Info("Закрыто других экземпляров NetPulse: " + count + " — трафик на v18.1");
                 TriggerProbesAsync(false);
             }
             return count;
@@ -821,6 +833,7 @@ namespace NetPulse.V6
                 try { if (_ggcRacer != null) _ggcRacer.Stop(); } catch { }
                 try { if (_tgBridge != null) _tgBridge.Stop(); } catch { }
                 try { if (_tuner != null) _tuner.Restore(); } catch { }
+                NetTuner.DisableHighResTimers();
                 try { if (_bandit != null) _bandit.Save(); } catch { }
                 try { if (_config != null) SaveConfig(_config); } catch { }
                 try { if (_kernel != null) _kernel.Dispose(); } catch { }
@@ -858,7 +871,7 @@ namespace NetPulse.V6
                 }
                 catch { }
             }
-            Console.Error.WriteLine("Status unavailable (NetPulse v14.5 not running)");
+            Console.Error.WriteLine("Status unavailable (NetPulse v18.1 not running)");
             return 1;
         }
 

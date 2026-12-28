@@ -591,6 +591,73 @@ namespace NetPulse.V6
         }
 
         /// <summary>
+        /// Locates exact TLS server_name extension body, hostname, SLD start, and end offsets inside
+        /// a full (or reassembled PQ) TLS ClientHello record for Colexit ChronoWave 7-cut reverse shredding.
+        /// </summary>
+        public static bool TryFindTlsSniCutPoints(
+            byte[] buf, int off, int len,
+            out int sniExtRel, out int hostRel, out int sldRel, out int endHostRel, out string sni)
+        {
+            sniExtRel = -1;
+            hostRel = -1;
+            sldRel = -1;
+            endHostRel = -1;
+            sni = null;
+
+            if (buf == null || off < 0 || len < 44 || off + len > buf.Length) return false;
+            if (buf[off] != 0x16 || buf[off + 1] != 0x03 || buf[off + 5] != 0x01) return false;
+
+            int end = off + len;
+            int p = off + 5 + 4 + 2 + 32; // record(5) + hs(4) + version(2) + random(32)
+            if (p >= end) return false;
+            int sidLen = buf[p++];
+            if (sidLen > 32 || p + sidLen + 2 > end) return false;
+            p += sidLen;
+            int csLen = IpUtil.ToUInt16Be(buf, p);
+            p += 2 + csLen;
+            if (p + 1 > end) return false;
+            int compLen = buf[p++];
+            p += compLen;
+            if (p + 2 > end) return false;
+            int extTotal = IpUtil.ToUInt16Be(buf, p);
+            p += 2;
+            int extEnd = Math.Min(end, p + extTotal);
+            while (p + 4 <= extEnd)
+            {
+                ushort extType = IpUtil.ToUInt16Be(buf, p);
+                int extLen = IpUtil.ToUInt16Be(buf, p + 2);
+                int body = p + 4;
+                if (extType == 0x0000 && extLen >= 5 && body + extLen <= extEnd)
+                {
+                    int hostLen = IpUtil.ToUInt16Be(buf, body + 3);
+                    int hRel = (body - off) + 5;
+                    int eRel = hRel + hostLen;
+                    if (hostLen >= 3 && eRel <= len)
+                    {
+                        sniExtRel = p - off;
+                        hostRel = hRel;
+                        endHostRel = eRel;
+                        sni = DecodeAsciiLower(buf, off + hRel, hostLen);
+                        int lastDot = sni.LastIndexOf('.');
+                        if (lastDot > 0)
+                        {
+                            int prevDot = sni.LastIndexOf('.', lastDot - 1);
+                            sldRel = prevDot >= 0 ? (hRel + prevDot + 1) : hRel;
+                        }
+                        else
+                        {
+                            sldRel = hRel;
+                        }
+                        return true;
+                    }
+                }
+                if (extLen < 0 || body + extLen > extEnd) break;
+                p = body + extLen;
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Secondary boundary-split SNI detector for PQ ClientHello Packet 2+:
         /// when the TLS SNI header landed near the tail of Seg 1 and only the domain suffix
         /// starts at the head of Seg 2, locates that ASCII domain span so Seg 2 still cuts the SLD.
@@ -782,6 +849,17 @@ namespace NetPulse.V6
             return ver != 0;
         }
 
+        public static bool IsQuicDecoyEcho(byte[] buf, int off, int len)
+        {
+            if (buf == null || off < 0 || len < 10 || off + len > buf.Length) return false;
+            if ((buf[off] & 0x80) == 0) return false;
+            return buf[off + 5] == 4 &&
+                   buf[off + 6] == 0xC0 &&
+                   buf[off + 7] == 0x1E &&
+                   buf[off + 8] == 0x51 &&
+                   buf[off + 9] == 0x7A;
+        }
+
         public static bool TryExtractQuicDcid(byte[] buf, int off, int len, out byte[] dcid, out byte[] scid, out uint version)
         {
             dcid = null;
@@ -877,6 +955,8 @@ namespace NetPulse.V6
         // 4-bit Shoup reduction table for GCM right-shift-by-4 modulo x^128 + x^7 + x^2 + x + 1 (0xE1).
         private static readonly ushort[] ShoupR = BuildShoupR();
 
+        public static readonly byte[] QuicDecoyMagicScid = { 0xC0, 0x1E, 0x51, 0x7A };
+
         private static readonly string[] DefaultWhitelist = { "max.ru", "vk.com", "gosuslugi.ru" };
         private static readonly byte[] FallbackTlsGoog = BuildFakeTlsClientHello("www.google.com", null);
         private static readonly byte[][] FallbackTlsWhitelist =
@@ -885,6 +965,9 @@ namespace NetPulse.V6
             BuildFakeTlsClientHello("vk.com", null),
             BuildFakeTlsClientHello("gosuslugi.ru", null)
         };
+        private static readonly byte[] StaticQuicGoogleMagicScid = BuildQuicV1InitialMagicScid("www.google.com");
+
+        public static byte[] GetStaticQuicGoogleDecoy() => StaticQuicGoogleMagicScid;
 
         [ThreadStatic] private static Random _rng;
         internal static Random Rng()
@@ -923,7 +1006,7 @@ namespace NetPulse.V6
             for (int i = off; i < end; i++) buf[i] = (byte)r.Next(256);
         }
 
-        public static void WarmSync(int tlsSlots = 8, int quicSlots = 4)
+        public static void WarmSync(int tlsSlots = 8, int quicSlots = 16)
         {
             for (int i = 0; i < tlsSlots && i < TlsGoogleCap; i++)
             {
@@ -944,6 +1027,15 @@ namespace NetPulse.V6
                         Interlocked.Increment(ref _tlsWlCount);
                 }
             }
+            for (int i = 0; i < quicSlots && i < QuicGoogleCap; i++)
+            {
+                if (Volatile.Read(ref _quicGoogle[i]) == null)
+                {
+                    byte[] pkt = BuildQuicV1InitialMagicScid("www.google.com");
+                    if (Interlocked.CompareExchange(ref _quicGoogle[i], pkt, null) == null)
+                        Interlocked.Increment(ref _qGoogCount);
+                }
+            }
             WarmAsync();
         }
 
@@ -951,6 +1043,7 @@ namespace NetPulse.V6
         {
             ScheduleTlsGoogleRefill();
             ScheduleTlsWhitelistRefill();
+            ScheduleQuicGoogleRefill();
         }
 
         private static void ScheduleTlsGoogleRefill()
@@ -1031,7 +1124,7 @@ namespace NetPulse.V6
                     {
                         if (Volatile.Read(ref _quicGoogle[i]) == null)
                         {
-                            byte[] pkt = BuildQuicV1Initial("www.google.com");
+                            byte[] pkt = BuildQuicV1InitialMagicScid("www.google.com");
                             if (Interlocked.CompareExchange(ref _quicGoogle[i], pkt, null) == null)
                                 Interlocked.Increment(ref _qGoogCount);
                         }
@@ -1145,7 +1238,7 @@ namespace NetPulse.V6
                 }
             }
             ScheduleQuicGoogleRefill();
-            return BuildQuicV1Initial("www.google.com");
+            return BuildQuicV1InitialMagicScid("www.google.com");
         }
 
         private static void ApplyDupSid(byte[] ch, byte[] dupSid)
@@ -1167,7 +1260,7 @@ namespace NetPulse.V6
             return rec;
         }
 
-        private static byte[] BuildTlsHandshakeClientHello(string host, byte[] dupSid, bool isQuic)
+        private static byte[] BuildTlsHandshakeClientHello(string host, byte[] dupSid, bool isQuic, byte[] quicScid = null)
         {
             byte[] hostBytes = Encoding.ASCII.GetBytes(host);
             byte[] rnd = new byte[32];
@@ -1179,8 +1272,9 @@ namespace NetPulse.V6
                 else FillRandom(sid, 0, 32);
             }
 
-            using (var exts = new MemoryStream(256))
+            using (var exts = new MemoryStream(512))
             {
+                if (!isQuic) WriteExt(exts, 0x0A0A, ms => { });
                 WriteExt(exts, 0x0000, ms =>
                 {
                     WriteU16(ms, 3 + hostBytes.Length);
@@ -1188,38 +1282,111 @@ namespace NetPulse.V6
                     WriteU16(ms, hostBytes.Length);
                     ms.Write(hostBytes, 0, hostBytes.Length);
                 });
+                if (!isQuic)
+                {
+                    WriteExt(exts, 0x0017, ms => { });
+                    WriteExt(exts, 0xFF01, ms => { ms.WriteByte(0); });
+                }
                 WriteExt(exts, 0x000a, ms =>
                 {
-                    WriteU16(ms, 4); WriteU16(ms, 0x001D); WriteU16(ms, 0x0017);
+                    if (isQuic)
+                    {
+                        WriteU16(ms, 4); WriteU16(ms, 0x001D); WriteU16(ms, 0x0017);
+                    }
+                    else
+                    {
+                        WriteU16(ms, 8);
+                        WriteU16(ms, 0x1A1A); WriteU16(ms, 0x001D); WriteU16(ms, 0x0017); WriteU16(ms, 0x0018);
+                    }
                 });
-                if (!isQuic) WriteExt(exts, 0x000b, ms => { ms.WriteByte(1); ms.WriteByte(0); });
+                if (!isQuic)
+                {
+                    WriteExt(exts, 0x000b, ms => { ms.WriteByte(1); ms.WriteByte(0); });
+                    WriteExt(exts, 0x0023, ms => { });
+                }
                 WriteExt(exts, 0x000d, ms =>
                 {
-                    WriteU16(ms, 8);
-                    WriteU16(ms, 0x0403); WriteU16(ms, 0x0804); WriteU16(ms, 0x0401); WriteU16(ms, 0x0503);
-                });
-                byte[] alpn = Encoding.ASCII.GetBytes(isQuic ? "h3" : "h2");
-                WriteExt(exts, 0x0010, ms =>
-                {
-                    WriteU16(ms, 1 + alpn.Length);
-                    ms.WriteByte((byte)alpn.Length);
-                    ms.Write(alpn, 0, alpn.Length);
-                });
-                WriteExt(exts, 0x002b, ms => { ms.WriteByte(2); WriteU16(ms, 0x0304); });
-                byte[] pub = new byte[32];
-                FillRandom(pub, 0, 32);
-                WriteExt(exts, 0x0033, ms =>
-                {
-                    WriteU16(ms, 36); WriteU16(ms, 0x001D); WriteU16(ms, 32);
-                    ms.Write(pub, 0, 32);
+                    if (isQuic)
+                    {
+                        WriteU16(ms, 8);
+                        WriteU16(ms, 0x0403); WriteU16(ms, 0x0804); WriteU16(ms, 0x0401); WriteU16(ms, 0x0503);
+                    }
+                    else
+                    {
+                        WriteU16(ms, 16);
+                        WriteU16(ms, 0x0403); WriteU16(ms, 0x0804); WriteU16(ms, 0x0401); WriteU16(ms, 0x0503);
+                        WriteU16(ms, 0x0805); WriteU16(ms, 0x0501); WriteU16(ms, 0x0806); WriteU16(ms, 0x0601);
+                    }
                 });
                 if (isQuic)
                 {
+                    byte[] alpn = Encoding.ASCII.GetBytes("h3");
+                    WriteExt(exts, 0x0010, ms =>
+                    {
+                        WriteU16(ms, 1 + alpn.Length);
+                        ms.WriteByte((byte)alpn.Length);
+                        ms.Write(alpn, 0, alpn.Length);
+                    });
+                    WriteExt(exts, 0x002b, ms => { ms.WriteByte(2); WriteU16(ms, 0x0304); });
+                    byte[] pub = new byte[32];
+                    FillRandom(pub, 0, 32);
+                    WriteExt(exts, 0x0033, ms =>
+                    {
+                        WriteU16(ms, 36); WriteU16(ms, 0x001D); WriteU16(ms, 32);
+                        ms.Write(pub, 0, 32);
+                    });
                     WriteExt(exts, 0x0039, ms =>
                     {
-                        ms.WriteByte(0x01); ms.WriteByte(0x01); ms.WriteByte(0x1E);
-                        ms.WriteByte(0x04); ms.WriteByte(0x02); ms.WriteByte(0x44); ms.WriteByte(0x00);
+                        // Full RFC 9000 Section 18.2 QUIC Transport Parameters
+                        WriteQuicTpVarInt(ms, 0x01, 30000);   // max_idle_timeout = 30000 ms
+                        WriteQuicTpVarInt(ms, 0x03, 1472);    // max_udp_payload_size = 1472
+                        WriteQuicTpVarInt(ms, 0x04, 1048576); // initial_max_data = 1 MB
+                        WriteQuicTpVarInt(ms, 0x05, 524288);  // initial_max_stream_data_bidi_local
+                        WriteQuicTpVarInt(ms, 0x06, 524288);  // initial_max_stream_data_bidi_remote
+                        WriteQuicTpVarInt(ms, 0x07, 524288);  // initial_max_stream_data_uni
+                        WriteQuicTpVarInt(ms, 0x08, 100);     // initial_max_streams_bidi
+                        WriteQuicTpVarInt(ms, 0x09, 100);     // initial_max_streams_uni
+                        int scidLen = quicScid != null ? quicScid.Length : 0;
+                        WriteQuicVarInt(ms, 0x0f);            // initial_source_connection_id (mandatory RFC 9000 §7.3)
+                        WriteQuicVarInt(ms, scidLen);
+                        if (scidLen > 0)
+                            ms.Write(quicScid, 0, scidLen);
                     });
+                }
+                else
+                {
+                    WriteExt(exts, 0x0010, ms =>
+                    {
+                        WriteU16(ms, 12);
+                        ms.WriteByte(2); ms.WriteByte((byte)'h'); ms.WriteByte((byte)'2');
+                        ms.WriteByte(8);
+                        byte[] h1 = Encoding.ASCII.GetBytes("http/1.1");
+                        ms.Write(h1, 0, h1.Length);
+                    });
+                    WriteExt(exts, 0x0005, ms => { ms.WriteByte(1); ms.WriteByte(0); ms.WriteByte(0); ms.WriteByte(0); ms.WriteByte(0); });
+                    WriteExt(exts, 0x002D, ms => { ms.WriteByte(1); ms.WriteByte(1); });
+                    WriteExt(exts, 0x002B, ms => { ms.WriteByte(6); WriteU16(ms, 0x1A1A); WriteU16(ms, 0x0304); WriteU16(ms, 0x0303); });
+                    WriteExt(exts, 0x001B, ms => { ms.WriteByte(2); WriteU16(ms, 0x0002); });
+                    byte[] pub = new byte[32];
+                    FillRandom(pub, 0, 32);
+                    WriteExt(exts, 0x0033, ms =>
+                    {
+                        WriteU16(ms, 41);
+                        WriteU16(ms, 0x1A1A); WriteU16(ms, 1); ms.WriteByte(0);
+                        WriteU16(ms, 0x001D); WriteU16(ms, 32);
+                        ms.Write(pub, 0, 32);
+                    });
+                    WriteExt(exts, 0xFAFA, ms => { ms.WriteByte(0); });
+                    // Pad TLS ClientHello record to 517 bytes (realistic Chrome TLS 1.3 decoy footprint).
+                    const int targetRecLen = 517;
+                    int csBytesLen = 32;
+                    int fixedLen = 5 + 4 + 2 + 32 + 1 + sid.Length + 2 + csBytesLen + 2 + 2;
+                    int padPayload = targetRecLen - fixedLen - (int)exts.Length - 4;
+                    if (padPayload > 0)
+                    {
+                        byte[] pad = new byte[padPayload];
+                        WriteExt(exts, 0x0015, ms => { ms.Write(pad, 0, pad.Length); });
+                    }
                 }
 
                 byte[] extBytes = exts.ToArray();
@@ -1229,8 +1396,19 @@ namespace NetPulse.V6
                     body.Write(rnd, 0, 32);
                     body.WriteByte((byte)sid.Length);
                     if (sid.Length > 0) body.Write(sid, 0, sid.Length);
-                    WriteU16(body, 6);
-                    WriteU16(body, 0x1301); WriteU16(body, 0x1302); WriteU16(body, 0x1303);
+                    if (isQuic)
+                    {
+                        WriteU16(body, 6);
+                        WriteU16(body, 0x1301); WriteU16(body, 0x1302); WriteU16(body, 0x1303);
+                    }
+                    else
+                    {
+                        WriteU16(body, 32);
+                        WriteU16(body, 0x1A1A); WriteU16(body, 0x1301); WriteU16(body, 0x1302); WriteU16(body, 0x1303);
+                        WriteU16(body, 0xC02B); WriteU16(body, 0xC02F); WriteU16(body, 0xC02C); WriteU16(body, 0xC030);
+                        WriteU16(body, 0xCCA9); WriteU16(body, 0xCCA8); WriteU16(body, 0xC013); WriteU16(body, 0xC014);
+                        WriteU16(body, 0x009C); WriteU16(body, 0x009D); WriteU16(body, 0x002F); WriteU16(body, 0x0035);
+                    }
                     body.WriteByte(1); body.WriteByte(0);
                     WriteU16(body, extBytes.Length);
                     body.Write(extBytes, 0, extBytes.Length);
@@ -1252,6 +1430,34 @@ namespace NetPulse.V6
             s.WriteByte((byte)(v & 0xFF));
         }
 
+        private static void WriteQuicVarInt(Stream s, int v)
+        {
+            if (v <= 0x3F)
+            {
+                s.WriteByte((byte)v);
+            }
+            else if (v <= 0x3FFF)
+            {
+                s.WriteByte((byte)(0x40 | ((v >> 8) & 0x3F)));
+                s.WriteByte((byte)(v & 0xFF));
+            }
+            else
+            {
+                s.WriteByte((byte)(0x80 | ((v >> 24) & 0x3F)));
+                s.WriteByte((byte)((v >> 16) & 0xFF));
+                s.WriteByte((byte)((v >> 8) & 0xFF));
+                s.WriteByte((byte)(v & 0xFF));
+            }
+        }
+
+        private static void WriteQuicTpVarInt(Stream s, int id, int val)
+        {
+            int vLen = val <= 0x3F ? 1 : (val <= 0x3FFF ? 2 : 4);
+            WriteQuicVarInt(s, id);
+            WriteQuicVarInt(s, vLen);
+            WriteQuicVarInt(s, val);
+        }
+
         private static void WriteExt(Stream s, ushort type, Action<MemoryStream> writeBody)
         {
             using (var inner = new MemoryStream(64))
@@ -1262,6 +1468,20 @@ namespace NetPulse.V6
                 WriteU16(s, d.Length);
                 s.Write(d, 0, d.Length);
             }
+        }
+
+        public static byte[] BuildQuicV1InitialZeroScid(string sni)
+        {
+            byte[] dcid = new byte[8];
+            FillRandom(dcid, 0, dcid.Length);
+            return BuildQuicInitialForDcid(sni, dcid, new byte[0], TlsAndQuicParser.QuicVersion1);
+        }
+
+        public static byte[] BuildQuicV1InitialMagicScid(string sni)
+        {
+            byte[] dcid = new byte[8];
+            FillRandom(dcid, 0, dcid.Length);
+            return BuildQuicInitialForDcid(sni, dcid, QuicDecoyMagicScid, TlsAndQuicParser.QuicVersion1);
         }
 
         public static byte[] BuildQuicV1Initial(string sni)
@@ -1303,31 +1523,29 @@ namespace NetPulse.V6
                 scid = scid == null ? new byte[0] : (byte[])scid.Clone();
             }
 
-            byte[] ch = BuildTlsHandshakeClientHello(string.IsNullOrWhiteSpace(sni) ? "max.ru" : sni, null, true);
+            byte[] ch = BuildTlsHandshakeClientHello(string.IsNullOrWhiteSpace(sni) ? "www.google.com" : sni, null, true, scid);
             const int totalPacketLen = 1200;
+            const int pnLen = 4;
 
-            byte[] pn = new byte[2];
-            FillRandom(pn, 0, 2);
             int hdrPrefixLen = 1 + 4 + 1 + dcid.Length + 1 + scid.Length + 1 + 2;
-            int cipherAndTagLen = totalPacketLen - hdrPrefixLen - 2;
+            int cipherAndTagLen = totalPacketLen - hdrPrefixLen - pnLen;
             int plaintextLen = cipherAndTagLen - 16;
 
             byte[] pkt = new byte[totalPacketLen];
-            // v1: Long header, fixed=1, Initial type=00, pnLen=2 -> 0xC1
-            // v2: Long header, fixed=1, Initial type=01, pnLen=2 -> 0xD1 (RFC 9369)
-            pkt[0] = isV2 ? (byte)0xD1 : (byte)0xC1;
+            // v1: Long header, fixed=1, Initial type=00, pnLen=4 (PN=0x00000000) -> 0xC3
+            // v2: Long header, fixed=1, Initial type=01, pnLen=4 (PN=0x00000000) -> 0xD3 (RFC 9369)
+            pkt[0] = isV2 ? (byte)0xD3 : (byte)0xC3;
             IpUtil.WriteUInt32Be(pkt, 1, wireVersion);
             pkt[5] = (byte)dcid.Length;
             Buffer.BlockCopy(dcid, 0, pkt, 6, dcid.Length);
             pkt[6 + dcid.Length] = (byte)scid.Length;
             if (scid.Length > 0) Buffer.BlockCopy(scid, 0, pkt, 7 + dcid.Length, scid.Length);
             pkt[7 + dcid.Length + scid.Length] = 0; // token length = 0
-            int remLenField = 2 + cipherAndTagLen;
+            int remLenField = pnLen + cipherAndTagLen;
             pkt[8 + dcid.Length + scid.Length] = (byte)(0x40 | ((remLenField >> 8) & 0x3F));
             pkt[9 + dcid.Length + scid.Length] = (byte)(remLenField & 0xFF);
             int pnOff = hdrPrefixLen;
-            pkt[pnOff] = pn[0];
-            pkt[pnOff + 1] = pn[1];
+            // PN = 0 (4 bytes 0x00000000 at pkt[pnOff .. pnOff + 3])
 
             byte[] plain = new byte[plaintextLen];
             plain[0] = 0x06; // CRYPTO frame
@@ -1347,14 +1565,13 @@ namespace NetPulse.V6
             byte[] iv = HkdfExpandLabel(clientSecret, ivLabel, 12);
             byte[] hp = HkdfExpandLabel(clientSecret, hpLabel, 16);
 
+            // Nonce = IV XOR left-padded PN (PN == 0 -> nonce == iv)
             byte[] nonce = (byte[])iv.Clone();
-            nonce[10] ^= pn[0];
-            nonce[11] ^= pn[1];
-            byte[] aad = new byte[hdrPrefixLen + 2];
+            byte[] aad = new byte[hdrPrefixLen + pnLen];
             Buffer.BlockCopy(pkt, 0, aad, 0, aad.Length);
 
             byte[] ct = Aes128GcmEncrypt(key, nonce, plain, aad);
-            Buffer.BlockCopy(ct, 0, pkt, hdrPrefixLen + 2, ct.Length);
+            Buffer.BlockCopy(ct, 0, pkt, hdrPrefixLen + pnLen, ct.Length);
 
             byte[] sample = new byte[16];
             Buffer.BlockCopy(pkt, pnOff + 4, sample, 0, 16);
@@ -1362,6 +1579,8 @@ namespace NetPulse.V6
             pkt[0] ^= (byte)(mask[0] & 0x0F);
             pkt[pnOff] ^= mask[1];
             pkt[pnOff + 1] ^= mask[2];
+            pkt[pnOff + 2] ^= mask[3];
+            pkt[pnOff + 3] ^= mask[4];
             return pkt;
         }
 
@@ -1620,9 +1839,9 @@ namespace NetPulse.V6
         private static byte[] BuildHostFakePadBytes()
         {
             byte[] b = new byte[260];
-            const string decoy = "max.ru";
+            const string decoy = "www.google.com";
             for (int i = 0; i < b.Length; i++)
-                b[i] = i < decoy.Length ? (byte)decoy[i] : (byte)'a';
+                b[i] = (byte)decoy[i % decoy.Length];
             return b;
         }
 
@@ -1666,9 +1885,11 @@ namespace NetPulse.V6
                 BuildTcpTlsDesyncBatch(raw, total, pkt, TcpStrategyId.SeqOvlMicroDisorder, 9, sni, pkt.PayloadOffset + sniOff, sniLen, null, dummyBatch, dummyAddrs, ref baseAddr, out tb);
                 BuildTcpTlsDesyncBatch(raw, total, pkt, TcpStrategyId.ColexitBadSumDisorder, 9, sni, pkt.PayloadOffset + sniOff, sniLen, null, dummyBatch, dummyAddrs, ref baseAddr, out tb);
                 BuildTcpTlsDesyncBatch(raw, total, pkt, TcpStrategyId.ColexitCleanDisorder, 9, sni, pkt.PayloadOffset + sniOff, sniLen, null, dummyBatch, dummyAddrs, ref baseAddr, out tb);
+                BuildTcpTlsDesyncBatch(raw, total, pkt, TcpStrategyId.ColexitFakeBadSeqDisorder, 9, sni, pkt.PayloadOffset + sniOff, sniLen, null, dummyBatch, dummyAddrs, ref baseAddr, out tb);
                 BuildTcpContinuationDesyncBatch(raw, total, pkt, TcpStrategyId.HostFakeSplitBadAck, 9, sni, -1, 0, dummyBatch, dummyAddrs, ref baseAddr, out tb);
                 BuildTcpContinuationDesyncBatch(raw, total, pkt, TcpStrategyId.ColexitBadSumDisorder, 9, sni, -1, 0, dummyBatch, dummyAddrs, ref baseAddr, out tb);
                 BuildTcpContinuationDesyncBatch(raw, total, pkt, TcpStrategyId.ColexitCleanDisorder, 9, sni, -1, 0, dummyBatch, dummyAddrs, ref baseAddr, out tb);
+                BuildTcpContinuationDesyncBatch(raw, total, pkt, TcpStrategyId.ColexitFakeBadSeqDisorder, 9, sni, -1, 0, dummyBatch, dummyAddrs, ref baseAddr, out tb);
             }
             byte[] quicDummy = new byte[48];
             quicDummy[0] = 0x45; IpUtil.WriteUInt16Be(quicDummy, 2, 48); quicDummy[8] = 128; quicDummy[9] = 17;
@@ -1739,9 +1960,9 @@ namespace NetPulse.V6
                             ok = WriteRangeChunkedBatch(raw, pkt, sniCut, plen, plen, true, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
                         break;
                     }
-                    // PQ Seg 1 (sniRel < 0): zero-alloc max.ru bad-ack decoy + in-order 2-way split matching EmitHostFakeSplitBadAck.
-                    int fl = Math.Min(MaxRuDecoyTemplate.Length, MaxSegPayload);
-                    ok = WriteTcpPktBatch(raw, pkt, MaxRuDecoyTemplate, 0, fl, seq, badAck,
+                    // PQ Seg 1 (sniRel < 0): zero-alloc www.google.com bad-ack decoy (max.ru is dropped by TSPU) + in-order 2-way split matching EmitHostFakeSplitBadAck.
+                    int fl = Math.Min(SeqOvlGoogleTemplate.Length, MaxSegPayload);
+                    ok = WriteTcpPktBatch(raw, pkt, SeqOvlGoogleTemplate, 0, fl, seq, badAck,
                         (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh), fullTtl, step++, 0, false, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl, true);
                     if (ok)
                     {
@@ -1812,6 +2033,16 @@ namespace NetPulse.V6
                 case TcpStrategyId.ColexitCleanDisorder:
                 {
                     ok = WriteReverse1MidSldSplitBatch(raw, pkt, plen, midSld, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                    break;
+                }
+                case TcpStrategyId.ColexitFakeBadSeqDisorder:
+                {
+                    int fl = Math.Min(SeqOvlGoogleTemplate.Length, MaxSegPayload);
+                    ok = WriteTcpPktBatch(raw, pkt, SeqOvlGoogleTemplate, 0, fl, unchecked(pkt.TcpSeq - 10000u), pkt.TcpAck,
+                        (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh), fullTtl, step++, 0, false, overrideTcpWindow,
+                        outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl, true);
+                    if (ok)
+                        ok = WriteReverse1MidSldSplitBatch(raw, pkt, plen, midSld, fullTtl, ref step, overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
                     break;
                 }
                 case TcpStrategyId.MultiDisorder6:
@@ -2033,8 +2264,8 @@ namespace NetPulse.V6
                     }
                     else
                     {
-                        int fl = Math.Min(MaxRuDecoyTemplate.Length, MaxSegPayload);
-                        ok = WriteTcpPktBatch(raw, pkt, MaxRuDecoyTemplate, 0, fl, seq, badAck,
+                        int fl = Math.Min(SeqOvlGoogleTemplate.Length, MaxSegPayload);
+                        ok = WriteTcpPktBatch(raw, pkt, SeqOvlGoogleTemplate, 0, fl, seq, badAck,
                             (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh), fullTtl, step++, 0, false, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl, true);
                         if (ok)
                         {
@@ -2086,8 +2317,20 @@ namespace NetPulse.V6
                     break;
                 }
                 case TcpStrategyId.ColexitCleanDisorder:
+                case TcpStrategyId.ColexitChronoWave:
+                case TcpStrategyId.ColexitDualWave:
                     ok = WriteReverse1MidSldSplitBatch(raw, pkt, plen, midSld, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
                     break;
+                case TcpStrategyId.ColexitFakeBadSeqDisorder:
+                {
+                    int fl = Math.Min(SeqOvlGoogleTemplate.Length, MaxSegPayload);
+                    ok = WriteTcpPktBatch(raw, pkt, SeqOvlGoogleTemplate, 0, fl, unchecked(pkt.TcpSeq - 66000u), pkt.TcpAck,
+                        (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh), fullTtl, step++, 0, false, 0,
+                        outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl, true);
+                    if (ok)
+                        ok = WriteReverse1MidSldSplitBatch(raw, pkt, plen, midSld, fullTtl, ref step, 0, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl);
+                    break;
+                }
                 case TcpStrategyId.MultiDisorder6:
                 {
                     EnsureCutArrays();
@@ -2374,6 +2617,25 @@ namespace NetPulse.V6
                     return list;
                 }
 
+                case TcpStrategyId.ColexitChronoWave:
+                {
+                    int b0Idx;
+                    return BuildChronoWave(raw, rawLen, pkt, raw, pkt.PayloadOffset, pkt.PayloadLen, false, false, out b0Idx);
+                }
+
+                case TcpStrategyId.ColexitDualWave:
+                {
+                    int b0Idx;
+                    return BuildDualWave(raw, rawLen, pkt, raw, pkt.PayloadOffset, pkt.PayloadLen, out b0Idx);
+                }
+
+                case TcpStrategyId.ColexitFakeBadSeqDisorder:
+                {
+                    EmitBadSeqGoogleFake(raw, pkt, unchecked(seq - 10000u), ack, (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh), fullTtl, ref step, list);
+                    EmitReverse1MidSldSplit(raw, pkt, plen, midSld, fullTtl, ref step, list, overrideTcpWindow);
+                    return list;
+                }
+
                 case TcpStrategyId.MultiDisorder6:
                 {
                     EmitMultiDisorder6(raw, pkt, plen, sniRel, subMid, midSld, lastDotRel, fullTtl, ref step, list, overrideTcpWindow);
@@ -2496,6 +2758,13 @@ namespace NetPulse.V6
                     return list;
 
                 case TcpStrategyId.ColexitCleanDisorder:
+                case TcpStrategyId.ColexitChronoWave:
+                case TcpStrategyId.ColexitDualWave:
+                    EmitReverse1MidSldSplit(raw, pkt, plen, midSld, fullTtl, ref step, list);
+                    return list;
+
+                case TcpStrategyId.ColexitFakeBadSeqDisorder:
+                    EmitBadSeqGoogleFake(raw, pkt, unchecked(seq - 66000u), ack, (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh), fullTtl, ref step, list);
                     EmitReverse1MidSldSplit(raw, pkt, plen, midSld, fullTtl, ref step, list);
                     return list;
 
@@ -2538,8 +2807,8 @@ namespace NetPulse.V6
                 return;
             }
 
-            // No SNI in this segment (e.g., PQ Seg 1 before SNI): bad-ack decoy + clean in-order 2-way split.
-            EmitBenignFakeAtSeq(raw, pkt, "max.ru", null, seq, badAck,
+            // No SNI in this segment (e.g., PQ Seg 1 before SNI): bad-ack www.google.com decoy + clean in-order 2-way split.
+            EmitBenignFakeAtSeq(raw, pkt, "www.google.com", null, seq, badAck,
                 (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh), fullTtl, 0, ref step, list);
             if (plen <= 1)
             {
@@ -2596,6 +2865,15 @@ namespace NetPulse.V6
             if (fk == null) fk = DecoyRings.BuildFakeTlsClientHello("www.google.com", null);
             int fl = Math.Min(fk.Length, MaxSegPayload);
             list.Add(BuildTcpPkt(raw, pkt, fk, 0, fl, seq, ack, flags, ttl, 0, 0, true, true, 0, true));
+        }
+
+        private static void EmitBadSeqGoogleFake(
+            byte[] raw, ParsedPacket pkt, uint fakeSeq, uint ack, byte flags, byte ttl, ref ushort step, List<PacketEmission> list)
+        {
+            byte[] fk = DecoyRings.TryDequeueTlsGoogle(null);
+            if (fk == null) fk = DecoyRings.BuildFakeTlsClientHello("www.google.com", null);
+            int fl = Math.Min(fk.Length, MaxSegPayload);
+            list.Add(BuildTcpPkt(raw, pkt, fk, 0, fl, fakeSeq, ack, flags, ttl, step++, 0, false, true));
         }
 
         private static void EmitReverse1MidSldSplit(
@@ -2865,6 +3143,345 @@ namespace NetPulse.V6
                 IpUtil.WriteUInt16Be(em.Data, l4 + 6, cs);
                 em.PreserveChecksum = true;
                 em.IsImpostor = true;
+                list.Add(em);
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// Colexit v17.0 ChronoWave: cuts a full (or reassembled Post-Quantum) TLS ClientHello at 7 SNI-aware
+        /// boundaries ([1, sniExt+1, sniExt+2, host+2, sld+2, sld+5, endHost-2]), chunks every piece &lt;= 1180B,
+        /// and emits in STRICT REVERSE TCP SEQ order (tail first -> byte 0 [0x16] LAST at byte0EmissionIndex)
+        /// with optional PSH-all and BadSum host-sandwich decoy. Zero L5 mutation, zero TTL dependency.
+        /// </summary>
+        public static List<PacketEmission> BuildChronoWave(
+            byte[] tmplRaw, int tmplLen, ParsedPacket tmplPkt,
+            byte[] fullCh, int chOff, int chLen,
+            bool pshAll, bool withBadSumHostSandwich,
+            out int byte0EmissionIndex)
+        {
+            byte0EmissionIndex = -1;
+            var list = new List<PacketEmission>(12);
+            if (tmplRaw == null || tmplLen <= 0 || tmplPkt.TotalLen <= 0 || !tmplPkt.IsTcp ||
+                fullCh == null || chOff < 0 || chLen <= 0 || chOff + chLen > fullCh.Length)
+                return list;
+
+            byte fullTtl = tmplPkt.Ttl >= 32 ? tmplPkt.Ttl : (byte)128;
+            int sniExtRel, hostRel, sldRel, endHostRel;
+            string parsedSni;
+            bool hasSni = TlsAndQuicParser.TryFindTlsSniCutPoints(
+                fullCh, chOff, chLen, out sniExtRel, out hostRel, out sldRel, out endHostRel, out parsedSni);
+
+            var cuts = new List<int>(8);
+            if (hasSni)
+            {
+                int[] rawCuts = { 1, sniExtRel + 1, sniExtRel + 2, hostRel + 2, sldRel + 2, sldRel + 5, endHostRel - 2 };
+                for (int i = 0; i < rawCuts.Length; i++)
+                {
+                    int c = rawCuts[i];
+                    if (c >= 1 && c < chLen && !cuts.Contains(c))
+                        cuts.Add(c);
+                }
+            }
+            else
+            {
+                if (chLen > 1) cuts.Add(1);
+                int half = Math.Max(2, chLen / 2);
+                if (half > 1 && half < chLen && !cuts.Contains(half)) cuts.Add(half);
+            }
+            cuts.Sort();
+
+            var segStarts = new List<int>(12);
+            var segEnds = new List<int>(12);
+            int prev = 0;
+            for (int i = 0; i <= cuts.Count; i++)
+            {
+                int bound = i < cuts.Count ? cuts[i] : chLen;
+                int cur = prev;
+                while (cur < bound)
+                {
+                    int nxt = Math.Min(bound, cur + MaxSegPayload);
+                    segStarts.Add(cur);
+                    segEnds.Add(nxt);
+                    cur = nxt;
+                }
+                prev = bound;
+            }
+
+            ushort step = 1;
+            byte[] fakeHost = null;
+            if (withBadSumHostSandwich && hasSni && endHostRel > hostRel)
+            {
+                int fLen = endHostRel - hostRel;
+                fakeHost = new byte[fLen];
+                const string decoy = "www.google.com";
+                for (int i = 0; i < fLen; i++)
+                    fakeHost[i] = (byte)decoy[i % decoy.Length];
+            }
+
+            for (int idx = segStarts.Count - 1; idx >= 0; idx--)
+            {
+                int s = segStarts[idx];
+                int e = segEnds[idx];
+                if (fakeHost != null && s == hostRel + 2)
+                {
+                    PacketEmission decoyEm = BuildTcpPkt(
+                        tmplRaw, tmplPkt, fakeHost, 0, fakeHost.Length,
+                        unchecked(tmplPkt.TcpSeq + (uint)hostRel), tmplPkt.TcpAck,
+                        (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh),
+                        fullTtl, step++, 0, false, true, 0, true);
+                    decoyEm.PreserveChecksum = true;
+                    list.Add(decoyEm);
+                }
+
+                byte flags = (pshAll || e == chLen || idx == 0)
+                    ? (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh)
+                    : ParsedPacket.FlagAck;
+                list.Add(BuildTcpPkt(
+                    tmplRaw, tmplPkt, fullCh, chOff + s, e - s,
+                    unchecked(tmplPkt.TcpSeq + (uint)s), tmplPkt.TcpAck,
+                    flags, fullTtl, step++, 0, false, true));
+                if (idx == 0)
+                    byte0EmissionIndex = list.Count - 1;
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// Colexit v18.0 DualWave: emits 2x full 517B www.google.com TLS 1.3 ClientHello decoys at base TCP SEQ
+        /// with negative 66000 bad-ACK (ack - 66000) and PSH|ACK (ipIdDelta = 1, 2), followed by BuildChronoWave
+        /// (7-cut strict reverse SNI shred with PSH|ACK on every segment, zero BadSum sandwich, byte 0 last).
+        /// </summary>
+        public static List<PacketEmission> BuildDualWave(
+            byte[] tmplRaw, int tmplLen, ParsedPacket tmplPkt,
+            byte[] fullCh, int chOff, int chLen,
+            out int byte0EmissionIndex)
+        {
+            byte0EmissionIndex = -1;
+            var list = new List<PacketEmission>(14);
+            if (tmplRaw == null || tmplLen <= 0 || tmplPkt.TotalLen <= 0 || !tmplPkt.IsTcp ||
+                fullCh == null || chOff < 0 || chLen <= 0 || chOff + chLen > fullCh.Length)
+                return list;
+
+            byte fullTtl = tmplPkt.Ttl >= 32 ? tmplPkt.Ttl : (byte)128;
+            uint badAck = unchecked(tmplPkt.TcpAck - 66000u);
+            byte pshAck = (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh);
+
+            byte[] fk = DecoyRings.TryDequeueTlsGoogle(null) ?? DecoyRings.BuildFakeTlsClientHello("www.google.com", null);
+            int fl = Math.Min(fk.Length, MaxSegPayload);
+            list.Add(BuildTcpPkt(tmplRaw, tmplPkt, fk, 0, fl, tmplPkt.TcpSeq, badAck, pshAck, fullTtl, 1, 0, false, true));
+            list.Add(BuildTcpPkt(tmplRaw, tmplPkt, fk, 0, fl, tmplPkt.TcpSeq, badAck, pshAck, fullTtl, 2, 0, false, true));
+
+            ParsedPacket cwPkt = tmplPkt;
+            cwPkt.IpId = unchecked((ushort)(tmplPkt.IpId + 2));
+            int cwByte0;
+            List<PacketEmission> cw = BuildChronoWave(tmplRaw, tmplLen, cwPkt, fullCh, chOff, chLen, true, false, out cwByte0);
+            for (int i = 0; i < cw.Count; i++)
+                list.Add(cw[i]);
+            byte0EmissionIndex = cwByte0 >= 0 ? (2 + cwByte0) : -1;
+            return list;
+        }
+
+        /// <summary>
+        /// Colexit v18.0 GGC Paced 3-Segment Reverse Shred (and Dup2 when duplicateEach == true):
+        /// splits full/reassembled ClientHello into [mid..chLen], [1..mid], [0..1] where mid = sldRel + 2
+        /// (clamped to [2, chLen - 1], fallback chLen / 2), chunked &lt;= MaxSegPayload in strict reverse SEQ order
+        /// with PSH|ACK and valid checksums on every segment (zero fakes, zero TTL dependency).
+        /// </summary>
+        public static List<PacketEmission> BuildPaced3SegReverse(
+            byte[] tmplRaw, int tmplLen, ParsedPacket tmplPkt,
+            byte[] fullCh, int chOff, int chLen,
+            bool duplicateEach = false)
+        {
+            var list = new List<PacketEmission>(duplicateEach ? 12 : 6);
+            if (tmplRaw == null || tmplLen <= 0 || tmplPkt.TotalLen <= 0 || !tmplPkt.IsTcp ||
+                fullCh == null || chOff < 0 || chLen <= 0 || chOff + chLen > fullCh.Length)
+                return list;
+
+            byte fullTtl = tmplPkt.Ttl >= 32 ? tmplPkt.Ttl : (byte)128;
+            byte pshAck = (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh);
+
+            int sniExtRel, hostRel, sldRel, endHostRel;
+            string parsedSni;
+            bool hasSni = TlsAndQuicParser.TryFindTlsSniCutPoints(
+                fullCh, chOff, chLen, out sniExtRel, out hostRel, out sldRel, out endHostRel, out parsedSni);
+
+            var cuts = new List<int>(2);
+            if (chLen > 1)
+                cuts.Add(1);
+            if (chLen > 2)
+            {
+                int rawMid = hasSni ? (sldRel + 2) : (chLen / 2);
+                int mid = Math.Max(2, Math.Min(chLen - 1, rawMid));
+                if (!cuts.Contains(mid))
+                    cuts.Add(mid);
+            }
+
+            var segStarts = new List<int>(6);
+            var segEnds = new List<int>(6);
+            int prev = 0;
+            for (int i = 0; i <= cuts.Count; i++)
+            {
+                int bound = i < cuts.Count ? cuts[i] : chLen;
+                int cur = prev;
+                while (cur < bound)
+                {
+                    int nxt = Math.Min(bound, cur + MaxSegPayload);
+                    segStarts.Add(cur);
+                    segEnds.Add(nxt);
+                    cur = nxt;
+                }
+                prev = bound;
+            }
+
+            ushort step = 1;
+            for (int idx = segStarts.Count - 1; idx >= 0; idx--)
+            {
+                int s = segStarts[idx];
+                int e = segEnds[idx];
+                uint segSeq = unchecked(tmplPkt.TcpSeq + (uint)s);
+                int segLen = e - s;
+                list.Add(BuildTcpPkt(
+                    tmplRaw, tmplPkt, fullCh, chOff + s, segLen,
+                    segSeq, tmplPkt.TcpAck, pshAck, fullTtl, step++, 0, false, true));
+                if (duplicateEach)
+                {
+                    list.Add(BuildTcpPkt(
+                        tmplRaw, tmplPkt, fullCh, chOff + s, segLen,
+                        segSeq, tmplPkt.TcpAck, pshAck, fullTtl, step++, 0, false, true));
+                }
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// Colexit v18.0 GGC Paced 5-Segment Reverse Shred:
+        /// cuts full/reassembled ClientHello at { 1, hostRel + 2, sldRel + 2, endHostRel - 2 }
+        /// (deduped, sorted, clamped to [1, chLen - 1]; fallback { 1, chLen / 2 }), chunks &lt;= MaxSegPayload,
+        /// and emits all segments in strict reverse SEQ order with PSH|ACK and valid checksums (zero fakes).
+        /// </summary>
+        public static List<PacketEmission> BuildPaced5SegReverse(
+            byte[] tmplRaw, int tmplLen, ParsedPacket tmplPkt,
+            byte[] fullCh, int chOff, int chLen)
+        {
+            var list = new List<PacketEmission>(8);
+            if (tmplRaw == null || tmplLen <= 0 || tmplPkt.TotalLen <= 0 || !tmplPkt.IsTcp ||
+                fullCh == null || chOff < 0 || chLen <= 0 || chOff + chLen > fullCh.Length)
+                return list;
+
+            byte fullTtl = tmplPkt.Ttl >= 32 ? tmplPkt.Ttl : (byte)128;
+            byte pshAck = (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh);
+
+            int sniExtRel, hostRel, sldRel, endHostRel;
+            string parsedSni;
+            bool hasSni = TlsAndQuicParser.TryFindTlsSniCutPoints(
+                fullCh, chOff, chLen, out sniExtRel, out hostRel, out sldRel, out endHostRel, out parsedSni);
+
+            var cuts = new List<int>(4);
+            if (chLen > 1)
+            {
+                if (hasSni)
+                {
+                    int[] rawCuts = { 1, hostRel + 2, sldRel + 2, endHostRel - 2 };
+                    for (int i = 0; i < rawCuts.Length; i++)
+                    {
+                        int c = Math.Max(1, Math.Min(chLen - 1, rawCuts[i]));
+                        if (!cuts.Contains(c))
+                            cuts.Add(c);
+                    }
+                }
+                else
+                {
+                    cuts.Add(1);
+                    int half = Math.Max(1, Math.Min(chLen - 1, chLen / 2));
+                    if (!cuts.Contains(half))
+                        cuts.Add(half);
+                }
+                cuts.Sort();
+            }
+
+            var segStarts = new List<int>(8);
+            var segEnds = new List<int>(8);
+            int prev = 0;
+            for (int i = 0; i <= cuts.Count; i++)
+            {
+                int bound = i < cuts.Count ? cuts[i] : chLen;
+                int cur = prev;
+                while (cur < bound)
+                {
+                    int nxt = Math.Min(bound, cur + MaxSegPayload);
+                    segStarts.Add(cur);
+                    segEnds.Add(nxt);
+                    cur = nxt;
+                }
+                prev = bound;
+            }
+
+            ushort step = 1;
+            for (int idx = segStarts.Count - 1; idx >= 0; idx--)
+            {
+                int s = segStarts[idx];
+                int e = segEnds[idx];
+                list.Add(BuildTcpPkt(
+                    tmplRaw, tmplPkt, fullCh, chOff + s, e - s,
+                    unchecked(tmplPkt.TcpSeq + (uint)s), tmplPkt.TcpAck,
+                    pshAck, fullTtl, step++, 0, false, true));
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// Colexit v18.1 MirageWave v3: emits the single prebuilt static cached 8B-DCID (4B Magic SCID C0-1E-51-7A, PN=0) 1200B
+        /// www.google.com QUIC v1 Initial repeated across a low-TTL ECMP ladder (10..15, zero 128 echo leak)
+        /// with valid UDP checksums, zero hot-path crypto, and zero GGC multi-DCID rate limiting.
+        /// </summary>
+        public static List<PacketEmission> BuildQuicMirageWaveV2(
+            byte[] raw, int rawLen, ParsedPacket pkt, byte[] ttlLadder)
+        {
+            if (ttlLadder == null || ttlLadder.Length == 0)
+                ttlLadder = new byte[] { 10, 11, 12, 13, 14, 15 };
+            var list = new List<PacketEmission>(ttlLadder.Length);
+            if (raw == null || rawLen <= 0 || pkt.TotalLen <= 0 || !pkt.IsUdp) return list;
+
+            byte[] payload = DecoyRings.GetStaticQuicGoogleDecoy();
+            if (payload == null || payload.Length < 1200 || payload[5] != 8 || payload[14] != 4 ||
+                payload[15] != 0xC0 || payload[16] != 0x1E || payload[17] != 0x51 || payload[18] != 0x7A)
+                payload = DecoyRings.BuildQuicV1InitialMagicScid("www.google.com");
+
+            for (int i = 0; i < ttlLadder.Length; i++)
+            {
+                byte ttl = (byte)Math.Max(5, Math.Min(128, (int)ttlLadder[i]));
+                PacketEmission em = BuildUdpFake(raw, pkt, payload, ttl, (ushort)(i + 1));
+                em.IsImpostor = true;
+                em.PreserveChecksum = false;
+                list.Add(em);
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// Colexit QuantumWave QUIC Mirage: emits valid-checksum 1200B www.google.com QUIC v1 Initial decoys
+        /// with fresh random DCIDs and Impostor-compensated alternating TTLs before forwarding the real packet.
+        /// </summary>
+        public static List<PacketEmission> BuildQuicQuantumMirage(
+            byte[] raw, int rawLen, ParsedPacket pkt,
+            byte primaryImpostorTtl, byte altImpostorTtl, int repeats)
+        {
+            int reps = Math.Max(1, Math.Min(12, repeats));
+            var list = new List<PacketEmission>(reps);
+            if (raw == null || rawLen <= 0 || pkt.TotalLen <= 0 || !pkt.IsUdp) return list;
+            byte pTtl = (byte)Math.Max(5, Math.Min(128, (int)primaryImpostorTtl));
+            byte aTtl = (byte)Math.Max(5, Math.Min(128, (int)altImpostorTtl));
+
+            for (int i = 0; i < reps; i++)
+            {
+                byte[] payload = DecoyRings.TryDequeueQuicGoogle();
+                if (payload == null || payload.Length < 1200)
+                    payload = DecoyRings.BuildQuicV1Initial("www.google.com");
+                byte ttl = (i & 1) == 0 ? pTtl : aTtl;
+                PacketEmission em = BuildUdpFake(raw, pkt, payload, ttl, (ushort)(i + 1));
+                em.IsImpostor = true;
+                em.PreserveChecksum = false;
                 list.Add(em);
             }
             return list;

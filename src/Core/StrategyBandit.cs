@@ -14,19 +14,19 @@ using System.Threading.Tasks;
 namespace NetPulse.V6
 {
     /// <summary>
-    /// Per-/24 adaptive strategy selector for NetPulse Colexit v10.0 ("HyperCore"):
+    /// Per-/24 adaptive strategy selector for NetPulse Colexit v18.0 ("OmniWave"):
     /// - 4096-subnet capacity with lock-synchronized subnet state reads/writes and off-hot-path reaper pruning.
-    /// - New flows start with the last verified winning strategy (default: SeqOvlMicroDisorder).
+    /// - New non-GGC flows start with ColexitDualWave; GGC flows start with ColexitChronoWave.
     /// - Retransmissions of an unanswered ClientHello rotate immediately via attemptIndex.
     /// - Consecutive verified SH drops on a subnet advance its default strategy (4-drop anti-thrash once learned).
     /// - fakeTtl is derived from observed per-/24 SYN-ACK TTL without cloning global IspTopology on hot packets.
-    /// - Persists to colexit-v10-state.json.
+    /// - Persists to colexit-v18-state.json.
     /// </summary>
     public sealed class StrategyBandit
     {
         private sealed class TcpSubnetState
         {
-            public TcpStrategyId Active = TcpStrategyId.HostFakeSplitBadAck;
+            public TcpStrategyId Active = TcpStrategyId.ColexitDualWave;
             public int ConsecDrops;
             public int VerifiedWins;
             public long LastUsedTicks;
@@ -46,7 +46,9 @@ namespace NetPulse.V6
 
         public static readonly TcpStrategyId[] TcpRotationOrder =
         {
+            TcpStrategyId.ColexitDualWave,
             TcpStrategyId.HostFakeSplitBadAck,
+            TcpStrategyId.ColexitChronoWave,
             TcpStrategyId.SeqOvlMicroDisorder,
             TcpStrategyId.MultiDisorder6,
             TcpStrategyId.SeqOvlSplit,
@@ -56,13 +58,15 @@ namespace NetPulse.V6
             TcpStrategyId.WhitelistSniPhantom
         };
 
-        // Empirically proven winners on local & external GGC nodes (zero L5 split-record, disorder_1_mid & badsum_disorder primary).
+        // Empirically proven winners on local & external GGC nodes (Colexit ChronoWave full-PQ reverse shred leads).
         public static readonly TcpStrategyId[] TcpGgcRotationOrder =
         {
+            TcpStrategyId.ColexitChronoWave,
             TcpStrategyId.ColexitCleanDisorder,
             TcpStrategyId.ColexitBadSumDisorder,
             TcpStrategyId.SeqOvlMicroDisorder,
-            TcpStrategyId.MultiDisorder6
+            TcpStrategyId.MultiDisorder6,
+            TcpStrategyId.ColexitFakeBadSeqDisorder
         };
 
         private const int MaxEntries = 4096;
@@ -74,9 +78,15 @@ namespace NetPulse.V6
         internal static string StatePathOverrideForTest { get; set; }
 
         private readonly object _persistLock = new object();
+        private sealed class HopEntry
+        {
+            public int Hops;
+            public long LastUsedTicks;
+        }
+
         private readonly ConcurrentDictionary<uint, TcpSubnetState> _tcpBySlash24 = new ConcurrentDictionary<uint, TcpSubnetState>();
         private readonly ConcurrentDictionary<uint, QuicSubnetState> _quicBySlash24 = new ConcurrentDictionary<uint, QuicSubnetState>();
-        private readonly ConcurrentDictionary<uint, int> _serverHopsBySlash24 = new ConcurrentDictionary<uint, int>();
+        private readonly ConcurrentDictionary<uint, HopEntry> _serverHopsBySlash24 = new ConcurrentDictionary<uint, HopEntry>();
         private int _serverHopsCount;
         private long _rotationsCount;
         private long _cutoffTtlRot;
@@ -112,7 +122,7 @@ namespace NetPulse.V6
         private static string StatePath =>
             !string.IsNullOrEmpty(StatePathOverrideForTest)
                 ? StatePathOverrideForTest
-                : Path.Combine(DefaultStateDir, "colexit-v12-state.json");
+                : Path.Combine(DefaultStateDir, "colexit-v18-state.json");
 
         private static string LegacyV61StatePath =>
             Path.Combine(DefaultStateDir, "v61-state.json");
@@ -126,21 +136,45 @@ namespace NetPulse.V6
         private static readonly int[] TcpFakeTtlDeltas = { 3, 2, 4, 3, 5, 2 };
         private static readonly int[] QuicCutoffTtlDeltas = { 3, 4, 2 };
 
+        private static bool IsFakeAtSeqStrategy(TcpStrategyId s)
+        {
+            return s == TcpStrategyId.ColexitDualWave ||
+                   s == TcpStrategyId.HostFakeSplitBadAck ||
+                   s == TcpStrategyId.BadAckMicroDisorder ||
+                   s == TcpStrategyId.FakeAutoTtlDisorder ||
+                   s == TcpStrategyId.FakeBadTsDisorder ||
+                   s == TcpStrategyId.WhitelistSniPhantom;
+        }
+
+        private static TcpStrategyId PickNextClean(TcpStrategyId[] order, TcpStrategyId start)
+        {
+            int pos = Array.IndexOf(order, start);
+            if (pos < 0) pos = 0;
+            for (int i = 1; i <= order.Length; i++)
+            {
+                TcpStrategyId cand = order[(pos + i) % order.Length];
+                if (!IsFakeAtSeqStrategy(cand)) return cand;
+            }
+            return TcpStrategyId.SeqOvlMicroDisorder;
+        }
+
         internal void UpdateServerHopEstimateByKey(uint s24Key, byte synAckTtl)
         {
             if (s24Key == 0 || synAckTtl == 0) return;
             int initTtl = synAckTtl <= 64 ? 64 : (synAckTtl <= 128 ? 128 : 255);
             int hops = initTtl - synAckTtl;
             if (hops < 1 || hops > 40) return;
+            long now = DateTime.UtcNow.Ticks;
 
-            int existing;
-            if (_serverHopsBySlash24.TryGetValue(s24Key, out existing))
+            HopEntry existing;
+            if (_serverHopsBySlash24.TryGetValue(s24Key, out existing) && existing != null)
             {
-                if (existing != hops) _serverHopsBySlash24[s24Key] = hops;
+                Volatile.Write(ref existing.Hops, hops);
+                Volatile.Write(ref existing.LastUsedTicks, now);
                 return;
             }
             if (Volatile.Read(ref _serverHopsCount) >= MaxEntries + 512) return;
-            if (_serverHopsBySlash24.TryAdd(s24Key, hops))
+            if (_serverHopsBySlash24.TryAdd(s24Key, new HopEntry { Hops = hops, LastUsedTicks = now }))
                 Interlocked.Increment(ref _serverHopsCount);
         }
 
@@ -152,11 +186,7 @@ namespace NetPulse.V6
             lock (st)
             {
                 TcpStrategyId prev = st.Active;
-                bool wasFakeAtSeq = prev == TcpStrategyId.HostFakeSplitBadAck ||
-                                    prev == TcpStrategyId.BadAckMicroDisorder ||
-                                    prev == TcpStrategyId.FakeAutoTtlDisorder ||
-                                    prev == TcpStrategyId.FakeBadTsDisorder ||
-                                    prev == TcpStrategyId.WhitelistSniPhantom;
+                bool wasFakeAtSeq = IsFakeAtSeqStrategy(prev);
                 st.Active = cleanStrat;
                 st.ConsecDrops = 0;
                 st.LastUsedTicks = now;
@@ -175,10 +205,54 @@ namespace NetPulse.V6
 
         internal int EstimateServerHopsByKey(uint s24Key)
         {
-            int h;
-            if (s24Key != 0 && _serverHopsBySlash24.TryGetValue(s24Key, out h) && h >= 1)
-                return h;
+            HopEntry e;
+            if (s24Key != 0 && _serverHopsBySlash24.TryGetValue(s24Key, out e) && e != null)
+            {
+                int h = Volatile.Read(ref e.Hops);
+                if (h >= 1)
+                {
+                    Volatile.Write(ref e.LastUsedTicks, DateTime.UtcNow.Ticks);
+                    return h;
+                }
+            }
             return Math.Max(8, Topology.EstimatedTspuHop + 4);
+        }
+
+        internal bool TryGetLearnedServerHopsByKey(uint s24Key, out int hops)
+        {
+            hops = 0;
+            HopEntry e;
+            if (s24Key == 0 || !_serverHopsBySlash24.TryGetValue(s24Key, out e) || e == null)
+                return false;
+            int h = Volatile.Read(ref e.Hops);
+            if (h < 1) return false;
+            Volatile.Write(ref e.LastUsedTicks, DateTime.UtcNow.Ticks);
+            hops = h;
+            return true;
+        }
+
+        internal void SeedHopForTest(uint s24Key, int hops, long lastUsedTicks)
+        {
+            var e = new HopEntry { Hops = hops, LastUsedTicks = lastUsedTicks };
+            if (_serverHopsBySlash24.TryAdd(s24Key, e))
+                Interlocked.Increment(ref _serverHopsCount);
+            else
+                _serverHopsBySlash24[s24Key] = e;
+        }
+
+        internal bool TryGetHopForTest(uint s24Key, out int hops)
+        {
+            hops = 0;
+            HopEntry e;
+            if (!_serverHopsBySlash24.TryGetValue(s24Key, out e) || e == null) return false;
+            hops = Volatile.Read(ref e.Hops);
+            return true;
+        }
+
+        internal void SetTopologyUpdatedUtcForTest(DateTime utc)
+        {
+            IspTopology t = Topology;
+            if (t != null) t.UpdatedUtc = utc;
         }
 
         private int ResolveFakeTtlByKey(uint s24Key, int attemptIndex)
@@ -186,7 +260,14 @@ namespace NetPulse.V6
             int serverHops = EstimateServerHopsByKey(s24Key);
             int delta = TcpFakeTtlDeltas[Math.Abs(attemptIndex % TcpFakeTtlDeltas.Length)];
             int t = serverHops - delta;
-            int upper = Math.Min(32, serverHops > 5 ? serverHops - 1 : 4);
+            if (serverHops <= 5)
+            {
+                int safe = Math.Max(1, serverHops - 2);
+                if (t > safe) t = safe;
+                if (t < 1) t = 1;
+                return t;
+            }
+            int upper = Math.Min(32, serverHops - 1);
             if (t < 4) t = 4;
             if (t > upper) t = upper;
             return t;
@@ -218,19 +299,22 @@ namespace NetPulse.V6
             TcpSubnetState st;
             if (_tcpBySlash24.TryGetValue(s24Key, out st) && st != null)
             {
+                long now = DateTime.UtcNow.Ticks;
                 TcpStrategyId effActive;
+                bool pinnedClean;
                 if (attemptIndex <= 0)
                 {
-                    // Lock-free fast read of settled strategy (keep learned winning strategy without 30-min regression reset).
+                    Volatile.Write(ref st.LastUsedTicks, now);
                     effActive = st.Active;
+                    pinnedClean = Volatile.Read(ref st.PinnedCleanUntilTicks) > now;
                 }
                 else
                 {
-                    long now = DateTime.UtcNow.Ticks;
                     lock (st)
                     {
                         st.LastUsedTicks = now;
                         effActive = st.Active;
+                        pinnedClean = st.PinnedCleanUntilTicks > now;
                     }
                 }
                 if (isGgc && Array.IndexOf(TcpGgcRotationOrder, effActive) < 0)
@@ -245,18 +329,22 @@ namespace NetPulse.V6
                     if (pos < 0) pos = 0;
                     chosen = order[(pos + attemptIndex) % order.Length];
                 }
+                if (pinnedClean && IsFakeAtSeqStrategy(chosen))
+                    chosen = PickNextClean(order, chosen);
             }
             else
             {
                 chosen = attemptIndex <= 0 ? order[0] : order[attemptIndex % order.Length];
             }
 
-            if (chosen != TcpStrategyId.HostFakeSplitBadAck &&
+            if (chosen != TcpStrategyId.ColexitDualWave &&
+                chosen != TcpStrategyId.HostFakeSplitBadAck &&
                 chosen != TcpStrategyId.SeqOvlMicroDisorder &&
                 chosen != TcpStrategyId.SeqOvlSplit &&
                 chosen != TcpStrategyId.MultiDisorder6 &&
                 chosen != TcpStrategyId.ColexitBadSumDisorder &&
-                chosen != TcpStrategyId.ColexitCleanDisorder)
+                chosen != TcpStrategyId.ColexitCleanDisorder &&
+                chosen != TcpStrategyId.ColexitChronoWave)
             {
                 fakeTtl = ResolveFakeTtlByKey(s24Key, attemptIndex);
             }
@@ -328,6 +416,8 @@ namespace NetPulse.V6
                 st.LastUsedTicks = now;
                 if (verifiedBidirectional)
                 {
+                    if (st.PinnedCleanUntilTicks > now && IsFakeAtSeqStrategy(strat))
+                        return;
                     st.Active = (isGgc && Array.IndexOf(TcpGgcRotationOrder, strat) < 0) ? TcpGgcRotationOrder[0] : strat;
                     st.VerifiedWins++;
                     st.ConsecDrops = 0;
@@ -341,8 +431,12 @@ namespace NetPulse.V6
                     if (st.ConsecDrops >= threshold)
                     {
                         st.ConsecDrops = 0;
+                        st.VerifiedWins = 0;
                         int pos = Array.IndexOf(order, st.Active);
-                        st.Active = order[(pos < 0 ? 0 : pos + 1) % order.Length];
+                        TcpStrategyId next = order[(pos < 0 ? 0 : pos + 1) % order.Length];
+                        if (st.PinnedCleanUntilTicks > now && IsFakeAtSeqStrategy(next))
+                            next = PickNextClean(order, next);
+                        st.Active = next;
                         st.LastRotatedTicks = now;
                         Interlocked.Increment(ref _rotationsCount);
                     }
@@ -377,7 +471,11 @@ namespace NetPulse.V6
                 {
                     st.FailStreak++;
                     if (st.FailStreak >= QuicUpgradeAfterFails)
+                    {
                         st.Active = QuicStrategyId.MatchingDcidCutoff;
+                        st.Alive = false;
+                        st.AliveUntilTicks = 0;
+                    }
                     else if (!st.Alive)
                         st.Alive = false;
                 }
@@ -449,6 +547,31 @@ namespace NetPulse.V6
             try { if (File.Exists(StatePath)) File.Delete(StatePath); } catch { }
         }
 
+        public bool RecordLocalGgcIp(string ipStr)
+        {
+            if (string.IsNullOrWhiteSpace(ipStr)) return false;
+            string trimmed = ipStr.Trim();
+            uint ipBe = IpUtil.ParseIpv4Be(trimmed);
+            if (ipBe == 0 || IpUtil.IsPrivateOrLoopback(ipBe) || IpUtil.IsGoogleVideoIp(ipBe) ||
+                IpUtil.IsGoogleFrontendIp(ipBe) || IpUtil.IsTelegramDcIpv4(ipBe))
+                return false;
+            string norm = IpUtil.FormatIpv4Be(ipBe);
+            lock (_persistLock)
+            {
+                IspTopology t = Topology;
+                if (t == null) return false;
+                if (t.LocalGgcIps == null) t.LocalGgcIps = new List<string>();
+                for (int i = 0; i < t.LocalGgcIps.Count; i++)
+                {
+                    if (string.Equals(t.LocalGgcIps[i], norm, StringComparison.Ordinal))
+                        return false;
+                }
+                if (t.LocalGgcIps.Count >= 4) return false;
+                t.LocalGgcIps.Add(norm);
+                return true;
+            }
+        }
+
         public void Save()
         {
             lock (_persistLock)
@@ -460,12 +583,26 @@ namespace NetPulse.V6
                     if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                     var sb = new StringBuilder(1024);
                     IspTopology t = Topology;
+                    var ggcList = new List<string>(4);
+                    if (t.LocalGgcIps != null)
+                    {
+                        for (int i = 0; i < t.LocalGgcIps.Count && ggcList.Count < 4; i++)
+                        {
+                            uint ipBe = IpUtil.ParseIpv4Be(t.LocalGgcIps[i]);
+                            if (ipBe == 0 || IpUtil.IsPrivateOrLoopback(ipBe) || IpUtil.IsGoogleVideoIp(ipBe) ||
+                                IpUtil.IsGoogleFrontendIp(ipBe) || IpUtil.IsTelegramDcIpv4(ipBe))
+                                continue;
+                            string norm = IpUtil.FormatIpv4Be(ipBe);
+                            if (!ggcList.Contains(norm)) ggcList.Add(norm);
+                        }
+                    }
+                    string localGgcCsv = string.Join(",", ggcList.ToArray());
                     sb.Append("{\n");
                     sb.AppendFormat(CultureInfo.InvariantCulture,
-                        "  \"networkKey\":\"{0}\",\"adapterId\":\"{1}\",\"adapterName\":\"{2}\",\"localIp\":\"{3}\",\"gatewayIp\":\"{4}\",\"coreHop\":{5},\"tspuHop\":{6},\"mtu\":{7},\"updatedTicks\":{8},\n",
+                        "  \"networkKey\":\"{0}\",\"adapterId\":\"{1}\",\"adapterName\":\"{2}\",\"localIp\":\"{3}\",\"gatewayIp\":\"{4}\",\"coreHop\":{5},\"tspuHop\":{6},\"mtu\":{7},\"localGgcIps\":\"{8}\",\"updatedTicks\":{9},\"tcpSavedTicks\":{10},\n",
                         JsonLite.Escape(t.NetworkKey), JsonLite.Escape(t.AdapterId), JsonLite.Escape(t.AdapterName),
                         JsonLite.Escape(t.LocalIp), JsonLite.Escape(t.GatewayIp),
-                        t.CoreMaxHop, t.EstimatedTspuHop, t.ActiveMtu, t.UpdatedUtc.Ticks);
+                        t.CoreMaxHop, t.EstimatedTspuHop, t.ActiveMtu, JsonLite.Escape(localGgcCsv), t.UpdatedUtc.Ticks, DateTime.UtcNow.Ticks);
                     sb.Append("  \"quic\":[\n");
                     long now = DateTime.UtcNow.Ticks;
                     bool first = true;
@@ -500,7 +637,7 @@ namespace NetPulse.V6
                             tVal = (int)st.Active;
                             wins = st.VerifiedWins;
                         }
-                        if (wins <= 0 || tVal < 1 || tVal > 10) continue;
+                        if (wins <= 0 || tVal < 1 || tVal > 13) continue;
                         if (!first) sb.Append(",\n");
                         first = false;
                         sb.AppendFormat(CultureInfo.InvariantCulture, "    {{\"s24\":{0},\"strat\":{1},\"wins\":{2}}}", kv.Key, tVal, wins);
@@ -550,6 +687,20 @@ namespace NetPulse.V6
                         ActiveMtu = ReadJsonInt(json, "mtu", 1500),
                         FromCache = true
                     };
+                    string localGgcCsv = ReadJsonString(json, "localGgcIps", "");
+                    if (!string.IsNullOrEmpty(localGgcCsv))
+                    {
+                        string[] parts = localGgcCsv.Split(',');
+                        for (int i = 0; i < parts.Length && t.LocalGgcIps.Count < 4; i++)
+                        {
+                            uint ipBe = IpUtil.ParseIpv4Be(parts[i].Trim());
+                            if (ipBe == 0 || IpUtil.IsPrivateOrLoopback(ipBe) || IpUtil.IsGoogleVideoIp(ipBe) ||
+                                IpUtil.IsGoogleFrontendIp(ipBe) || IpUtil.IsTelegramDcIpv4(ipBe))
+                                continue;
+                            string norm = IpUtil.FormatIpv4Be(ipBe);
+                            if (!t.LocalGgcIps.Contains(norm)) t.LocalGgcIps.Add(norm);
+                        }
+                    }
                     long updTicks = ReadJsonLong(json, "updatedTicks", DateTime.UtcNow.Ticks);
                     if (updTicks > DateTime.MinValue.Ticks && updTicks <= DateTime.MaxValue.Ticks)
                         t.UpdatedUtc = new DateTime(updTicks, DateTimeKind.Utc);
@@ -559,7 +710,8 @@ namespace NetPulse.V6
                     if (isLegacy) return;
 
                     long nowTicks = DateTime.UtcNow.Ticks;
-                    bool tcpStateStale = updTicks > 0 && (nowTicks - updTicks) > TimeSpan.FromHours(24).Ticks;
+                    long tcpSavedTicks = ReadJsonLong(json, "tcpSavedTicks", updTicks);
+                    bool tcpStateStale = tcpSavedTicks > 0 && (nowTicks - tcpSavedTicks) > TimeSpan.FromHours(24).Ticks;
                     long aliveExp = nowTicks + TimeSpan.FromMinutes(QuicAliveMinutes).Ticks;
                     foreach (string obj in ExtractArrayObjects(json, "quic"))
                     {
@@ -576,13 +728,10 @@ namespace NetPulse.V6
                             uint s24 = (uint)ReadJsonLong(obj, "s24", 0);
                             int strat = ReadJsonInt(obj, "strat", 1);
                             int wins = ReadJsonInt(obj, "wins", 1);
-                            if (s24 != 0 && strat >= 1 && strat <= 10)
+                            if (s24 != 0 && strat >= 1 && strat <= 13)
                             {
                                 TcpStrategyId active = (TcpStrategyId)strat;
-                                if (IpUtil.IsGoogleVideoIp(s24) &&
-                                    (Array.IndexOf(TcpGgcRotationOrder, active) < 0 ||
-                                     active == TcpStrategyId.SeqOvlMicroDisorder ||
-                                     active == TcpStrategyId.ColexitBadSumDisorder))
+                                if (IpUtil.IsGoogleVideoIp(s24) && Array.IndexOf(TcpGgcRotationOrder, active) < 0)
                                     active = TcpGgcRotationOrder[0];
                                 _tcpBySlash24[s24] = new TcpSubnetState { Active = active, VerifiedWins = wins, LastUsedTicks = nowTicks, LastRotatedTicks = nowTicks };
                             }
@@ -672,7 +821,7 @@ namespace NetPulse.V6
             try
             {
                 var target = IPAddress.Parse("198.41.0.4");
-                int found = 0;
+                int minFound = int.MaxValue;
                 using (var cts = new CancellationTokenSource(110))
                 {
                     var tasks = new List<Task>(8);
@@ -687,8 +836,16 @@ namespace NetPulse.V6
                                 {
                                     var opt = new PingOptions(t, true);
                                     var rep = ping.Send(target, 80, new byte[16], opt);
-                                    if (rep != null && rep.Status == IPStatus.Success && Volatile.Read(ref found) == 0)
-                                        Interlocked.Exchange(ref found, t);
+                                    if (rep != null && rep.Status == IPStatus.Success)
+                                    {
+                                        int cur = Volatile.Read(ref minFound);
+                                        while (t < cur)
+                                        {
+                                            int prev = Interlocked.CompareExchange(ref minFound, t, cur);
+                                            if (prev == cur) break;
+                                            cur = prev;
+                                        }
+                                    }
                                 }
                             }
                             catch { }
@@ -697,7 +854,7 @@ namespace NetPulse.V6
                     Task.WaitAll(tasks.ToArray(), 115);
                     cts.Cancel();
                 }
-                if (found > 0) coreHop = Math.Max(6, Math.Min(14, found - 2));
+                if (minFound < int.MaxValue) coreHop = Math.Max(6, Math.Min(14, minFound - 2));
             }
             catch { }
 
@@ -736,21 +893,8 @@ namespace NetPulse.V6
                 lock (s) return s.LastUsedTicks;
             });
 
-            int hopCount = _serverHopsBySlash24.Count;
-            if (hopCount > MaxEntries)
-            {
-                int drop = Math.Max(1, hopCount - (MaxEntries * 3) / 4);
-                int removed = 0;
-                foreach (var kv in _serverHopsBySlash24)
-                {
-                    int ig;
-                    if (_serverHopsBySlash24.TryRemove(kv.Key, out ig))
-                    {
-                        Interlocked.Decrement(ref _serverHopsCount);
-                        if (++removed >= drop) break;
-                    }
-                }
-            }
+            PruneIfNeeded(_serverHopsBySlash24, e => e != null ? Volatile.Read(ref e.LastUsedTicks) : 0L);
+            Interlocked.Exchange(ref _serverHopsCount, _serverHopsBySlash24.Count);
         }
 
         private static string ReadJsonString(string json, string key, string def)

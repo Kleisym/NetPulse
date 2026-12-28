@@ -6,11 +6,11 @@ using System.Reflection;
 using System.Text;
 using System.Threading;
 
-[assembly: AssemblyTitle("NetPulse v14.5.0 — Colexit HyperFlow")]
-[assembly: AssemblyDescription("Proprietary Colexit v14.5 HyperFlow DPI bypass, single-packet LSOv2-safe PQ desync, disorder_1_mid + badsum_disorder primary GGC bypass, sync local GGC promotion before DNS SendRaw & pre-HotSwap RST re-route, fast 500ms/750ms local GGC 503 failover, fresh-socket-only 3800ms external 0B blackhole & client-abort TTL eviction, 4+3+3 ECMP Phantom-Race, LIFO Zero-RTT pre-connected pool, direction-split batched NAT, zero-alloc WinDivertSendEx kernel, 0ms HTTPS/SVCB/AAAA suppression, SWR IANA GeoDNS-ECS rescue, paced Telegram Auto-WSS NAT, NetBoost with TCP AckFrequency=1 & Bunny VPN symbiosis, and pinned Phantom-Edge failover for Windows")]
+[assembly: AssemblyTitle("NetPulse v18.1.0 — Colexit OmniWave")]
+[assembly: AssemblyDescription("Proprietary Colexit v18.1 OmniWave: DualWave 100% core/Cloudflare bypass, 4-way temporal GGC reverse shred (Paced3Seg/ChronoWave/Paced5Seg/Dup2), 3-chunk PQ-safe reassembly, NSDI HTTPS(65) NXDOMAIN sanitizer, low-TTL Magic-SCID decoy-echo-immune QUIC MirageWave v3, zero-false-reset GGC racer")]
 [assembly: AssemblyProduct("NetPulse Colexit")]
-[assembly: AssemblyVersion("14.5.0.0")]
-[assembly: AssemblyFileVersion("14.5.0.0")]
+[assembly: AssemblyVersion("18.1.0.0")]
+[assembly: AssemblyFileVersion("18.1.0.0")]
 
 namespace NetPulse.V6
 {
@@ -34,7 +34,10 @@ namespace NetPulse.V6
         WhitelistSniPhantom = 7,
         HostFakeSplitBadAck = 8,
         ColexitBadSumDisorder = 9,
-        ColexitCleanDisorder = 10
+        ColexitCleanDisorder = 10,
+        ColexitFakeBadSeqDisorder = 11,
+        ColexitChronoWave = 12,
+        ColexitDualWave = 13
     }
 
     public enum QuicStrategyId
@@ -92,6 +95,7 @@ namespace NetPulse.V6
         public int CoreMaxHop = 9;
         public int EstimatedTspuHop = 11;
         public int ActiveMtu = 1500;
+        public List<string> LocalGgcIps = new List<string>();
         public bool DirectQuicBlocked = true;
         public bool HasDnsPoisoning = false;
         public bool Has16KbThrottle = false;
@@ -140,8 +144,8 @@ namespace NetPulse.V6
         public bool VpnSymbiosisActive;
         public string VpnSymbiosisName = "";
         public string ActiveDefaultInterface = "";
-        public string Version = "14.5.0.0";
-        public string EngineModeTag = "Colexit v14.5 · HyperFlow";
+        public string Version = "18.1.0.0";
+        public string EngineModeTag = "Colexit v18.1 · OmniWave";
         public bool NetBoostActive;
         public bool BrowserGuardActive;
         public bool BrowserRestartHint;

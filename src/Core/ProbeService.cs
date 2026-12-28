@@ -217,7 +217,7 @@ namespace NetPulse.V6
                     System.Security.Authentication.SslProtocols.Tls12 | (System.Security.Authentication.SslProtocols)12288,
                     false);
 
-                string req = "HEAD " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: NetPulse-Colexit/14.5\r\nConnection: close\r\n\r\n";
+                string req = "HEAD " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: NetPulse-Colexit/15.0\r\nConnection: close\r\n\r\n";
                 byte[] b = Encoding.ASCII.GetBytes(req);
                 ssl.Write(b, 0, b.Length);
                 ssl.Flush();
@@ -404,16 +404,28 @@ namespace NetPulse.V6
                         if (!int.TryParse(epStr.Substring(colon + 1), out port)) return;
 
                         udp = new UdpClient();
-                        udp.Client.ReceiveTimeout = 900;
+                        udp.Client.ReceiveTimeout = 450;
                         using (tok.Register(() => { try { udp.Close(); } catch { } }))
                         {
                             // Discord IP discovery 74-byte packet (Type=1, Length=70, SSRC=0x12345678).
                             byte[] pkt = new byte[74];
                             pkt[1] = 1; pkt[3] = 70; pkt[4] = 0x12; pkt[5] = 0x34; pkt[6] = 0x56; pkt[7] = 0x78;
+                            byte[] rx = null;
                             var sw = Stopwatch.StartNew();
-                            udp.Send(pkt, pkt.Length, ipStr, port);
-                            IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0);
-                            byte[] rx = udp.Receive(ref ep);
+                            for (int attempt = 0; attempt < 2 && !tok.IsCancellationRequested; attempt++)
+                            {
+                                try
+                                {
+                                    udp.Send(pkt, pkt.Length, ipStr, port);
+                                    IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+                                    rx = udp.Receive(ref ep);
+                                    if (rx != null && rx.Length >= 74 && rx[1] == 2) break;
+                                }
+                                catch (SocketException se)
+                                {
+                                    if (attempt == 1 || se.SocketErrorCode != SocketError.TimedOut) throw;
+                                }
+                            }
                             sw.Stop();
                             if (rx != null && rx.Length >= 74 && rx[1] == 2)
                             {
@@ -453,7 +465,7 @@ namespace NetPulse.V6
             }
             try
             {
-                done.Wait(1400);
+                done.Wait(1600);
                 try { cts.Cancel(); } catch { }
                 var win = System.Threading.Volatile.Read(ref winner);
                 if (win != null) return win;
