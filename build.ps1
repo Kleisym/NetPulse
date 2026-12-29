@@ -34,7 +34,7 @@ function Archive-Or-Lock([string]$Path) {
 
 $FwDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $OutExe = Join-Path $DistDir "NetPulse.exe"
-$OutZip = Join-Path $DistDir "NetPulse-v19.4.1-Portable.zip"
+$OutZip = Join-Path $DistDir "NetPulse-v19.4.3-Portable.zip"
 $GuideTxt = Join-Path $DistDir "HOW_TO_USE_RU.txt"
 $Manifest = Join-Path $SrcDir "app.manifest"
 $AppIcon = Join-Path $SrcDir "netpulse.ico"
@@ -133,7 +133,7 @@ function Invoke-V6Compile {
 $StageExe = Join-Path $DistDir "NetPulse.stage.exe"
 Archive-Or-Lock $StageExe
 
-Write-Host "Compiling NetPulse v19.4.1.0 (Colexit HyperGate, single-file standalone)..."
+Write-Host "Compiling NetPulse v19.4.3.0 (Colexit HyperGate, single-file standalone)..."
 Invoke-V6Compile -OutputPath $StageExe -ManifestPath $Manifest -TargetKind "winexe" -Files $SrcFiles
 
 if (Test-Path $OutExe) { Archive-Or-Lock $OutExe }
@@ -153,12 +153,12 @@ $sha = Get-Sha256Hex $OutExe
 Write-Host "Built: $($fi.FullName) ($($fi.Length) bytes, SHA256=$sha)"
 
 $guide = @(
-    "NetPulse v19.4.1 — Colexit HyperGate (Единый прозрачный режим)",
+    "NetPulse v19.4.3 — Colexit HyperGate (Единый прозрачный режим)",
     "======================================================================",
     "  • Настоящий плавающий 3D-куб без рамки окна (WS_EX_LAYERED + 6 граней):",
     "    вращайте мышкой, кликайте по граням, сворачивайте в трей (—) и",
     "    закрывайте (×) прямо на гранях или через док под кубом.",
-    "  • Архитектура Colexit v19.4.1 HyperGate (Split-Plane GGC HTTP/3 + zero-alloc batch kernel):",
+    "  • Архитектура Colexit v19.4.3 HyperGate (Split-Plane GGC HTTP/3 + zero-alloc batch kernel):",
     "    1) Plane 1 (Main inline): единый LSOv2-безопасный фильтр, zero-alloc батчевый",
     "       BuildTcpTlsDesyncBatch -> WinDivertSendEx, struct ParsedPacket, ConcurrentStack пулы,",
     "       быстрый HostFakeSplitBadAck (+0x40000000) и попарный micro-disorder с PSH.",

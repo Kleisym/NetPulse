@@ -1481,6 +1481,7 @@ namespace NetPulse.V6
                 long nowTicks = DateTime.UtcNow.Ticks;
                 long nowSw = Stopwatch.GetTimestamp();
                 long activeCutoff = nowTicks - TimeSpan.FromSeconds(ActiveTargetTtlSec).Ticks;
+                bool gameActive = GameActivityMonitor.IsGameActive;
 
                 foreach (var pk in _penalizedTtls)
                 {
@@ -1604,6 +1605,8 @@ namespace NetPulse.V6
                             DrainTargetStack(st);
                     }
 
+                    if (gameActive && (nowTicks - Interlocked.Read(ref st.LastUsedTicks)) > TimeSpan.FromSeconds(10).Ticks)
+                        continue;
                     TryReplenishTarget(st, cts.Token);
                 }
             }

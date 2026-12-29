@@ -1135,45 +1135,76 @@ namespace NetPulse.V6
             List<IPAddress> sorted;
             lock (candLock) sorted = SortCandidatesByTcpRtt(new List<IPAddress>(cands), 450);
             int tried = 0;
-            if (sorted.Count >= 2)
+            int raceCount = Math.Min(3, sorted.Count);
+            if (raceCount >= 2)
             {
-                var t0 = Task.Run(() => VerifyTlsEdgeMatchesHost(sorted[0], normBlocked, 1600));
-                var t1 = Task.Run(() => VerifyTlsEdgeMatchesHost(sorted[1], normBlocked, 1600));
-                int first = Task.WaitAny(new Task[] { t0, t1 }, 1800);
-                if (first == 0 && t0.Status == TaskStatus.RanToCompletion && t0.Result)
+                var raceTasks = new Task<KeyValuePair<IPAddress, long>>[raceCount];
+                for (int i = 0; i < raceCount; i++)
                 {
-                    healthyEdgeIp = sorted[0];
+                    IPAddress cand = sorted[i];
+                    raceTasks[i] = Task.Run(() =>
+                    {
+                        long totalMs;
+                        bool ok = VerifyTlsEdgeMatchesHostWithRtt(cand, normBlocked, 1800, out totalMs);
+                        return new KeyValuePair<IPAddress, long>(cand, ok ? totalMs : long.MaxValue);
+                    });
+                }
+                tried = raceCount;
+
+                var remaining = new List<int>(raceCount);
+                for (int i = 0; i < raceCount; i++) remaining.Add(i);
+
+                IPAddress bestIp = null;
+                long bestMs = long.MaxValue;
+                long deadlineSw = Stopwatch.GetTimestamp() + (long)(2000 * (Stopwatch.Frequency / 1000.0));
+                bool graceArmed = false;
+
+                while (remaining.Count > 0)
+                {
+                    long remTicks = deadlineSw - Stopwatch.GetTimestamp();
+                    int remMs = remTicks > 0 ? (int)((remTicks * 1000L) / Stopwatch.Frequency) : 0;
+                    if (remMs <= 0) break;
+
+                    Task[] pending = new Task[remaining.Count];
+                    for (int i = 0; i < remaining.Count; i++) pending[i] = raceTasks[remaining[i]];
+                    int donePos = Task.WaitAny(pending, remMs);
+                    if (donePos < 0) break;
+
+                    int idx = remaining[donePos];
+                    remaining.RemoveAt(donePos);
+                    Task<KeyValuePair<IPAddress, long>> finished = raceTasks[idx];
+                    if (finished.Status == TaskStatus.RanToCompletion && finished.Result.Value < bestMs)
+                    {
+                        bestMs = finished.Result.Value;
+                        bestIp = finished.Result.Key;
+                    }
+                    if (bestIp != null)
+                    {
+                        if (bestMs <= 450 || remaining.Count == 0)
+                            break;
+                        if (!graceArmed)
+                        {
+                            graceArmed = true;
+                            long graceEnd = Stopwatch.GetTimestamp() + (long)(220 * (Stopwatch.Frequency / 1000.0));
+                            if (graceEnd < deadlineSw) deadlineSw = graceEnd;
+                        }
+                    }
+                }
+
+                if (bestIp != null)
+                {
+                    healthyEdgeIp = bestIp;
                     SeedRescuedHost(normBlocked, new[] { healthyEdgeIp }, 1800);
                     Interlocked.Increment(ref _rescuedCount);
                     return true;
                 }
-                if (first == 1 && t1.Status == TaskStatus.RanToCompletion && t1.Result)
-                {
-                    // Prefer lowest-RTT sorted[0] if it confirms within 350ms
-                    try { t0.Wait(350); } catch { }
-                    healthyEdgeIp = (t0.Status == TaskStatus.RanToCompletion && t0.Result) ? sorted[0] : sorted[1];
-                    SeedRescuedHost(normBlocked, new[] { healthyEdgeIp }, 1800);
-                    Interlocked.Increment(ref _rescuedCount);
-                    return true;
-                }
-                // Wait for the remaining task of the pair
-                Task<bool> rem = (first == 0) ? t1 : t0;
-                IPAddress remIp = (first == 0) ? sorted[1] : sorted[0];
-                try { rem.Wait(1200); } catch { }
-                if (rem.Status == TaskStatus.RanToCompletion && rem.Result)
-                {
-                    healthyEdgeIp = remIp;
-                    SeedRescuedHost(normBlocked, new[] { healthyEdgeIp }, 1800);
-                    Interlocked.Increment(ref _rescuedCount);
-                    return true;
-                }
-                tried = 2;
             }
             for (int i = tried; i < sorted.Count && tried < 4; i++)
             {
                 IPAddress cand = sorted[i];
                 tried++;
-                if (VerifyTlsEdgeMatchesHost(cand, normBlocked, 2000))
+                long ignoredMs;
+                if (VerifyTlsEdgeMatchesHostWithRtt(cand, normBlocked, 2000, out ignoredMs))
                 {
                     healthyEdgeIp = cand;
                     SeedRescuedHost(normBlocked, new[] { cand }, 1800);
@@ -1238,6 +1269,13 @@ namespace NetPulse.V6
 
         private static bool VerifyTlsEdgeMatchesHost(IPAddress edgeIp, string targetHost, int timeoutMs)
         {
+            long ignoredMs;
+            return VerifyTlsEdgeMatchesHostWithRtt(edgeIp, targetHost, timeoutMs, out ignoredMs);
+        }
+
+        private static bool VerifyTlsEdgeMatchesHostWithRtt(IPAddress edgeIp, string targetHost, int timeoutMs, out long totalMs)
+        {
+            totalMs = long.MaxValue;
             Socket sock = null;
             SslStream ssl = null;
             X509Certificate2 ownedCert = null;
@@ -1307,7 +1345,13 @@ namespace NetPulse.V6
                 }
                 if (total <= 0) return false;
                 string headers = Encoding.ASCII.GetString(buf, 0, total);
-                return IsSafeEdgeHttpResponse(headers, normHost, matchedWildcardOnly);
+                bool ok = IsSafeEdgeHttpResponse(headers, normHost, matchedWildcardOnly);
+                if (ok)
+                {
+                    sw.Stop();
+                    totalMs = Math.Max(1L, sw.ElapsedMilliseconds);
+                }
+                return ok;
             }
             catch { return false; }
             finally

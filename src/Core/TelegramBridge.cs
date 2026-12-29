@@ -109,8 +109,13 @@ namespace NetPulse.V6
 
         private bool IsTrafficIdle()
         {
+            return IsTrafficIdle(600);
+        }
+
+        private bool IsTrafficIdle(int idleSec)
+        {
             long lastTraffic = Volatile.Read(ref _lastTrafficSw);
-            return lastTraffic > 0 && ((Stopwatch.GetTimestamp() - lastTraffic) > 600L * Stopwatch.Frequency);
+            return lastTraffic > 0 && ((Stopwatch.GetTimestamp() - lastTraffic) > (long)idleSec * Stopwatch.Frequency);
         }
 
         public void SetVpnSymbiosisPaused(bool paused)
@@ -2027,7 +2032,7 @@ namespace NetPulse.V6
                     PrunePool(_dcMediaPools[dc]);
                 }
 
-                bool idleScaled = IsTrafficIdle();
+                bool idleScaled = IsTrafficIdle(600) || (GameActivityMonitor.IsGameActive && IsTrafficIdle(60));
                 int chatTarget = idleScaled ? 1 : TargetWarmPerDc;
                 int mediaTarget = idleScaled ? 0 : TargetWarmMediaPerDc;
 
@@ -2105,7 +2110,7 @@ namespace NetPulse.V6
                     Interlocked.Decrement(ref flightArr[dcId]);
                     try { _dialGate.Release(); } catch { }
                     try { _bgPoolDialGate.Release(); } catch { }
-                    bool idleScaled = IsTrafficIdle();
+                    bool idleScaled = IsTrafficIdle(600) || (GameActivityMonitor.IsGameActive && IsTrafficIdle(60));
                     int bucketTarget = isMedia ? (idleScaled ? 0 : TargetWarmMediaPerDc) : (idleScaled ? 1 : TargetWarmPerDc);
                     if (dialedOk && _running && _proxyEnabled && !_vpnSymbiosisPaused && !ct.IsCancellationRequested &&
                         (dcId == 2 || dcId == 4) &&

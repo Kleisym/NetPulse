@@ -264,32 +264,112 @@ namespace NetPulse.V6
             return (ushort)(~sum & 0xFFFFu);
         }
 
+        private static ushort ComputeIpv4Header20Checksum(byte[] buf, int pktOff)
+        {
+            if (buf == null || pktOff < 0 || pktOff + 20 > buf.Length) return 0;
+            uint sum = (uint)(
+                ((buf[pktOff] << 8) | buf[pktOff + 1]) +
+                ((buf[pktOff + 2] << 8) | buf[pktOff + 3]) +
+                ((buf[pktOff + 4] << 8) | buf[pktOff + 5]) +
+                ((buf[pktOff + 6] << 8) | buf[pktOff + 7]) +
+                ((buf[pktOff + 8] << 8) | buf[pktOff + 9]) +
+                ((buf[pktOff + 12] << 8) | buf[pktOff + 13]) +
+                ((buf[pktOff + 14] << 8) | buf[pktOff + 15]) +
+                ((buf[pktOff + 16] << 8) | buf[pktOff + 17]) +
+                ((buf[pktOff + 18] << 8) | buf[pktOff + 19]));
+            return OnesComplement16(sum);
+        }
+
+        [ThreadStatic]
+        private static uint[] t_sumU32;
+
+        internal static uint SumBytesForTest(uint sum, byte[] buf, int off, int len)
+        {
+            return SumBytes(sum, buf, off, len);
+        }
+
         private static uint SumBytes(uint sum, byte[] buf, int off, int len)
         {
             if (buf == null || len <= 0 || (uint)off + (uint)len > (uint)buf.Length) return sum;
+            if (BitConverter.IsLittleEndian && len >= 32)
+            {
+                int nU32 = len >> 2;
+                int copyBytes = nU32 << 2;
+                uint[] u = t_sumU32;
+                if (u == null || u.Length < nU32)
+                {
+                    u = new uint[nU32 < 512 ? 512 : nU32];
+                    t_sumU32 = u;
+                }
+                Buffer.BlockCopy(buf, off, u, 0, copyBytes);
+                ulong uAcc = 0;
+                int k = 0;
+                int n8 = nU32 - 7;
+                while (k < n8)
+                {
+                    uAcc += (ulong)u[k] + u[k + 1] + u[k + 2] + u[k + 3] +
+                            u[k + 4] + u[k + 5] + u[k + 6] + u[k + 7];
+                    k += 8;
+                }
+                while (k < nU32)
+                    uAcc += u[k++];
+                uAcc = (uAcc & 0xFFFFFFFFUL) + (uAcc >> 32);
+                uAcc = (uAcc & 0xFFFFFFFFUL) + (uAcc >> 32);
+                uint foldedLe = (uint)((uAcc & 0xFFFFUL) + (uAcc >> 16));
+                foldedLe = (foldedLe & 0xFFFFu) + (foldedLe >> 16);
+                uint swapped = ((foldedLe & 0xFFu) << 8) | ((foldedLe >> 8) & 0xFFu);
+
+                ulong accFast = (ulong)sum + swapped;
+                int iFast = off + copyBytes;
+                int endFast = off + len;
+                if (iFast + 1 < endFast)
+                {
+                    accFast += (uint)((buf[iFast] << 8) | buf[iFast + 1]);
+                    iFast += 2;
+                }
+                if (iFast < endFast)
+                    accFast += (uint)(buf[iFast] << 8);
+                accFast = (accFast & 0xFFFFFFFFUL) + (accFast >> 32);
+                accFast = (accFast & 0xFFFFFFFFUL) + (accFast >> 32);
+                return (uint)((accFast & 0xFFFFUL) + (accFast >> 16));
+            }
             int end = off + len;
             int i = off;
+            ulong acc = sum;
+            int end16 = end - 15;
+            while (i < end16)
+            {
+                acc += (uint)(
+                    ((buf[i] << 8) | buf[i + 1]) + ((buf[i + 2] << 8) | buf[i + 3]) +
+                    ((buf[i + 4] << 8) | buf[i + 5]) + ((buf[i + 6] << 8) | buf[i + 7]) +
+                    ((buf[i + 8] << 8) | buf[i + 9]) + ((buf[i + 10] << 8) | buf[i + 11]) +
+                    ((buf[i + 12] << 8) | buf[i + 13]) + ((buf[i + 14] << 8) | buf[i + 15]));
+                i += 16;
+            }
             int end8 = end - 7;
             while (i < end8)
             {
-                sum += (uint)(((buf[i] << 8) | buf[i + 1]) + ((buf[i + 2] << 8) | buf[i + 3]) +
-                              ((buf[i + 4] << 8) | buf[i + 5]) + ((buf[i + 6] << 8) | buf[i + 7]));
+                acc += (uint)(
+                    ((buf[i] << 8) | buf[i + 1]) + ((buf[i + 2] << 8) | buf[i + 3]) +
+                    ((buf[i + 4] << 8) | buf[i + 5]) + ((buf[i + 6] << 8) | buf[i + 7]));
                 i += 8;
             }
             int end4 = end - 3;
             while (i < end4)
             {
-                sum += (uint)(((buf[i] << 8) | buf[i + 1]) + ((buf[i + 2] << 8) | buf[i + 3]));
+                acc += (uint)(((buf[i] << 8) | buf[i + 1]) + ((buf[i + 2] << 8) | buf[i + 3]));
                 i += 4;
             }
             if (i + 1 < end)
             {
-                sum += (uint)((buf[i] << 8) | buf[i + 1]);
+                acc += (uint)((buf[i] << 8) | buf[i + 1]);
                 i += 2;
             }
             if (i < end)
-                sum += (uint)(buf[i] << 8);
-            return sum;
+                acc += (uint)(buf[i] << 8);
+            acc = (acc & 0xFFFFFFFFUL) + (acc >> 32);
+            acc = (acc & 0xFFFFFFFFUL) + (acc >> 32);
+            return (uint)((acc & 0xFFFFUL) + (acc >> 16));
         }
 
         public static void UpdateIpAndTransportChecksums(byte[] buf, int len, bool isIPv6, int ipHdrLen, byte proto, int l4Offset, int l4Len)
@@ -297,9 +377,17 @@ namespace NetPulse.V6
             if (buf == null || len <= 0 || len > buf.Length) return;
             if (!isIPv6 && ipHdrLen >= 20 && ipHdrLen <= len)
             {
-                buf[10] = 0;
-                buf[11] = 0;
-                ushort ipCsum = OnesComplement16(SumBytes(0, buf, 0, ipHdrLen));
+                ushort ipCsum;
+                if (ipHdrLen == 20)
+                {
+                    ipCsum = ComputeIpv4Header20Checksum(buf, 0);
+                }
+                else
+                {
+                    buf[10] = 0;
+                    buf[11] = 0;
+                    ipCsum = OnesComplement16(SumBytes(0, buf, 0, ipHdrLen));
+                }
                 IpUtil.WriteUInt16Be(buf, 10, ipCsum);
             }
 
@@ -341,9 +429,17 @@ namespace NetPulse.V6
         public static void UpdateIpv4HeaderChecksumAt(byte[] buf, int pktOff, int ipHdrLen)
         {
             if (buf == null || pktOff < 0 || ipHdrLen < 20 || pktOff + ipHdrLen > buf.Length) return;
-            buf[pktOff + 10] = 0;
-            buf[pktOff + 11] = 0;
-            ushort ipCsum = OnesComplement16(SumBytes(0, buf, pktOff, ipHdrLen));
+            ushort ipCsum;
+            if (ipHdrLen == 20)
+            {
+                ipCsum = ComputeIpv4Header20Checksum(buf, pktOff);
+            }
+            else
+            {
+                buf[pktOff + 10] = 0;
+                buf[pktOff + 11] = 0;
+                ipCsum = OnesComplement16(SumBytes(0, buf, pktOff, ipHdrLen));
+            }
             IpUtil.WriteUInt16Be(buf, pktOff + 10, ipCsum);
         }
 
@@ -363,9 +459,17 @@ namespace NetPulse.V6
             if (buf == null || pktOff < 0 || pktLen <= 0 || pktOff + pktLen > buf.Length) return;
             if (!isIPv6 && ipHdrLen >= 20 && ipHdrLen <= pktLen)
             {
-                buf[pktOff + 10] = 0;
-                buf[pktOff + 11] = 0;
-                ushort ipCsum = OnesComplement16(SumBytes(0, buf, pktOff, ipHdrLen));
+                ushort ipCsum;
+                if (ipHdrLen == 20)
+                {
+                    ipCsum = ComputeIpv4Header20Checksum(buf, pktOff);
+                }
+                else
+                {
+                    buf[pktOff + 10] = 0;
+                    buf[pktOff + 11] = 0;
+                    ipCsum = OnesComplement16(SumBytes(0, buf, pktOff, ipHdrLen));
+                }
                 IpUtil.WriteUInt16Be(buf, pktOff + 10, ipCsum);
             }
 
@@ -386,9 +490,17 @@ namespace NetPulse.V6
             if (buf == null || pktOff < 0 || pktLen <= 0 || pktOff + pktLen > buf.Length) return;
             if (!isIPv6 && ipHdrLen >= 20 && ipHdrLen <= pktLen)
             {
-                buf[pktOff + 10] = 0;
-                buf[pktOff + 11] = 0;
-                ushort ipCsum = OnesComplement16(SumBytes(0, buf, pktOff, ipHdrLen));
+                ushort ipCsum;
+                if (ipHdrLen == 20)
+                {
+                    ipCsum = ComputeIpv4Header20Checksum(buf, pktOff);
+                }
+                else
+                {
+                    buf[pktOff + 10] = 0;
+                    buf[pktOff + 11] = 0;
+                    ipCsum = OnesComplement16(SumBytes(0, buf, pktOff, ipHdrLen));
+                }
                 IpUtil.WriteUInt16Be(buf, pktOff + 10, ipCsum);
             }
 
@@ -408,9 +520,17 @@ namespace NetPulse.V6
             if (buf == null || pktOff < 0 || pktLen <= 0 || pktOff + pktLen > buf.Length) return;
             if (!isIPv6 && ipHdrLen >= 20 && ipHdrLen <= pktLen)
             {
-                buf[pktOff + 10] = 0;
-                buf[pktOff + 11] = 0;
-                ushort ipCsum = OnesComplement16(SumBytes(0, buf, pktOff, ipHdrLen));
+                ushort ipCsum;
+                if (ipHdrLen == 20)
+                {
+                    ipCsum = ComputeIpv4Header20Checksum(buf, pktOff);
+                }
+                else
+                {
+                    buf[pktOff + 10] = 0;
+                    buf[pktOff + 11] = 0;
+                    ipCsum = OnesComplement16(SumBytes(0, buf, pktOff, ipHdrLen));
+                }
                 IpUtil.WriteUInt16Be(buf, pktOff + 10, ipCsum);
             }
 
@@ -509,6 +629,20 @@ namespace NetPulse.V6
             out int totalRecordLen, out bool isMultiSegPq)
         {
             sni = null;
+            if (!TryParseTlsClientHelloSpan(buf, off, len, out sniOffset, out sniLen,
+                    out sessionIdOff, out sessionIdLen, out totalRecordLen, out isMultiSegPq))
+                return false;
+            if (sniOffset >= 0 && sniLen > 0)
+                sni = DecodeAsciiLower(buf, sniOffset, sniLen);
+            return true;
+        }
+
+        public static bool TryParseTlsClientHelloSpan(
+            byte[] buf, int off, int len,
+            out int sniOffset, out int sniLen,
+            out int sessionIdOff, out int sessionIdLen,
+            out int totalRecordLen, out bool isMultiSegPq)
+        {
             sniOffset = -1;
             sniLen = 0;
             sessionIdOff = -1;
@@ -592,7 +726,6 @@ namespace NetPulse.V6
                         if (lp + nameLen > listEnd) break;
                         if (nameType == 0 && nameLen > 0 && nameLen <= 253)
                         {
-                            sni = DecodeAsciiLower(buf, lp, nameLen);
                             sniOffset = lp;
                             sniLen = nameLen;
                             break;
@@ -603,6 +736,11 @@ namespace NetPulse.V6
                 p += extLen;
             }
             return true;
+        }
+
+        internal static string DecodeAsciiLowerPublic(byte[] buf, int off, int len)
+        {
+            return DecodeAsciiLower(buf, off, len);
         }
 
         /// <summary>

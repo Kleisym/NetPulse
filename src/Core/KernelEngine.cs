@@ -94,11 +94,14 @@ namespace NetPulse.V6
             "(tcp.DstPort == 443 or tcp.DstPort == 8443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096)";
 
         private const string GameUdpExcludeDst =
-            "(udp.DstPort >= 1024 and udp.DstPort != 1900 and " +
+            "(udp.DstPort >= 1024 and udp.DstPort != 1900 and udp.DstPort != 3074 and " +
+            "(udp.DstPort < 3478 or udp.DstPort > 3481) and " +
             "(udp.DstPort < 5000 or udp.DstPort > 5500) and " +
+            "(udp.DstPort < 6112 or udp.DstPort > 6120) and " +
             "(udp.DstPort < 7000 or udp.DstPort > 8500) and " +
             "(udp.DstPort < 9000 or udp.DstPort > 9100) and " +
-            "(udp.DstPort < 27000 or udp.DstPort > 27200) and " +
+            "udp.DstPort != 9987 and " +
+            "(udp.DstPort < 24000 or udp.DstPort > 27200) and " +
             "(udp.DstPort < 37000 or udp.DstPort > 40000))";
 
         public const string MainFilter =
@@ -610,7 +613,7 @@ namespace NetPulse.V6
         [ThreadStatic]
         private static byte[] t_raceCopyBuf;
 
-        private const int MaxFlowPool = 512;
+        private const int MaxFlowPool = 1024;
         private readonly ConcurrentStack<FlowTrack> _flowPool = new ConcurrentStack<FlowTrack>();
         private int _flowPoolCount;
         private long _approxUtcTicks = DateTime.UtcNow.Ticks;
@@ -679,6 +682,75 @@ namespace NetPulse.V6
             ft.SavedContSegs = null;
         }
 
+        private struct SniCacheSlot
+        {
+            public uint Hash;
+            public int Gen;
+            public string Sni;
+            public byte Flags;
+        }
+
+        private const byte HostFlagPureDomestic = 1;
+        private const byte HostFlagGoogleVideo = 2;
+        private const byte HostFlagVpnInfra = 4;
+        private const byte HostFlagTargetBlocked = 8;
+
+        [ThreadStatic]
+        private static SniCacheSlot[] t_sniCache;
+
+        private static void ResolveSniCached(byte[] buf, int sniOff, int sniLen, out string sni, out byte flags)
+        {
+            if (sniOff < 0 || sniLen <= 0 || buf == null || sniOff + sniLen > buf.Length)
+            {
+                sni = "";
+                flags = 0;
+                return;
+            }
+            SniCacheSlot[] cache = t_sniCache;
+            if (cache == null)
+            {
+                cache = new SniCacheSlot[256];
+                t_sniCache = cache;
+            }
+            uint h = 2166136261u;
+            int end = sniOff + sniLen;
+            for (int i = sniOff; i < end; i++)
+            {
+                byte b = buf[i];
+                if (b >= (byte)'A' && b <= (byte)'Z') b = (byte)(b + 32);
+                h = (h ^ b) * 16777619u;
+            }
+            int gen = IpUtil.CustomRulesGeneration;
+            int idx = (int)(h & 255u);
+            SniCacheSlot slot = cache[idx];
+            if (slot.Gen == gen && slot.Hash == h && slot.Sni != null && slot.Sni.Length == sniLen)
+            {
+                string cachedSni = slot.Sni;
+                bool match = true;
+                for (int i = 0; i < sniLen; i++)
+                {
+                    byte b = buf[sniOff + i];
+                    if (b >= (byte)'A' && b <= (byte)'Z') b = (byte)(b + 32);
+                    if (cachedSni[i] != (char)b) { match = false; break; }
+                }
+                if (match)
+                {
+                    sni = cachedSni;
+                    flags = slot.Flags;
+                    return;
+                }
+            }
+            string decoded = TlsAndQuicParser.DecodeAsciiLowerPublic(buf, sniOff, sniLen);
+            byte fl = 0;
+            if (IpUtil.IsPureDomesticOrSkipForDesync(decoded)) fl |= HostFlagPureDomestic;
+            if (IpUtil.IsGoogleVideoHost(decoded)) fl |= HostFlagGoogleVideo;
+            if (IpUtil.IsVpnOrProxyInfrastructureHost(decoded)) fl |= HostFlagVpnInfra;
+            if (IpUtil.IsTargetBlockedDomain(decoded)) fl |= HostFlagTargetBlocked;
+            cache[idx] = new SniCacheSlot { Hash = h, Gen = gen, Sni = decoded, Flags = fl };
+            sni = decoded;
+            flags = fl;
+        }
+
         [ThreadStatic]
         private static bool t_isMainThread;
 
@@ -689,6 +761,8 @@ namespace NetPulse.V6
         private volatile bool _netDirty;
         private volatile bool _hasGlobalIpv6;
         private long _lastNetRefreshSw;
+        private long _lastFullNetScanSw;
+        private uint _lastBestIfIdx;
 
         private static long _emitBatchSent;
         private static long _emitBatchFallback;
@@ -700,6 +774,15 @@ namespace NetPulse.V6
         private readonly ConcurrentDictionary<uint, WinCacheEntry> _synNoAckCount = new ConcurrentDictionary<uint, WinCacheEntry>();
         private readonly ConcurrentDictionary<uint, long> _synProbeInFlight = new ConcurrentDictionary<uint, long>();
         private volatile Dictionary<uint, byte> _virtualIfIndices = new Dictionary<uint, byte>();
+        private long _virtualIfMask;
+        private int _deferredGgcHotSwap;
+
+        private bool IsVirtualInterface(uint ifIdx)
+        {
+            if (ifIdx == 0) return false;
+            if (ifIdx < 64) return (Volatile.Read(ref _virtualIfMask) & (1L << (int)ifIdx)) != 0;
+            return _virtualIfIndices.ContainsKey(ifIdx);
+        }
         private readonly object _lifecycleLock = new object();
         private readonly object _edgeRedirectLock = new object();
         private volatile BlockingCollection<DnsRescueItem> _dnsQueue;
@@ -777,6 +860,12 @@ namespace NetPulse.V6
 
         [DllImport("kernel32.dll")]
         private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentThread();
+
+        [DllImport("kernel32.dll")]
+        private static extern uint SetThreadIdealProcessor(IntPtr hThread, uint dwIdealProcessor);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -1167,6 +1256,47 @@ namespace NetPulse.V6
         private long _nsdiRescuedV6;
         private long _escalatedDomains;
         private long _avgKernelUsX100;
+        private long _p95KernelUsX100;
+
+        [ThreadStatic] private static long[] t_latRing;
+        [ThreadStatic] private static long[] t_latSort;
+        [ThreadStatic] private static int t_latCount;
+        [ThreadStatic] private static int t_latPos;
+        [ThreadStatic] private static int t_latTick;
+
+        private const int SynRingSize = 4096;
+        private const int SynRingMask = SynRingSize - 1;
+        internal const int SynFlagOccupied = 1;
+        internal const int SynFlagSynAck = 2;
+        internal const int SynFlagRacer = 4;
+        internal const int SynFlagDomestic = 8;
+
+        internal struct SynRingSlot
+        {
+            public uint SrcIp;
+            public uint DstIp;
+            public uint Ports;         // (srcPort << 16) | dstPort
+            public uint BaseSeq;       // syn.Seq + 1
+            public uint ServerNextSeq; // synAck.Seq + 1
+            public long CreatedSw;
+            public long SynAckSw;
+            public uint NetworkIfIdx;
+            public uint NetworkSubIfIdx;
+            public byte SynAckTtl;
+        }
+
+        private struct TtlQuickSlot
+        {
+            public uint Ip;
+            public byte Ttl;
+            public long LastSw;
+        }
+
+        private readonly SynRingSlot[] _synRing = new SynRingSlot[SynRingSize];
+        private readonly int[] _synRingFlags = new int[SynRingSize];
+        private readonly long[] _synRingLastCheckedSw = new long[SynRingSize];
+        private int _synRingActive;
+        private readonly TtlQuickSlot[] _ttlQuick = new TtlQuickSlot[1024];
 
         public KernelEngine(NetPulseConfig config, StrategyBandit bandit, LocalAuthDns dns, TelegramBridge tgBridge = null, GgcPhantomRacer ggcRacer = null)
         {
@@ -1182,6 +1312,9 @@ namespace NetPulse.V6
         public bool IsL4Paused => _l4Paused;
         public bool IsVpnSymbiosisPaused => _vpnSymbiosisPaused;
         public string VpnSymbiosisName => _vpnSymbiosisName ?? "";
+        internal volatile int _lastStartError;
+        public int LastStartError => _lastStartError;
+        public bool LastStartBlockedByAntiCheat { get; private set; }
 
         private bool TryOpenMainHandleWithRecovery(out IntPtr hMain)
         {
@@ -1191,11 +1324,17 @@ namespace NetPulse.V6
             int openErr = Marshal.GetLastWin32Error();
             RingLog.Info("WinDivertOpen(Main) failed: win32=" + openErr + " (0x" + openErr.ToString("X8") + ")");
 
-            if (openErr == WinDivertNative.FwpErrorInUse || openErr == 1058 || openErr == 1072)
+            bool blockedByAc = false;
+            if (openErr == WinDivertNative.FwpErrorInUse || openErr == 5 || openErr == 1058 || openErr == 1072 || openErr == 1275)
             {
                 string acBlockers = WinDivertNative.DetectBlockingAntiCheats();
                 string procBlockers = WinDivertNative.DetectCompetingWinDivertProcesses();
-                if (string.IsNullOrEmpty(acBlockers) && string.IsNullOrEmpty(procBlockers))
+                if (!string.IsNullOrEmpty(acBlockers))
+                {
+                    blockedByAc = true;
+                }
+                else if ((openErr == WinDivertNative.FwpErrorInUse || openErr == 1058 || openErr == 1072) &&
+                         string.IsNullOrEmpty(procBlockers))
                 {
                     RingLog.Info("WinDivert занят/завис (" + openErr + "), выполняю сброс службы и повторную попытку...");
                     WinDivertNative.TryStopDeleteAndWaitService("WinDivert");
@@ -1208,9 +1347,13 @@ namespace NetPulse.V6
                     }
                     openErr = Marshal.GetLastWin32Error();
                     RingLog.Info("WinDivertOpen(Main) retry failed: win32=" + openErr + " (0x" + openErr.ToString("X8") + ")");
+                    if (openErr == WinDivertNative.FwpErrorInUse || openErr == 5 || openErr == 1058 || openErr == 1072 || openErr == 1275)
+                        blockedByAc = !string.IsNullOrEmpty(WinDivertNative.DetectBlockingAntiCheats());
                 }
             }
 
+            _lastStartError = openErr;
+            LastStartBlockedByAntiCheat = blockedByAc;
             RingLog.Info("Ошибка драйвера WinDivert: " + WinDivertNative.DescribeWin32ErrorWithBlockers(openErr));
             hMain = IntPtr.Zero;
             return false;
@@ -1221,6 +1364,8 @@ namespace NetPulse.V6
             lock (_lifecycleLock)
             {
                 if (_running) return true;
+                _lastStartError = 0;
+                LastStartBlockedByAntiCheat = false;
                 string activeDir, loadErr;
                 if (!WinDivertNative.EnsureNativeLoaded(out activeDir, out loadErr))
                 {
@@ -1235,7 +1380,7 @@ namespace NetPulse.V6
                 RefreshNetworkState(logTransition: false);
                 DesyncBuilder.WarmStaticTemplates();
                 Volatile.Write(ref _approxUtcTicks, DateTime.UtcNow.Ticks);
-                for (int fp = _flowPoolCount; fp < 128; fp++)
+                for (int fp = _flowPoolCount; fp < 256; fp++)
                 {
                     if (Interlocked.Increment(ref _flowPoolCount) <= MaxFlowPool)
                         _flowPool.Push(new FlowTrack());
@@ -1248,6 +1393,10 @@ namespace NetPulse.V6
                 WarmMainHotPath();
                 Interlocked.Exchange(ref _kernelWarmupSamples, 0);
                 Interlocked.Exchange(ref _avgKernelUsX100, 0);
+                Interlocked.Exchange(ref _p95KernelUsX100, 0);
+                Array.Clear(_synRingFlags, 0, _synRingFlags.Length);
+                Array.Clear(_synRingLastCheckedSw, 0, _synRingLastCheckedSw.Length);
+                Volatile.Write(ref _synRingActive, 0);
 
                 IntPtr hMain;
                 if (!TryOpenMainHandleWithRecovery(out hMain))
@@ -1400,7 +1549,7 @@ namespace NetPulse.V6
                     _tDns = new Thread(DnsLoop)
                     {
                         IsBackground = true,
-                        Priority = ThreadPriority.AboveNormal,
+                        Priority = ThreadPriority.Highest,
                         Name = "Colexit-Dns"
                     };
                     _tDns.Start();
@@ -1435,6 +1584,8 @@ namespace NetPulse.V6
             {
                 if (!_running) return;
                 _running = false;
+                Array.Clear(_synRingFlags, 0, _synRingFlags.Length);
+                Volatile.Write(ref _synRingActive, 0);
 
                 UnhookNetworkEvents();
 
@@ -1627,12 +1778,14 @@ namespace NetPulse.V6
                     _ggcRacer.WarmPoolReady, _ggcRacer.WarmPoolHits,
                     _ggcRacer.CleanPortCount, _ggcRacer.CleanPortHits, _ggcRacer.CleanPortBindFails, _ggcRacer.CleanPortPreempts)
                 : "";
+            string stealthTail = string.Format(System.Globalization.CultureInfo.InvariantCulture, " kP95={0:F2}us",
+                Interlocked.Read(ref _p95KernelUsX100) / 100.0);
             snap.StealthStats = string.Format(
-                "rstShield={0} retransRot={1} ecmp={2} pq2={3} tgNat={4} nsdi=v4:{5}/v6:{6} qDecoy={7} qOk={8} flows={9} batch={10}/{11}{12}",
+                "rstShield={0} retransRot={1} ecmp={2} pq2={3} tgNat={4} nsdi=v4:{5}/v6:{6} qDecoy={7} qOk={8} flows={9} batch={10}/{11}{12}{13}",
                 snap.RstShielded, snap.RetransRotations, snap.EcmpRehashes, snap.PqSeg2Desyncs,
                 snap.TgNatFlows, snap.NsdiRescuedV4, snap.NsdiRescuedV6,
                 snap.QuicDecoysSent, snap.QuicInboundOk, snap.TrackedFlows,
-                Interlocked.Read(ref _emitBatchSent), Interlocked.Read(ref _emitBatchFallback), ggcStallPart);
+                Interlocked.Read(ref _emitBatchSent), Interlocked.Read(ref _emitBatchFallback), ggcStallPart, stealthTail);
 
             var topDomains = new List<KeyValuePair<string, long>>();
             long nowTicks = DateTime.UtcNow.Ticks;
@@ -1894,11 +2047,146 @@ namespace NetPulse.V6
             return FlowActInitialEvaluate;
         }
 
-        // ---------------- Plane 1: Inline Zero-Alloc Single-Packet Main Data Loop (LSOv2-safe) ----------------
+        // ---------------- Plane 1: Batched Zero-Parse Fast-Path Main Data Loop (LSOv2-safe) ----------------
+
+        internal static int ExtractPacketLengthFromBatch(byte[] buf, int off, int totalRecvLen, int pktIndex, int pktCount)
+        {
+            if (buf == null || off < 0 || off >= totalRecvLen || totalRecvLen > buf.Length) return 0;
+            int rem = totalRecvLen - off;
+            if (pktCount <= 1 || pktIndex >= pktCount - 1)
+                return rem;
+            if (rem < 20) return 0;
+            int ver = (buf[off] >> 4) & 0x0F;
+            if (ver == 4)
+            {
+                int ihl = (buf[off] & 0x0F) * 4;
+                if (ihl < 20 || ihl > rem) return 0;
+                int tot = IpUtil.ToUInt16Be(buf, off + 2);
+                if (tot == 0) return rem;
+                return (tot >= ihl && tot <= rem) ? tot : 0;
+            }
+            if (ver == 6)
+            {
+                if (rem < 40) return 0;
+                int pl = IpUtil.ToUInt16Be(buf, off + 4);
+                if (pl == 0) return rem;
+                int tot = 40 + pl;
+                return (tot >= 40 && tot <= rem) ? tot : 0;
+            }
+            return 0;
+        }
+
+        private static void FlushPendingRawBatch(
+            IntPtr h, byte[] rawFlushBuf, WinDivertAddress[] rawFlushAddrs,
+            ref int rawFlushCount, ref int rawFlushOff)
+        {
+            int cnt = rawFlushCount;
+            int totBytes = rawFlushOff;
+            if (cnt <= 0 || totBytes <= 0)
+            {
+                rawFlushCount = 0;
+                rawFlushOff = 0;
+                return;
+            }
+            rawFlushCount = 0;
+            rawFlushOff = 0;
+            if (!IsValidHandle(h)) return;
+
+            long ti = Stopwatch.GetTimestamp();
+            if (cnt == 1)
+            {
+                WinDivertAddress a0 = rawFlushAddrs[0];
+                uint s0;
+                WinDivertNative.WinDivertSend(h, rawFlushBuf, (uint)totBytes, out s0, ref a0);
+            }
+            else
+            {
+                uint sBatch;
+                if (!WinDivertNative.WinDivertSendEx(
+                        h, rawFlushBuf, (uint)totBytes, out sBatch, 0,
+                        rawFlushAddrs, (uint)(cnt * WinDivertNative.AddressSizeBytes), IntPtr.Zero))
+                {
+                    int off = 0;
+                    for (int i = 0; i < cnt && off < totBytes; i++)
+                    {
+                        int pLen = ExtractPacketLengthFromBatch(rawFlushBuf, off, totBytes, i, cnt);
+                        if (pLen <= 0 || off + pLen > totBytes) break;
+                        WinDivertAddress ai = rawFlushAddrs[i];
+                        uint s1;
+                        if (off == 0)
+                        {
+                            WinDivertNative.WinDivertSend(h, rawFlushBuf, (uint)pLen, out s1, ref ai);
+                        }
+                        else
+                        {
+                            byte[] tmp = ByteBufferPool.Rent(pLen);
+                            Buffer.BlockCopy(rawFlushBuf, off, tmp, 0, pLen);
+                            WinDivertNative.WinDivertSend(h, tmp, (uint)pLen, out s1, ref ai);
+                            ByteBufferPool.Return(tmp);
+                        }
+                        off += pLen;
+                    }
+                }
+            }
+            t_mainIoctlTicks += Stopwatch.GetTimestamp() - ti;
+        }
+
+        private static void QueueOrSendRaw(
+            IntPtr h, byte[] srcBuf, int off, int pktLen, ref WinDivertAddress addr,
+            int pktCount, byte[] rawFlushBuf, WinDivertAddress[] rawFlushAddrs,
+            ref int rawFlushCount, ref int rawFlushOff)
+        {
+            if (pktLen <= 0 || !IsValidHandle(h)) return;
+            if (pktCount == 1)
+            {
+                if (off == 0)
+                {
+                    SendRaw(h, srcBuf, (uint)pktLen, ref addr);
+                }
+                else
+                {
+                    Buffer.BlockCopy(srcBuf, off, rawFlushBuf, 0, pktLen);
+                    SendRaw(h, rawFlushBuf, (uint)pktLen, ref addr);
+                }
+                return;
+            }
+            if (rawFlushCount >= rawFlushAddrs.Length || rawFlushOff + pktLen > rawFlushBuf.Length)
+                FlushPendingRawBatch(h, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
+            if (pktLen > rawFlushBuf.Length)
+            {
+                if (off == 0)
+                {
+                    SendRaw(h, srcBuf, (uint)pktLen, ref addr);
+                }
+                else
+                {
+                    byte[] tmp = ByteBufferPool.Rent(pktLen);
+                    Buffer.BlockCopy(srcBuf, off, tmp, 0, pktLen);
+                    SendRaw(h, tmp, (uint)pktLen, ref addr);
+                    ByteBufferPool.Return(tmp);
+                }
+                return;
+            }
+            Buffer.BlockCopy(srcBuf, off, rawFlushBuf, rawFlushOff, pktLen);
+            rawFlushAddrs[rawFlushCount++] = addr;
+            rawFlushOff += pktLen;
+        }
 
         private void MainLoop()
         {
             t_isMainThread = true;
+            try
+            {
+                int cores = Environment.ProcessorCount;
+                if (cores >= 2)
+                    SetThreadIdealProcessor(GetCurrentThread(), (uint)(cores - 1));
+            }
+            catch { }
+            t_latRing = new long[31];
+            t_latSort = new long[31];
+            t_latCount = 0;
+            t_latPos = 0;
+            t_latTick = 0;
             byte[] warmBatchBuf;
             WinDivertAddress[] warmBatchAddrs;
             EnsureEmitBatchBuffers(out warmBatchBuf, out warmBatchAddrs);
@@ -1911,79 +2199,525 @@ namespace NetPulse.V6
             {
                 string wsni; int wso, wsl, wsido, wsidl, wtot; bool wmpq;
                 TlsAndQuicParser.TryParseTlsClientHello(warmG681, 0, warmG681.Length, out wsni, out wso, out wsl, out wsido, out wsidl, out wtot, out wmpq);
+                string cachedWarm; byte flWarm;
+                ResolveSniCached(warmG681, wso, wsl, out cachedWarm, out flWarm);
             }
-            byte[] singleBuf = new byte[MaxPacketBuf];
+
+            byte[] recvBuf = new byte[MaxPacketBuf];
+            WinDivertAddress[] recvAddrs = new WinDivertAddress[RecvBatchAddrs];
+            byte[] rawFlushBuf = new byte[MaxPacketBuf];
+            WinDivertAddress[] rawFlushAddrs = new WinDivertAddress[RecvBatchAddrs];
+            byte[] copyBuf = new byte[MaxPacketBuf];
+            uint fullAddrLen = (uint)(recvAddrs.Length * WinDivertNative.AddressSizeBytes);
+
             while (_running)
             {
                 IntPtr h = _hMain;
                 if (!IsValidHandle(h)) break;
 
-                WinDivertAddress addr = default(WinDivertAddress);
                 uint recvLen;
-                if (!WinDivertNative.WinDivertRecv(h, singleBuf, (uint)singleBuf.Length, out recvLen, ref addr))
+                uint addrLen = fullAddrLen;
+                if (!WinDivertNative.WinDivertRecvEx(h, recvBuf, (uint)recvBuf.Length, out recvLen, 0, recvAddrs, ref addrLen, IntPtr.Zero))
                 {
                     if (!_running) break;
                     Thread.Sleep(1);
                     continue;
                 }
-                DispatchMainPacket(h, singleBuf, (int)recvLen, ref addr);
+
+                int totalRecv = (int)recvLen;
+                int pktCount = (int)(addrLen / (uint)WinDivertNative.AddressSizeBytes);
+                if (pktCount <= 0 || totalRecv <= 0) continue;
+
+                int rawFlushCount = 0;
+                int rawFlushOff = 0;
+                int off = 0;
+                for (int p = 0; p < pktCount && off < totalRecv; p++)
+                {
+                    int pktLen = ExtractPacketLengthFromBatch(recvBuf, off, totalRecv, p, pktCount);
+                    if (pktLen <= 0 || off + pktLen > totalRecv) break;
+                    DispatchMainPacket(h, recvBuf, off, pktLen, ref recvAddrs[p], pktCount,
+                        copyBuf, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
+                    off += pktLen;
+                }
+                if (rawFlushCount > 0)
+                    FlushPendingRawBatch(h, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
             }
         }
 
-        private void DispatchMainPacket(IntPtr h, byte[] srcBuf, int len, ref WinDivertAddress addr)
+        private static int SynRingHash(uint srcIp, uint dstIp, uint ports)
+        {
+            return (int)(((srcIp * 2654435761u) ^ (dstIp * 2246822519u) ^ (ports * 3266489917u)) & (uint)SynRingMask);
+        }
+
+        internal bool TrySynRingInsert(uint srcIp, uint dstIp, ushort sPort, ushort dPort, uint synBaseSeq, long nowSw, uint ifIdx, uint subIfIdx, bool isRacer)
+        {
+            uint ports = ((uint)sPort << 16) | dPort;
+            int baseIdx = SynRingHash(srcIp, dstIp, ports);
+            int freeSlot = -1;
+            for (int p = 0; p < 8; p++)
+            {
+                int s = (baseIdx + p) & SynRingMask;
+                int f = _synRingFlags[s];
+                if ((f & SynFlagOccupied) != 0)
+                {
+                    if (_synRing[s].SrcIp == srcIp && _synRing[s].DstIp == dstIp && _synRing[s].Ports == ports)
+                    {
+                        if (_synRing[s].BaseSeq == synBaseSeq)
+                            return true;
+                        Volatile.Write(ref _synRingFlags[s], 0);
+                        _synRing[s].BaseSeq = synBaseSeq;
+                        _synRing[s].ServerNextSeq = 0;
+                        _synRing[s].CreatedSw = nowSw;
+                        _synRing[s].SynAckSw = 0;
+                        _synRing[s].NetworkIfIdx = ifIdx;
+                        _synRing[s].NetworkSubIfIdx = subIfIdx;
+                        _synRing[s].SynAckTtl = 0;
+                        Volatile.Write(ref _synRingFlags[s], SynFlagOccupied | (isRacer ? SynFlagRacer : 0));
+                        if (!isRacer && Volatile.Read(ref _synRingActive) == 0)
+                            Volatile.Write(ref _synRingActive, 1);
+                        return true;
+                    }
+                    if (freeSlot < 0 && ElapsedMs(_synRing[s].CreatedSw, nowSw) > 15000)
+                        freeSlot = s;
+                }
+                else if (freeSlot < 0)
+                {
+                    freeSlot = s;
+                }
+            }
+            if (freeSlot < 0) return false;
+            Volatile.Write(ref _synRingFlags[freeSlot], 0);
+            _synRing[freeSlot].SrcIp = srcIp;
+            _synRing[freeSlot].DstIp = dstIp;
+            _synRing[freeSlot].Ports = ports;
+            _synRing[freeSlot].BaseSeq = synBaseSeq;
+            _synRing[freeSlot].ServerNextSeq = 0;
+            _synRing[freeSlot].CreatedSw = nowSw;
+            _synRing[freeSlot].SynAckSw = 0;
+            _synRing[freeSlot].NetworkIfIdx = ifIdx;
+            _synRing[freeSlot].NetworkSubIfIdx = subIfIdx;
+            _synRing[freeSlot].SynAckTtl = 0;
+            Volatile.Write(ref _synRingFlags[freeSlot], SynFlagOccupied | (isRacer ? SynFlagRacer : 0));
+            if (!isRacer && Volatile.Read(ref _synRingActive) == 0)
+                Volatile.Write(ref _synRingActive, 1);
+            return true;
+        }
+
+        internal bool TrySynRingRecordSynAck(uint clientIp, uint serverIp, ushort clientPort, ushort serverPort, uint serverNextSeq, byte ttl, long nowSw)
+        {
+            uint ports = ((uint)clientPort << 16) | serverPort;
+            int baseIdx = SynRingHash(clientIp, serverIp, ports);
+            for (int p = 0; p < 8; p++)
+            {
+                int s = (baseIdx + p) & SynRingMask;
+                int f = _synRingFlags[s];
+                if ((f & SynFlagOccupied) != 0 &&
+                    _synRing[s].SrcIp == clientIp && _synRing[s].DstIp == serverIp && _synRing[s].Ports == ports)
+                {
+                    _synRing[s].ServerNextSeq = serverNextSeq;
+                    _synRing[s].SynAckTtl = ttl;
+                    _synRing[s].SynAckSw = nowSw;
+                    Volatile.Write(ref _synRingFlags[s], f | SynFlagSynAck);
+                    int q = (int)((serverIp * 2654435761u) & 1023u);
+                    if (_ttlQuick[q].Ip != serverIp || _ttlQuick[q].Ttl != ttl || ElapsedMs(_ttlQuick[q].LastSw, nowSw) >= 600000)
+                    {
+                        _ttlQuick[q].Ip = serverIp;
+                        _ttlQuick[q].Ttl = ttl;
+                        _ttlQuick[q].LastSw = nowSw;
+                        long nowTicks = ApproxUtcTicks();
+                        long expTicks = nowTicks + TimeSpan.FromMinutes(60).Ticks;
+                        var key = new IpKey(serverIp);
+                        TtlCacheEntry curTtl;
+                        if (_synAckTtlByIp.TryGetValue(key, out curTtl) && curTtl != null)
+                        {
+                            curTtl.Ttl = ttl;
+                            curTtl.ExpiresTicks = expTicks;
+                        }
+                        else
+                        {
+                            _synAckTtlByIp[key] = new TtlCacheEntry { Ttl = ttl, ExpiresTicks = expTicks };
+                        }
+                        _bandit.UpdateServerHopEstimateByKey(IpUtil.Slash24(serverIp), ttl, nowTicks);
+                    }
+                    if (!_synNoAckCount.IsEmpty)
+                    {
+                        WinCacheEntry ig;
+                        _synNoAckCount.TryRemove(serverIp, out ig);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        internal bool TrySynRingConsume(uint srcIp, uint dstIp, ushort sPort, ushort dPort, out SynRingSlot slot, out int flags)
+        {
+            uint ports = ((uint)sPort << 16) | dPort;
+            int baseIdx = SynRingHash(srcIp, dstIp, ports);
+            for (int p = 0; p < 8; p++)
+            {
+                int s = (baseIdx + p) & SynRingMask;
+                int f = _synRingFlags[s];
+                if ((f & SynFlagOccupied) != 0 &&
+                    _synRing[s].SrcIp == srcIp && _synRing[s].DstIp == dstIp && _synRing[s].Ports == ports)
+                {
+                    slot = _synRing[s];
+                    flags = f;
+                    Volatile.Write(ref _synRingFlags[s], 0);
+                    return true;
+                }
+            }
+            slot = default(SynRingSlot);
+            flags = 0;
+            return false;
+        }
+
+        internal bool TrySynRingMarkDomestic(uint srcIp, uint dstIp, ushort sPort, ushort dPort)
+        {
+            uint ports = ((uint)sPort << 16) | dPort;
+            int baseIdx = SynRingHash(srcIp, dstIp, ports);
+            for (int p = 0; p < 8; p++)
+            {
+                int s = (baseIdx + p) & SynRingMask;
+                int f = _synRingFlags[s];
+                if ((f & SynFlagOccupied) != 0 &&
+                    _synRing[s].SrcIp == srcIp && _synRing[s].DstIp == dstIp && _synRing[s].Ports == ports)
+                {
+                    Volatile.Write(ref _synRingFlags[s], f | SynFlagDomestic);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        internal bool TrySynRingCheckAndClearDomestic(uint clientIp, uint serverIp, ushort clientPort, ushort serverPort)
+        {
+            uint ports = ((uint)clientPort << 16) | serverPort;
+            int baseIdx = SynRingHash(clientIp, serverIp, ports);
+            int want = SynFlagOccupied | SynFlagDomestic;
+            for (int p = 0; p < 8; p++)
+            {
+                int s = (baseIdx + p) & SynRingMask;
+                int f = _synRingFlags[s];
+                if ((f & want) == want &&
+                    _synRing[s].SrcIp == clientIp && _synRing[s].DstIp == serverIp && _synRing[s].Ports == ports)
+                {
+                    Volatile.Write(ref _synRingFlags[s], 0);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        internal bool TrySynRingClear(uint clientIp, uint serverIp, ushort clientPort, ushort serverPort)
+        {
+            uint ports = ((uint)clientPort << 16) | serverPort;
+            int baseIdx = SynRingHash(clientIp, serverIp, ports);
+            for (int p = 0; p < 8; p++)
+            {
+                int s = (baseIdx + p) & SynRingMask;
+                int f = _synRingFlags[s];
+                if ((f & SynFlagOccupied) != 0 &&
+                    _synRing[s].SrcIp == clientIp && _synRing[s].DstIp == serverIp && _synRing[s].Ports == ports)
+                {
+                    Volatile.Write(ref _synRingFlags[s], 0);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private byte LookupTtlQuick(uint dstIp, long nowSw)
+        {
+            int q = (int)((dstIp * 2654435761u) & 1023u);
+            if (_ttlQuick[q].Ip == dstIp && _ttlQuick[q].Ttl > 0 && ElapsedMs(_ttlQuick[q].LastSw, nowSw) < 3600000)
+                return _ttlQuick[q].Ttl;
+            return 0;
+        }
+
+        private void DispatchMainPacket(
+            IntPtr h, byte[] recvBuf, int off, int pktLen, ref WinDivertAddress addr, int pktCount,
+            byte[] copyBuf, byte[] rawFlushBuf, WinDivertAddress[] rawFlushAddrs,
+            ref int rawFlushCount, ref int rawFlushOff)
         {
             t_mainIoctlTicks = 0;
             long t0 = Stopwatch.GetTimestamp();
-            if (_l4Paused || _vpnSymbiosisPaused || (addr.NetworkIfIdx != 0 && _virtualIfIndices.ContainsKey(addr.NetworkIfIdx)))
+            if (_l4Paused || _vpnSymbiosisPaused || IsVirtualInterface(addr.NetworkIfIdx))
             {
                 RecordKernelLatency(t0);
-                SendRaw(h, srcBuf, (uint)len, ref addr);
+                QueueOrSendRaw(h, recvBuf, off, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
                 return;
             }
+
+            // Zero-parse inline fast-paths directly over recvBuf[off..] (zero ParsedPacket parse, zero copy).
+            byte vByte = recvBuf[off];
+            if ((vByte >> 4) == 4 && pktLen >= 29 && (recvBuf[off + 6] & 0x1F) == 0 && recvBuf[off + 7] == 0)
+            {
+                byte proto = recvBuf[off + 9];
+                int ihl = (vByte & 0x0F) * 4;
+                if (proto == 6 && pktLen >= 40 && ihl >= 20 && ihl + 20 <= pktLen)
+                {
+                    int l4 = off + ihl;
+                    byte flags = recvBuf[l4 + 13];
+                    if (addr.Outbound && (flags & 0x16) == 0x02)
+                    {
+                        ushort dPortSyn = (ushort)((recvBuf[l4 + 2] << 8) | recvBuf[l4 + 3]);
+                        if (IsHttpsPort(dPortSyn) && _mode != BypassMode.Relay && _mode != BypassMode.Gaming)
+                        {
+                            uint dstIpSyn = IpUtil.ToUInt32Be(recvBuf, off + 16);
+                            if (_blackholedIpv4.IsEmpty || !IsBlackholedWithHealthySibling(dstIpSyn, ApproxUtcTicks()))
+                            {
+                                uint srcIpSyn = IpUtil.ToUInt32Be(recvBuf, off + 12);
+                                ushort sPortSyn = (ushort)((recvBuf[l4] << 8) | recvBuf[l4 + 1]);
+                                uint synBaseSeq = unchecked(IpUtil.ToUInt32Be(recvBuf, l4 + 4) + 1u);
+                                byte ttlSyn = recvBuf[off + 8];
+                                if (TrySynRingInsert(srcIpSyn, dstIpSyn, sPortSyn, dPortSyn, synBaseSeq, t0,
+                                        addr.NetworkIfIdx, addr.NetworkSubIfIdx, ttlSyn >= 118 && ttlSyn <= 122))
+                                {
+                                    RecordKernelLatency(t0);
+                                    QueueOrSendRaw(h, recvBuf, off, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    else if (!addr.Outbound && (flags & 0x16) == 0x12)
+                    {
+                        ushort sPortSa = (ushort)((recvBuf[l4] << 8) | recvBuf[l4 + 1]);
+                        if (IsHttpsPort(sPortSa))
+                        {
+                            uint srcIpSa = IpUtil.ToUInt32Be(recvBuf, off + 12);
+                            uint dstIpSa = IpUtil.ToUInt32Be(recvBuf, off + 16);
+                            ushort dPortSa = (ushort)((recvBuf[l4 + 2] << 8) | recvBuf[l4 + 3]);
+                            uint srvNextSeq = unchecked(IpUtil.ToUInt32Be(recvBuf, l4 + 4) + 1u);
+                            if (TrySynRingRecordSynAck(dstIpSa, srcIpSa, dPortSa, sPortSa, srvNextSeq, recvBuf[off + 8], t0))
+                            {
+                                RecordKernelLatency(t0);
+                                QueueOrSendRaw(h, recvBuf, off, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
+                                return;
+                            }
+                        }
+                    }
+                    else if ((flags & 0x04) != 0)
+                    {
+                        if (addr.Outbound)
+                        {
+                            ushort dPortR = (ushort)((recvBuf[l4 + 2] << 8) | recvBuf[l4 + 3]);
+                            if (IsHttpsPort(dPortR))
+                            {
+                                uint srcIpR = IpUtil.ToUInt32Be(recvBuf, off + 12);
+                                uint dstIpR = IpUtil.ToUInt32Be(recvBuf, off + 16);
+                                ushort sPortR = (ushort)((recvBuf[l4] << 8) | recvBuf[l4 + 1]);
+                                if (!TrySynRingClear(srcIpR, dstIpR, sPortR, dPortR) && !_flows.IsEmpty)
+                                {
+                                    var rKey = new FlowKeyUnified(srcIpR, dstIpR, sPortR, dPortR, 6);
+                                    FlowTrack rem;
+                                    if (_flows.TryRemove(rKey, out rem) && rem != null)
+                                    {
+                                        Interlocked.Decrement(ref _flowsCount);
+                                        if (!_pendingFlows.IsEmpty)
+                                        {
+                                            FlowTrack pIg;
+                                            _pendingFlows.TryRemove(rKey, out pIg);
+                                        }
+                                        if (rem.PendingHelloEndSeq != 0)
+                                        {
+                                            lock (rem.Sync) SetPendingHelloEndSeq(rem, 0);
+                                        }
+                                    }
+                                }
+                                RecordKernelLatency(t0);
+                                QueueOrSendRaw(h, recvBuf, off, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
+                                return;
+                            }
+                        }
+                        else
+                        {
+                            ushort sPortR = (ushort)((recvBuf[l4] << 8) | recvBuf[l4 + 1]);
+                            if (IsHttpsPort(sPortR) &&
+                                TrySynRingClear(IpUtil.ToUInt32Be(recvBuf, off + 16), IpUtil.ToUInt32Be(recvBuf, off + 12),
+                                    (ushort)((recvBuf[l4 + 2] << 8) | recvBuf[l4 + 3]), sPortR))
+                            {
+                                RecordKernelLatency(t0);
+                                QueueOrSendRaw(h, recvBuf, off, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
+                                return;
+                            }
+                        }
+                    }
+                    else if ((flags & 0x06) == 0)
+                    {
+                        if (!addr.Outbound)
+                        {
+                            uint srcIp = IpUtil.ToUInt32Be(recvBuf, off + 12);
+                            uint dstIp = IpUtil.ToUInt32Be(recvBuf, off + 16);
+                            ushort sPort = (ushort)((recvBuf[l4] << 8) | recvBuf[l4 + 1]);
+                            ushort dPort = (ushort)((recvBuf[l4 + 2] << 8) | recvBuf[l4 + 3]);
+                            if (IsHttpsPort(sPort) && TrySynRingCheckAndClearDomestic(dstIp, srcIp, dPort, sPort))
+                            {
+                                RecordKernelLatency(t0);
+                                QueueOrSendRaw(h, recvBuf, off, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
+                                return;
+                            }
+                            var inKey = new FlowKeyUnified(dstIp, srcIp, dPort, sPort, 6);
+                            FlowTrack rxFt;
+                            if (!_flows.TryGetValue(inKey, out rxFt) || rxFt == null || rxFt.VerifiedWin)
+                            {
+                                RecordKernelLatency(t0);
+                                QueueOrSendRaw(h, recvBuf, off, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
+                                return;
+                            }
+                            if (IsHttpsPort(sPort))
+                            {
+                                int thlIn = ((recvBuf[l4 + 12] >> 4) & 0x0F) * 4;
+                                if (thlIn >= 20 && ihl + thlIn + 6 <= pktLen)
+                                {
+                                    int pOffIn = l4 + thlIn;
+                                    int pLenIn = pktLen - ihl - thlIn;
+                                    if (TlsAndQuicParser.IsTlsServerHello(recvBuf, pOffIn, pLenIn))
+                                    {
+                                        CompleteVerifiedServerHello(rxFt, inKey, false, srcIp, IpUtil.Slash24(srcIp), t0);
+                                        RecordKernelLatency(t0);
+                                        QueueOrSendRaw(h, recvBuf, off, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        else
+                        {
+                            int thl = ((recvBuf[l4 + 12] >> 4) & 0x0F) * 4;
+                            if (thl >= 20 && ihl + thl <= pktLen)
+                            {
+                                ushort dPort = (ushort)((recvBuf[l4 + 2] << 8) | recvBuf[l4 + 3]);
+                                int pLen = pktLen - ihl - thl;
+                                int pOff = l4 + thl;
+                                if (IsHttpsPort(dPort) && pLen > 0)
+                                {
+                                    if (!(pLen >= 6 && recvBuf[pOff] == 0x16 && recvBuf[pOff + 1] == 0x03))
+                                    {
+                                        if (Volatile.Read(ref _activePqPending) <= 0)
+                                        {
+                                            RecordKernelLatency(t0);
+                                            QueueOrSendRaw(h, recvBuf, off, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
+                                            return;
+                                        }
+                                        uint txSrcIp = IpUtil.ToUInt32Be(recvBuf, off + 12);
+                                        uint txDstIp = IpUtil.ToUInt32Be(recvBuf, off + 16);
+                                        ushort txSPort = (ushort)((recvBuf[l4] << 8) | recvBuf[l4 + 1]);
+                                        FlowTrack txFt;
+                                        if (!_flows.TryGetValue(new FlowKeyUnified(txSrcIp, txDstIp, txSPort, dPort, 6), out txFt) ||
+                                            txFt == null || txFt.VerifiedWin || (txFt.SniCompleteInSeg1 && Volatile.Read(ref txFt.PqReasmNeed) == 0))
+                                        {
+                                            RecordKernelLatency(t0);
+                                            QueueOrSendRaw(h, recvBuf, off, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
+                                            return;
+                                        }
+                                    }
+                                    else if (pLen >= 11 && recvBuf[pOff + 5] == 0x01 &&
+                                             _mode != BypassMode.Relay && _mode != BypassMode.Gaming)
+                                    {
+                                        int sniOffD, sniLenD, sidOffD, sidLenD, totalRecLenD;
+                                        bool isMultiPqD;
+                                        if (TlsAndQuicParser.TryParseTlsClientHelloSpan(recvBuf, pOff, pLen,
+                                                out sniOffD, out sniLenD, out sidOffD, out sidLenD, out totalRecLenD, out isMultiPqD) &&
+                                            sniOffD >= 0 && sniLenD > 0)
+                                        {
+                                            string domSni;
+                                            byte domFlags;
+                                            ResolveSniCached(recvBuf, sniOffD, sniLenD, out domSni, out domFlags);
+                                            if ((domFlags & HostFlagPureDomestic) != 0)
+                                            {
+                                                uint srcIpD = IpUtil.ToUInt32Be(recvBuf, off + 12);
+                                                uint dstIpD = IpUtil.ToUInt32Be(recvBuf, off + 16);
+                                                ushort sPortD = (ushort)((recvBuf[l4] << 8) | recvBuf[l4 + 1]);
+                                                TrySynRingMarkDomestic(srcIpD, dstIpD, sPortD, dPort);
+                                                RecordKernelLatency(t0);
+                                                QueueOrSendRaw(h, recvBuf, off, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                else if (addr.Outbound && proto == 17 && ihl >= 20 && ihl + 9 <= pktLen)
+                {
+                    int l4 = off + ihl;
+                    ushort dPort = (ushort)((recvBuf[l4 + 2] << 8) | recvBuf[l4 + 3]);
+                    if (dPort == 443 && (recvBuf[l4 + 8] & 0x80) == 0)
+                    {
+                        uint dstIp = IpUtil.ToUInt32Be(recvBuf, off + 16);
+                        if (!IpUtil.IsGoogleVideoIp(dstIp) &&
+                            ((Volatile.Read(ref _localGgcCount) == 0 && Volatile.Read(ref _dnsGgcCount) == 0) ||
+                             (!IsLocalGgcIp(dstIp) && !IsDnsGgcIp(dstIp))))
+                        {
+                            RecordKernelLatency(t0);
+                            QueueOrSendRaw(h, recvBuf, off, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
+                            return;
+                        }
+                    }
+                }
+            }
+
+            // Preserve strict FIFO ordering: flush earlier queued passthrough packets before handling/emitting this packet.
+            if (rawFlushCount > 0)
+                FlushPendingRawBatch(h, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
+
+            byte[] workBuf;
+            if (off == 0)
+            {
+                workBuf = recvBuf;
+            }
+            else
+            {
+                Buffer.BlockCopy(recvBuf, off, copyBuf, 0, pktLen);
+                workBuf = copyBuf;
+            }
+
             ParsedPacket pkt;
-            if (!ParsedPacket.TryParse(srcBuf, len, out pkt) || pkt.IsIcmp)
+            if (!ParsedPacket.TryParse(workBuf, pktLen, out pkt) || pkt.IsIcmp)
             {
                 RecordKernelLatency(t0);
-                SendRaw(h, srcBuf, (uint)len, ref addr);
+                QueueOrSendRaw(h, workBuf, 0, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
                 return;
             }
-            if (!addr.Outbound && pkt.IsTcp && !pkt.Syn && !pkt.Rst)
+            if (pkt.IsIPv6 && !addr.Outbound && pkt.IsTcp && !pkt.Syn && !pkt.Rst)
             {
                 FlowTrack rxFt;
                 if (!_flows.TryGetValue(MakeInReverseKey(pkt), out rxFt) || rxFt == null || rxFt.VerifiedWin)
                 {
                     RecordKernelLatency(t0);
-                    SendRaw(h, srcBuf, (uint)len, ref addr);
+                    QueueOrSendRaw(h, workBuf, 0, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
                     return;
                 }
             }
-            // Lock-free inline Tx fast-path: post-handshake TLS AppData PSH tails bypass slow path immediately.
-            if (addr.Outbound && pkt.IsTcp && IsHttpsPort(pkt.DstPort) && !pkt.Syn && !pkt.Rst &&
-                pkt.PayloadLen > 0 && !(pkt.PayloadLen >= 6 && srcBuf[pkt.PayloadOffset] == 0x16 && srcBuf[pkt.PayloadOffset + 1] == 0x03))
+            if (pkt.IsIPv6 && addr.Outbound && pkt.IsTcp && IsHttpsPort(pkt.DstPort) && !pkt.Syn && !pkt.Rst &&
+                pkt.PayloadLen > 0 && !(pkt.PayloadLen >= 6 && workBuf[pkt.PayloadOffset] == 0x16 && workBuf[pkt.PayloadOffset + 1] == 0x03))
             {
                 if (Volatile.Read(ref _activePqPending) <= 0)
                 {
                     RecordKernelLatency(t0);
-                    SendRaw(h, srcBuf, (uint)len, ref addr);
+                    QueueOrSendRaw(h, workBuf, 0, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
                     return;
                 }
                 FlowTrack txFt;
                 if (!_flows.TryGetValue(MakeOutKey(pkt), out txFt) || txFt == null || txFt.VerifiedWin || (txFt.SniCompleteInSeg1 && Volatile.Read(ref txFt.PqReasmNeed) == 0))
                 {
                     RecordKernelLatency(t0);
-                    SendRaw(h, srcBuf, (uint)len, ref addr);
+                    QueueOrSendRaw(h, workBuf, 0, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
                     return;
                 }
             }
-            // Lock-free inline fast-path: outbound UDP:443 1-RTT Short Header packets (bit 7 == 0).
-            if (addr.Outbound && pkt.IsUdp && pkt.DstPort == 443 && pkt.PayloadLen > 0 && (srcBuf[pkt.PayloadOffset] & 0x80) == 0)
+            if (addr.Outbound && pkt.IsUdp && pkt.DstPort == 443 && pkt.PayloadLen > 0 && (workBuf[pkt.PayloadOffset] & 0x80) == 0)
             {
                 if (pkt.IsIPv6 || (!IpUtil.IsGoogleVideoIp(pkt.IPv4Dst) &&
                     ((Volatile.Read(ref _localGgcCount) == 0 && Volatile.Read(ref _dnsGgcCount) == 0) ||
                     !ShouldRejectGgcQuic(pkt))))
                 {
                     RecordKernelLatency(t0);
-                    SendRaw(h, srcBuf, (uint)len, ref addr);
+                    QueueOrSendRaw(h, workBuf, 0, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
                     return;
                 }
             }
@@ -1992,13 +2726,13 @@ namespace NetPulse.V6
             try
             {
                 consumed = addr.Outbound
-                    ? HandleOutbound(h, srcBuf, len, pkt, ref addr)
-                    : HandleInbound(srcBuf, len, pkt);
+                    ? HandleOutbound(h, workBuf, pktLen, pkt, ref addr, t0)
+                    : HandleInbound(workBuf, pktLen, pkt, t0);
             }
             catch { }
             RecordKernelLatency(t0);
             if (!consumed)
-                SendRaw(h, srcBuf, (uint)len, ref addr);
+                QueueOrSendRaw(h, workBuf, 0, pktLen, ref addr, pktCount, rawFlushBuf, rawFlushAddrs, ref rawFlushCount, ref rawFlushOff);
         }
 
         private void WarmMainHotPath()
@@ -2115,6 +2849,11 @@ namespace NetPulse.V6
                 if (ParsedPacket.TryParse(wCh, wCh.Length, out pCh))
                 {
                     DesyncBuilder.BuildNullGateBatch(wCh, wCh.Length, pCh, g681, 0, g681.Length, false, true, 2, "www.google.com", bBuf, bAddrs, ref wAddr, out bTot);
+                    byte[] wPq = new byte[1600];
+                    Buffer.BlockCopy(g681, 0, wPq, 0, Math.Min(g681.Length, wPq.Length));
+                    for (int wi = g681.Length; wi < wPq.Length; wi++) wPq[wi] = (byte)(wi * 17 + 3);
+                    Checksums.SumBytesForTest(0u, wPq, 0, 1360);
+                    DesyncBuilder.BuildNullGateBatch(wCh, wCh.Length, pCh, wPq, 0, wPq.Length, false, true, 2, "www.google.com", bBuf, bAddrs, ref wAddr, out bTot, 0, false, wso, wsl);
                     DesyncBuilder.BuildQuadGateRandAckBatch(wCh, wCh.Length, pCh, g681, 0, g681.Length, 2, g681, wsidl > 0 ? wsido : 0, wsidl == 32 ? 32 : 0, bBuf, bAddrs, ref wAddr, out bTot);
                     DesyncBuilder.BuildTcpTlsDesyncBatch(wCh, wCh.Length, pCh, TcpStrategyId.ColexitCleanDisorder, 8, wsni, 52 + wso, wsl, null, bBuf, bAddrs, ref wAddr, out bTot);
                 }
@@ -2157,19 +2896,53 @@ namespace NetPulse.V6
             long dt = Stopwatch.GetTimestamp() - t0 - t_mainIoctlTicks;
             if (dt < 0) dt = 0;
             long usX100 = (long)(dt * TicksToUsX100);
-            long cur = Volatile.Read(ref _avgKernelUsX100);
-            long next = cur == 0 ? usX100 : (cur * 63 + usX100) / 64;
-            Volatile.Write(ref _avgKernelUsX100, next);
+            long[] ring = t_latRing;
+            long[] sort = t_latSort;
+            if (ring == null || sort == null)
+            {
+                ring = new long[31];
+                sort = new long[31];
+                t_latRing = ring;
+                t_latSort = sort;
+                t_latCount = 0;
+                t_latPos = 0;
+                t_latTick = 0;
+            }
+            int pos = t_latPos;
+            ring[pos] = usX100;
+            pos++;
+            if (pos >= 31) pos = 0;
+            t_latPos = pos;
+            int n = t_latCount;
+            if (n < 31) { n++; t_latCount = n; }
+            int tick = ++t_latTick;
+            if (n < 31 || (tick & 3) == 0)
+            {
+                for (int i = 0; i < n; i++) sort[i] = ring[i];
+                for (int i = 1; i < n; i++)
+                {
+                    long key = sort[i];
+                    int j = i - 1;
+                    while (j >= 0 && sort[j] > key)
+                    {
+                        sort[j + 1] = sort[j];
+                        j--;
+                    }
+                    sort[j + 1] = key;
+                }
+                Interlocked.Exchange(ref _avgKernelUsX100, sort[n >> 1]);
+                Interlocked.Exchange(ref _p95KernelUsX100, sort[(n * 95) / 100]);
+            }
         }
 
-        private bool HandleOutbound(IntPtr h, byte[] buf, int len, ParsedPacket pkt, ref WinDivertAddress addr)
+        private bool HandleOutbound(IntPtr h, byte[] buf, int len, ParsedPacket pkt, ref WinDivertAddress addr, long nowSw = 0)
         {
             if (_vpnSymbiosisPaused || _mode == BypassMode.Relay || _mode == BypassMode.Gaming) return false;
 
             if (pkt.IsTcp)
             {
                 if (IsHttpsPort(pkt.DstPort))
-                    return HandleOutboundTcpHttps(h, buf, len, pkt, ref addr);
+                    return HandleOutboundTcpHttps(h, buf, len, pkt, ref addr, nowSw);
 
                 if ((pkt.DstPort == 80 || pkt.DstPort == 8080 || pkt.DstPort == 8880) && pkt.PayloadLen >= 16)
                 {
@@ -2192,7 +2965,7 @@ namespace NetPulse.V6
             if (pkt.IsUdp)
             {
                 if (pkt.DstPort == 443)
-                    return HandleOutboundQuic(h, buf, len, pkt, ref addr);
+                    return HandleOutboundQuic(h, buf, len, pkt, ref addr, nowSw);
 
                 if (_config.EnableGameAccel || _mode == BypassMode.Auto)
                 {
@@ -2303,10 +3076,10 @@ namespace NetPulse.V6
             _flows[key] = ft;
         }
 
-        private bool HandleOutboundTcpHttps(IntPtr h, byte[] buf, int len, ParsedPacket pkt, ref WinDivertAddress addr)
+        private bool HandleOutboundTcpHttps(IntPtr h, byte[] buf, int len, ParsedPacket pkt, ref WinDivertAddress addr, long nowSw = 0)
         {
             FlowKeyUnified fKey = MakeOutKey(pkt);
-            long nowSw = Stopwatch.GetTimestamp();
+            if (nowSw == 0) nowSw = Stopwatch.GetTimestamp();
 
             if (pkt.Rst)
             {
@@ -2323,7 +3096,7 @@ namespace NetPulse.V6
             if (pkt.Syn && !pkt.Ack)
             {
                 long synNowTicks = ApproxUtcTicks();
-                if (!pkt.IsIPv6 && IsBlackholedWithHealthySibling(pkt.IPv4Dst, synNowTicks))
+                if (!pkt.IsIPv6 && !_blackholedIpv4.IsEmpty && IsBlackholedWithHealthySibling(pkt.IPv4Dst, synNowTicks))
                 {
                     byte[] rstSyn = DesyncBuilder.BuildInboundTcpRstForSyn(buf, pkt);
                     byte[] icmpSyn = DesyncBuilder.BuildIcmpPortUnreachableReply(buf, len, pkt);
@@ -2335,6 +3108,42 @@ namespace NetPulse.V6
                         return true;
                 }
                 uint synBaseSeq = unchecked(pkt.TcpSeq + 1u);
+                if (Volatile.Read(ref _flowsCount) < MaxTrackedFlows)
+                {
+                    FlowTrack ft = RentFlowTrack();
+                    ft.IsIPv6 = pkt.IsIPv6;
+                    ft.DstIpV4 = pkt.IPv4Dst;
+                    ft.DstHi = pkt.DstHi;
+                    ft.DstLo = pkt.DstLo;
+                    ft.LocalV4 = pkt.IPv4Src;
+                    ft.LocalHi = pkt.SrcHi;
+                    ft.LocalLo = pkt.SrcLo;
+                    ft.LocalPort = pkt.SrcPort;
+                    ft.RemotePort = pkt.DstPort;
+                    ft.NetworkIfIdx = addr.NetworkIfIdx;
+                    ft.NetworkSubIfIdx = addr.NetworkSubIfIdx;
+                    ft.BaseSeq = synBaseSeq;
+                    ft.ClientNextSeq = synBaseSeq;
+                    ft.CreatedSw = nowSw;
+                    ft.LastAttemptSw = nowSw;
+                    ft.LastSeenSw = nowSw;
+                    ft.IsRacerChild = (pkt.Ttl >= 118 && pkt.Ttl <= 122);
+                    if (!_synAckTtlByIp.IsEmpty)
+                    {
+                        TtlCacheEntry cachedTtl;
+                        if (_synAckTtlByIp.TryGetValue(IpKey.DstOf(pkt), out cachedTtl) && cachedTtl != null &&
+                            cachedTtl.ExpiresTicks > synNowTicks && cachedTtl.Ttl > 0)
+                            ft.SynAckTtl = cachedTtl.Ttl;
+                    }
+                    if (_flows.TryAdd(fKey, ft))
+                    {
+                        Interlocked.Increment(ref _flowsCount);
+                        if (!ft.IsRacerChild || Volatile.Read(ref ft.PqReasmNeed) > 0)
+                            _pendingFlows[fKey] = ft;
+                        return false;
+                    }
+                    ReturnFlowTrack(ft);
+                }
                 FlowTrack existingSyn;
                 if (_flows.TryGetValue(fKey, out existingSyn) && existingSyn != null)
                 {
@@ -2373,10 +3182,13 @@ namespace NetPulse.V6
                     ft.LastAttemptSw = nowSw;
                     ft.LastSeenSw = nowSw;
                     ft.IsRacerChild = (pkt.Ttl >= 118 && pkt.Ttl <= 122);
-                    TtlCacheEntry cachedTtl;
-                    if (_synAckTtlByIp.TryGetValue(IpKey.DstOf(pkt), out cachedTtl) && cachedTtl != null &&
-                        cachedTtl.ExpiresTicks > synNowTicks && cachedTtl.Ttl > 0)
-                        ft.SynAckTtl = cachedTtl.Ttl;
+                    if (!_synAckTtlByIp.IsEmpty)
+                    {
+                        TtlCacheEntry cachedTtl;
+                        if (_synAckTtlByIp.TryGetValue(IpKey.DstOf(pkt), out cachedTtl) && cachedTtl != null &&
+                            cachedTtl.ExpiresTicks > synNowTicks && cachedTtl.Ttl > 0)
+                            ft.SynAckTtl = cachedTtl.Ttl;
+                    }
                     ReplaceFlow(fKey, ft);
                     if (!ft.IsRacerChild || Volatile.Read(ref ft.PqReasmNeed) > 0)
                         _pendingFlows[fKey] = ft;
@@ -2388,6 +3200,13 @@ namespace NetPulse.V6
 
             FlowTrack track;
             _flows.TryGetValue(fKey, out track);
+
+            if (track != null && track.VerifiedWin && pkt.PayloadLen >= 6 &&
+                buf[pkt.PayloadOffset] == 0x16 && buf[pkt.PayloadOffset + 1] == 0x03 &&
+                buf[pkt.PayloadOffset + 5] == 0x01 && pkt.TcpSeq != track.BaseSeq)
+            {
+                track = null;
+            }
 
             if (track != null)
             {
@@ -2414,7 +3233,7 @@ namespace NetPulse.V6
                             // Save Seg 2/3 into SavedContSegs too so if a non-racer flow rotates away from
                             // ColexitDualWave/ColexitChronoWave to HostFakeSplitBadAck/SeqOvlMicroDisorder on Attempt 1+,
                             // EmitSavedContinuationsSnapshot still re-emits Seg 2/3!
-                            if (!track.IsRacerChild && len > 0 && len <= 4096)
+                            if (!track.IsRacerChild && !(track.AttemptIdx == 0 && StrategyUsesFullChReasmForTest(track.Strat)) && len > 0 && len <= 4096)
                             {
                                 if (track.SavedContSegs == null) track.SavedContSegs = new List<FlowTrack.SavedContSeg>(3);
                                 bool contExists = false;
@@ -2670,20 +3489,27 @@ namespace NetPulse.V6
                 return false;
 
             string sni;
+            byte hostFlags;
             int sniOff, sniLen, sidOff, sidLen, totalRecLen;
             bool isMultiPq;
-            if (!TlsAndQuicParser.TryParseTlsClientHello(buf, pkt.PayloadOffset, pkt.PayloadLen,
-                    out sni, out sniOff, out sniLen, out sidOff, out sidLen, out totalRecLen, out isMultiPq))
+            if (!TlsAndQuicParser.TryParseTlsClientHelloSpan(buf, pkt.PayloadOffset, pkt.PayloadLen,
+                    out sniOff, out sniLen, out sidOff, out sidLen, out totalRecLen, out isMultiPq))
                 return false;
+            ResolveSniCached(buf, sniOff, sniLen, out sni, out hostFlags);
 
-            if (!string.IsNullOrEmpty(sni) && IpUtil.IsPureDomesticOrSkipForDesync(sni))
+            if ((hostFlags & HostFlagPureDomestic) != 0)
             {
-                FlowTrack pSkip; _pendingFlows.TryRemove(fKey, out pSkip);
+                if (!pkt.IsIPv6)
+                    TrySynRingMarkDomestic(pkt.IPv4Src, pkt.IPv4Dst, pkt.SrcPort, pkt.DstPort);
+                if (!_pendingFlows.IsEmpty)
+                {
+                    FlowTrack pSkip; _pendingFlows.TryRemove(fKey, out pSkip);
+                }
                 return false;
             }
 
             // Record and promote local/non-static ISP GGC IPs synchronously so dead 9.2s local 503 hangs fast-failover via GgcPhantomRacer.
-            if (!pkt.IsIPv6 && IpUtil.IsGoogleVideoHost(sni) && !IpUtil.IsGoogleVideoIp(pkt.IPv4Dst))
+            if (!pkt.IsIPv6 && (hostFlags & HostFlagGoogleVideo) != 0 && !IpUtil.IsGoogleVideoIp(pkt.IPv4Dst))
             {
                 if (_dnsGgcIps.ContainsKey(pkt.IPv4Dst) || Volatile.Read(ref _dnsGgcCount) < 2048)
                 {
@@ -2759,7 +3585,7 @@ namespace NetPulse.V6
             }
 
             // Universal zero-wait 1-RTT stream-exact desync on ALL public HTTPS domains; plain-first symbiosis for VPN/proxy infra.
-            bool isVpnInfra = !string.IsNullOrEmpty(sni) && IpUtil.IsVpnOrProxyInfrastructureHost(sni);
+            bool isVpnInfra = (hostFlags & HostFlagVpnInfra) != 0;
             bool forceDesync = !isVpnInfra;
 
             FlowTrack ftNew = track;
@@ -2778,6 +3604,25 @@ namespace NetPulse.V6
                 ftNew.NetworkIfIdx = addr.NetworkIfIdx;
                 ftNew.NetworkSubIfIdx = addr.NetworkSubIfIdx;
                 ftNew.CreatedSw = nowSw;
+                if (!pkt.IsIPv6)
+                {
+                    SynRingSlot synSlot;
+                    int synFlags;
+                    if (TrySynRingConsume(pkt.IPv4Src, pkt.IPv4Dst, pkt.SrcPort, pkt.DstPort, out synSlot, out synFlags))
+                    {
+                        if (synSlot.CreatedSw != 0) ftNew.CreatedSw = synSlot.CreatedSw;
+                        if ((synFlags & SynFlagSynAck) != 0)
+                        {
+                            ftNew.SynAckReceived = true;
+                            ftNew.SynAckTtl = synSlot.SynAckTtl;
+                            ftNew.ServerNextSeq = synSlot.ServerNextSeq;
+                            long rtt = ElapsedMs(synSlot.CreatedSw, synSlot.SynAckSw);
+                            if (rtt > 0 && rtt < 5000) ftNew.TcpRttMs = rtt;
+                        }
+                        if ((synFlags & SynFlagRacer) != 0)
+                            ftNew.IsRacerChild = true;
+                    }
+                }
             }
 
             lock (ftNew.Sync)
@@ -2805,16 +3650,24 @@ namespace NetPulse.V6
                 }
                 if (ftNew.SynAckTtl == 0)
                 {
-                    TtlCacheEntry t;
-                    if (_synAckTtlByIp.TryGetValue(IpKey.DstOf(pkt), out t) && t != null && t.ExpiresTicks > ApproxUtcTicks())
-                        ftNew.SynAckTtl = t.Ttl;
+                    if (!pkt.IsIPv6)
+                    {
+                        byte qt = LookupTtlQuick(pkt.IPv4Dst, nowSw);
+                        if (qt > 0) ftNew.SynAckTtl = qt;
+                    }
+                    if (ftNew.SynAckTtl == 0 && !_synAckTtlByIp.IsEmpty)
+                    {
+                        TtlCacheEntry t;
+                        if (_synAckTtlByIp.TryGetValue(IpKey.DstOf(pkt), out t) && t != null && t.ExpiresTicks > ApproxUtcTicks())
+                            ftNew.SynAckTtl = t.Ttl;
+                    }
                 }
                 if (track == null)
                 {
                     ReplaceFlow(fKey, ftNew);
+                    if (!ftNew.IsRacerChild)
+                        _pendingFlows[fKey] = ftNew;
                 }
-                if (!ftNew.IsRacerChild)
-                    _pendingFlows[fKey] = ftNew;
 
                 if (!forceDesync)
                 {
@@ -3203,7 +4056,7 @@ namespace NetPulse.V6
 
             try
             {
-                CompletePqReasmAndEmitBody(h, ft, nowSw, isTimeoutFlush, hdr, hdrLen, basePkt, ref baseAddr, chBuf, chLen);
+                CompletePqReasmAndEmitBody(h, ft, nowSw, isTimeoutFlush, hdr, hdrLen, basePkt, ref baseAddr, chBuf, chLen, ref chBufPooled);
             }
             finally
             {
@@ -3213,27 +4066,43 @@ namespace NetPulse.V6
 
         private void CompletePqReasmAndEmitBody(
             IntPtr h, FlowTrack ft, long nowSw, bool isTimeoutFlush,
-            byte[] hdr, int hdrLen, ParsedPacket basePkt, ref WinDivertAddress baseAddr, byte[] chBuf, int chLen)
+            byte[] hdr, int hdrLen, ParsedPacket basePkt, ref WinDivertAddress baseAddr, byte[] chBuf, int chLen, ref bool chBufPooled)
         {
-
-            int sniExtRel, hostRel, sldRel, endHostRel;
-            string fullSni;
-            if (TlsAndQuicParser.TryFindTlsSniCutPoints(chBuf, 0, chLen, out sniExtRel, out hostRel, out sldRel, out endHostRel, out fullSni) &&
-                !string.IsNullOrEmpty(fullSni))
+            int sniOff = -1, sniLen = 0, sidOff, sidLen, totalRecLen;
+            bool isMultiPq;
+            string parsedSni;
+            byte hostFlags = 0;
+            if (TlsAndQuicParser.TryParseTlsClientHelloSpan(chBuf, 0, chLen,
+                    out sniOff, out sniLen, out sidOff, out sidLen, out totalRecLen, out isMultiPq) &&
+                sniOff >= 0 && sniLen > 0)
             {
-                ft.Sni = fullSni;
+                ResolveSniCached(chBuf, sniOff, sniLen, out parsedSni, out hostFlags);
+                if (!string.IsNullOrEmpty(parsedSni))
+                    ft.Sni = parsedSni;
+            }
+            else
+            {
+                sniOff = -1;
+                sniLen = 0;
             }
 
-            if (!string.IsNullOrEmpty(ft.Sni) && IpUtil.IsPureDomesticOrSkipForDesync(ft.Sni))
+            bool isPureDomestic = (sniOff >= 0)
+                ? (hostFlags & HostFlagPureDomestic) != 0
+                : (!string.IsNullOrEmpty(ft.Sni) && IpUtil.IsPureDomesticOrSkipForDesync(ft.Sni));
+            if (isPureDomestic)
             {
                 ft.DesyncActive = false;
                 ft.PlainPending = false;
                 SetPendingHelloEndSeq(ft, 0);
                 ft.PendingHelloNeedsDesync = false;
+                ReleaseSavedBuffers(ft);
                 EmitUnmodifiedReassembled(h, hdr, hdrLen, basePkt, chBuf, chLen, ref baseAddr);
                 return;
             }
-            if (!string.IsNullOrEmpty(ft.Sni) && IpUtil.IsVpnOrProxyInfrastructureHost(ft.Sni))
+            bool isVpnInfra = (sniOff >= 0)
+                ? (hostFlags & HostFlagVpnInfra) != 0
+                : (!string.IsNullOrEmpty(ft.Sni) && IpUtil.IsVpnOrProxyInfrastructureHost(ft.Sni));
+            if (isVpnInfra)
             {
                 ft.DesyncActive = false;
                 ft.PlainPending = true;
@@ -3244,7 +4113,10 @@ namespace NetPulse.V6
                 return;
             }
 
-            if (!basePkt.IsIPv6 && !string.IsNullOrEmpty(ft.Sni) && IpUtil.IsGoogleVideoHost(ft.Sni) && !IpUtil.IsGoogleVideoIp(basePkt.IPv4Dst))
+            bool isGgcSni = (sniOff >= 0)
+                ? (hostFlags & HostFlagGoogleVideo) != 0
+                : (!string.IsNullOrEmpty(ft.Sni) && IpUtil.IsGoogleVideoHost(ft.Sni));
+            if (!basePkt.IsIPv6 && isGgcSni && !IpUtil.IsGoogleVideoIp(basePkt.IPv4Dst))
             {
                 if (_dnsGgcIps.ContainsKey(basePkt.IPv4Dst) || Volatile.Read(ref _dnsGgcCount) < 2048)
                 {
@@ -3314,32 +4186,34 @@ namespace NetPulse.V6
             {
                 if (ft.SavedFullChBuf != null && ft.SavedFullChPooled)
                     ByteBufferPool.Return(ft.SavedFullChBuf);
-                byte[] fullCopy = ByteBufferPool.Rent(chLen);
-                Buffer.BlockCopy(chBuf, 0, fullCopy, 0, chLen);
-                ft.SavedFullChBuf = fullCopy;
+                ft.SavedFullChBuf = chBuf;
                 ft.SavedFullChLen = chLen;
-                ft.SavedFullChPooled = true;
+                ft.SavedFullChPooled = chBufPooled;
                 ft.SavedChAddr = baseAddr;
+                chBufPooled = false;
             }
 
             if (ft.IsRacerChild)
             {
-                EmitRacerDiverseProfile(h, ft, hdr, hdrLen, basePkt, chBuf, 0, chLen, ref baseAddr, basePkt.Ttl);
+                EmitRacerDiverseProfile(h, ft, hdr, hdrLen, basePkt, chBuf, 0, chLen, ref baseAddr, basePkt.Ttl, sniOff, sniLen);
             }
             else if (ft.Strat == TcpStrategyId.ColexitNullGate)
             {
                 EmitNullGateFlow(h, ft, hdr, hdrLen, basePkt, chBuf, 0, chLen, ref baseAddr,
-                    TcpStrategyId.ColexitNullGate, inOrder: false, usePaws: true, repeats: 6, decoySni: "www.google.com");
+                    TcpStrategyId.ColexitNullGate, inOrder: false, usePaws: true, repeats: 6, decoySni: "www.google.com",
+                    overrideTcpWindow: 0, multiSniCut: false, preSniRel: sniOff, preSniLen: sniLen);
             }
             else if (ft.Strat == TcpStrategyId.ColexitNullGateInOrder)
             {
                 EmitNullGateFlow(h, ft, hdr, hdrLen, basePkt, chBuf, 0, chLen, ref baseAddr,
-                    TcpStrategyId.ColexitNullGateInOrder, inOrder: true, usePaws: true, repeats: 6, decoySni: "www.google.com");
+                    TcpStrategyId.ColexitNullGateInOrder, inOrder: true, usePaws: true, repeats: 6, decoySni: "www.google.com",
+                    overrideTcpWindow: 0, multiSniCut: false, preSniRel: sniOff, preSniLen: sniLen);
             }
             else if (ft.Strat == TcpStrategyId.ColexitNullGateBadAck)
             {
                 EmitNullGateFlow(h, ft, hdr, hdrLen, basePkt, chBuf, 0, chLen, ref baseAddr,
-                    TcpStrategyId.ColexitNullGateBadAck, inOrder: false, usePaws: false, repeats: 6, decoySni: "www.google.com");
+                    TcpStrategyId.ColexitNullGateBadAck, inOrder: false, usePaws: false, repeats: 6, decoySni: "www.google.com",
+                    overrideTcpWindow: 0, multiSniCut: false, preSniRel: sniOff, preSniLen: sniLen);
             }
             else if (ft.Strat == TcpStrategyId.ColexitDualWave)
             {
@@ -3352,10 +4226,58 @@ namespace NetPulse.V6
             else
             {
                 EmitNullGateFlow(h, ft, hdr, hdrLen, basePkt, chBuf, 0, chLen, ref baseAddr,
-                    TcpStrategyId.ColexitNullGate, inOrder: false, usePaws: true, repeats: 6, decoySni: "www.google.com");
+                    TcpStrategyId.ColexitNullGate, inOrder: false, usePaws: true, repeats: 6, decoySni: "www.google.com",
+                    overrideTcpWindow: 0, multiSniCut: false, preSniRel: sniOff, preSniLen: sniLen);
             }
             if (!isTimeoutFlush)
                 Interlocked.Increment(ref _pqSeg2Desyncs);
+        }
+
+        private static void FlushUnmodifiedBatch(
+            IntPtr h, byte[] batchBuf, WinDivertAddress[] batchAddrs, ref int segIdx, ref int writeOff)
+        {
+            int cnt = segIdx;
+            int totBytes = writeOff;
+            segIdx = 0;
+            writeOff = 0;
+            if (cnt <= 0 || totBytes <= 0 || !IsValidHandle(h)) return;
+
+            long ti0 = Stopwatch.GetTimestamp();
+            if (cnt == 1)
+            {
+                uint s0;
+                WinDivertNative.WinDivertSend(h, batchBuf, (uint)totBytes, out s0, ref batchAddrs[0]);
+            }
+            else
+            {
+                uint sBatch;
+                if (!WinDivertNative.WinDivertSendEx(
+                        h, batchBuf, (uint)totBytes, out sBatch, 0,
+                        batchAddrs, (uint)(cnt * WinDivertNative.AddressSizeBytes), IntPtr.Zero))
+                {
+                    int off = 0;
+                    for (int i = 0; i < cnt && off < totBytes; i++)
+                    {
+                        int pLen = ExtractPacketLengthFromBatch(batchBuf, off, totBytes, i, cnt);
+                        if (pLen <= 0 || off + pLen > totBytes) break;
+                        WinDivertAddress ai = batchAddrs[i];
+                        uint s1;
+                        if (off == 0)
+                        {
+                            WinDivertNative.WinDivertSend(h, batchBuf, (uint)pLen, out s1, ref ai);
+                        }
+                        else
+                        {
+                            byte[] tmp = ByteBufferPool.Rent(pLen);
+                            Buffer.BlockCopy(batchBuf, off, tmp, 0, pLen);
+                            WinDivertNative.WinDivertSend(h, tmp, (uint)pLen, out s1, ref ai);
+                            ByteBufferPool.Return(tmp);
+                        }
+                        off += pLen;
+                    }
+                }
+            }
+            if (t_isMainThread) t_mainIoctlTicks += Stopwatch.GetTimestamp() - ti0;
         }
 
         private static void EmitUnmodifiedReassembled(
@@ -3370,34 +4292,43 @@ namespace NetPulse.V6
             a.IPChecksum = true;
             a.TCPChecksum = true;
             a.UDPChecksum = true;
+
+            byte[] batchBuf;
+            WinDivertAddress[] batchAddrs;
+            EnsureEmitBatchBuffers(out batchBuf, out batchAddrs);
+            int writeOff = 0;
+            int segIdx = 0;
             int pos = 0;
             ushort step = 0;
             while (pos < chLen)
             {
                 int take = Math.Min(DesyncBuilder.MaxSegPayload, chLen - pos);
                 int tot = hdrLen + take;
-                byte[] seg = new byte[tot];
-                Buffer.BlockCopy(hdr, 0, seg, 0, hdrLen);
-                Buffer.BlockCopy(chBuf, pos, seg, hdrLen, take);
+                if (segIdx >= batchAddrs.Length || writeOff + tot > batchBuf.Length)
+                    FlushUnmodifiedBatch(h, batchBuf, batchAddrs, ref segIdx, ref writeOff);
+                Buffer.BlockCopy(hdr, 0, batchBuf, writeOff, hdrLen);
+                Buffer.BlockCopy(chBuf, pos, batchBuf, writeOff + hdrLen, take);
                 if (!basePkt.IsIPv6)
                 {
-                    IpUtil.WriteUInt16Be(seg, 2, (ushort)tot);
-                    IpUtil.WriteUInt16Be(seg, 4, (ushort)(basePkt.IpId + step++));
-                    seg[8] = fullTtl;
+                    IpUtil.WriteUInt16Be(batchBuf, writeOff + 2, (ushort)tot);
+                    IpUtil.WriteUInt16Be(batchBuf, writeOff + 4, (ushort)(basePkt.IpId + step++));
+                    batchBuf[writeOff + 8] = fullTtl;
                 }
                 else
                 {
-                    IpUtil.WriteUInt16Be(seg, 4, (ushort)((ipLen - 40) + thl + take));
-                    seg[7] = fullTtl;
+                    IpUtil.WriteUInt16Be(batchBuf, writeOff + 4, (ushort)((ipLen - 40) + thl + take));
+                    batchBuf[writeOff + 7] = fullTtl;
                     step++;
                 }
-                IpUtil.WriteUInt32Be(seg, ipLen + 4, unchecked(basePkt.TcpSeq + (uint)pos));
-                seg[ipLen + 13] = (pos + take >= chLen) ? (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh) : ParsedPacket.FlagAck;
-                Checksums.UpdateIpAndTransportChecksums(seg, tot, basePkt.IsIPv6, ipLen, 6, ipLen, thl + take);
-                uint sent;
-                WinDivertNative.WinDivertSend(h, seg, (uint)tot, out sent, ref a);
+                IpUtil.WriteUInt32Be(batchBuf, writeOff + ipLen + 4, unchecked(basePkt.TcpSeq + (uint)pos));
+                batchBuf[writeOff + ipLen + 13] = (pos + take >= chLen) ? (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh) : ParsedPacket.FlagAck;
+                Checksums.UpdateIpAndTransportChecksumsAt(batchBuf, writeOff, tot, basePkt.IsIPv6, ipLen, 6, thl + take);
+                batchAddrs[segIdx++] = a;
+                writeOff += tot;
                 pos += take;
             }
+            if (segIdx > 0)
+                FlushUnmodifiedBatch(h, batchBuf, batchAddrs, ref segIdx, ref writeOff);
         }
 
         private bool EmitPacedListFlow(
@@ -4087,7 +5018,7 @@ namespace NetPulse.V6
             return IsLocalGgcIp(dst) || IpUtil.IsGoogleVideoIp(dst) || IsDnsGgcIp(dst);
         }
 
-        private bool HandleOutboundQuic(IntPtr h, byte[] buf, int len, ParsedPacket pkt, ref WinDivertAddress addr)
+        private bool HandleOutboundQuic(IntPtr h, byte[] buf, int len, ParsedPacket pkt, ref WinDivertAddress addr, long nowSw = 0)
         {
             if (!pkt.IsIPv6 && IpUtil.IsTelegramDcIpv4(pkt.IPv4Dst)) return false;
             // All GGC nodes (local ISP and external GoogleVideo) hand off to GgcPhantomRacer TCP at 0ms via ICMP Port Unreachable,
@@ -4101,7 +5032,7 @@ namespace NetPulse.V6
             }
             if (!_config.EnableQuicDesync) return false;
 
-            long nowSw = Stopwatch.GetTimestamp();
+            if (nowSw == 0) nowSw = Stopwatch.GetTimestamp();
             IpKey ipKey = IpKey.DstOf(pkt);
 
             // Strict QUIC Initial detection only (never match 0-RTT 0xD0, Handshake 0xE0, Retry 0xF0).
@@ -4346,7 +5277,65 @@ namespace NetPulse.V6
             return false;
         }
 
-        private bool HandleInbound(byte[] buf, int len, ParsedPacket pkt)
+        private void CompleteVerifiedServerHello(FlowTrack ft, FlowKeyUnified outKey, bool isIPv6, uint srcIpv4, uint s24Key, long rxNowSw)
+        {
+            lock (ft.Sync)
+            {
+                ft.LastSeenSw = rxNowSw;
+                if (ft.VerifiedWin) return;
+                CompleteVerifiedServerHelloLocked(ft, outKey, isIPv6, srcIpv4, s24Key, rxNowSw);
+            }
+        }
+
+        private void CompleteVerifiedServerHelloLocked(FlowTrack ft, FlowKeyUnified outKey, bool isIPv6, uint srcIpv4, uint s24Key, long rxNowSw)
+        {
+            long shNowTicks = ApproxUtcTicks();
+            ft.VerifiedWin = true;
+            if (!_pendingFlows.IsEmpty)
+            {
+                FlowTrack pRem; _pendingFlows.TryRemove(outKey, out pRem);
+            }
+            ft.PlainPending = false;
+            if (ft.PendingHelloEndSeq != 0)
+                SetPendingHelloEndSeq(ft, 0);
+            ft.PendingHelloNeedsDesync = false;
+            ReleaseSavedBuffers(ft);
+            if (!isIPv6 && srcIpv4 != 0)
+            {
+                WinCacheEntry curWin;
+                if (_ipVerifiedWins.TryGetValue(srcIpv4, out curWin) && curWin != null)
+                {
+                    if (curWin.Count < 1000000) Interlocked.Increment(ref curWin.Count);
+                    if (shNowTicks - Volatile.Read(ref curWin.LastTicks) > TimeSpan.FromSeconds(30).Ticks)
+                        Volatile.Write(ref curWin.LastTicks, shNowTicks);
+                }
+                else
+                {
+                    _ipVerifiedWins[srcIpv4] = new WinCacheEntry { Count = 1, LastTicks = shNowTicks };
+                }
+                if (!_blackholedIpv4.IsEmpty)
+                {
+                    long igExp; _blackholedIpv4.TryRemove(srcIpv4, out igExp);
+                }
+                if (!_ipSilentFails.IsEmpty)
+                {
+                    WinCacheEntry igFail; _ipSilentFails.TryRemove(srcIpv4, out igFail);
+                }
+            }
+            Interlocked.Increment(ref _serverHellosSeen);
+            Interlocked.Increment(ref _verifiedWins);
+            TcpStrategyId winStrat = ft.Strat;
+            if (ft.RaceReemits > 0 && ft.FirstAttemptStrat != TcpStrategyId.PlainPassthrough &&
+                ft.TcpRttMs > 0 && ft.RaceReemitSw > 0 &&
+                ElapsedMs(ft.RaceReemitSw, rxNowSw) < Math.Max(15L, (ft.TcpRttMs * 3) / 4))
+            {
+                winStrat = ft.FirstAttemptStrat;
+            }
+            if (!ft.IsRacerChild && winStrat != TcpStrategyId.PlainPassthrough)
+                _bandit.RecordTcpOutcomeByKey(s24Key, winStrat, true, false, IsGgcFlow(ft), shNowTicks);
+        }
+
+        private bool HandleInbound(byte[] buf, int len, ParsedPacket pkt, long nowSw = 0)
         {
             if (pkt.IsUdp && pkt.SrcPort == 443 && pkt.PayloadLen >= 18 && (buf[pkt.PayloadOffset] & 0x80) != 0)
             {
@@ -4355,7 +5344,7 @@ namespace NetPulse.V6
                     return true;
                 if (TlsAndQuicParser.IsQuicLongHeaderReply(buf, pkt.PayloadOffset, pkt.PayloadLen))
                 {
-                    long qNowSw = Stopwatch.GetTimestamp();
+                    long qNowSw = nowSw != 0 ? nowSw : Stopwatch.GetTimestamp();
                     uint s24Key = SrcSlash24Key(pkt);
                     IpKey srcKey = IpKey.SrcOf(pkt);
                     _bandit.UpdateServerHopEstimateByKey(s24Key, pkt.Ttl, ApproxUtcTicks());
@@ -4412,7 +5401,7 @@ namespace NetPulse.V6
                             ExpiresTicks = expTicks
                         };
                     }
-                    if (!pkt.IsIPv6 && pkt.IPv4Src != 0)
+                    if (!pkt.IsIPv6 && pkt.IPv4Src != 0 && !_synNoAckCount.IsEmpty)
                     {
                         WinCacheEntry igNoAck;
                         _synNoAckCount.TryRemove(pkt.IPv4Src, out igNoAck);
@@ -4426,7 +5415,7 @@ namespace NetPulse.V6
                             ft.SynAckTtl = pkt.Ttl;
                             ft.SynAckReceived = true;
                             ft.ServerNextSeq = unchecked(pkt.TcpSeq + 1u);
-                            long rtt = ElapsedMs(ft.CreatedSw, Stopwatch.GetTimestamp());
+                            long rtt = ElapsedMs(ft.CreatedSw, nowSw != 0 ? nowSw : Stopwatch.GetTimestamp());
                             if (rtt > 0 && rtt < 5000) ft.TcpRttMs = rtt;
                         }
                     }
@@ -4449,7 +5438,7 @@ namespace NetPulse.V6
                     {
                         lock (ft.Sync)
                         {
-                            long rstNowSw = Stopwatch.GetTimestamp();
+                            long rstNowSw = nowSw != 0 ? nowSw : Stopwatch.GetTimestamp();
                             if (!ft.VerifiedWin && ft.PlainPending && ElapsedMs(ft.LastAttemptSw, rstNowSw) <= 2000)
                             {
                                 ft.PlainPending = false;
@@ -4559,45 +5548,13 @@ namespace NetPulse.V6
                     {
                         lock (ft.Sync)
                         {
-                            long rxNowSw = Stopwatch.GetTimestamp();
+                            long rxNowSw = nowSw != 0 ? nowSw : Stopwatch.GetTimestamp();
                             ft.LastSeenSw = rxNowSw;
                             if (!ft.VerifiedWin)
                             {
                                 if (TlsAndQuicParser.IsTlsServerHello(buf, pkt.PayloadOffset, pkt.PayloadLen))
                                 {
-                                    long shNowTicks = ApproxUtcTicks();
-                                    ft.VerifiedWin = true;
-                                    FlowTrack pRem; _pendingFlows.TryRemove(outKey, out pRem);
-                                    ft.PlainPending = false;
-                                    SetPendingHelloEndSeq(ft, 0);
-                                    ft.PendingHelloNeedsDesync = false;
-                                    ReleaseSavedBuffers(ft);
-                                    if (!pkt.IsIPv6 && pkt.IPv4Src != 0)
-                                    {
-                                        WinCacheEntry curWin;
-                                        if (_ipVerifiedWins.TryGetValue(pkt.IPv4Src, out curWin) && curWin != null)
-                                        {
-                                            if (curWin.Count < 1000000) Interlocked.Increment(ref curWin.Count);
-                                            Volatile.Write(ref curWin.LastTicks, shNowTicks);
-                                        }
-                                        else
-                                        {
-                                            _ipVerifiedWins[pkt.IPv4Src] = new WinCacheEntry { Count = 1, LastTicks = shNowTicks };
-                                        }
-                                        long igExp; _blackholedIpv4.TryRemove(pkt.IPv4Src, out igExp);
-                                        WinCacheEntry igFail; _ipSilentFails.TryRemove(pkt.IPv4Src, out igFail);
-                                    }
-                                    Interlocked.Increment(ref _serverHellosSeen);
-                                    Interlocked.Increment(ref _verifiedWins);
-                                    TcpStrategyId winStrat = ft.Strat;
-                                    if (ft.RaceReemits > 0 && ft.FirstAttemptStrat != TcpStrategyId.PlainPassthrough &&
-                                        ft.TcpRttMs > 0 && ft.RaceReemitSw > 0 &&
-                                        ElapsedMs(ft.RaceReemitSw, rxNowSw) < Math.Max(15L, (ft.TcpRttMs * 3) / 4))
-                                    {
-                                        winStrat = ft.FirstAttemptStrat;
-                                    }
-                                    if (!ft.IsRacerChild && winStrat != TcpStrategyId.PlainPassthrough)
-                                        _bandit.RecordTcpOutcomeByKey(s24Key, winStrat, true, false, IsGgcFlow(ft), shNowTicks);
+                                    CompleteVerifiedServerHelloLocked(ft, outKey, pkt.IsIPv6, pkt.IPv4Src, s24Key, rxNowSw);
                                 }
                                 else if (ft.DesyncActive && TlsAndQuicParser.IsFatalHandshakeTlsAlert(buf, pkt.PayloadOffset, pkt.PayloadLen))
                                 {
@@ -4673,7 +5630,7 @@ namespace NetPulse.V6
             }
 
             if (_l4Paused || _vpnSymbiosisPaused || _mode == BypassMode.Relay ||
-                (addr.NetworkIfIdx != 0 && _virtualIfIndices.ContainsKey(addr.NetworkIfIdx)))
+                IsVirtualInterface(addr.NetworkIfIdx))
             {
                 // Never leak un-rewritten replies from local _tgPort onto the NIC during pause/VPN/Relay.
                 if (pkt.SrcPort != _tgPort)
@@ -5135,7 +6092,7 @@ namespace NetPulse.V6
             }
 
             if (_l4Paused || _vpnSymbiosisPaused || _mode == BypassMode.Relay ||
-                (addr.NetworkIfIdx != 0 && _virtualIfIndices.ContainsKey(addr.NetworkIfIdx)))
+                IsVirtualInterface(addr.NetworkIfIdx))
             {
                 if (pkt.SrcPort != _ggcPort)
                     SendRaw(handle, buf, (uint)len, ref addr);
@@ -5462,7 +6419,19 @@ namespace NetPulse.V6
             _synBlackholeEdgeMap[deadIpBe] = healthyEdgeIpBe;
             _synBlackholeLabels[deadIpBe] = safeHost + " -> " + IpUtil.FormatIpv4Be(healthyEdgeIpBe);
             _synBlackholeExpires[deadIpBe] = pinned ? long.MaxValue : (DateTime.UtcNow.Ticks + TimeSpan.FromMinutes(60).Ticks);
-            if (pinned && _ggcRacer != null)
+            bool pinTarget = pinned;
+            foreach (var kv in _synBlackholeEdgeMap)
+            {
+                if (kv.Key != deadIpBe && kv.Key != healthyEdgeIpBe && kv.Value == deadIpBe)
+                {
+                    _synBlackholeEdgeMap[kv.Key] = healthyEdgeIpBe;
+                    _synBlackholeLabels[kv.Key] = safeHost + " -> " + IpUtil.FormatIpv4Be(healthyEdgeIpBe);
+                    long kExp;
+                    if (_synBlackholeExpires.TryGetValue(kv.Key, out kExp) && kExp == long.MaxValue)
+                        pinTarget = true;
+                }
+            }
+            if (pinTarget && _ggcRacer != null)
                 _ggcRacer.PinWarmTarget(healthyEdgeIpBe, 443, false);
 
             if (_running && IsValidHandle(_hGgc) && IsValidHandle(_hGgcOut))
@@ -5482,10 +6451,22 @@ namespace NetPulse.V6
             return _synBlackholeExpires.TryGetValue(deadIpBe, out exp) ? exp : 0L;
         }
 
+        internal uint GetEdgeRedirectTargetForTest(uint deadIpBe)
+        {
+            uint target;
+            return _synBlackholeEdgeMap.TryGetValue(deadIpBe, out target) ? target : 0u;
+        }
+
         private void HotSwapGgcPlane()
         {
             lock (_edgeRedirectLock)
             {
+                if (!string.IsNullOrEmpty(WinDivertNative.DetectBlockingAntiCheats()))
+                {
+                    Interlocked.Exchange(ref _deferredGgcHotSwap, 1);
+                    return;
+                }
+                Interlocked.Exchange(ref _deferredGgcHotSwap, 0);
                 if (!_running || !IsValidHandle(_hGgc) || !IsValidHandle(_hGgcOut)) return;
                 // Keep constant _hGgc (splitMode == 2, :ggcPort->client) untouched; swap ONLY _hGgcOut (prio 8 <-> 9).
                 int nextOutPrio = _ggcOutPrio == 8 ? 9 : 8;
@@ -5659,7 +6640,7 @@ namespace NetPulse.V6
 
                 int len = (int)recvLen;
                 // Check virtual interface FIRST so VPN DNS is never touched or inspected.
-                if ((addr.NetworkIfIdx != 0 && _virtualIfIndices.ContainsKey(addr.NetworkIfIdx)) ||
+                if (IsVirtualInterface(addr.NetworkIfIdx) ||
                     _l4Paused || _vpnSymbiosisPaused || _dns == null)
                 {
                     SendRaw(h, buf, recvLen, ref addr);
@@ -6179,56 +7160,7 @@ namespace NetPulse.V6
                         ElapsedMs(ft.CreatedSw, nowSw) >= 900)
                     {
                         ft.SynBlackholeChecked = true;
-                        uint deadCand = ft.DstIpV4;
-                        if (deadCand != 0 && !IpUtil.IsPrivateOrLoopback(deadCand) &&
-                            !IpUtil.IsGoogleVideoIp(deadCand) && !IpUtil.IsGoogleFrontendIp(deadCand) &&
-                            !IpUtil.IsTelegramDcIpv4(deadCand) && !_synBlackholeEdgeMap.ContainsKey(deadCand))
-                        {
-                            long synNowTicks = DateTime.UtcNow.Ticks;
-                            WinCacheEntry synEntry = _synNoAckCount.AddOrUpdate(deadCand,
-                                _ => new WinCacheEntry { Count = 1, LastTicks = synNowTicks },
-                                (_, prev) => new WinCacheEntry
-                                {
-                                    Count = (prev != null && (synNowTicks - prev.LastTicks) < TimeSpan.FromMinutes(10).Ticks && prev.Count < 1000) ? prev.Count + 1 : 1,
-                                    LastTicks = synNowTicks
-                                });
-                            int noAcks = synEntry.Count;
-                            HostCacheEntry ownerEntry;
-                            string apexCheck;
-                            long hostNow = DateTime.UtcNow.Ticks;
-                            if (_dns != null && _hostByIpv4.TryGetValue(deadCand, out ownerEntry) &&
-                                ownerEntry != null && ownerEntry.ExpiresTicks > hostNow &&
-                                !string.IsNullOrEmpty(ownerEntry.Host) &&
-                                LocalAuthDns.TryGetParentApexHost(ownerEntry.Host, out apexCheck))
-                            {
-                                string ownerHost = ownerEntry.Host;
-                                int minNoAcks = IpUtil.IsTargetBlockedDomain(ownerHost) ? 1 : 2;
-                                if (noAcks >= minNoAcks)
-                                {
-                                long lastTry;
-                                if (!_synProbeInFlight.TryGetValue(deadCand, out lastTry) || lastTry < hostNow)
-                                {
-                                    _synProbeInFlight[deadCand] = hostNow + TimeSpan.FromSeconds(60).Ticks;
-                                    string capturedHost = ownerHost;
-                                    uint capturedDead = deadCand;
-                                    Task.Run(() =>
-                                    {
-                                        try
-                                        {
-                                            System.Net.IPAddress healthyEdge;
-                                            if (_dns.TryDiscoverHealthyApexEdge(capturedHost, capturedDead, out healthyEdge) && healthyEdge != null)
-                                            {
-                                                byte[] hb = healthyEdge.GetAddressBytes();
-                                                if (hb.Length == 4)
-                                                    RegisterSynBlackholeEdgeRedirect(capturedHost, capturedDead, IpUtil.ToUInt32Be(hb, 0));
-                                            }
-                                        }
-                                        catch { }
-                                    });
-                                }
-                                }
-                            }
-                        }
+                        CheckSynBlackholeCandidate(ft.DstIpV4);
                     }
 
                     if (ft.DesyncActive)
@@ -6475,8 +7407,81 @@ namespace NetPulse.V6
                     }
                 }
             }
+            if (Volatile.Read(ref _synRingActive) != 0)
+            {
+                bool anyOccupied = false;
+                for (int i = 0; i < SynRingSize; i++)
+                {
+                    int f = Volatile.Read(ref _synRingFlags[i]);
+                    if ((f & SynFlagOccupied) == 0) continue;
+                    anyOccupied = true;
+                    if ((f & (SynFlagSynAck | SynFlagRacer | SynFlagDomestic)) != 0) continue;
+                    long createdSw = _synRing[i].CreatedSw;
+                    uint deadCand = _synRing[i].DstIp;
+                    if (Volatile.Read(ref _synRingFlags[i]) != f || _synRing[i].CreatedSw != createdSw) continue;
+                    if (createdSw == _synRingLastCheckedSw[i]) continue;
+                    if (ElapsedMs(createdSw, nowSw) < 900) continue;
+                    _synRingLastCheckedSw[i] = createdSw;
+                    CheckSynBlackholeCandidate(deadCand);
+                }
+                if (!anyOccupied)
+                    Volatile.Write(ref _synRingActive, 0);
+            }
             }
             finally { Interlocked.Exchange(ref _deadlineRunning, 0); }
+        }
+
+        private void CheckSynBlackholeCandidate(uint deadCand)
+        {
+            if (deadCand == 0 || IpUtil.IsPrivateOrLoopback(deadCand) ||
+                IpUtil.IsGoogleVideoIp(deadCand) || IpUtil.IsGoogleFrontendIp(deadCand) ||
+                IpUtil.IsTelegramDcIpv4(deadCand) || _synBlackholeEdgeMap.ContainsKey(deadCand))
+                return;
+
+            long synNowTicks = DateTime.UtcNow.Ticks;
+            WinCacheEntry synEntry = _synNoAckCount.AddOrUpdate(deadCand,
+                _ => new WinCacheEntry { Count = 1, LastTicks = synNowTicks },
+                (_, prev) => new WinCacheEntry
+                {
+                    Count = (prev != null && (synNowTicks - prev.LastTicks) < TimeSpan.FromMinutes(10).Ticks && prev.Count < 1000) ? prev.Count + 1 : 1,
+                    LastTicks = synNowTicks
+                });
+            int noAcks = synEntry.Count;
+            HostCacheEntry ownerEntry;
+            string apexCheck;
+            long hostNow = DateTime.UtcNow.Ticks;
+            if (_dns != null && _hostByIpv4.TryGetValue(deadCand, out ownerEntry) &&
+                ownerEntry != null && ownerEntry.ExpiresTicks > hostNow &&
+                !string.IsNullOrEmpty(ownerEntry.Host) &&
+                LocalAuthDns.TryGetParentApexHost(ownerEntry.Host, out apexCheck))
+            {
+                string ownerHost = ownerEntry.Host;
+                int minNoAcks = IpUtil.IsTargetBlockedDomain(ownerHost) ? 1 : 2;
+                if (noAcks >= minNoAcks)
+                {
+                    long lastTry;
+                    if (!_synProbeInFlight.TryGetValue(deadCand, out lastTry) || lastTry < hostNow)
+                    {
+                        _synProbeInFlight[deadCand] = hostNow + TimeSpan.FromSeconds(60).Ticks;
+                        string capturedHost = ownerHost;
+                        uint capturedDead = deadCand;
+                        Task.Run(() =>
+                        {
+                            try
+                            {
+                                System.Net.IPAddress healthyEdge;
+                                if (_dns.TryDiscoverHealthyApexEdge(capturedHost, capturedDead, out healthyEdge) && healthyEdge != null)
+                                {
+                                    byte[] hb = healthyEdge.GetAddressBytes();
+                                    if (hb.Length == 4)
+                                        RegisterSynBlackholeEdgeRedirect(capturedHost, capturedDead, IpUtil.ToUInt32Be(hb, 0));
+                                }
+                            }
+                            catch { }
+                        });
+                    }
+                }
+            }
         }
 
         private bool TryConsumeEcmpRateToken(IpKey ipKey, long nowSw)
@@ -6572,6 +7577,12 @@ namespace NetPulse.V6
             }
 
             _bandit.PruneStaleEntries();
+            if (!force && Volatile.Read(ref _deferredGgcHotSwap) != 0 &&
+                string.IsNullOrEmpty(WinDivertNative.DetectBlockingAntiCheats()))
+            {
+                if (Interlocked.Exchange(ref _deferredGgcHotSwap, 0) != 0)
+                    ScheduleGgcHotSwap();
+            }
             if (_lastBanditSaveSw == 0 || ElapsedMs(_lastBanditSaveSw, nowSw) >= 1800000L)
             {
                 _lastBanditSaveSw = nowSw;
@@ -6824,8 +7835,18 @@ namespace NetPulse.V6
 
             if (!force && (_netDirty || _lastNetRefreshSw == 0 || ElapsedMs(_lastNetRefreshSw, nowSw) >= 120000))
             {
+                bool needFull = _netDirty || _lastFullNetScanSw == 0 || ElapsedMs(_lastFullNetScanSw, nowSw) >= 600000;
+                if (!needFull)
+                {
+                    uint curBestIf;
+                    if (!NetTuner.TryGetBestInterfaceIndexFast(out curBestIf) || curBestIf != _lastBestIfIdx)
+                        needFull = true;
+                }
                 _netDirty = false;
-                RefreshNetworkState(logTransition: true);
+                if (needFull)
+                    RefreshNetworkState(logTransition: true);
+                else
+                    _lastNetRefreshSw = nowSw;
             }
             }
             finally { Interlocked.Exchange(ref _reaperRunning, 0); }
@@ -6923,6 +7944,12 @@ namespace NetPulse.V6
                 }
             }
             catch { }
+            long nextVirtMask = 0;
+            foreach (uint vIdx in nextVirt.Keys)
+            {
+                if (vIdx < 64) nextVirtMask |= (1L << (int)vIdx);
+            }
+            Volatile.Write(ref _virtualIfMask, nextVirtMask);
             _virtualIfIndices = nextVirt;
             _hasGlobalIpv6 = hasGlobalV6;
 
@@ -6931,6 +7958,8 @@ namespace NetPulse.V6
             int defIfIdx = 0;
             string defIfName = "";
             try { defIfName = NetTuner.GetActiveDefaultInterfaceName(out defIfIdx, out fullVpn); if (fullVpn) vpnName = defIfName; } catch { }
+            _lastFullNetScanSw = _lastNetRefreshSw;
+            _lastBestIfIdx = defIfIdx > 0 ? (uint)defIfIdx : 0u;
             bool prev = _vpnSymbiosisPaused;
             _vpnSymbiosisName = fullVpn ? (vpnName ?? "") : "";
             _vpnSymbiosisPaused = fullVpn;

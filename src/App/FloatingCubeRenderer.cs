@@ -1199,8 +1199,8 @@ namespace NetPulse.V6
             string sub = (s == null || !s.Running)
                 ? "Нажмите на ядро · вращайте куб"
                 : (s.AvgKernelProcessUs < 1.0
-                    ? string.Format("Colexit v18.1 · {0:F2} мкс · потоки {1}", s.AvgKernelProcessUs, s.TrackedFlows)
-                    : string.Format("Colexit v18.1 · {0:F1} мкс · потоки {1}", s.AvgKernelProcessUs, s.TrackedFlows));
+                    ? string.Format("Colexit v19.4 · {0:F2} мкс · потоки {1}", s.AvgKernelProcessUs, s.TrackedFlows)
+                    : string.Format("Colexit v19.4 · {0:F1} мкс · потоки {1}", s.AvgKernelProcessUs, s.TrackedFlows));
 
             using (var tbr = new SolidBrush(st.VisualState > 0 ? Color.FromArgb(248, 250, 252) : Color.FromArgb(182, 186, 196)))
                 g.DrawString(title, _heroFont, tbr, new RectangleF(16, 236, sz - 32, 28), _centerMid);
@@ -1439,7 +1439,11 @@ namespace NetPulse.V6
 
             // 2x3 compact metrics grid
             string sh = s != null ? s.TotalWins.ToString() : "0";
-            string kus = s != null ? string.Format("{0:F1} мкс", s.AvgKernelProcessUs) : "0 мкс";
+            string kus = s != null
+                ? (s.AvgKernelProcessUs < 1.0
+                    ? string.Format("{0:F2} мкс", s.AvgKernelProcessUs)
+                    : string.Format("{0:F1} мкс", s.AvgKernelProcessUs))
+                : "0 мкс";
             string dns = s != null ? (s.NsdiRescuedV4 + s.NsdiRescuedV6).ToString() : "0";
             string ggc = s != null ? (s.GgcRaceWins + "/" + s.GgcRaceFlows) : "0/0";
             string tg = s != null ? ("пул " + s.TgPoolReady) : "0";

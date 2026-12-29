@@ -197,6 +197,9 @@ namespace NetPulse.V6
             HopEntry existing;
             if (_serverHopsBySlash24.TryGetValue(s24Key, out existing) && existing != null)
             {
+                if (Volatile.Read(ref existing.Hops) == hops &&
+                    (now - Volatile.Read(ref existing.LastUsedTicks)) < TimeSpan.FromSeconds(60).Ticks)
+                    return;
                 Volatile.Write(ref existing.Hops, hops);
                 Volatile.Write(ref existing.LastUsedTicks, now);
                 return;
@@ -216,10 +219,10 @@ namespace NetPulse.V6
                 TcpStrategyId prev = st.Active;
                 bool wasFakeAtSeq = IsFakeAtSeqStrategy(prev);
                 st.Active = cleanStrat;
-                st.ConsecDrops = 0;
-                st.LastUsedTicks = now;
-                st.LastRotatedTicks = now;
-                st.PinnedCleanUntilTicks = now + TimeSpan.FromMinutes(15).Ticks;
+                Volatile.Write(ref st.ConsecDrops, 0);
+                Volatile.Write(ref st.LastUsedTicks, now);
+                Volatile.Write(ref st.LastRotatedTicks, now);
+                Volatile.Write(ref st.PinnedCleanUntilTicks, now + TimeSpan.FromMinutes(15).Ticks);
                 if (wasFakeAtSeq && prev != cleanStrat)
                     Interlocked.Increment(ref _rotationsCount);
             }
@@ -486,15 +489,29 @@ namespace NetPulse.V6
                 var created = new TcpSubnetState { Active = initStrat, LastUsedTicks = now };
                 st = _tcpBySlash24.GetOrAdd(s24Key, created);
             }
+            else if (verifiedBidirectional)
+            {
+                int wins = Volatile.Read(ref st.VerifiedWins);
+                if (wins >= 16 &&
+                    st.Active == strat &&
+                    Volatile.Read(ref st.ConsecDrops) == 0 &&
+                    Volatile.Read(ref st.PinnedCleanUntilTicks) <= now)
+                {
+                    if (wins < 1000000) Interlocked.Increment(ref st.VerifiedWins);
+                    if (now - Volatile.Read(ref st.LastUsedTicks) > TimeSpan.FromSeconds(60).Ticks)
+                        Volatile.Write(ref st.LastUsedTicks, now);
+                    return;
+                }
+            }
             lock (st)
             {
-                st.LastUsedTicks = now;
+                Volatile.Write(ref st.LastUsedTicks, now);
                 if (verifiedBidirectional)
                 {
-                    if (st.PinnedCleanUntilTicks > now && IsFakeAtSeqStrategy(strat))
+                    if (Volatile.Read(ref st.PinnedCleanUntilTicks) > now && IsFakeAtSeqStrategy(strat))
                         return;
                     if (st.Active == order[0] && strat != order[0] &&
-                        st.VerifiedWins >= 2 && st.ConsecDrops < RotateAfterConsecDrops)
+                        Volatile.Read(ref st.VerifiedWins) >= 2 && Volatile.Read(ref st.ConsecDrops) < RotateAfterConsecDrops)
                     {
                         st.Active = order[0];
                     }
@@ -502,29 +519,29 @@ namespace NetPulse.V6
                     {
                         st.Active = (isGgc && Array.IndexOf(TcpGgcRotationOrder, strat) < 0) ? TcpGgcRotationOrder[0] : strat;
                     }
-                    st.VerifiedWins++;
-                    st.ConsecDrops = 0;
+                    if (Volatile.Read(ref st.VerifiedWins) < 1000000) Interlocked.Increment(ref st.VerifiedWins);
+                    Volatile.Write(ref st.ConsecDrops, 0);
                 }
                 else if (isShDrop && strat != TcpStrategyId.PlainPassthrough)
                 {
                     // Ignore late drops from stale strategies so parallel flows never cascade a healthy /24.
                     if (strat != st.Active) return;
-                    if (st.VerifiedWins >= 3 && st.LastDropTicks > 0 &&
+                    if (Volatile.Read(ref st.VerifiedWins) >= 3 && st.LastDropTicks > 0 &&
                         (now - st.LastDropTicks) < TimeSpan.FromMilliseconds(1500).Ticks)
                         return;
                     st.LastDropTicks = now;
-                    st.ConsecDrops++;
-                    int threshold = st.VerifiedWins > 0 ? RotateAfterConsecDropsLearned : RotateAfterConsecDrops;
-                    if (st.ConsecDrops >= threshold)
+                    int drops = Interlocked.Increment(ref st.ConsecDrops);
+                    int threshold = Volatile.Read(ref st.VerifiedWins) > 0 ? RotateAfterConsecDropsLearned : RotateAfterConsecDrops;
+                    if (drops >= threshold)
                     {
-                        st.ConsecDrops = 0;
-                        st.VerifiedWins = 0;
+                        Volatile.Write(ref st.ConsecDrops, 0);
+                        Volatile.Write(ref st.VerifiedWins, 0);
                         int pos = Array.IndexOf(order, st.Active);
                         TcpStrategyId next = order[(pos < 0 ? 0 : pos + 1) % order.Length];
-                        if (st.PinnedCleanUntilTicks > now && IsFakeAtSeqStrategy(next))
+                        if (Volatile.Read(ref st.PinnedCleanUntilTicks) > now && IsFakeAtSeqStrategy(next))
                             next = PickNextClean(order, next);
                         st.Active = next;
-                        st.LastRotatedTicks = now;
+                        Volatile.Write(ref st.LastRotatedTicks, now);
                         Interlocked.Increment(ref _rotationsCount);
                     }
                 }

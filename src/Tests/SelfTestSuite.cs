@@ -1905,7 +1905,7 @@ namespace NetPulse.V6
             Assert(ProbeService.InstagramProbeHost == "www.instagram.com",
                 "InstagramProbeHost must be www.instagram.com, got " + ProbeService.InstagramProbeHost);
             var snap = new EngineSnapshot();
-            Assert(snap.Version == "19.4.1.0", "EngineSnapshot.Version must be 19.4.1.0, got " + snap.Version);
+            Assert(snap.Version == "19.4.3.0", "EngineSnapshot.Version must be 19.4.3.0, got " + snap.Version);
             Assert(snap.EngineModeTag.Contains("19.4"), "EngineModeTag must reference 19.4, got " + snap.EngineModeTag);
             Assert(snap.EdgeRedirects != null, "EdgeRedirects list must be initialized");
         }
@@ -8708,12 +8708,284 @@ namespace NetPulse.V6
                 Assert(WinDivertNative.DetectDiagnosticAntiCheats() != null, "DetectDiagnosticAntiCheats must return non-null");
                 Assert(WinDivertNative.DetectCompetingWinDivertProcesses() != null, "DetectCompetingWinDivertProcesses must return non-null");
 
+                string acBlockedMsg = WinDivertNative.FormatFwpErrorWithBlockers(
+                    WinDivertNative.FwpErrorInUse, "EasyAntiCheat_EOSSys", "EasyAntiCheat_EOSSys, FACEIT", "");
+                Assert(acBlockedMsg.IndexOf("FWP_E_IN_USE", StringComparison.Ordinal) >= 0 &&
+                       acBlockedMsg.IndexOf("0x8032000A", StringComparison.Ordinal) >= 0 &&
+                       acBlockedMsg.IndexOf("EasyAntiCheat_EOSSys", StringComparison.Ordinal) >= 0 &&
+                       acBlockedMsg.IndexOf("ДО запуска игры", StringComparison.Ordinal) >= 0 &&
+                       acBlockedMsg.IndexOf("sc stop WinDivert", StringComparison.Ordinal) < 0 &&
+                       acBlockedMsg.IndexOf("FACEIT", StringComparison.Ordinal) < 0,
+                    "FormatFwpErrorWithBlockers(AC) mismatch: " + acBlockedMsg);
+
+                string noAcMsg = WinDivertNative.FormatFwpErrorWithBlockers(
+                    WinDivertNative.FwpErrorInUse, "", "", "");
+                Assert(noAcMsg.IndexOf("FWP_E_IN_USE", StringComparison.Ordinal) >= 0 &&
+                       noAcMsg.IndexOf("0x8032000A", StringComparison.Ordinal) >= 0 &&
+                       noAcMsg.IndexOf("sc stop WinDivert", StringComparison.Ordinal) >= 0,
+                    "FormatFwpErrorWithBlockers(no AC) mismatch: " + noAcMsg);
+
+                using (var freshKe = new KernelEngine(new NetPulseConfig(), new StrategyBandit(), null))
+                {
+                    Assert(freshKe.LastStartError == 0, "Fresh KernelEngine.LastStartError must be 0");
+                    Assert(!freshKe.LastStartBlockedByAntiCheat, "Fresh KernelEngine.LastStartBlockedByAntiCheat must be false");
+                }
+
                 Assert(WinDivertNative.IsNetPulseProcessName("NetPulse"), "IsNetPulseProcessName(NetPulse) must be true");
                 Assert(WinDivertNative.IsNetPulseProcessName("NetPulse (3)"), "IsNetPulseProcessName(NetPulse (3)) must be true");
                 Assert(WinDivertNative.IsNetPulseProcessName("netpulse-v19"), "IsNetPulseProcessName(netpulse-v19) must be true");
                 Assert(!WinDivertNative.IsNetPulseProcessName("chrome"), "IsNetPulseProcessName(chrome) must be false");
                 Assert(!WinDivertNative.IsNetPulseProcessName(""), "IsNetPulseProcessName('') must be false");
                 Assert(!WinDivertNative.IsNetPulseProcessName(null), "IsNetPulseProcessName(null) must be false");
+            }
+
+            // (8k.12) Auto-GameShield, EOS/game UDP exclusions, zero-alloc TLS span parser, batch framing & unrolled checksums
+            {
+                Assert(WinDivertNative.IsKnownGameProcessName("DeadByDaylight-Win64-Shipping"), "DBD Steam must be detected as game");
+                Assert(WinDivertNative.IsKnownGameProcessName("DeadByDaylight-Win64-Shipping.exe"), "DBD Steam .exe must be detected as game");
+                Assert(WinDivertNative.IsKnownGameProcessName("cs2"), "cs2 must be detected as game");
+                Assert(WinDivertNative.IsKnownGameProcessName("RobloxPlayerBeta"), "RobloxPlayerBeta must be detected as game");
+                Assert(!WinDivertNative.IsKnownGameProcessName("chrome"), "chrome must NOT be detected as game");
+
+                string transAc = WinDivertNative.DetectTransientGameAntiCheats();
+                Assert(transAc != null && transAc.IndexOf("vgk", StringComparison.OrdinalIgnoreCase) < 0,
+                    "DetectTransientGameAntiCheats must return non-null and exclude boot-time vgk, got: " + transAc);
+                Assert(WinDivertNative.CountOtherNetpulsesFast() >= 0, "CountOtherNetpulsesFast must not throw");
+
+                try
+                {
+                    GameActivityMonitor.GameActiveOverrideForTest = true;
+                    Assert(GameActivityMonitor.IsGameActive, "GameActiveOverrideForTest=true must report active");
+                    GameActivityMonitor.GameActiveOverrideForTest = false;
+                    Assert(!GameActivityMonitor.IsGameActive, "GameActiveOverrideForTest=false must report inactive");
+                }
+                finally
+                {
+                    GameActivityMonitor.GameActiveOverrideForTest = null;
+                }
+
+                AssertFilterCompiles(KernelEngine.MainFilter, "MainFilter_v1942_GameUdp");
+                var aOutGame = new WinDivertAddress { Outbound = true };
+                uint cliIp = IpUtil.ParseIpv4Be("192.168.0.3");
+                uint srvIp = IpUtil.ParseIpv4Be("18.184.10.20");
+                byte[] eosStun = new byte[28];
+                IpUtil.WriteUInt32Be(eosStun, 4, 0x2112A442u);
+                byte[] stun3478 = BuildIpv4Udp(cliIp, srvIp, 54000, 3478, 128, eosStun);
+                Assert(!WinDivertNative.WinDivertHelperEvalFilter(KernelEngine.MainFilter, stun3478, (uint)stun3478.Length, ref aOutGame),
+                    "MainFilter must exclude EOS/DBD STUN UDP:3478");
+                byte[] game25000 = BuildIpv4Udp(cliIp, srvIp, 54000, 25000, 128, eosStun);
+                Assert(!WinDivertNative.WinDivertHelperEvalFilter(KernelEngine.MainFilter, game25000, (uint)game25000.Length, ref aOutGame),
+                    "MainFilter must exclude Unreal/GameLift UDP:25000");
+
+                byte[] discDisc = new byte[74];
+                IpUtil.WriteUInt32Be(discDisc, 0, 0x00010046u);
+                byte[] discPkt = BuildIpv4Udp(cliIp, IpUtil.ParseIpv4Be("104.29.149.20"), 54001, 19300, 128, discDisc);
+                Assert(WinDivertNative.WinDivertHelperEvalFilter(KernelEngine.MainFilter, discPkt, (uint)discPkt.Length, ref aOutGame),
+                    "MainFilter must still match Discord Voice UDP:19300");
+                byte[] q443 = BuildIpv4Udp(cliIp, IpUtil.ParseIpv4Be("142.251.150.4"), 54002, 443, 128, new byte[1200]);
+                Assert(WinDivertNative.WinDivertHelperEvalFilter(KernelEngine.MainFilter, q443, (uint)q443.Length, ref aOutGame),
+                    "MainFilter must still match outbound UDP:443");
+
+                byte[] ch = DecoyRings.BuildFakeTlsClientHello("www.youtube.com", null);
+                string sni1; int so1, sl1, sidO1, sidL1, tot1; bool mpq1;
+                int so2, sl2, sidO2, sidL2, tot2; bool mpq2;
+                Assert(TlsAndQuicParser.TryParseTlsClientHello(ch, 0, ch.Length, out sni1, out so1, out sl1, out sidO1, out sidL1, out tot1, out mpq1) &&
+                       TlsAndQuicParser.TryParseTlsClientHelloSpan(ch, 0, ch.Length, out so2, out sl2, out sidO2, out sidL2, out tot2, out mpq2) &&
+                       so1 == so2 && sl1 == sl2 && sidO1 == sidO2 && sidL1 == sidL2 && tot1 == tot2 && mpq1 == mpq2 &&
+                       TlsAndQuicParser.DecodeAsciiLowerPublic(ch, so2, sl2) == sni1,
+                    "TryParseTlsClientHelloSpan must match TryParseTlsClientHello exactly");
+
+                int genBefore = IpUtil.CustomRulesGeneration;
+                try
+                {
+                    IpUtil.SetCustomDomainRules(new[] { "selftest-gen.example" }, null);
+                    Assert(IpUtil.CustomRulesGeneration > genBefore, "CustomRulesGeneration must increment on SetCustomDomainRules");
+                }
+                finally
+                {
+                    IpUtil.SetCustomDomainRules(null, null);
+                }
+
+                byte[] lsoSingle = new byte[1600];
+                lsoSingle[0] = 0x45;
+                IpUtil.WriteUInt16Be(lsoSingle, 2, 0);
+                Assert(KernelEngine.ExtractPacketLengthFromBatch(lsoSingle, 0, lsoSingle.Length, 0, 1) == lsoSingle.Length,
+                    "ExtractPacketLengthFromBatch must return full recv length for single LSOv2 packet");
+                byte[] multiBatch = new byte[100];
+                multiBatch[0] = 0x45; IpUtil.WriteUInt16Be(multiBatch, 2, 40);
+                multiBatch[40] = 0x60; IpUtil.WriteUInt16Be(multiBatch, 44, 20);
+                Assert(KernelEngine.ExtractPacketLengthFromBatch(multiBatch, 0, multiBatch.Length, 0, 2) == 40 &&
+                       KernelEngine.ExtractPacketLengthFromBatch(multiBatch, 40, multiBatch.Length, 1, 2) == 60,
+                    "ExtractPacketLengthFromBatch failed for IPv4+IPv6 batch");
+
+                byte[] bigPkt = new byte[1500];
+                bigPkt[0] = 0x45;
+                IpUtil.WriteUInt16Be(bigPkt, 2, 1500);
+                bigPkt[8] = 64; bigPkt[9] = 6;
+                IpUtil.WriteUInt32Be(bigPkt, 12, cliIp);
+                IpUtil.WriteUInt32Be(bigPkt, 16, srvIp);
+                IpUtil.WriteUInt16Be(bigPkt, 20, 55555);
+                IpUtil.WriteUInt16Be(bigPkt, 22, 443);
+                bigPkt[32] = 0x50; bigPkt[33] = 0x18;
+                for (int i = 40; i < 1500; i++) bigPkt[i] = (byte)(i * 31 + 7);
+                Checksums.UpdateIpAndTransportChecksumsAt(bigPkt, 0, 1500, false, 20, 6, 1480);
+                Assert(VerifyIpv4HeaderChecksumValid(bigPkt, 0) && VerifyTcpChecksumValidSlice(bigPkt, 0, 1500),
+                    "Unrolled 20B IPv4 + 16B SumBytes checksums must be valid on 1500B TCP packet");
+            }
+
+            // (8k.13) Fast uint[] SumBytes parity, FACEIT coexistence, transitive edge cascade, Bandit lock-free fast-path & preSniRel parity
+            {
+                // 1. Checksums.SumBytes fast uint[] bit-exact parity
+                int[] offsets = { 0, 1, 2, 3, 7 };
+                int[] lengths = { 0, 1, 2, 3, 31, 32, 33, 34, 35, 63, 64, 65, 517, 1360, 1600 };
+                uint[] seeds = { 0u, 0x1234u, 0xFFFFu };
+                byte[] bufZero = new byte[1620];
+                byte[] bufFf = new byte[1620];
+                byte[] bufRnd = new byte[1620];
+                for (int i = 0; i < bufFf.Length; i++) bufFf[i] = 0xFF;
+                uint prng = 0x9E3779B9u;
+                for (int i = 0; i < bufRnd.Length; i++)
+                {
+                    prng ^= prng << 13;
+                    prng ^= prng >> 17;
+                    prng ^= prng << 5;
+                    bufRnd[i] = (byte)(prng & 0xFFu);
+                }
+                byte[][] bufs = { bufZero, bufFf, bufRnd };
+                for (int bi = 0; bi < bufs.Length; bi++)
+                {
+                    byte[] tb = bufs[bi];
+                    for (int oi = 0; oi < offsets.Length; oi++)
+                    {
+                        int off = offsets[oi];
+                        for (int li = 0; li < lengths.Length; li++)
+                        {
+                            int len = lengths[li];
+                            for (int si = 0; si < seeds.Length; si++)
+                            {
+                                uint seed = seeds[si];
+                                ushort got = Checksums.OnesComplement16(Checksums.SumBytesForTest(seed, tb, off, len));
+                                uint refSum = seed;
+                                int end = off + len;
+                                int p = off;
+                                while (p + 1 < end)
+                                {
+                                    refSum += (uint)((tb[p] << 8) | tb[p + 1]);
+                                    p += 2;
+                                }
+                                if (p < end) refSum += (uint)(tb[p] << 8);
+                                ushort exp = Checksums.OnesComplement16(refSum);
+                                Assert(got == exp,
+                                    "8k.13 SumBytes parity mismatch bi=" + bi + " off=" + off + " len=" + len + " seed=" + seed +
+                                    " got=" + got + " exp=" + exp);
+                            }
+                        }
+                    }
+                }
+
+                // 2. Anti-cheat classification excludes boot-time vgk AND FACEIT
+                string transAc13 = WinDivertNative.DetectTransientGameAntiCheats();
+                Assert(transAc13 != null &&
+                       transAc13.IndexOf("vgk", StringComparison.OrdinalIgnoreCase) < 0 &&
+                       transAc13.IndexOf("FACEIT", StringComparison.OrdinalIgnoreCase) < 0,
+                    "8k.13 DetectTransientGameAntiCheats must exclude vgk and FACEIT, got: " + transAc13);
+
+                // 3. Transitive edge redirect cascade (A->B pinned, then B->C => A->C & B->C)
+                using (var ke13 = new KernelEngine(new NetPulseConfig(), new StrategyBandit(), new LocalAuthDns(), null, null))
+                {
+                    uint ipA = IpUtil.ParseIpv4Be("157.240.205.174");
+                    uint ipB = IpUtil.ParseIpv4Be("57.144.112.34");
+                    uint ipC = IpUtil.ParseIpv4Be("157.240.210.174");
+                    Assert(ke13.RegisterSynBlackholeEdgeRedirect("www.instagram.com", ipA, ipB, true), "8k.13 A->B failed");
+                    Assert(ke13.RegisterSynBlackholeEdgeRedirect("www.instagram.com", ipB, ipC, false), "8k.13 B->C failed");
+                    Assert(ke13.GetEdgeRedirectTargetForTest(ipA) == ipC, "8k.13 expected transitive A->C");
+                    Assert(ke13.GetEdgeRedirectTargetForTest(ipB) == ipC, "8k.13 expected B->C");
+                }
+
+                // 4. StrategyBandit lock-free fast-path & subsequent drop rotation
+                var bandit13 = new StrategyBandit();
+                uint s24_13 = IpUtil.Slash24(IpUtil.ParseIpv4Be("142.251.150.4"));
+                long t13 = DateTime.UtcNow.Ticks;
+                for (int w = 0; w < 25; w++)
+                    bandit13.RecordTcpOutcomeByKey(s24_13, TcpStrategyId.ColexitNullGate, true, false, false, t13 + w * TimeSpan.TicksPerMillisecond);
+                int fttl13;
+                Assert(bandit13.HasLearnedTcpStrategyByKey(s24_13), "8k.13 bandit must report learned /24");
+                Assert(bandit13.SelectTcpStrategyByKey(s24_13, BypassMode.Auto, 0, out fttl13, false, t13 + TimeSpan.TicksPerSecond) == TcpStrategyId.ColexitNullGate,
+                    "8k.13 bandit must keep ColexitNullGate after 25 wins");
+                long dropBase = t13 + TimeSpan.FromSeconds(5).Ticks;
+                for (int d = 0; d < 4; d++)
+                    bandit13.RecordTcpOutcomeByKey(s24_13, TcpStrategyId.ColexitNullGate, false, true, false, dropBase + d * 2L * TimeSpan.TicksPerSecond);
+                TcpStrategyId afterDrops = bandit13.SelectTcpStrategyByKey(s24_13, BypassMode.Auto, 0, out fttl13, false, dropBase + 10L * TimeSpan.TicksPerSecond);
+                Assert(afterDrops != TcpStrategyId.ColexitNullGate,
+                    "8k.13 bandit must rotate away from ColexitNullGate after 4 spaced drops, got " + afterDrops);
+
+                // 5. BuildNullGateBatch preSniRel parity
+                byte[] pqCh13 = BuildPqClientHello("www.youtube.com");
+                int sniO13, sniL13, sidO13, sidL13, tot13;
+                bool mpq13;
+                Assert(TlsAndQuicParser.TryParseTlsClientHelloSpan(pqCh13, 0, pqCh13.Length, out sniO13, out sniL13, out sidO13, out sidL13, out tot13, out mpq13) &&
+                       sniO13 >= 0 && sniL13 > 0,
+                    "8k.13 PQ ClientHello SNI parse failed");
+                byte[] hdr13 = BuildIpv4Tcp(IpUtil.ParseIpv4Be("192.168.0.3"), IpUtil.ParseIpv4Be("142.251.150.4"), 51234, 443, 1000u, 2000u, 0x18, 128, pqCh13, null);
+                ParsedPacket p13;
+                Assert(ParsedPacket.TryParse(hdr13, hdr13.Length, out p13), "8k.13 packet parse failed");
+                byte[] batchA = new byte[65536];
+                byte[] batchB = new byte[65536];
+                var addrsA = new WinDivertAddress[64];
+                var addrsB = new WinDivertAddress[64];
+                var addrA = new WinDivertAddress { Outbound = true };
+                var addrB = new WinDivertAddress { Outbound = true };
+                int bytesA, bytesB;
+                int cntA = DesyncBuilder.BuildNullGateBatch(hdr13, hdr13.Length, p13, pqCh13, 0, pqCh13.Length, false, true, 6, "www.google.com", batchA, addrsA, ref addrA, out bytesA, 0, false, -1, 0);
+                int cntB = DesyncBuilder.BuildNullGateBatch(hdr13, hdr13.Length, p13, pqCh13, 0, pqCh13.Length, false, true, 6, "www.google.com", batchB, addrsB, ref addrB, out bytesB, 0, false, sniO13, sniL13);
+                Assert(cntA > 0 && cntA == cntB && bytesA == bytesB,
+                    "8k.13 BuildNullGateBatch preSniRel mismatch cnt=" + cntA + "/" + cntB + " bytes=" + bytesA + "/" + bytesB);
+                for (int bi = 0; bi < bytesA; bi++)
+                    Assert(batchA[bi] == batchB[bi], "8k.13 BuildNullGateBatch preSniRel byte diff at " + bi);
+            }
+
+            // (8k.14) L2-resident flat _synRing lifecycle, domestic fast-path, RST clear, retransmit idempotence & port reuse
+            {
+                using (var ke14 = new KernelEngine(new NetPulseConfig(), new StrategyBandit(), new LocalAuthDns(), null, null))
+                {
+                    uint cIp = IpUtil.ParseIpv4Be("192.168.0.3");
+                    uint sIp = IpUtil.ParseIpv4Be("142.251.151.4");
+                    ushort cp = 52345;
+                    ushort sp = 443;
+
+                    // 1. Insert -> SynAck -> Consume (exact fields + clears slot)
+                    Assert(ke14.TrySynRingInsert(cIp, sIp, cp, sp, 1001u, 11111L, 7u, 0u, false), "8k.14 insert failed");
+                    // Retransmitted SYN keeps original CreatedSw
+                    Assert(ke14.TrySynRingInsert(cIp, sIp, cp, sp, 1001u, 22222L, 7u, 0u, false), "8k.14 retransmit insert failed");
+                    Assert(ke14.TrySynRingRecordSynAck(cIp, sIp, cp, sp, 2001u, 56, 33333L), "8k.14 SynAck failed");
+                    KernelEngine.SynRingSlot slot;
+                    int fl;
+                    Assert(ke14.TrySynRingConsume(cIp, sIp, cp, sp, out slot, out fl), "8k.14 consume failed");
+                    Assert(slot.BaseSeq == 1001u && slot.ServerNextSeq == 2001u && slot.SynAckTtl == 56 &&
+                           slot.CreatedSw == 11111L && (fl & KernelEngine.SynFlagSynAck) != 0,
+                        "8k.14 consume field mismatch");
+                    Assert(!ke14.TrySynRingConsume(cIp, sIp, cp, sp, out slot, out fl), "8k.14 consume must clear slot");
+
+                    // 2. Domestic fast-path: MarkDomestic -> CheckAndClearDomestic once
+                    Assert(ke14.TrySynRingInsert(cIp, sIp, cp, sp, 3001u, 44444L, 7u, 0u, false), "8k.14 domestic insert failed");
+                    Assert(ke14.TrySynRingMarkDomestic(cIp, sIp, cp, sp), "8k.14 MarkDomestic failed");
+                    Assert(ke14.TrySynRingCheckAndClearDomestic(cIp, sIp, cp, sp), "8k.14 CheckAndClearDomestic first call must be true");
+                    Assert(!ke14.TrySynRingCheckAndClearDomestic(cIp, sIp, cp, sp), "8k.14 CheckAndClearDomestic second call must be false");
+
+                    // 3. RST clear removes slot once
+                    Assert(ke14.TrySynRingInsert(cIp, sIp, cp, sp, 4001u, 55555L, 7u, 0u, false), "8k.14 RST insert failed");
+                    Assert(ke14.TrySynRingClear(cIp, sIp, cp, sp), "8k.14 Clear first call must be true");
+                    Assert(!ke14.TrySynRingClear(cIp, sIp, cp, sp), "8k.14 Clear second call must be false");
+
+                    // 4. Port reuse (different BaseSeq) resets ServerNextSeq = 0
+                    Assert(ke14.TrySynRingInsert(cIp, sIp, cp, sp, 5001u, 66666L, 7u, 0u, false), "8k.14 reuse insert 1 failed");
+                    Assert(ke14.TrySynRingRecordSynAck(cIp, sIp, cp, sp, 6001u, 55, 77777L), "8k.14 reuse SynAck failed");
+                    Assert(ke14.TrySynRingInsert(cIp, sIp, cp, sp, 9001u, 88888L, 7u, 0u, true), "8k.14 reuse insert 2 failed");
+                    Assert(ke14.TrySynRingConsume(cIp, sIp, cp, sp, out slot, out fl), "8k.14 reuse consume failed");
+                    Assert(slot.BaseSeq == 9001u && slot.ServerNextSeq == 0u && slot.SynAckTtl == 0 &&
+                           (fl & KernelEngine.SynFlagSynAck) == 0 && (fl & KernelEngine.SynFlagRacer) != 0,
+                        "8k.14 port reuse must reset ServerNextSeq and SynAck flag");
+                }
             }
         }
 

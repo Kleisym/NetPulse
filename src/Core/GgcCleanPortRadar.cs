@@ -20,8 +20,9 @@ namespace NetPulse.V6
         private const string PlayerPath = "/youtubei/v1/player?prettyPrint=false";
         internal const int OracleRedirectMinBytes = 1450;
         private const int TargetCleanPortsPerIp = 3;
-        private const int StartupBatchPorts = 24;
-        private const int OnDemandBatchPorts = 32;
+        private const int StartupBatchPorts = 12;
+        private const int OnDemandBatchPorts = 24;
+        private const int OnDemandGameBatchPorts = 12;
         private const int MaxStartupBatches = 4;
         private const int MaxOnDemandBatches = 3;
         private const int StartupDelayMs = 4000;
@@ -90,8 +91,8 @@ namespace NetPulse.V6
         private readonly ConcurrentDictionary<uint, long> _lastFailedScanTicks = new ConcurrentDictionary<uint, long>();
         private readonly ConcurrentDictionary<string, long> _lastClusterHuntTicks = new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, byte> _activeClusterHunts = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
-        private readonly SemaphoreSlim _bgScanGate = new SemaphoreSlim(4, 4);
-        private readonly SemaphoreSlim _onDemandScanGate = new SemaphoreSlim(4, 4);
+        private readonly SemaphoreSlim _bgScanGate = new SemaphoreSlim(2, 2);
+        private readonly SemaphoreSlim _onDemandScanGate = new SemaphoreSlim(3, 3);
         private readonly object _rngLock = new object();
         private readonly Random _rng = new Random();
 
@@ -635,6 +636,12 @@ namespace NetPulse.V6
                 for (int batch = 0; batch < maxBatches && !ct.IsCancellationRequested; batch++)
                 {
                     if (_racer.IsPausedOrVpnSymbiosis) break;
+                    if (!isOnDemand && GameActivityMonitor.IsGameActive) break;
+                    if (batch > 0)
+                    {
+                        try { await Task.Delay(15, ct).ConfigureAwait(false); }
+                        catch { break; }
+                    }
                     if (_racer.CountLiveCleanPortsForIp(ipBe) >= capTarget && (!isOnDemand || Volatile.Read(ref foundThisScan) >= 1))
                     {
                         scan.FirstFound.TrySetResult(true);
@@ -733,14 +740,14 @@ namespace NetPulse.V6
 
         private async Task VerifyExistingCleanPortsSynAsync(CancellationToken ct)
         {
-            if (_racer == null || _racer.IsPausedOrVpnSymbiosis || ct.IsCancellationRequested)
+            if (_racer == null || _racer.IsPausedOrVpnSymbiosis || GameActivityMonitor.IsGameActive || ct.IsCancellationRequested)
                 return;
             List<Tuple<uint, ushort, short>> snap = _racer.GetSnapshotOfCleanPorts();
             if (snap == null || snap.Count == 0)
                 return;
 
             int evictedDead = 0;
-            using (var gate = new SemaphoreSlim(16, 16))
+            using (var gate = new SemaphoreSlim(6, 6))
             {
                 var tasks = new Task[snap.Count];
                 for (int i = 0; i < snap.Count; i++)
@@ -752,12 +759,21 @@ namespace NetPulse.V6
                         Socket s = null;
                         bool connected = false;
                         bool bindConflict = false;
+                        bool skippedForGame = false;
                         try
                         {
-                            if (ct.IsCancellationRequested || _racer.IsPausedOrVpnSymbiosis) return;
+                            if (ct.IsCancellationRequested || _racer.IsPausedOrVpnSymbiosis || GameActivityMonitor.IsGameActive)
+                            {
+                                skippedForGame = true;
+                                return;
+                            }
                             await gate.WaitAsync(ct).ConfigureAwait(false);
                             held = true;
-                            if (ct.IsCancellationRequested || _racer.IsPausedOrVpnSymbiosis) return;
+                            if (ct.IsCancellationRequested || _racer.IsPausedOrVpnSymbiosis || GameActivityMonitor.IsGameActive)
+                            {
+                                skippedForGame = true;
+                                return;
+                            }
 
                             uint ipBe = item.Item1;
                             ushort port = item.Item2;
@@ -821,10 +837,14 @@ namespace NetPulse.V6
                                 try { s.LingerState = new LingerOption(true, 0); } catch { }
                                 try { s.Close(); } catch { }
                             }
+                            if (held && !skippedForGame && !ct.IsCancellationRequested)
+                            {
+                                try { await Task.Delay(12, ct).ConfigureAwait(false); } catch { }
+                            }
                             if (held) { try { gate.Release(); } catch { } }
                         }
 
-                        if (!bindConflict && !ct.IsCancellationRequested && !_racer.IsPausedOrVpnSymbiosis)
+                        if (!skippedForGame && !bindConflict && !ct.IsCancellationRequested && !_racer.IsPausedOrVpnSymbiosis && !GameActivityMonitor.IsGameActive)
                         {
                             if (connected)
                             {
@@ -855,6 +875,12 @@ namespace NetPulse.V6
 
             while (!ct.IsCancellationRequested)
             {
+                if (GameActivityMonitor.IsGameActive)
+                {
+                    try { await Task.Delay(30000, ct).ConfigureAwait(false); }
+                    catch { break; }
+                    continue;
+                }
                 try
                 {
                     await RunWarmupPassAsync(ct).ConfigureAwait(false);
@@ -868,15 +894,15 @@ namespace NetPulse.V6
 
         private async Task RunWarmupPassAsync(CancellationToken ct)
         {
-            if (_racer == null || _racer.IsPausedOrVpnSymbiosis || ct.IsCancellationRequested)
+            if (_racer == null || _racer.IsPausedOrVpnSymbiosis || GameActivityMonitor.IsGameActive || ct.IsCancellationRequested)
                 return;
 
             await VerifyExistingCleanPortsSynAsync(ct).ConfigureAwait(false);
-            if (ct.IsCancellationRequested || _racer.IsPausedOrVpnSymbiosis) return;
+            if (ct.IsCancellationRequested || _racer.IsPausedOrVpnSymbiosis || GameActivityMonitor.IsGameActive) return;
 
             long foundBefore = PortsFound;
             int seedCount = Math.Min(StartupSeedCount, SeedVideoIds.Length);
-            using (var fetchGate = new SemaphoreSlim(8, 8))
+            using (var fetchGate = new SemaphoreSlim(3, 3))
             {
                 var fetchTasks = new Task[seedCount];
                 for (int i = 0; i < seedCount; i++)
@@ -887,9 +913,12 @@ namespace NetPulse.V6
                         bool held = false;
                         try
                         {
+                            if (GameActivityMonitor.IsGameActive || ct.IsCancellationRequested) return;
                             await fetchGate.WaitAsync(ct).ConfigureAwait(false);
                             held = true;
+                            if (GameActivityMonitor.IsGameActive || ct.IsCancellationRequested) return;
                             await FetchIosClusterUrlAsync(vid, ct).ConfigureAwait(false);
+                            try { await Task.Delay(25, ct).ConfigureAwait(false); } catch { }
                         }
                         catch { }
                         finally
@@ -901,7 +930,7 @@ namespace NetPulse.V6
                 try { await Task.WhenAll(fetchTasks).ConfigureAwait(false); } catch { }
             }
 
-            if (ct.IsCancellationRequested || _racer.IsPausedOrVpnSymbiosis) return;
+            if (ct.IsCancellationRequested || _racer.IsPausedOrVpnSymbiosis || GameActivityMonitor.IsGameActive) return;
 
             long nowTicks = DateTime.UtcNow.Ticks;
             var clusters = new List<SignedClusterUrl>(MaxStartupClusters);
@@ -967,7 +996,7 @@ namespace NetPulse.V6
 
         public void NotifyIpNeedsReplenish(uint ipBe)
         {
-            if (!_running || _racer == null || _racer.IsPausedOrVpnSymbiosis || ipBe == 0 || !IpUtil.IsGoogleVideoIp(ipBe))
+            if (!_running || _racer == null || _racer.IsPausedOrVpnSymbiosis || GameActivityMonitor.IsGameActive || ipBe == 0 || !IpUtil.IsGoogleVideoIp(ipBe))
                 return;
             if (_racer.CountLiveCleanPortsForIp(ipBe) >= TargetCleanPortsPerIp)
                 return;
@@ -1019,7 +1048,8 @@ namespace NetPulse.V6
                     if (_lastFailedScanTicks.TryGetValue(targetIpBe, out lastFail) &&
                         (nowTicks - lastFail) < TimeSpan.FromSeconds(OnDemandIpCooldownSec).Ticks)
                         return false;
-                    scan = StartOrJoinIpScan(parsedSni, targetIpBe, cached.PathAndQuery, desiredCount, MaxOnDemandBatches, OnDemandBatchPorts, isOnDemand: true);
+                    scan = StartOrJoinIpScan(parsedSni, targetIpBe, cached.PathAndQuery, desiredCount, MaxOnDemandBatches,
+                        GameActivityMonitor.IsGameActive ? OnDemandGameBatchPorts : OnDemandBatchPorts, isOnDemand: true);
                 }
 
                 if (waitMs <= 0) return false;
@@ -1044,6 +1074,7 @@ namespace NetPulse.V6
 
         private void StartBackgroundClusterHunt(string targetCluster, string targetHost, uint targetIpBe, int desiredCount)
         {
+            if (GameActivityMonitor.IsGameActive) return;
             long nowTicks = DateTime.UtcNow.Ticks;
             long lastHunt;
             if (_lastClusterHuntTicks.TryGetValue(targetCluster, out lastHunt) &&
@@ -1060,7 +1091,7 @@ namespace NetPulse.V6
                     SignedClusterUrl found = null;
                     int total = SeedVideoIds.Length;
                     int startIdx = Interlocked.Add(ref _seedCursor, 6);
-                    using (var gate = new SemaphoreSlim(6, 6))
+                    using (var gate = new SemaphoreSlim(3, 3))
                     {
                         var tasks = new List<Task>(total);
                         for (int i = 0; i < total; i++)
@@ -1071,13 +1102,14 @@ namespace NetPulse.V6
                                 bool held = false;
                                 try
                                 {
-                                    if (Volatile.Read(ref found) != null || ct.IsCancellationRequested) return;
+                                    if (Volatile.Read(ref found) != null || GameActivityMonitor.IsGameActive || ct.IsCancellationRequested) return;
                                     await gate.WaitAsync(ct).ConfigureAwait(false);
                                     held = true;
-                                    if (Volatile.Read(ref found) != null || ct.IsCancellationRequested) return;
+                                    if (Volatile.Read(ref found) != null || GameActivityMonitor.IsGameActive || ct.IsCancellationRequested) return;
                                     SignedClusterUrl got = await FetchIosClusterUrlAsync(vid, ct).ConfigureAwait(false);
                                     if (got != null && string.Equals(got.Cluster, targetCluster, StringComparison.OrdinalIgnoreCase))
                                         Interlocked.CompareExchange(ref found, got, null);
+                                    try { await Task.Delay(25, ct).ConfigureAwait(false); } catch { }
                                 }
                                 catch { }
                                 finally
@@ -1092,7 +1124,7 @@ namespace NetPulse.V6
                     SignedClusterUrl hit = Volatile.Read(ref found);
                     if (hit == null)
                         _clusterUrls.TryGetValue(targetCluster, out hit);
-                    if (hit != null && !ct.IsCancellationRequested && !_racer.IsPausedOrVpnSymbiosis)
+                    if (hit != null && !ct.IsCancellationRequested && !_racer.IsPausedOrVpnSymbiosis && !GameActivityMonitor.IsGameActive)
                     {
                         StartOrJoinIpScan(targetHost, targetIpBe, hit.PathAndQuery, desiredCount, MaxOnDemandBatches, OnDemandBatchPorts, isOnDemand: false);
                         for (int rr = 1; rr <= 5 && !ct.IsCancellationRequested; rr++)

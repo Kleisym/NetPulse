@@ -6,10 +6,114 @@ using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using Microsoft.Win32;
+using NetPulse.Bypass;
 
 namespace NetPulse.V6
 {
+    public static class GameActivityMonitor
+    {
+        private const int QunsRunningD3dFullscreen = 3;
+        private const long CacheTtlMs = 3000;
+
+        [DllImport("shell32.dll")]
+        private static extern int SHQueryUserNotificationState(out int pquns);
+
+        internal static bool? GameActiveOverrideForTest { get; set; }
+
+        private static volatile bool _cachedActive;
+        private static volatile string _cachedReason = "";
+        private static long _lastCheckSw;
+        private static int _refreshing;
+        private static int _lastLoggedActive;
+
+        public static bool IsGameActive
+        {
+            get
+            {
+                bool? ov = GameActiveOverrideForTest;
+                if (ov.HasValue) return ov.Value;
+                RefreshIfStale();
+                return _cachedActive;
+            }
+        }
+
+        public static string ActiveGameReason
+        {
+            get
+            {
+                bool? ov = GameActiveOverrideForTest;
+                if (ov.HasValue) return ov.Value ? "TestOverride" : "";
+                RefreshIfStale();
+                return _cachedReason ?? "";
+            }
+        }
+
+        private static void RefreshIfStale()
+        {
+            long nowSw = Stopwatch.GetTimestamp();
+            long last = Volatile.Read(ref _lastCheckSw);
+            if (last != 0 && ((nowSw - last) * 1000L / Stopwatch.Frequency) < CacheTtlMs)
+                return;
+            if (Interlocked.CompareExchange(ref _refreshing, 1, 0) != 0)
+                return;
+            try
+            {
+                Volatile.Write(ref _lastCheckSw, nowSw);
+                bool active = false;
+                string reason = "";
+
+                try
+                {
+                    int quns;
+                    if (SHQueryUserNotificationState(out quns) == 0 && quns == QunsRunningD3dFullscreen)
+                    {
+                        active = true;
+                        reason = "D3D-Fullscreen";
+                    }
+                }
+                catch { }
+
+                if (!active)
+                {
+                    string ac = WinDivertNative.DetectTransientGameAntiCheats();
+                    if (!string.IsNullOrEmpty(ac))
+                    {
+                        active = true;
+                        reason = "AC:" + ac;
+                    }
+                }
+
+                if (!active)
+                {
+                    int ignoredOthers;
+                    string gameName;
+                    WinDivertNative.ScanProcessesToolhelp32(out ignoredOthers, out gameName);
+                    if (!string.IsNullOrEmpty(gameName))
+                    {
+                        active = true;
+                        reason = gameName;
+                    }
+                }
+
+                _cachedReason = reason;
+                _cachedActive = active;
+
+                int prevLogged = Interlocked.Exchange(ref _lastLoggedActive, active ? 1 : 0);
+                if (active && prevLogged == 0)
+                    RingLog.Info("GameShield активен (" + reason + ") — фоновый радар и преконнекты в тихом режиме");
+                else if (!active && prevLogged != 0)
+                    RingLog.Info("GameShield завершён — фоновые задачи возобновлены");
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref _refreshing, 0);
+            }
+        }
+    }
+
     public sealed class NetTuner
     {
         private const string AfdKey = @"SYSTEM\CurrentControlSet\Services\AFD\Parameters";
@@ -318,6 +422,19 @@ namespace NetPulse.V6
         /// interface owning the internet default route and whether it is a full-tunnel VPN/TUN/TAP adapter.
         /// Excludes Radmin VPN (26.x game LAN) and virtual switches (Hyper-V/WSL/vEthernet).
         /// </summary>
+        public static bool TryGetBestInterfaceIndexFast(out uint ifIndex)
+        {
+            ifIndex = 0;
+            try
+            {
+                if (GetBestInterface(0x01010101u, out ifIndex) == 0 && ifIndex != 0)
+                    return true;
+            }
+            catch { }
+            ifIndex = 0;
+            return false;
+        }
+
         public static string GetActiveDefaultInterfaceName(out int ifIndex, out bool isVpnTunnel)
         {
             ifIndex = 0;

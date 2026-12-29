@@ -133,6 +133,9 @@ namespace NetPulse.Bypass
         private const uint SERVICE_CONTROL_STOP = 0x00000001;
         private const uint SERVICE_RUNNING = 0x00000004;
 
+        private const uint TH32CS_SNAPPROCESS = 0x00000002u;
+        private static readonly int CurrentPid = Process.GetCurrentProcess().Id;
+
         private static readonly string[] BlockingAntiCheatServices = new string[]
         {
             "EasyAntiCheat_EOSSys",
@@ -146,6 +149,85 @@ namespace NetPulse.Bypass
             "ACE-BASE",
             "AntiCheatExpert"
         };
+
+        private static readonly string[] TransientGameAntiCheatServices = new string[]
+        {
+            "EasyAntiCheat_EOSSys",
+            "EasyAntiCheatSys",
+            "BEDaisy",
+            "EAAntiCheat",
+            "atvi-randgrid_sr",
+            "npggsvc",
+            "xhunter1",
+            "ACE-BASE",
+            "AntiCheatExpert"
+        };
+
+        private static readonly HashSet<string> KnownGameProcessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "DeadByDaylight-Win64-Shipping",
+            "DeadByDaylight-EGS-Shipping",
+            "DeadByDaylight",
+            "cs2",
+            "csgo",
+            "VALORANT-Win64-Shipping",
+            "RobloxPlayerBeta",
+            "dota2",
+            "FortniteClient-Win64-Shipping",
+            "r5apex",
+            "r5apex_dx12",
+            "TslGame",
+            "EscapeFromTarkov",
+            "RustClient",
+            "Overwatch",
+            "League of Legends",
+            "RainbowSix",
+            "Warframe.x64",
+            "helldivers2",
+            "GTA5",
+            "bf2042",
+            "bfv",
+            "cod",
+            "ModernWarfare",
+            "Minecraft.Windows",
+            "Destiny2",
+            "RocketLeague",
+            "PathOfExileSteam",
+            "PathOfExile_x64",
+            "Wow",
+            "ffxiv_dx11"
+        };
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct PROCESSENTRY32W
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
 
         private static readonly string[] CompetingWinDivertProcessNames = new string[]
         {
@@ -666,6 +748,113 @@ namespace NetPulse.Bypass
             return DetectAntiCheatsCore(true);
         }
 
+        public static string DetectTransientGameAntiCheats()
+        {
+            IntPtr scm = IntPtr.Zero;
+            try
+            {
+                scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+                if (scm == IntPtr.Zero) return "";
+                for (int i = 0; i < TransientGameAntiCheatServices.Length; i++)
+                {
+                    if (IsServiceRunningOnScm(scm, TransientGameAntiCheatServices[i]))
+                        return TransientGameAntiCheatServices[i];
+                }
+                return "";
+            }
+            catch
+            {
+                return "";
+            }
+            finally
+            {
+                if (scm != IntPtr.Zero) { try { CloseServiceHandle(scm); } catch { } }
+            }
+        }
+
+        public static bool IsKnownGameProcessName(string processName)
+        {
+            if (string.IsNullOrEmpty(processName)) return false;
+            string name = processName;
+            if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                name = name.Substring(0, name.Length - 4);
+            return KnownGameProcessNames.Contains(name);
+        }
+
+        public static void ScanProcessesToolhelp32(out int otherNetPulseCount, out string runningGameName)
+        {
+            otherNetPulseCount = 0;
+            runningGameName = "";
+            IntPtr snap = IntPtr.Zero;
+            try
+            {
+                snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if (snap == IntPtr.Zero || snap == InvalidHandleValue) return;
+                var pe = new PROCESSENTRY32W();
+                pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+                if (!Process32FirstW(snap, ref pe)) return;
+                DateTime nowUtc = DateTime.UtcNow;
+                do
+                {
+                    int pid = unchecked((int)pe.th32ProcessID);
+                    if (pid == 0 || pid == CurrentPid) continue;
+                    string exe = pe.szExeFile ?? "";
+                    if (exe.Length == 0) continue;
+                    string baseName = exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                        ? exe.Substring(0, exe.Length - 4)
+                        : exe;
+                    if (IsNetPulseProcessName(baseName))
+                    {
+                        bool isShortLived = false;
+                        bool exited = false;
+                        Process p = null;
+                        try
+                        {
+                            p = Process.GetProcessById(pid);
+                            try
+                            {
+                                if ((nowUtc - p.StartTime.ToUniversalTime()).TotalMilliseconds < 1500.0)
+                                    isShortLived = true;
+                            }
+                            catch { }
+                        }
+                        catch (ArgumentException)
+                        {
+                            exited = true;
+                        }
+                        catch { }
+                        finally
+                        {
+                            if (p != null) { try { p.Dispose(); } catch { } }
+                        }
+                        if (!exited && !isShortLived)
+                            otherNetPulseCount++;
+                    }
+                    else if (runningGameName.Length == 0 && KnownGameProcessNames.Contains(baseName))
+                    {
+                        runningGameName = baseName;
+                    }
+                }
+                while (Process32NextW(snap, ref pe));
+            }
+            catch { }
+            finally
+            {
+                if (snap != IntPtr.Zero && snap != InvalidHandleValue)
+                {
+                    try { CloseHandle(snap); } catch { }
+                }
+            }
+        }
+
+        public static int CountOtherNetpulsesFast()
+        {
+            int others;
+            string ignoredGame;
+            ScanProcessesToolhelp32(out others, out ignoredGame);
+            return others;
+        }
+
         private static string DetectAntiCheatsCore(bool includeCoexistingAc)
         {
             var found = new List<string>();
@@ -1004,13 +1193,32 @@ namespace NetPulse.Bypass
 
         public static string DescribeWin32ErrorWithBlockers(int code)
         {
+            if (code == 5 || code == 1058 || code == 1072 || code == 1275 || code == FwpErrorInUse)
+            {
+                string blockingAc = DetectBlockingAntiCheats();
+                string diagAc = string.IsNullOrEmpty(blockingAc) ? DetectDiagnosticAntiCheats() : blockingAc;
+                string procs = DetectCompetingWinDivertProcesses();
+                return FormatFwpErrorWithBlockers(code, blockingAc, diagAc, procs);
+            }
+            return DescribeWin32Error(code);
+        }
+
+        internal static string FormatFwpErrorWithBlockers(int code, string blockingAc, string diagAc, string procs)
+        {
+            if ((code == FwpErrorInUse || code == 5 || code == 1275) && !string.IsNullOrEmpty(blockingAc))
+            {
+                string msg = "FWP_E_IN_USE (0x8032000A) — активный античит (" + blockingAc +
+                    ") блокирует открытие нового фильтра WinDivert. Закройте игру с античитом (NetPulse запустится автоматически сразу после выгрузки античита) или запускайте NetPulse ДО запуска игры.";
+                if (!string.IsNullOrEmpty(procs))
+                    msg += " [конфликт процессов: " + procs + "]";
+                return msg;
+            }
+
             string baseMsg = DescribeWin32Error(code);
             if (code == 5 || code == 1058 || code == 1072 || code == 1275 || code == FwpErrorInUse)
             {
-                string ac = DetectDiagnosticAntiCheats();
-                string procs = DetectCompetingWinDivertProcesses();
                 var details = new List<string>(2);
-                if (!string.IsNullOrEmpty(ac)) details.Add("активен античит: " + ac);
+                if (!string.IsNullOrEmpty(diagAc)) details.Add("активен античит: " + diagAc);
                 if (!string.IsNullOrEmpty(procs)) details.Add("конфликт процессов: " + procs);
                 if (details.Count > 0)
                     return baseMsg + " [" + string.Join("; ", details.ToArray()) + "]";

@@ -31,7 +31,7 @@ namespace NetPulse.V6
     {
         private const string SingleInstanceMutexName = @"Global\NetPulseV7SingleInstance";
         private const string FocusEventName = @"Global\NetPulseV7FocusEvent";
-        private const string AppVersion = "19.4.1.0";
+        private const string AppVersion = "19.4.3.0";
         private const string EngineTag = "Colexit v19.4 · HyperGate";
         private const int AttachParentProcess = -1;
 
@@ -82,6 +82,12 @@ namespace NetPulse.V6
             });
         }
         private static volatile bool _running;
+        private static volatile bool _userStopped;
+        private static volatile bool _acDeferredStart;
+        private static volatile string _acDeferredLoggedAc = "";
+        private static System.Threading.Timer _acResumeTimer;
+        private static int _acResumeTickRunning;
+        private static readonly object _acTimerLock = new object();
         private static System.Threading.Timer _coexistGuardTimer;
         private static System.Threading.Timer _coexScanTimer;
         private static int _initialTab;
@@ -91,6 +97,7 @@ namespace NetPulse.V6
         private static int _coexScanRunning;
         private static volatile bool _browserRestartHint = true;
         private static volatile bool _browserRestartLatchedOff;
+        private static volatile bool _initialCoexScanDone;
         private static EventWaitHandle _focusEvent;
         private static ManualResetEvent _stopWaitEvent;
         private static Thread _focusThread;
@@ -105,6 +112,9 @@ namespace NetPulse.V6
         {
             try
             {
+                try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; }
+                catch { try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.AboveNormal; } catch { } }
+                try { System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency; } catch { }
                 int minT = Math.Max(32, Math.Min(64, Environment.ProcessorCount * 4));
                 ThreadPool.SetMinThreads(minT, minT);
                 ServicePointManager.DefaultConnectionLimit = 1024;
@@ -206,8 +216,8 @@ namespace NetPulse.V6
                 TryReplaceOrphanOrLegacyNetpulses();
                 StartServices();
 
-                // Background coexistence scan (45s) and conflict auto-mutex guard (5s) off the UI thread.
-                _coexistGuardTimer = new System.Threading.Timer(_ => CoexistenceGuardTick(), null, 1200, 5000);
+                // Background coexistence scan (45s) and conflict auto-mutex guard (15s) off the UI thread.
+                _coexistGuardTimer = new System.Threading.Timer(_ => CoexistenceGuardTick(), null, 1200, 15000);
                 _coexScanTimer = new System.Threading.Timer(_ => CoexistenceScanTick(), null, 2000, 45000);
 
                 Application.EnableVisualStyles();
@@ -493,9 +503,17 @@ namespace NetPulse.V6
             try { if (_kernel != null) _kernel.SeedLocalGgcIps(topo != null ? topo.LocalGgcIps : null); } catch { }
             try { if (_ggcRacer != null && topo != null && topo.CleanGgcPorts != null) _ggcRacer.SeedCleanSrcPorts(topo.CleanGgcPorts); } catch { }
             try { _running = _kernel.Start(); } catch (Exception ex) { _running = false; RingLog.Info("KernelEngine: " + ex.Message); }
-            if (_running && _config.EnableGgcPhantomRace && _ggcRacer != null)
+            if (_running)
             {
-                try { _ggcRacer.StartCleanPortRadar(); } catch (Exception ex) { RingLog.Info("GgcCleanPortRadar: " + ex.Message); }
+                ClearAntiCheatDeferredState();
+                if (_config.EnableGgcPhantomRace && _ggcRacer != null)
+                {
+                    try { _ggcRacer.StartCleanPortRadar(); } catch (Exception ex) { RingLog.Info("GgcCleanPortRadar: " + ex.Message); }
+                }
+            }
+            else if (_kernel != null && _kernel.LastStartBlockedByAntiCheat)
+            {
+                EnsureAntiCheatResumeTimer(WinDivertNative.DetectBlockingAntiCheats());
             }
 
             try { _dns.PreWarmTldsAsync(); } catch { }
@@ -542,15 +560,24 @@ namespace NetPulse.V6
                 if (active == _running && (!active || _kernel.IsL4Running)) return;
                 if (active)
                 {
+                    _userStopped = false;
                     try { _tgBridge.SetProxyEnabled(true); _tgBridge.Start(); } catch { }
                     if (_config.EnableGgcPhantomRace && _ggcRacer != null)
                     {
                         try { _ggcRacer.Start(); } catch (Exception ex) { RingLog.Info("GgcPhantomRacer: " + ex.Message); }
                     }
                     try { _running = _kernel.Start(); } catch { _running = false; }
-                    if (_running && _config.EnableGgcPhantomRace && _ggcRacer != null)
+                    if (_running)
                     {
-                        try { _ggcRacer.StartCleanPortRadar(); } catch (Exception ex) { RingLog.Info("GgcCleanPortRadar: " + ex.Message); }
+                        ClearAntiCheatDeferredState();
+                        if (_config.EnableGgcPhantomRace && _ggcRacer != null)
+                        {
+                            try { _ggcRacer.StartCleanPortRadar(); } catch (Exception ex) { RingLog.Info("GgcCleanPortRadar: " + ex.Message); }
+                        }
+                    }
+                    else if (_kernel != null && _kernel.LastStartBlockedByAntiCheat)
+                    {
+                        EnsureAntiCheatResumeTimer(WinDivertNative.DetectBlockingAntiCheats());
                     }
                     if (_running && CountOtherNetpulses() > 0)
                     {
@@ -563,6 +590,8 @@ namespace NetPulse.V6
                 }
                 else
                 {
+                    _userStopped = true;
+                    ClearAntiCheatDeferredState();
                     // Keep TelegramBridge control HTTP endpoints (/status, /focus, /shutdown, /tab) alive!
                     try { _kernel.Stop(); } catch { }
                     try { if (_ggcRacer != null) _ggcRacer.Stop(); } catch { }
@@ -640,33 +669,70 @@ namespace NetPulse.V6
 
         private static int CountOtherNetpulses()
         {
-            int selfPid;
-            using (var cur = Process.GetCurrentProcess()) selfPid = cur.Id;
-            int count = 0;
-            DateTime nowUtc = DateTime.UtcNow;
-            Process[] all;
-            try { all = Process.GetProcesses(); } catch { return 0; }
-            foreach (var p in all)
+            return WinDivertNative.CountOtherNetpulsesFast();
+        }
+
+        private static void ClearAntiCheatDeferredState()
+        {
+            _acDeferredStart = false;
+            _acDeferredLoggedAc = "";
+            System.Threading.Timer t;
+            lock (_acTimerLock)
             {
-                try
-                {
-                    string n = p.ProcessName ?? "";
-                    if (p.Id != selfPid && n.StartsWith("NetPulse", StringComparison.OrdinalIgnoreCase))
-                    {
-                        bool isShortLived = false;
-                        try
-                        {
-                            if ((nowUtc - p.StartTime.ToUniversalTime()).TotalMilliseconds < 1500.0)
-                                isShortLived = true;
-                        }
-                        catch { }
-                        if (!isShortLived) count++;
-                    }
-                }
-                catch { }
-                finally { try { p.Dispose(); } catch { } }
+                t = _acResumeTimer;
+                _acResumeTimer = null;
             }
-            return count;
+            if (t != null)
+            {
+                try { t.Dispose(); } catch { }
+            }
+        }
+
+        private static void EnsureAntiCheatResumeTimer(string ac)
+        {
+            string label = string.IsNullOrEmpty(ac) ? "Anti-Cheat" : ac;
+            string prevAc = _acDeferredLoggedAc;
+            bool wasDeferred = _acDeferredStart;
+            _acDeferredStart = true;
+            if (!wasDeferred || !string.Equals(prevAc, label, StringComparison.Ordinal))
+            {
+                _acDeferredLoggedAc = label;
+                RingLog.Info("Ядро Colexit в авто-ожидании выгрузки античита (" + label +
+                    ") — включится автоматически сразу после закрытия игры (для совместной работы запускайте NetPulse ДО игры).");
+            }
+            lock (_acTimerLock)
+            {
+                if (_acResumeTimer == null && Volatile.Read(ref _shutdownDone) == 0)
+                    _acResumeTimer = new System.Threading.Timer(_ => AntiCheatResumeTick(), null, 4000, 4000);
+            }
+        }
+
+        private static void AntiCheatResumeTick()
+        {
+            if (Volatile.Read(ref _shutdownDone) != 0 || !_acDeferredStart || _running || _userStopped)
+            {
+                if (Volatile.Read(ref _shutdownDone) != 0 || _running || _userStopped)
+                    ClearAntiCheatDeferredState();
+                return;
+            }
+            if (Interlocked.CompareExchange(ref _acResumeTickRunning, 1, 0) != 0)
+                return;
+            try
+            {
+                string ac = WinDivertNative.DetectBlockingAntiCheats();
+                if (!string.IsNullOrEmpty(ac)) return;
+                if (Volatile.Read(ref _shutdownDone) != 0 || _running || _userStopped) return;
+
+                ClearAntiCheatDeferredState();
+                RingLog.Info("Античит выгружен — автоматический запуск ядра Colexit v19.4...");
+                SetActive(true);
+                if (_running) TriggerProbesAsync(false);
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref _acResumeTickRunning, 0);
+            }
         }
 
         private static void CoexistenceGuardTick()
@@ -698,6 +764,7 @@ namespace NetPulse.V6
         private static void CoexistenceScanTick()
         {
             if (Volatile.Read(ref _shutdownDone) != 0 || _tuner == null) return;
+            if (_initialCoexScanDone && GameActivityMonitor.IsGameActive) return;
             if (Interlocked.CompareExchange(ref _coexScanRunning, 1, 0) != 0) return;
             try
             {
@@ -706,6 +773,7 @@ namespace NetPulse.V6
                 {
                     lock (_coexLock) _lastCoex = rep;
                 }
+                _initialCoexScanDone = true;
                 if (!_browserRestartLatchedOff)
                 {
                     string restartBrowsers;
@@ -957,6 +1025,7 @@ namespace NetPulse.V6
             lock (_serviceLock)
             {
                 try { if (_stopWaitEvent != null) _stopWaitEvent.Set(); } catch { }
+                ClearAntiCheatDeferredState();
                 try { if (_coexistGuardTimer != null) _coexistGuardTimer.Dispose(); } catch { }
                 _coexistGuardTimer = null;
                 try { if (_coexScanTimer != null) _coexScanTimer.Dispose(); } catch { }
