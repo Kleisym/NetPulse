@@ -8,6 +8,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using NetPulse.Bypass;
 
 namespace NetPulse.V6
 {
@@ -30,7 +31,7 @@ namespace NetPulse.V6
     {
         private const string SingleInstanceMutexName = @"Global\NetPulseV7SingleInstance";
         private const string FocusEventName = @"Global\NetPulseV7FocusEvent";
-        private const string AppVersion = "19.4.0.0";
+        private const string AppVersion = "19.4.1.0";
         private const string EngineTag = "Colexit v19.4 · HyperGate";
         private const int AttachParentProcess = -1;
 
@@ -202,6 +203,7 @@ namespace NetPulse.V6
                 try { Console.CancelKeyPress += (s, e) => { e.Cancel = true; ShutdownAll(); }; } catch { }
 
                 StartFocusListener();
+                TryReplaceOrphanOrLegacyNetpulses();
                 StartServices();
 
                 // Background coexistence scan (45s) and conflict auto-mutex guard (5s) off the UI thread.
@@ -309,7 +311,7 @@ namespace NetPulse.V6
                 }
             }
 
-            // Gracefully close older v6 (or still-exiting NetPulse) only under explicit --replace.
+            // Gracefully close any other NetPulse* (including older/renamed copies like "NetPulse (3)") under explicit --replace.
             int selfPid = Process.GetCurrentProcess().Id;
             Process[] all;
             try { all = Process.GetProcesses(); } catch { return; }
@@ -320,21 +322,12 @@ namespace NetPulse.V6
                 {
                     if (p.Id == selfPid) { p.Dispose(); continue; }
                     string name = p.ProcessName ?? "";
-                    if (!string.Equals(name, "NetPulse", StringComparison.OrdinalIgnoreCase))
+                    if (!WinDivertNative.IsNetPulseProcessName(name))
                     {
                         p.Dispose();
                         continue;
                     }
-                    bool isOlderV6 = false;
-                    try
-                    {
-                        var fvi = p.MainModule != null ? p.MainModule.FileVersionInfo : null;
-                        if (fvi != null && fvi.FileMajorPart < 7) isOlderV6 = true;
-                    }
-                    catch { isOlderV6 = sentShutdown; }
-
-                    if (sentShutdown || isOlderV6) targets.Add(p);
-                    else p.Dispose();
+                    targets.Add(p);
                 }
                 catch { try { p.Dispose(); } catch { } }
             }
@@ -352,6 +345,101 @@ namespace NetPulse.V6
                 catch { }
                 finally { try { p.Dispose(); } catch { } }
             }
+            if (targets.Count > 0) Thread.Sleep(350);
+        }
+
+        private static void TryReplaceOrphanOrLegacyNetpulses()
+        {
+            // Called only while holding Global\NetPulseV7SingleInstance, so any other live NetPulse* process
+            // is either a legacy v5/v6 instance (e.g. "NetPulse (3)") or an orphaned process without the v7 mutex.
+            int selfPid;
+            using (var cur = Process.GetCurrentProcess()) selfPid = cur.Id;
+            DateTime nowUtc = DateTime.UtcNow;
+            Process[] all;
+            try { all = Process.GetProcesses(); } catch { return; }
+
+            var targets = new List<Process>();
+            var closedNames = new List<string>();
+            foreach (var p in all)
+            {
+                try
+                {
+                    if (p.Id == selfPid) { p.Dispose(); continue; }
+                    string name = p.ProcessName ?? "";
+                    if (!WinDivertNative.IsNetPulseProcessName(name))
+                    {
+                        p.Dispose();
+                        continue;
+                    }
+                    bool isShortLived = false;
+                    try
+                    {
+                        if ((nowUtc - p.StartTime.ToUniversalTime()).TotalMilliseconds < 1500.0)
+                            isShortLived = true;
+                    }
+                    catch { }
+                    if (isShortLived)
+                    {
+                        p.Dispose();
+                        continue;
+                    }
+                    targets.Add(p);
+                    closedNames.Add(name + " (pid " + p.Id + ")");
+                }
+                catch { try { p.Dispose(); } catch { } }
+            }
+
+            if (targets.Count == 0) return;
+
+            bool sentShutdown = false;
+            for (int port = 10809; port <= 10825; port++)
+            {
+                if (TryPostControlEndpoint(port, "/shutdown", 800))
+                    sentShutdown = true;
+            }
+            if (sentShutdown)
+            {
+                int start = Environment.TickCount;
+                while ((Environment.TickCount - start) < 1500)
+                {
+                    bool anyAlive = false;
+                    for (int i = 0; i < targets.Count; i++)
+                    {
+                        try { if (!targets[i].HasExited) anyAlive = true; } catch { }
+                    }
+                    if (!anyAlive) break;
+                    Thread.Sleep(100);
+                }
+            }
+
+            foreach (var p in targets)
+            {
+                try
+                {
+                    bool exited = false;
+                    try { exited = p.HasExited; } catch { }
+                    if (!exited)
+                    {
+                        try { p.CloseMainWindow(); } catch { }
+                        int sw = Environment.TickCount;
+                        while ((Environment.TickCount - sw) < 2000)
+                        {
+                            try { if (p.HasExited) { exited = true; break; } } catch { exited = true; break; }
+                            Thread.Sleep(100);
+                        }
+                    }
+                    if (!exited)
+                    {
+                        try { p.Kill(); } catch { }
+                        try { p.WaitForExit(1500); } catch { }
+                    }
+                }
+                catch { }
+                finally { try { p.Dispose(); } catch { } }
+            }
+
+            Thread.Sleep(350);
+            RingLog.Info("Авто-замена устаревшего/фонового NetPulse (" + string.Join(", ", closedNames.ToArray()) + ") — запуск Colexit v19.4");
         }
 
         private static bool TryPostControlEndpoint(int port, string path, int timeoutMs)
@@ -470,6 +558,8 @@ namespace NetPulse.V6
                         _kernel.SetL4Paused(true);
                     }
                     RingLog.Info(_running ? "Защита включена (Colexit v19.4 · HyperGate)" : "Запуск ядра не удался");
+                    if (!_running && CountOtherNetpulses() > 0)
+                        RingLog.Info("Обнаружен другой запущенный NetPulse — закройте его через меню трея («Закрыть другие NetPulse»).");
                 }
                 else
                 {
@@ -645,7 +735,7 @@ namespace NetPulse.V6
                 try
                 {
                     string n = p.ProcessName ?? "";
-                    if (p.Id != selfPid && n.StartsWith("NetPulse", StringComparison.OrdinalIgnoreCase))
+                    if (p.Id != selfPid && WinDivertNative.IsNetPulseProcessName(n))
                         list.Add(p);
                     else
                         p.Dispose();
@@ -670,7 +760,15 @@ namespace NetPulse.V6
             }
 
             Interlocked.Exchange(ref _conflictPaused, 0);
-            if (_running && _kernel != null) _kernel.SetL4Paused(false);
+            if (count > 0 && !_running)
+            {
+                Thread.Sleep(350);
+                SetActive(true);
+            }
+            else if (_running && _kernel != null)
+            {
+                _kernel.SetL4Paused(false);
+            }
             CoexistenceScanTick();
             if (count > 0)
             {

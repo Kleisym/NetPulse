@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -6,6 +7,8 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Threading;
+using Microsoft.Win32;
 
 namespace NetPulse.Bypass
 {
@@ -120,6 +123,71 @@ namespace NetPulse.Bypass
         public const ulong HelperNoIcmpv6Checksum = 4;
         public const ulong HelperNoTcpChecksum = 8;
         public const ulong HelperNoUdpChecksum = 16;
+
+        public const int FwpErrorInUse = unchecked((int)0x8032000A);
+
+        private const uint SC_MANAGER_CONNECT = 0x0001;
+        private const uint SERVICE_QUERY_STATUS = 0x0004;
+        private const uint SERVICE_STOP = 0x0020;
+        private const uint SERVICE_DELETE = 0x00010000;
+        private const uint SERVICE_CONTROL_STOP = 0x00000001;
+        private const uint SERVICE_RUNNING = 0x00000004;
+
+        private static readonly string[] BlockingAntiCheatServices = new string[]
+        {
+            "EasyAntiCheat_EOSSys",
+            "EasyAntiCheatSys",
+            "BEDaisy",
+            "vgk",
+            "EAAntiCheat",
+            "atvi-randgrid_sr",
+            "npggsvc",
+            "xhunter1",
+            "ACE-BASE",
+            "AntiCheatExpert"
+        };
+
+        private static readonly string[] CompetingWinDivertProcessNames = new string[]
+        {
+            "winws",
+            "winws2",
+            "goodbyedpi",
+            "goodbyedpi64"
+        };
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SERVICE_STATUS
+        {
+            public uint dwServiceType;
+            public uint dwCurrentState;
+            public uint dwControlsAccepted;
+            public uint dwWin32ExitCode;
+            public uint dwServiceSpecificExitCode;
+            public uint dwCheckPoint;
+            public uint dwWaitHint;
+        }
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr OpenSCManagerW(string machineName, string databaseName, uint dwAccess);
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr OpenServiceW(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool QueryServiceStatus(IntPtr hService, out SERVICE_STATUS lpServiceStatus);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseServiceHandle(IntPtr hSCObject);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ControlService(IntPtr hService, uint dwControl, out SERVICE_STATUS lpServiceStatus);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DeleteService(IntPtr hService);
 
         private static readonly object LoadLock = new object();
         private static bool _loaded;
@@ -580,6 +648,374 @@ namespace NetPulse.Bypass
             {
                 return false;
             }
+        }
+
+        public static bool IsNetPulseProcessName(string processName)
+        {
+            return !string.IsNullOrEmpty(processName) &&
+                processName.StartsWith("NetPulse", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static string DetectBlockingAntiCheats()
+        {
+            return DetectAntiCheatsCore(false);
+        }
+
+        public static string DetectDiagnosticAntiCheats()
+        {
+            return DetectAntiCheatsCore(true);
+        }
+
+        private static string DetectAntiCheatsCore(bool includeCoexistingAc)
+        {
+            var found = new List<string>();
+            IntPtr scm = IntPtr.Zero;
+            try
+            {
+                scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+                if (scm != IntPtr.Zero)
+                {
+                    for (int i = 0; i < BlockingAntiCheatServices.Length; i++)
+                    {
+                        if (IsServiceRunningOnScm(scm, BlockingAntiCheatServices[i]))
+                            found.Add(BlockingAntiCheatServices[i]);
+                    }
+                    if (includeCoexistingAc && IsServiceRunningOnScm(scm, "FACEIT"))
+                        found.Add("FACEIT");
+                }
+            }
+            catch { }
+            finally
+            {
+                if (scm != IntPtr.Zero) { try { CloseServiceHandle(scm); } catch { } }
+            }
+            return string.Join(", ", found.ToArray());
+        }
+
+        private static bool IsServiceRunningOnScm(IntPtr scm, string serviceName)
+        {
+            if (scm == IntPtr.Zero || string.IsNullOrWhiteSpace(serviceName)) return false;
+            IntPtr svc = IntPtr.Zero;
+            try
+            {
+                svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_STATUS);
+                if (svc == IntPtr.Zero) return false;
+                SERVICE_STATUS st;
+                return QueryServiceStatus(svc, out st) && st.dwCurrentState == SERVICE_RUNNING;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (svc != IntPtr.Zero) { try { CloseServiceHandle(svc); } catch { } }
+            }
+        }
+
+        public static string DetectCompetingWinDivertProcesses()
+        {
+            var found = new List<string>();
+            int selfPid;
+            using (var cur = Process.GetCurrentProcess()) selfPid = cur.Id;
+            DateTime nowUtc = DateTime.UtcNow;
+            Process[] all;
+            try { all = Process.GetProcesses(); }
+            catch { return ""; }
+
+            foreach (var p in all)
+            {
+                try
+                {
+                    if (p.Id == selfPid) continue;
+                    string n = p.ProcessName ?? "";
+                    if (n.Length == 0) continue;
+
+                    bool matched = false;
+                    if (IsNetPulseProcessName(n))
+                    {
+                        bool isShortLived = false;
+                        try
+                        {
+                            if ((nowUtc - p.StartTime.ToUniversalTime()).TotalMilliseconds < 1500.0)
+                                isShortLived = true;
+                        }
+                        catch { }
+                        matched = !isShortLived;
+                    }
+                    else
+                    {
+                        for (int i = 0; i < CompetingWinDivertProcessNames.Length; i++)
+                        {
+                            string cand = CompetingWinDivertProcessNames[i];
+                            if (string.Equals(n, cand, StringComparison.OrdinalIgnoreCase) ||
+                                n.StartsWith(cand, StringComparison.OrdinalIgnoreCase))
+                            {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (matched)
+                        found.Add(n + " (pid " + p.Id + ")");
+                }
+                catch { }
+                finally
+                {
+                    try { p.Dispose(); } catch { }
+                }
+            }
+            return string.Join(", ", found.ToArray());
+        }
+
+        public static bool IsServiceRunning(string serviceName = "WinDivert")
+        {
+            if (string.IsNullOrWhiteSpace(serviceName)) return false;
+            IntPtr scm = IntPtr.Zero;
+            IntPtr svc = IntPtr.Zero;
+            try
+            {
+                scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+                if (scm == IntPtr.Zero) return false;
+                svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_STATUS);
+                if (svc == IntPtr.Zero) return false;
+                SERVICE_STATUS st;
+                return QueryServiceStatus(svc, out st) && st.dwCurrentState == SERVICE_RUNNING;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (svc != IntPtr.Zero) { try { CloseServiceHandle(svc); } catch { } }
+                if (scm != IntPtr.Zero) { try { CloseServiceHandle(scm); } catch { } }
+            }
+        }
+
+        public static bool IsServiceMarkedForDeleteInRegistry(string serviceName)
+        {
+            if (string.IsNullOrWhiteSpace(serviceName)) return false;
+            try
+            {
+                string regPath = @"SYSTEM\CurrentControlSet\Services\" + serviceName;
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(regPath, false))
+                {
+                    if (key == null) return false;
+                    object dObj = key.GetValue("DeleteFlag");
+                    return dObj != null && Convert.ToInt32(dObj) == 1;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static void TryStopDeleteAndWaitService(string serviceName)
+        {
+            if (string.IsNullOrWhiteSpace(serviceName)) return;
+            IntPtr scm = IntPtr.Zero;
+            IntPtr svc = IntPtr.Zero;
+            bool alreadyMarkedDelete = IsServiceMarkedForDeleteInRegistry(serviceName);
+            try
+            {
+                scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+                if (scm != IntPtr.Zero)
+                {
+                    uint access = alreadyMarkedDelete
+                        ? (SERVICE_QUERY_STATUS | SERVICE_STOP)
+                        : (SERVICE_QUERY_STATUS | SERVICE_STOP | SERVICE_DELETE);
+                    svc = OpenServiceW(scm, serviceName, access);
+                    if (svc != IntPtr.Zero)
+                    {
+                        SERVICE_STATUS st;
+                        if (ControlService(svc, SERVICE_CONTROL_STOP, out st))
+                        {
+                            for (int i = 0; i < 12; i++)
+                            {
+                                SERVICE_STATUS cur;
+                                if (!QueryServiceStatus(svc, out cur) || cur.dwCurrentState != SERVICE_RUNNING)
+                                    break;
+                                Thread.Sleep(50);
+                            }
+                        }
+                        if (!alreadyMarkedDelete && !IsServiceMarkedForDeleteInRegistry(serviceName))
+                        {
+                            DeleteService(svc);
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (svc != IntPtr.Zero) { try { CloseServiceHandle(svc); } catch { } }
+                if (scm != IntPtr.Zero) { try { CloseServiceHandle(scm); } catch { } }
+            }
+
+            for (int i = 0; i < 12 && IsServiceRunning(serviceName); i++)
+            {
+                Thread.Sleep(50);
+            }
+            Thread.Sleep(150);
+        }
+
+        public static void TryRepairStaleWinDivertService(string activeDir, Action<string> log)
+        {
+            TryRepairSingleWinDivertService("WinDivert", activeDir, log);
+            TryRepairSingleWinDivertService("WinDivert1.4", activeDir, log);
+        }
+
+        private static void TryRepairSingleWinDivertService(string serviceName, string activeDir, Action<string> log)
+        {
+            try
+            {
+                string regPath = @"SYSTEM\CurrentControlSet\Services\" + serviceName;
+                string imagePath = "";
+                int startVal = -1;
+                int deleteFlag = 0;
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(regPath, false))
+                {
+                    if (key == null) return;
+                    imagePath = Convert.ToString(key.GetValue("ImagePath", "")) ?? "";
+                    object sObj = key.GetValue("Start");
+                    if (sObj != null) startVal = Convert.ToInt32(sObj);
+                    object dObj = key.GetValue("DeleteFlag");
+                    if (dObj != null) deleteFlag = Convert.ToInt32(dObj);
+                }
+
+                string fsPath = imagePath.StartsWith(@"\??\", StringComparison.Ordinal)
+                    ? imagePath.Substring(4)
+                    : imagePath;
+                fsPath = fsPath.Trim().Trim('"');
+                bool missingSys = string.IsNullOrEmpty(fsPath) || !File.Exists(fsPath);
+                bool running = IsServiceRunning(serviceName);
+                bool isNetPulseOwned =
+                    fsPath.IndexOf(@"\NetPulse\drivers\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    fsPath.IndexOf(@"\NetPulseBypass\native\", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                bool dirMismatch = false;
+                bool foreignStoppedSys = false;
+                if (!missingSys && !string.IsNullOrEmpty(activeDir))
+                {
+                    try
+                    {
+                        string existingDir = Path.GetDirectoryName(fsPath) ?? "";
+                        if (!string.Equals(existingDir.TrimEnd('\\', '/'), activeDir.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+                        {
+                            dirMismatch = true;
+                            if (!running) foreignStoppedSys = true;
+                        }
+                    }
+                    catch { }
+                }
+
+                // Safety guard: never stop/delete a running driver while another NetPulse, DPI utility, or kernel anti-cheat is active.
+                if (running)
+                {
+                    string procBlockers = DetectCompetingWinDivertProcesses();
+                    string acBlockers = DetectBlockingAntiCheats();
+                    if (!string.IsNullOrEmpty(procBlockers) || !string.IsNullOrEmpty(acBlockers))
+                    {
+                        if (dirMismatch && log != null)
+                        {
+                            string who = !string.IsNullOrEmpty(procBlockers) && !string.IsNullOrEmpty(acBlockers)
+                                ? (acBlockers + "; " + procBlockers)
+                                : (!string.IsNullOrEmpty(procBlockers) ? procBlockers : acBlockers);
+                            log("Обнаружен активный драйвер " + serviceName + " (" + fsPath + ") — не трогаем [" + who + "].");
+                        }
+                        return;
+                    }
+                }
+
+                // WinDivertOpen sets Start=4 + DeleteFlag=1 via DeleteService(); never call DeleteService redundantly when DeleteFlag==1.
+                if (deleteFlag == 1)
+                {
+                    if (!running)
+                    {
+                        for (int w = 0; w < 10; w++)
+                        {
+                            Thread.Sleep(50);
+                            using (RegistryKey check = Registry.LocalMachine.OpenSubKey(regPath, false))
+                            {
+                                if (check == null) return;
+                            }
+                        }
+                        return;
+                    }
+                    if (!isNetPulseOwned || (!dirMismatch && !missingSys))
+                    {
+                        return;
+                    }
+                    if (log != null)
+                        log("Обнаружена устаревшая служба " + serviceName + " (Start=" + startVal + ", DeleteFlag=1); остановка без повторного удаления...");
+                    TryStopDeleteAndWaitService(serviceName);
+                    return;
+                }
+
+                if (running && !isNetPulseOwned)
+                {
+                    if (dirMismatch && log != null)
+                        log("Обнаружен активный сторонний драйвер " + serviceName + " (" + fsPath + "); оставляем нетронутым.");
+                    return;
+                }
+
+                bool needsCleanup =
+                    (running && isNetPulseOwned && (dirMismatch || missingSys)) ||
+                    (!running && (missingSys || foreignStoppedSys || startVal == 4));
+                if (!needsCleanup)
+                    return;
+
+                if (log != null)
+                {
+                    log("Обнаружена устаревшая служба " + serviceName + " (ImagePath=" + imagePath +
+                        ", Running=" + running + ", Start=" + startVal + ", DeleteFlag=" + deleteFlag +
+                        ", ActiveDir=" + activeDir + "); очистка...");
+                }
+                TryStopDeleteAndWaitService(serviceName);
+            }
+            catch (Exception ex)
+            {
+                if (log != null)
+                    log("Repair(" + serviceName + ") warning: " + ex.Message);
+            }
+        }
+
+        public static string DescribeWin32Error(int code)
+        {
+            switch (code)
+            {
+                case 2: return "Файл WinDivert64.sys не найден";
+                case 5: return "Отказано в доступе — драйвер заблокирован или нет прав администратора";
+                case 87: return "Некорректный параметр фильтра WinDivert";
+                case 193:
+                case 216: return "Несовместимая архитектура ядра Windows (например, ARM64)";
+                case 577: return "Не удалось проверить цифровую подпись драйвера";
+                case 1058: return "Служба WinDivert отключена (Start=Disabled); перезагрузите ПК или запустите NetPulse от администратора";
+                case 1072: return "Служба WinDivert помечена к удалению (закройте удерживающий процесс или перезагрузите ПК)";
+                case 1073: return "Служба WinDivert уже существует";
+                case 1275: return "Драйвер заблокирован системой безопасности или античитом";
+                case FwpErrorInUse: return "FWP_E_IN_USE (0x8032000A) — WFP-сессия WinDivert занята другим NetPulse/DPI-утилитой, зависшим драйвером или античитом; закройте конфликтующие процессы и выполните sc stop WinDivert (или перезагрузите ПК)";
+                default: return "Системная ошибка " + code + " (0x" + code.ToString("X8") + ")";
+            }
+        }
+
+        public static string DescribeWin32ErrorWithBlockers(int code)
+        {
+            string baseMsg = DescribeWin32Error(code);
+            if (code == 5 || code == 1058 || code == 1072 || code == 1275 || code == FwpErrorInUse)
+            {
+                string ac = DetectDiagnosticAntiCheats();
+                string procs = DetectCompetingWinDivertProcesses();
+                var details = new List<string>(2);
+                if (!string.IsNullOrEmpty(ac)) details.Add("активен античит: " + ac);
+                if (!string.IsNullOrEmpty(procs)) details.Add("конфликт процессов: " + procs);
+                if (details.Count > 0)
+                    return baseMsg + " [" + string.Join("; ", details.ToArray()) + "]";
+            }
+            return baseMsg;
         }
     }
 }

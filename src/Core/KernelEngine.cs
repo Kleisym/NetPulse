@@ -1183,6 +1183,39 @@ namespace NetPulse.V6
         public bool IsVpnSymbiosisPaused => _vpnSymbiosisPaused;
         public string VpnSymbiosisName => _vpnSymbiosisName ?? "";
 
+        private bool TryOpenMainHandleWithRecovery(out IntPtr hMain)
+        {
+            hMain = WinDivertNative.WinDivertOpen(MainFilter, (int)WinDivertLayer.Network, 0, 0);
+            if (IsValidHandle(hMain)) return true;
+
+            int openErr = Marshal.GetLastWin32Error();
+            RingLog.Info("WinDivertOpen(Main) failed: win32=" + openErr + " (0x" + openErr.ToString("X8") + ")");
+
+            if (openErr == WinDivertNative.FwpErrorInUse || openErr == 1058 || openErr == 1072)
+            {
+                string acBlockers = WinDivertNative.DetectBlockingAntiCheats();
+                string procBlockers = WinDivertNative.DetectCompetingWinDivertProcesses();
+                if (string.IsNullOrEmpty(acBlockers) && string.IsNullOrEmpty(procBlockers))
+                {
+                    RingLog.Info("WinDivert занят/завис (" + openErr + "), выполняю сброс службы и повторную попытку...");
+                    WinDivertNative.TryStopDeleteAndWaitService("WinDivert");
+                    Thread.Sleep(350);
+                    hMain = WinDivertNative.WinDivertOpen(MainFilter, (int)WinDivertLayer.Network, 0, 0);
+                    if (IsValidHandle(hMain))
+                    {
+                        RingLog.Info("WinDivert восстановлен после сброса службы.");
+                        return true;
+                    }
+                    openErr = Marshal.GetLastWin32Error();
+                    RingLog.Info("WinDivertOpen(Main) retry failed: win32=" + openErr + " (0x" + openErr.ToString("X8") + ")");
+                }
+            }
+
+            RingLog.Info("Ошибка драйвера WinDivert: " + WinDivertNative.DescribeWin32ErrorWithBlockers(openErr));
+            hMain = IntPtr.Zero;
+            return false;
+        }
+
         public bool Start()
         {
             lock (_lifecycleLock)
@@ -1194,6 +1227,7 @@ namespace NetPulse.V6
                     RingLog.Info("WinDivert load failed: " + loadErr);
                     return false;
                 }
+                WinDivertNative.TryRepairStaleWinDivertService(activeDir, msg => RingLog.Info(msg));
 
                 var oldQ = _dnsQueue;
                 if (oldQ != null) { try { oldQ.Dispose(); } catch { } }
@@ -1215,12 +1249,9 @@ namespace NetPulse.V6
                 Interlocked.Exchange(ref _kernelWarmupSamples, 0);
                 Interlocked.Exchange(ref _avgKernelUsX100, 0);
 
-                IntPtr hMain = WinDivertNative.WinDivertOpen(MainFilter, (int)WinDivertLayer.Network, 0, 0);
-                if (!IsValidHandle(hMain))
-                {
-                    RingLog.Info("WinDivertOpen(Main) failed: win32=" + Marshal.GetLastWin32Error());
+                IntPtr hMain;
+                if (!TryOpenMainHandleWithRecovery(out hMain))
                     return false;
-                }
                 ConfigureQueues(hMain, QueueLenMain, QueueTimeMainMs, QueueSizeMain);
 
                 IntPtr hTg = IntPtr.Zero;

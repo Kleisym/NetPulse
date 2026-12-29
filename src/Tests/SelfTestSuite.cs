@@ -1905,7 +1905,7 @@ namespace NetPulse.V6
             Assert(ProbeService.InstagramProbeHost == "www.instagram.com",
                 "InstagramProbeHost must be www.instagram.com, got " + ProbeService.InstagramProbeHost);
             var snap = new EngineSnapshot();
-            Assert(snap.Version == "19.4.0.0", "EngineSnapshot.Version must be 19.4.0.0, got " + snap.Version);
+            Assert(snap.Version == "19.4.1.0", "EngineSnapshot.Version must be 19.4.1.0, got " + snap.Version);
             Assert(snap.EngineModeTag.Contains("19.4"), "EngineModeTag must reference 19.4, got " + snap.EngineModeTag);
             Assert(snap.EdgeRedirects != null, "EdgeRedirects list must be initialized");
         }
@@ -8676,6 +8676,44 @@ namespace NetPulse.V6
                 List<Tuple<uint, ushort, short>> s2 = snapRacer.GetSnapshotOfCleanPorts();
                 Assert(s2.Count == 1 && s2[0].Item1 == ipB && s2[0].Item2 == 41002 && s2[0].Item3 == 120,
                     "Snapshot after eviction must contain only ipB:41002:120, got count=" + s2.Count);
+            }
+
+            // (8k.11) WinDivert FWP_E_IN_USE / SCM diagnostics + NetPulse process name matcher (offline, no SCM mutation)
+            {
+                Assert(WinDivertNative.FwpErrorInUse == -2144206838 &&
+                       WinDivertNative.FwpErrorInUse == unchecked((int)0x8032000A),
+                    "FwpErrorInUse constant must equal -2144206838 (0x8032000A)");
+
+                string fwpMsg = WinDivertNative.DescribeWin32Error(WinDivertNative.FwpErrorInUse);
+                Assert(!string.IsNullOrEmpty(fwpMsg) &&
+                       fwpMsg.IndexOf("FWP_E_IN_USE", StringComparison.Ordinal) >= 0 &&
+                       fwpMsg.IndexOf("0x8032000A", StringComparison.Ordinal) >= 0,
+                    "DescribeWin32Error(FWP_E_IN_USE) must include FWP_E_IN_USE and 0x8032000A, got: " + fwpMsg);
+
+                foreach (int code in new[] { 5, 1058, 1072, 1275 })
+                {
+                    string desc = WinDivertNative.DescribeWin32Error(code);
+                    Assert(!string.IsNullOrWhiteSpace(desc), "DescribeWin32Error(" + code + ") must be non-empty");
+                    Assert(desc.IndexOf("PAC", StringComparison.OrdinalIgnoreCase) < 0 &&
+                           desc.IndexOf("Wintun", StringComparison.OrdinalIgnoreCase) < 0,
+                        "DescribeWin32Error(" + code + ") must stay pure Colexit (no PAC/Wintun): " + desc);
+                }
+
+                string fwpWithBlockers = WinDivertNative.DescribeWin32ErrorWithBlockers(WinDivertNative.FwpErrorInUse);
+                Assert(!string.IsNullOrEmpty(fwpWithBlockers) &&
+                       fwpWithBlockers.IndexOf("FWP_E_IN_USE", StringComparison.Ordinal) >= 0,
+                    "DescribeWin32ErrorWithBlockers(FWP_E_IN_USE) must include FWP_E_IN_USE");
+
+                Assert(WinDivertNative.DetectBlockingAntiCheats() != null, "DetectBlockingAntiCheats must return non-null");
+                Assert(WinDivertNative.DetectDiagnosticAntiCheats() != null, "DetectDiagnosticAntiCheats must return non-null");
+                Assert(WinDivertNative.DetectCompetingWinDivertProcesses() != null, "DetectCompetingWinDivertProcesses must return non-null");
+
+                Assert(WinDivertNative.IsNetPulseProcessName("NetPulse"), "IsNetPulseProcessName(NetPulse) must be true");
+                Assert(WinDivertNative.IsNetPulseProcessName("NetPulse (3)"), "IsNetPulseProcessName(NetPulse (3)) must be true");
+                Assert(WinDivertNative.IsNetPulseProcessName("netpulse-v19"), "IsNetPulseProcessName(netpulse-v19) must be true");
+                Assert(!WinDivertNative.IsNetPulseProcessName("chrome"), "IsNetPulseProcessName(chrome) must be false");
+                Assert(!WinDivertNative.IsNetPulseProcessName(""), "IsNetPulseProcessName('') must be false");
+                Assert(!WinDivertNative.IsNetPulseProcessName(null), "IsNetPulseProcessName(null) must be false");
             }
         }
 
