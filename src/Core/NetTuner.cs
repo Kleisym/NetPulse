@@ -60,7 +60,7 @@ namespace NetPulse.V6
 
         private static readonly string[] VpnAdapterKeywords =
         {
-            "wintun", "wireguard", "tap", "tun", "amnezia", "warp", "cloudflare",
+            "wintun", "wireguard", "tap-", "tap0", "tun0", "utun", "tunnel", "amnezia", "warp", "cloudflare",
             "happ", "openvpn", "nord", "mullvad", "proton", "tailscale", "zerotier",
             "v2ray", "xray", "sing-box", "outline", "nekobox", "hiddify",
             "windscribe", "expressvpn", "surfshark", "shadowsocks", "clash", "throne", "awg", "vpn"
@@ -254,22 +254,17 @@ namespace NetPulse.V6
             PersistBackup();
             _applied = true;
 
-            System.Threading.Tasks.Task.Run(() =>
+            lock (_netshLock)
             {
-                lock (_netshLock)
+                if (!RunNetshQuiet("int tcp set global timestamps=enabled autotuninglevel=normal rss=enabled ecncapability=disabled initialRto=1000"))
                 {
-                    if (!_applied) return;
-                    RunNetshQuiet("int tcp set global autotuninglevel=normal");
-                    if (!_applied) return;
-                    RunNetshQuiet("int tcp set global rss=enabled");
-                    if (!_applied) return;
-                    RunNetshQuiet("int tcp set global ecncapability=disabled");
-                    if (!_applied) return;
-                    RunNetshQuiet("int tcp set global initialRto=1000");
-                    if (!_applied) return;
                     RunNetshQuiet("int tcp set global timestamps=enabled");
+                    RunNetshQuiet("int tcp set global autotuninglevel=normal");
+                    RunNetshQuiet("int tcp set global rss=enabled");
+                    RunNetshQuiet("int tcp set global ecncapability=disabled");
+                    RunNetshQuiet("int tcp set global initialRto=1000");
                 }
-            });
+            }
         }
 
         public void Restore()
@@ -294,7 +289,7 @@ namespace NetPulse.V6
             try { if (File.Exists(BackupPath)) File.Delete(BackupPath); } catch { }
         }
 
-        private static void RunNetshQuiet(string args)
+        private static bool RunNetshQuiet(string args)
         {
             try
             {
@@ -308,13 +303,14 @@ namespace NetPulse.V6
                 };
                 using (var p = Process.Start(psi))
                 {
-                    if (p == null) return;
+                    if (p == null) return false;
                     p.BeginOutputReadLine();
                     p.BeginErrorReadLine();
-                    p.WaitForExit(2000);
+                    if (!p.WaitForExit(2000)) return false;
+                    return p.ExitCode == 0;
                 }
             }
-            catch { }
+            catch { return false; }
         }
 
         /// <summary>

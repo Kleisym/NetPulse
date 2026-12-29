@@ -86,7 +86,7 @@ namespace NetPulse.V6
             run("38. GgcPhantomRacer DialDstIp override + EdgeRedirectFilter", TestEdgeRedirectFilterAndDialOverride);
             run("39. LocalAuthDns TryGetParentApexHost + SeedRescuedHost 0ms", TestParentApexHostAndSeedRescued);
             run("40. NetTuner Yandex VPN ext detection + HKCU policy backup/restore", TestNetTunerYandexExtAndPolicyBackup);
-            run("41. ProbeService www.instagram.com + EngineSnapshot v19.0", TestProbeHostAndVersion11);
+            run("41. ProbeService www.instagram.com + EngineSnapshot v19.4", TestProbeHostAndVersion11);
             run("42. LocalAuthDns ISP UDP:53 root/TLD hijack detector", TestUdpRootTldHijackDetector);
             run("43. MainFilter non-PSH reject + PQ Seg2 accept + HTTP verb gate", TestMainFilterHyperCore);
             run("44. SegmentIpv4TcpNatPacket 32B TCP opts MTU<=1500 + PSH|FIN|CWR", TestNatSegmentationMtuAndCwr);
@@ -144,6 +144,8 @@ namespace NetPulse.V6
             run("96. Colexit v18.0 OmniWave (DualWave, 4-way GGC, 0x17 guard, DNS HTTPS NXDOMAIN, Mirage v3, Bandit v18)", TestColexitV180OmniWave);
             run("97. Colexit v18.1 OmniWave (Magic-SCID QUIC v3.1, 5-tuple cooldown, RFC2308 SOA, 0x17 filter, pool/TG)", TestColexitV181ZeroLatencyAndQuicV31);
             run("98. Colexit v19.0 NullGate (Null-Prelude, Mirage 681/664, TS-front, IP.ID, v19 Bandit, Voice TTL, GGC QUIC)", TestColexitV190NullGate);
+            run("99. Colexit v19.1 NullGate Evo (Bandit drift/recovery/16-GGC, wakeup/pause safety, First-Short, BadAck/IP.ID, full CH, DNS TTL)", TestColexitV191LongUptimeAndFirstShort);
+            run("100. Colexit v19.4 HyperGate (QuadGate, zero-alloc batch parity, mid-video recovery, Split-Plane GGC QUIC)", TestColexitV193QuadGateAndMidVideoRecovery);
 
             swAll.Stop();
             string summary = string.Format("Summary: {0} PASSED, {1} FAILED ({2} ms)", passed, failed, swAll.ElapsedMilliseconds);
@@ -970,9 +972,12 @@ namespace NetPulse.V6
                     byte[] rst = BuildIpv4Tcp(ggc, IpUtil.ParseIpv4Be("192.168.0.3"), 443, 54001, 1, 100, 0x04, 57, new byte[0], null);
                     ParsedPacket pr; ParsedPacket.TryParse(rst, rst.Length, out pr);
                     Assert(ke.HandleInboundForTest(rst, rst.Length, pr), "RST shielded on GGC flow");
-                    Assert(ftObj.SubnetDropRecorded, "First drop sets SubnetDropRecorded");
-                    ftObj.AttemptIdx = 1; // simulate retransmission on same dead flow
+                    Assert(!ftObj.SubnetDropRecorded, "Immediate 1st RST defers SubnetDropRecorded (v19.1 anti-drift)");
+                    ftObj.AttemptIdx = 1; // simulate retransmission / 2nd RST on same dead flow
                     Assert(ke.HandleInboundForTest(rst, rst.Length, pr), "Second RST shielded");
+                    Assert(ftObj.SubnetDropRecorded, "Second RST sets SubnetDropRecorded");
+                    ftObj.AttemptIdx = 2; // simulate further retransmission on same dead flow
+                    Assert(ke.HandleInboundForTest(rst, rst.Length, pr), "Third RST shielded");
                     // Only 1 drop recorded, so unlearned or learned subnet cannot rotate from a single dead flow
                     Assert(bLoaded.RotationsCount == 0, "Single dead flow must never cause subnet rotation");
                 }
@@ -1894,14 +1899,14 @@ namespace NetPulse.V6
             }
         }
 
-        // 41. ProbeService www.instagram.com + EngineSnapshot v19.0
+        // 41. ProbeService www.instagram.com + EngineSnapshot v19.4
         private static void TestProbeHostAndVersion11()
         {
             Assert(ProbeService.InstagramProbeHost == "www.instagram.com",
                 "InstagramProbeHost must be www.instagram.com, got " + ProbeService.InstagramProbeHost);
             var snap = new EngineSnapshot();
-            Assert(snap.Version == "19.0.0.0", "EngineSnapshot.Version must be 19.0.0.0, got " + snap.Version);
-            Assert(snap.EngineModeTag.Contains("19.0"), "EngineModeTag must reference 19.0, got " + snap.EngineModeTag);
+            Assert(snap.Version == "19.4.0.0", "EngineSnapshot.Version must be 19.4.0.0, got " + snap.Version);
+            Assert(snap.EngineModeTag.Contains("19.4"), "EngineModeTag must reference 19.4, got " + snap.EngineModeTag);
             Assert(snap.EdgeRedirects != null, "EdgeRedirects list must be initialized");
         }
 
@@ -3467,8 +3472,8 @@ namespace NetPulse.V6
         // 67. GgcPhantomRacer TLS record stall & external POST failover
         private static void TestGgcTlsRecordStallAndExternalFailover()
         {
-            Assert(GgcPhantomRacer.ExternalPostStallTimeoutMs == 6500,
-                "ExternalPostStallTimeoutMs must be 6500ms (cold external GGC origin-fill headroom), got " + GgcPhantomRacer.ExternalPostStallTimeoutMs);
+            Assert(GgcPhantomRacer.ExternalPostStallTimeoutMs == 3600,
+                "ExternalPostStallTimeoutMs must be 3600ms (cold external GGC origin-fill headroom), got " + GgcPhantomRacer.ExternalPostStallTimeoutMs);
             Assert(GgcPhantomRacer.PartialTlsRecordStallTimeoutMs == 4500,
                 "PartialTlsRecordStallTimeoutMs must be 4500ms, got " + GgcPhantomRacer.PartialTlsRecordStallTimeoutMs);
 
@@ -4589,8 +4594,8 @@ namespace NetPulse.V6
         // 87. GgcPhantomRacer SNI-safe chunking, TTL penalty rotation & zero blind external RST
         private static void TestGgcSniSafeChunkTtlPenaltyAndReusedH2()
         {
-            Assert(GgcPhantomRacer.ExternalPostStallTimeoutMs == 6500,
-                "ExternalPostStallTimeoutMs must be 6500, got " + GgcPhantomRacer.ExternalPostStallTimeoutMs);
+            Assert(GgcPhantomRacer.ExternalPostStallTimeoutMs == 3600,
+                "ExternalPostStallTimeoutMs must be 3600, got " + GgcPhantomRacer.ExternalPostStallTimeoutMs);
             Assert(GgcPhantomRacer.LocalPostStallTimeoutMs == 950,
                 "LocalPostStallTimeoutMs must be 950, got " + GgcPhantomRacer.LocalPostStallTimeoutMs);
             Assert(GgcPhantomRacer.LocalReusedH2PostStallTimeoutMs == 1100,
@@ -5185,13 +5190,13 @@ namespace NetPulse.V6
         // 93. Colexit v15.1 HyperCore fast recovery (adaptive external stall, TLS cert-safe PostWatch, 1250B GET)
         private static void TestColexitV151HyperCoreFastRecovery()
         {
-            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(0) == 6500, "RTT 0 fallback must be 6500");
-            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(20) == 6000, "RTT 20 must clamp to 6000");
-            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(40) == 6100, "RTT 40 must give 6100");
-            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(70) == 6550, "RTT 70 must give 6550");
-            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(75) == 6625, "RTT 75 must give 6625");
-            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(85) == 6775, "RTT 85 must give 6775");
-            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(200) == 8000, "RTT 200 must clamp to 8000");
+            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(0) == 3600, "RTT 0 fallback must be 3600");
+            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(20) == 3000, "RTT 20 must clamp to 3000");
+            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(40) == 3200, "RTT 40 must give 3200");
+            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(70) == 3500, "RTT 70 must give 3500");
+            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(75) == 3550, "RTT 75 must give 3550");
+            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(85) == 3650, "RTT 85 must give 3650");
+            Assert(GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(200) == 4200, "RTT 200 must clamp to 4200");
             Assert(GgcPhantomRacer.PartialTlsRecordStallTimeoutMs == 4500,
                 "PartialTlsRecordStallTimeoutMs must be 4500, got " + GgcPhantomRacer.PartialTlsRecordStallTimeoutMs);
 
@@ -6216,9 +6221,9 @@ namespace NetPulse.V6
                             Assert(racer.WarmPoolReady == 1,
                                 "Strike 4 OnPostStallCandidate (drainPool:false) must NOT close warm pool socket");
                             Socket outSock; long outRtt;
-                            Assert(racer.TryCheckoutWarmForTest(strikeIp, 443, 118, out outSock, out outRtt) &&
-                                   ReferenceEquals(outSock, wCli.Client) && outRtt == 24,
-                                "Warm socket must survive 4th PostWaiting strike and remain check-out-able");
+                            Assert(!racer.TryCheckoutWarmForTest(strikeIp, 443, 118, out outSock, out outRtt) &&
+                                   racer.WarmPoolReady == 0,
+                                "v19.2 TryCheckoutWarmSocket must skip and close penalized TTL 118 socket");
                         }
                     }
                 }
@@ -6393,7 +6398,6 @@ namespace NetPulse.V6
 
             uint baseSeq = 400000u;
             uint baseAck = 900000u;
-            uint badAck = unchecked(baseAck - 66000u);
             uint pawsTsVal = unchecked(origTsVal - 600000u);
 
             byte[] tmplV4Ts = BuildIpv4Tcp(cli, srv, 54801, 443, baseSeq, baseAck, pshAck, 128, new byte[0], tsOpts);
@@ -6414,6 +6418,9 @@ namespace NetPulse.V6
                 for (int t = 0; t < 3; t++)
                 {
                     string label = modeNames[m] + "/" + tmplNames[t];
+                    uint badAck = (tmplHasTs[t] && modeUsePaws[m])
+                        ? unchecked(baseAck - 66000u)
+                        : unchecked(baseAck + DesyncBuilder.BadAckDelta);
                     ParsedPacket tp;
                     Assert(ParsedPacket.TryParse(tmpls[t], tmpls[t].Length, out tp), label + " template parse failed");
 
@@ -6627,6 +6634,2104 @@ namespace NetPulse.V6
                 Assert(ke.ShouldRejectGgcQuic(pStatic), "ShouldRejectGgcQuic must return true for static GGC 74.125.108.132");
                 Assert(ke.ShouldRejectGgcQuic(pLocal), "ShouldRejectGgcQuic must return true for registered local GGC 95.181.16.55");
                 Assert(!ke.ShouldRejectGgcQuic(pNonGgc), "ShouldRejectGgcQuic must return false for non-GGC 142.251.156.4");
+            }
+            using (var keOff = new KernelEngine(new NetPulseConfig { EnableQuicDesync = false }, new StrategyBandit(), new LocalAuthDns()))
+            {
+                byte[] qBodyOff = new byte[1200];
+                qBodyOff[0] = 0xC1;
+                IpUtil.WriteUInt32Be(qBodyOff, 1, TlsAndQuicParser.QuicVersion1);
+                byte[] pStaticRawOff = BuildIpv4Udp(cli, IpUtil.ParseIpv4Be("74.125.108.132"), 54823, 443, 128, qBodyOff);
+                ParsedPacket pStaticOff;
+                Assert(ParsedPacket.TryParse(pStaticRawOff, pStaticRawOff.Length, out pStaticOff), "Parse static GGC QUIC (off) failed");
+                Assert(keOff.ShouldRejectGgcQuic(pStaticOff), "ShouldRejectGgcQuic must return true for external GGC when EnableQuicDesync=false");
+            }
+        }
+
+        // 99. Colexit v19.1 NullGate Evo (Bandit drift/recovery/16-GGC, wakeup/pause safety, First-Short, BadAck/IP.ID, full CH, DNS TTL)
+        private static void TestColexitV191LongUptimeAndFirstShort()
+        {
+            // (1) StrategyBandit anti-drift, >20m recovery probe, and 16 LocalGgcIps persistence
+            string prevOverride = StrategyBandit.StatePathOverrideForTest;
+            string tmpDir = Path.Combine(Path.GetTempPath(), "netpulse-test-v191-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            string v19Path = Path.Combine(tmpDir, "colexit-v19-state.json");
+            try
+            {
+                StrategyBandit.StatePathOverrideForTest = v19Path;
+                var b = new StrategyBandit();
+                b.ResetCache();
+                int ft;
+
+                uint driftIp = IpUtil.ParseIpv4Be("104.18.40.10");
+                b.RecordTcpOutcome(driftIp, TcpStrategyId.ColexitNullGate, true, false);
+                b.RecordTcpOutcome(driftIp, TcpStrategyId.ColexitNullGate, true, false);
+                b.RecordTcpOutcome(driftIp, TcpStrategyId.ColexitNullGateInOrder, true, false);
+                Assert(b.SelectTcpStrategy(driftIp, BypassMode.Auto, 0, out ft) == TcpStrategyId.ColexitNullGate,
+                    "Proven ColexitNullGate (>=2 wins) must NOT be overwritten by a single fallback ColexitNullGateInOrder win");
+
+                uint recIp = IpUtil.ParseIpv4Be("104.18.41.10");
+                b.RecordTcpOutcome(recIp, TcpStrategyId.ColexitNullGate, false, true);
+                b.RecordTcpOutcome(recIp, TcpStrategyId.ColexitNullGate, false, true);
+                TcpStrategyId rotated = b.SelectTcpStrategy(recIp, BypassMode.Auto, 0, out ft);
+                Assert(rotated != TcpStrategyId.ColexitNullGate,
+                    "Expected rotation off ColexitNullGate after 2 drops, got " + rotated);
+                b.SetLastRotatedTicksForTest(recIp, DateTime.UtcNow.Ticks - TimeSpan.FromMinutes(25).Ticks);
+                TcpStrategyId recovered = b.SelectTcpStrategy(recIp, BypassMode.Auto, 0, out ft);
+                Assert(recovered == TcpStrategyId.ColexitNullGate,
+                    "Expected ColexitNullGate recovery probe after >20 min rotation, got " + recovered);
+
+                var bGgc = new StrategyBandit();
+                bGgc.ResetCache();
+                for (int i = 1; i <= 16; i++)
+                {
+                    string gip = "95.181.17." + i;
+                    Assert(bGgc.RecordLocalGgcIp(gip), "RecordLocalGgcIp must accept local GGC IP #" + i + ": " + gip);
+                }
+                Assert(bGgc.Topology.LocalGgcIps.Count == 16,
+                    "Expected 16 LocalGgcIps before Save, got " + bGgc.Topology.LocalGgcIps.Count);
+                bGgc.Save();
+
+                var bGgc2 = new StrategyBandit();
+                bGgc2.Load();
+                Assert(bGgc2.Topology != null && bGgc2.Topology.LocalGgcIps != null &&
+                       bGgc2.Topology.LocalGgcIps.Count == 16,
+                    "Expected 16 LocalGgcIps after Load, got " +
+                    (bGgc2.Topology != null && bGgc2.Topology.LocalGgcIps != null ? bGgc2.Topology.LocalGgcIps.Count : -1));
+                for (int i = 1; i <= 16; i++)
+                {
+                    string gip = "95.181.17." + i;
+                    Assert(bGgc2.Topology.LocalGgcIps.Contains(gip), "Persisted LocalGgcIps missing " + gip);
+                }
+            }
+            finally
+            {
+                StrategyBandit.StatePathOverrideForTest = prevOverride;
+                try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); } catch { }
+            }
+
+            // (2) GgcPhantomRacer background-tab wakeup safety, pause-safety, and HasActivePipe
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                Assert(!racer.HasActivePipe(IpUtil.ParseIpv4Be("74.125.104.200"), 55999),
+                    "HasActivePipe must return false for unknown flow");
+
+                RunV191SpliceCase(racer, 16000, true, false, 80, 0, 250, 0, false, (cPeer, sPeer, spliceTask) =>
+                {
+                    Thread.Sleep(350);
+                    cPeer.Client.Send(new byte[200]);
+                    sPeer.Client.ReceiveTimeout = 1000;
+                    byte[] srx = new byte[512];
+                    int sgot = 0;
+                    while (sgot < 200) sgot += sPeer.Client.Receive(srx);
+                    Thread.Sleep(50);
+                    sPeer.Client.Send(new byte[500]);
+                    cPeer.Client.ReceiveTimeout = 1000;
+                    byte[] crx = new byte[1024];
+                    int cgot = 0;
+                    while (cgot < 500) cgot += cPeer.Client.Receive(crx);
+                    Assert(cgot == 500, "Wakeup case expected 500B reply");
+                    Thread.Sleep(150);
+                    Assert(racer.StalledWindowResets == 0,
+                        "Background-tab wakeup must NOT trigger instant StallWatch RST, got " + racer.StalledWindowResets);
+                    cPeer.Close();
+                    sPeer.Close();
+                    Assert(spliceTask.Wait(1500), "Wakeup splice task did not exit");
+                });
+            }
+
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                RunV191SpliceCase(racer, 1200, false, true, 80, 0, 0, 250, false, (cPeer, sPeer, spliceTask) =>
+                {
+                    byte[] appRec = BuildSyntheticTlsRecord(0x17, 10000);
+                    sPeer.Client.Send(appRec);
+                    sPeer.Client.Send(appRec);
+                    cPeer.Client.ReceiveTimeout = 1500;
+                    byte[] crx = new byte[16384];
+                    int cgot = 0;
+                    while (cgot < 20000) cgot += cPeer.Client.Receive(crx);
+                    Assert(cgot == 20000, "Pause-safety case expected 20000B initial proven traffic");
+                    Thread.Sleep(30);
+
+                    byte[] partialRec = new byte[105];
+                    partialRec[0] = 0x17; partialRec[1] = 0x03; partialRec[2] = 0x03;
+                    partialRec[3] = 0x04; partialRec[4] = 0x00; // claims 1024B payload, send only 100B
+                    sPeer.Client.Send(partialRec);
+                    int pgot = 0;
+                    while (pgot < partialRec.Length) pgot += cPeer.Client.Receive(crx);
+                    Thread.Sleep(400);
+                    Assert(racer.StalledPartialTlsResets == 0,
+                        "Proven paused flow with partial TLS 1.3 record must NOT abort, got " + racer.StalledPartialTlsResets);
+                    cPeer.Close();
+                    sPeer.Close();
+                    Assert(spliceTask.Wait(1500), "Pause-safety splice task did not exit");
+                });
+            }
+
+            // (3) GgcPhantomRacer First-Short real-TLS PostWaiting immunity
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                RunV191SpliceCase(racer, 1200, false, true, 6, 350, 0, 0, true, (cPeer, sPeer, spliceTask) =>
+                {
+                    byte[] certFin = BuildSyntheticTlsRecord(0x16, 1800);
+                    sPeer.Client.Send(certFin);
+                    cPeer.Client.ReceiveTimeout = 1500;
+                    byte[] crx = new byte[4096];
+                    int cgot = 0;
+                    while (cgot < certFin.Length) cgot += cPeer.Client.Receive(crx);
+                    Thread.Sleep(30);
+
+                    cPeer.Client.Send(new byte[1600]);
+                    sPeer.Client.ReceiveTimeout = 1500;
+                    byte[] srx = new byte[4096];
+                    int sgot = 0;
+                    while (sgot < 1600) sgot += sPeer.Client.Receive(srx);
+                    Thread.Sleep(40);
+
+                    byte[] nst = BuildSyntheticTlsRecord(0x16, 240);
+                    byte[] winUpd = BuildSyntheticTlsRecord(0x17, 35);
+                    sPeer.Client.Send(nst);
+                    sPeer.Client.Send(nst);
+                    sPeer.Client.Send(winUpd);
+                    int expectedCtrl = nst.Length * 2 + winUpd.Length;
+                    int ctrlGot = 0;
+                    while (ctrlGot < expectedCtrl) ctrlGot += cPeer.Client.Receive(crx);
+                    Assert(ctrlGot == expectedCtrl, "First-Short case expected 515B control frames");
+
+                    bool resetSeen = false;
+                    cPeer.Client.ReceiveTimeout = 1500;
+                    try
+                    {
+                        int n = cPeer.Client.Receive(crx);
+                        if (n == 0) resetSeen = true;
+                    }
+                    catch (SocketException) { resetSeen = true; }
+                    Assert(resetSeen, "First-Short silent POST after TLS 0x16 NST + small 0x17 control frame MUST abort");
+                    Assert(spliceTask.Wait(1500), "First-Short splice task did not exit");
+                    Assert(racer.StalledPostResets == 1,
+                        "Expected StalledPostResets==1 (control frames must not disarm Short #1), got " + racer.StalledPostResets);
+                });
+            }
+
+            // (4) PacketCodec.BuildNullGate forward BadAckDelta when !hasTs or !usePaws, and non-zero IP.ID wrap-around
+            uint cli = IpUtil.ParseIpv4Be("192.168.0.3");
+            uint srv = IpUtil.ParseIpv4Be("104.18.26.10");
+            byte pshAck = (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh);
+            byte[] tsOpts = new byte[] { 1, 1, 8, 10, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0 };
+            byte[] ch = BuildPqClientHello("www.youtube.com");
+            uint baseSeq = 500000u;
+            uint baseAck = 1200000u;
+
+            byte[] tWithTs = BuildIpv4Tcp(cli, srv, 54901, 443, baseSeq, baseAck, pshAck, 128, new byte[0], tsOpts);
+            byte[] tNoTs = BuildIpv4Tcp(cli, srv, 54902, 443, baseSeq, baseAck, pshAck, 128, new byte[0], null);
+            bool[] caseHasTs = { true, false, true, false };
+            bool[] caseUsePaws = { true, true, false, false };
+            byte[][] caseTmpls = { tWithTs, tNoTs, tWithTs, tNoTs };
+
+            for (int c = 0; c < 4; c++)
+            {
+                ParsedPacket tp;
+                Assert(ParsedPacket.TryParse(caseTmpls[c], caseTmpls[c].Length, out tp), "v19.1 template parse failed #" + c);
+                uint expectedDecoyAck = (caseHasTs[c] && caseUsePaws[c])
+                    ? unchecked(baseAck - 66000u)
+                    : unchecked(baseAck + DesyncBuilder.BadAckDelta);
+                uint forbiddenDecoyAck = (caseHasTs[c] && caseUsePaws[c])
+                    ? unchecked(baseAck + DesyncBuilder.BadAckDelta)
+                    : unchecked(baseAck - 66000u);
+                var ems = DesyncBuilder.BuildNullGate(caseTmpls[c], caseTmpls[c].Length, tp, ch, 0, ch.Length, false, caseUsePaws[c], 6, "www.google.com");
+                int decoyCount = 0;
+                for (int i = 0; i < ems.Count; i++)
+                {
+                    ParsedPacket ep;
+                    Assert(ParsedPacket.TryParse(ems[i].Data, ems[i].Length, out ep), "v19.1 BuildNullGate parse failed #" + c + "/" + i);
+                    Assert(ep.TcpAck != forbiddenDecoyAck,
+                        "BuildNullGate emitted forbidden decoyAck for hasTs=" + caseHasTs[c] + " usePaws=" + caseUsePaws[c]);
+                    if (ep.TcpAck == expectedDecoyAck) decoyCount++;
+                }
+                Assert(decoyCount == 12,
+                    "Expected 12 decoys with ack=0x" + expectedDecoyAck.ToString("X8") +
+                    " for hasTs=" + caseHasTs[c] + " usePaws=" + caseUsePaws[c] + ", got " + decoyCount);
+            }
+
+            // IP.ID wrap-around: 0xFFFF + 1 must become 1 (never 0) in BuildTcpPkt and BuildUdpFake paths
+            byte[] smallCh = DecoyRings.BuildFakeTlsClientHello("www.youtube.com", null);
+            string wSni; int wSo, wSl, wSido, wSidl, wTot; bool wMpq;
+            Assert(TlsAndQuicParser.TryParseTlsClientHello(smallCh, 0, smallCh.Length,
+                out wSni, out wSo, out wSl, out wSido, out wSidl, out wTot, out wMpq), "Parse small CH failed");
+
+            byte[] wrapTcp = BuildIpv4Tcp(cli, srv, 54910, 443, baseSeq, baseAck, pshAck, 128, smallCh, null);
+            IpUtil.WriteUInt16Be(wrapTcp, 4, 0xFFFF);
+            Checksums.UpdateIpAndTransportChecksums(wrapTcp, wrapTcp.Length, false, 20, 6, 20, wrapTcp.Length - 20);
+            ParsedPacket wrapTcpPkt;
+            Assert(ParsedPacket.TryParse(wrapTcp, wrapTcp.Length, out wrapTcpPkt) && wrapTcpPkt.IpId == 0xFFFF,
+                "wrapTcp IpId must be 0xFFFF");
+            var wrapTcpEms = DesyncBuilder.BuildTcpTlsDesync(
+                wrapTcp, wrapTcp.Length, wrapTcpPkt, TcpStrategyId.ColexitCleanDisorder, 10,
+                wSni, wrapTcpPkt.PayloadOffset + wSo, wSl, null);
+            Assert(wrapTcpEms.Count > 0, "BuildTcpTlsDesync wrap emitted 0 packets");
+            Assert(IpUtil.ToUInt16Be(wrapTcpEms[0].Data, 4) == 1,
+                "BuildTcpPkt 0xFFFF+1 must wrap to 1, got " + IpUtil.ToUInt16Be(wrapTcpEms[0].Data, 4));
+            for (int i = 0; i < wrapTcpEms.Count; i++)
+                Assert(IpUtil.ToUInt16Be(wrapTcpEms[i].Data, 4) != 0, "BuildTcpPkt must not emit IP.ID=0 at " + i);
+
+            byte[] wrapUdp = BuildIpv4Udp(cli, srv, 54911, 443, 128, new byte[1200]);
+            IpUtil.WriteUInt16Be(wrapUdp, 4, 0xFFFF);
+            Checksums.UpdateIpAndTransportChecksums(wrapUdp, wrapUdp.Length, false, 20, 17, 20, wrapUdp.Length - 20);
+            ParsedPacket wrapUdpPkt;
+            Assert(ParsedPacket.TryParse(wrapUdp, wrapUdp.Length, out wrapUdpPkt) && wrapUdpPkt.IpId == 0xFFFF,
+                "wrapUdp IpId must be 0xFFFF");
+            var wrapUdpEms = DesyncBuilder.BuildQuicMirageWaveV2(wrapUdp, wrapUdp.Length, wrapUdpPkt, new byte[] { 10, 11 });
+            Assert(wrapUdpEms.Count == 2, "BuildQuicMirageWaveV2 wrap must emit 2 packets");
+            Assert(IpUtil.ToUInt16Be(wrapUdpEms[0].Data, 4) == 1,
+                "BuildUdpFake 0xFFFF+1 must wrap to 1, got " + IpUtil.ToUInt16Be(wrapUdpEms[0].Data, 4));
+            for (int i = 0; i < wrapUdpEms.Count; i++)
+                Assert(IpUtil.ToUInt16Be(wrapUdpEms[i].Data, 4) != 0, "BuildUdpFake must not emit IP.ID=0 at " + i);
+
+            byte[] wrapNg = BuildIpv4Tcp(cli, srv, 54912, 443, baseSeq, baseAck, pshAck, 128, new byte[0], tsOpts);
+            IpUtil.WriteUInt16Be(wrapNg, 4, 0xFFFF);
+            Checksums.UpdateIpAndTransportChecksums(wrapNg, wrapNg.Length, false, 20, 6, 20, wrapNg.Length - 20);
+            ParsedPacket wrapNgPkt;
+            Assert(ParsedPacket.TryParse(wrapNg, wrapNg.Length, out wrapNgPkt), "Parse wrapNg failed");
+            var wrapNgEms = DesyncBuilder.BuildNullGate(wrapNg, wrapNg.Length, wrapNgPkt, ch, 0, ch.Length, false, true, 4, "www.google.com");
+            for (int i = 0; i < wrapNgEms.Count; i++)
+                Assert(IpUtil.ToUInt16Be(wrapNgEms[i].Data, 4) != 0, "BuildNullGate must not emit IP.ID=0 at " + i);
+
+            int dwB0;
+            byte[] wrapDw = BuildIpv4Tcp(cli, srv, 54913, 443, baseSeq, baseAck, pshAck, 128, new byte[0], tsOpts);
+            IpUtil.WriteUInt16Be(wrapDw, 4, 0xFFFE);
+            Checksums.UpdateIpAndTransportChecksums(wrapDw, wrapDw.Length, false, 20, 6, 20, wrapDw.Length - 20);
+            ParsedPacket wrapDwPkt;
+            Assert(ParsedPacket.TryParse(wrapDw, wrapDw.Length, out wrapDwPkt), "Parse wrapDw failed");
+            var wrapDwEms = DesyncBuilder.BuildDualWave(wrapDw, wrapDw.Length, wrapDwPkt, ch, 0, ch.Length, out dwB0);
+            Assert(wrapDwEms.Count > 0, "BuildDualWave wrap emitted 0 packets");
+            for (int i = 0; i < wrapDwEms.Count; i++)
+                Assert(IpUtil.ToUInt16Be(wrapDwEms[i].Data, 4) != 0, "BuildDualWave must not emit IP.ID=0 at " + i);
+
+            // (5) KernelEngine.StrategyUsesFullChReasmForTest
+            Assert(KernelEngine.StrategyUsesFullChReasmForTest(TcpStrategyId.ColexitNullGate), "ColexitNullGate must use full CH reasm");
+            Assert(KernelEngine.StrategyUsesFullChReasmForTest(TcpStrategyId.ColexitNullGateInOrder), "ColexitNullGateInOrder must use full CH reasm");
+            Assert(KernelEngine.StrategyUsesFullChReasmForTest(TcpStrategyId.ColexitNullGateBadAck), "ColexitNullGateBadAck must use full CH reasm");
+            Assert(KernelEngine.StrategyUsesFullChReasmForTest(TcpStrategyId.ColexitDualWave), "ColexitDualWave must use full CH reasm");
+            Assert(KernelEngine.StrategyUsesFullChReasmForTest(TcpStrategyId.ColexitChronoWave), "ColexitChronoWave must use full CH reasm");
+
+            // (6) LocalAuthDns SeedRescuedHost hard TTL > 1h & CacheCountForTest / HasCacheKeyForTest
+            using (var dns = new LocalAuthDns())
+            {
+                long beforeSeed = DateTime.UtcNow.Ticks;
+                dns.SeedRescuedHost("www.instagram.com", new[] { IPAddress.Parse("157.240.205.174") }, 900);
+                Assert(dns.CacheCountForTest >= 1, "CacheCountForTest must be >= 1 after SeedRescuedHost");
+                Assert(dns.HasCacheKeyForTest("www.instagram.com", 1), "HasCacheKeyForTest must report seeded host");
+                Assert(dns.IsCacheEntryPinnedForTest("www.instagram.com", 1), "Seeded host must remain pinned");
+                FieldInfo cacheField = typeof(LocalAuthDns).GetField("_cache", BindingFlags.NonPublic | BindingFlags.Instance);
+                Assert(cacheField != null, "Expected _cache field on LocalAuthDns");
+                object cacheObj = cacheField.GetValue(dns);
+                MethodInfo tryGet = cacheObj.GetType().GetMethod("TryGetValue");
+                object[] tryArgs = new object[] { "www.instagram.com:1", null };
+                Assert(tryGet != null && (bool)tryGet.Invoke(cacheObj, tryArgs) && tryArgs[1] != null,
+                    "Seeded cache entry missing from _cache");
+                FieldInfo hardField = tryArgs[1].GetType().GetField("HardExpiresUtcTicks");
+                Assert(hardField != null, "Expected HardExpiresUtcTicks field on CacheEntry");
+                long hardExpTicks = (long)hardField.GetValue(tryArgs[1]);
+                Assert(hardExpTicks - beforeSeed > TimeSpan.FromHours(1).Ticks,
+                    "SeedRescuedHost hard TTL must be > 1h, got " + TimeSpan.FromTicks(hardExpTicks - beforeSeed).TotalMinutes.ToString("F1") + " min");
+            }
+        }
+
+        // 100. Colexit v19.3 QuadGate (BadSeq, RandAck, MainFilter clean, mid-video recovery, GGC QUIC)
+        private static void TestColexitV193QuadGateAndMidVideoRecovery()
+        {
+            uint cli = IpUtil.ParseIpv4Be("192.168.0.3");
+            uint srv = IpUtil.ParseIpv4Be("173.194.164.83");
+            byte pshAck = (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh);
+            uint baseSeq = 700000u;
+            uint baseAck = 1500000u;
+            uint origTsVal = 0x12345678u;
+            byte[] tsOpts = new byte[] { 1, 1, 8, 10, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0 };
+            byte[] pqCh = BuildPqClientHello("www.youtube.com");
+            byte[] realSid = new byte[32];
+            for (int i = 0; i < 32; i++) realSid[i] = (byte)(0xA0 + i);
+            Buffer.BlockCopy(realSid, 0, pqCh, 44, 32);
+
+            byte[] chTmpl = BuildIpv4Tcp(cli, srv, 56102, 443, baseSeq, baseAck, pshAck, 128, new byte[0], tsOpts);
+            ParsedPacket chTmplPkt;
+            Assert(ParsedPacket.TryParse(chTmpl, chTmpl.Length, out chTmplPkt), "v19.3 CH template parse failed");
+
+            // (1) DesyncBuilder.BuildQuadGateBadSeq: 10x 4B NullPrelude4 + 10x randomized Google CH echoing realSid at seq-10000,
+            //     valid ACK, valid TSval, IP.ID==0, valid IP/TCP checksums, clean 3-part reverse disorder (zero seqovl, byte 0 last)
+            var bsEms = DesyncBuilder.BuildQuadGateBadSeq(chTmpl, chTmpl.Length, chTmplPkt, pqCh, 0, pqCh.Length, 10, realSid);
+            Assert(bsEms.Count >= 23, "BuildQuadGateBadSeq must emit 20 decoys + >=3 real pieces, got " + bsEms.Count);
+            uint badSeq = unchecked(baseSeq - 10000u);
+            for (int i = 0; i < 10; i++)
+            {
+                ParsedPacket ep;
+                Assert(ParsedPacket.TryParse(bsEms[i].Data, bsEms[i].Length, out ep), "QuadGateBadSeq null parse failed #" + i);
+                Assert(VerifyIpv4HeaderChecksumValid(bsEms[i].Data, 0), "QuadGateBadSeq null IP csum invalid #" + i);
+                Assert(VerifyTcpChecksumValid(bsEms[i].Data, bsEms[i].Length), "QuadGateBadSeq null TCP csum invalid #" + i);
+                Assert(ep.Ttl == 128 && ep.IpId == 0 && ep.TcpSeq == badSeq && ep.TcpAck == baseAck,
+                    "QuadGateBadSeq null header mismatch #" + i);
+                Assert(ep.PayloadLen == 4 &&
+                    bsEms[i].Data[ep.PayloadOffset] == 0 && bsEms[i].Data[ep.PayloadOffset + 1] == 0 &&
+                    bsEms[i].Data[ep.PayloadOffset + 2] == 0 && bsEms[i].Data[ep.PayloadOffset + 3] == 0,
+                    "QuadGateBadSeq null payload must be 4x 0x00 at #" + i);
+                uint tsVal;
+                Assert(HasTcpTsVal(bsEms[i].Data, ep, out tsVal) && tsVal == origTsVal,
+                    "QuadGateBadSeq null must preserve valid TSval at #" + i);
+            }
+            string bsFirstHex = null;
+            bool bsFakesDiffer = false;
+            for (int i = 10; i < 20; i++)
+            {
+                ParsedPacket ep;
+                Assert(ParsedPacket.TryParse(bsEms[i].Data, bsEms[i].Length, out ep), "QuadGateBadSeq fake parse failed #" + i);
+                Assert(VerifyIpv4HeaderChecksumValid(bsEms[i].Data, 0), "QuadGateBadSeq fake IP csum invalid #" + i);
+                Assert(VerifyTcpChecksumValid(bsEms[i].Data, bsEms[i].Length), "QuadGateBadSeq fake TCP csum invalid #" + i);
+                Assert(ep.Ttl == 128 && ep.IpId == 0 && ep.TcpSeq == badSeq && ep.TcpAck == baseAck,
+                    "QuadGateBadSeq fake header mismatch #" + i);
+                uint tsVal;
+                Assert(HasTcpTsVal(bsEms[i].Data, ep, out tsVal) && tsVal == origTsVal,
+                    "QuadGateBadSeq fake must preserve valid TSval at #" + i);
+                string fkSni; int fkSo, fkSl, fkSido, fkSidl, fkTot; bool fkPq;
+                Assert(TlsAndQuicParser.TryParseTlsClientHello(bsEms[i].Data, ep.PayloadOffset, ep.PayloadLen,
+                        out fkSni, out fkSo, out fkSl, out fkSido, out fkSidl, out fkTot, out fkPq) &&
+                    fkSni == "www.google.com" && fkSidl == 32,
+                    "QuadGateBadSeq fake #" + i + " must be www.google.com TLS CH with 32B sid, got " + fkSni);
+                byte[] gotSid = new byte[32];
+                Buffer.BlockCopy(bsEms[i].Data, fkSido, gotSid, 0, 32);
+                Assert(BytesEqual(gotSid, realSid), "QuadGateBadSeq fake #" + i + " must echo realSid");
+                byte[] fkBytes = new byte[ep.PayloadLen];
+                Buffer.BlockCopy(bsEms[i].Data, ep.PayloadOffset, fkBytes, 0, ep.PayloadLen);
+                string hex = BitConverter.ToString(fkBytes);
+                if (bsFirstHex == null) bsFirstHex = hex;
+                else if (hex != bsFirstHex) bsFakesDiffer = true;
+            }
+            Assert(bsFakesDiffer, "BuildQuadGateBadSeq 10 Google fakes must be randomized");
+            byte[] bsReasm = new byte[pqCh.Length];
+            bool[] bsCovered = new bool[pqCh.Length];
+            uint bsLastRealSeq = 0;
+            for (int i = 20; i < bsEms.Count; i++)
+            {
+                ParsedPacket ep;
+                Assert(ParsedPacket.TryParse(bsEms[i].Data, bsEms[i].Length, out ep), "QuadGateBadSeq real parse failed #" + i);
+                Assert(VerifyIpv4HeaderChecksumValid(bsEms[i].Data, 0), "QuadGateBadSeq real IP csum invalid #" + i);
+                Assert(VerifyTcpChecksumValid(bsEms[i].Data, bsEms[i].Length), "QuadGateBadSeq real TCP csum invalid #" + i);
+                Assert(ep.Ttl == 128 && ep.IpId == 0 && ep.TcpAck == baseAck,
+                    "QuadGateBadSeq real header mismatch #" + i);
+                Assert(ep.PayloadLen > 0 && ep.PayloadLen <= DesyncBuilder.MaxNullGateChunk,
+                    "QuadGateBadSeq real chunk exceeds 1360B: " + ep.PayloadLen);
+                int rel = unchecked((int)(ep.TcpSeq - baseSeq));
+                Assert(rel >= 0 && rel + ep.PayloadLen <= pqCh.Length,
+                    "QuadGateBadSeq real #" + i + " must have zero seqovl (rel=" + rel + ", len=" + ep.PayloadLen + ")");
+                Buffer.BlockCopy(bsEms[i].Data, ep.PayloadOffset, bsReasm, rel, ep.PayloadLen);
+                for (int j = rel; j < rel + ep.PayloadLen; j++) bsCovered[j] = true;
+                if (i == 20) Assert(rel > 0, "QuadGateBadSeq must emit tail first");
+                bsLastRealSeq = ep.TcpSeq;
+            }
+            Assert(bsLastRealSeq == baseSeq, "QuadGateBadSeq must emit byte 0 segment LAST");
+            for (int i = 0; i < bsCovered.Length; i++)
+                Assert(bsCovered[i], "QuadGateBadSeq missing byte " + i);
+            Assert(BytesEqual(bsReasm, pqCh), "QuadGateBadSeq real reassembly mismatch");
+
+            // (2) DesyncBuilder.BuildQuadGateRandAck: 10x 4B NullPrelude4 + 10x randomized Google CH echoing realSid at ack-66000,
+            //     unchanged TSval moved to front (tsUp), distinct non-zero IP.IDs, valid IP/TCP checksums, clean 3-part reverse disorder
+            var raEms = DesyncBuilder.BuildQuadGateRandAck(chTmpl, chTmpl.Length, chTmplPkt, pqCh, 0, pqCh.Length, 10, realSid);
+            Assert(raEms.Count >= 23, "BuildQuadGateRandAck must emit 20 decoys + >=3 real pieces, got " + raEms.Count);
+            uint badAck = unchecked(baseAck - 66000u);
+            var raIds = new HashSet<ushort>();
+            for (int i = 0; i < 10; i++)
+            {
+                ParsedPacket ep;
+                Assert(ParsedPacket.TryParse(raEms[i].Data, raEms[i].Length, out ep), "QuadGateRandAck null parse failed #" + i);
+                Assert(VerifyIpv4HeaderChecksumValid(raEms[i].Data, 0), "QuadGateRandAck null IP csum invalid #" + i);
+                Assert(VerifyTcpChecksumValid(raEms[i].Data, raEms[i].Length), "QuadGateRandAck null TCP csum invalid #" + i);
+                Assert(ep.Ttl == 128 && ep.IpId != 0 && raIds.Add(ep.IpId) && ep.TcpSeq == baseSeq && ep.TcpAck == badAck,
+                    "QuadGateRandAck null header mismatch #" + i);
+                Assert(ep.PayloadLen == 4 &&
+                    raEms[i].Data[ep.PayloadOffset] == 0 && raEms[i].Data[ep.PayloadOffset + 1] == 0 &&
+                    raEms[i].Data[ep.PayloadOffset + 2] == 0 && raEms[i].Data[ep.PayloadOffset + 3] == 0,
+                    "QuadGateRandAck null payload must be 4x 0x00 at #" + i);
+                Assert(raEms[i].Data[ep.L4Offset + 20] == 8 && raEms[i].Data[ep.L4Offset + 21] == 10,
+                    "QuadGateRandAck null must move TS option to front (tsUp) at #" + i);
+                uint tsVal;
+                Assert(HasTcpTsVal(raEms[i].Data, ep, out tsVal) && tsVal == origTsVal,
+                    "QuadGateRandAck null must keep TSval unchanged (no PAWS shift) at #" + i);
+            }
+            string raFirstHex = null;
+            bool raFakesDiffer = false;
+            for (int i = 10; i < 20; i++)
+            {
+                ParsedPacket ep;
+                Assert(ParsedPacket.TryParse(raEms[i].Data, raEms[i].Length, out ep), "QuadGateRandAck fake parse failed #" + i);
+                Assert(VerifyIpv4HeaderChecksumValid(raEms[i].Data, 0), "QuadGateRandAck fake IP csum invalid #" + i);
+                Assert(VerifyTcpChecksumValid(raEms[i].Data, raEms[i].Length), "QuadGateRandAck fake TCP csum invalid #" + i);
+                Assert(ep.Ttl == 128 && ep.IpId != 0 && raIds.Add(ep.IpId) && ep.TcpSeq == baseSeq && ep.TcpAck == badAck,
+                    "QuadGateRandAck fake header mismatch #" + i);
+                Assert(raEms[i].Data[ep.L4Offset + 20] == 8 && raEms[i].Data[ep.L4Offset + 21] == 10,
+                    "QuadGateRandAck fake must move TS option to front (tsUp) at #" + i);
+                uint tsVal;
+                Assert(HasTcpTsVal(raEms[i].Data, ep, out tsVal) && tsVal == origTsVal,
+                    "QuadGateRandAck fake must keep TSval unchanged (no PAWS shift) at #" + i);
+                string fkSni; int fkSo, fkSl, fkSido, fkSidl, fkTot; bool fkPq;
+                Assert(TlsAndQuicParser.TryParseTlsClientHello(raEms[i].Data, ep.PayloadOffset, ep.PayloadLen,
+                        out fkSni, out fkSo, out fkSl, out fkSido, out fkSidl, out fkTot, out fkPq) &&
+                    fkSni == "www.google.com" && fkSidl == 32,
+                    "QuadGateRandAck fake #" + i + " must be www.google.com TLS CH with 32B sid, got " + fkSni);
+                byte[] gotSid = new byte[32];
+                Buffer.BlockCopy(raEms[i].Data, fkSido, gotSid, 0, 32);
+                Assert(BytesEqual(gotSid, realSid), "QuadGateRandAck fake #" + i + " must echo realSid");
+                byte[] fkBytes = new byte[ep.PayloadLen];
+                Buffer.BlockCopy(raEms[i].Data, ep.PayloadOffset, fkBytes, 0, ep.PayloadLen);
+                string hex = BitConverter.ToString(fkBytes);
+                if (raFirstHex == null) raFirstHex = hex;
+                else if (hex != raFirstHex) raFakesDiffer = true;
+            }
+            Assert(raFakesDiffer, "BuildQuadGateRandAck 10 Google fakes must be randomized");
+            byte[] raReasm = new byte[pqCh.Length];
+            bool[] raCovered = new bool[pqCh.Length];
+            uint raLastRealSeq = 0;
+            for (int i = 20; i < raEms.Count; i++)
+            {
+                ParsedPacket ep;
+                Assert(ParsedPacket.TryParse(raEms[i].Data, raEms[i].Length, out ep), "QuadGateRandAck real parse failed #" + i);
+                Assert(VerifyIpv4HeaderChecksumValid(raEms[i].Data, 0), "QuadGateRandAck real IP csum invalid #" + i);
+                Assert(VerifyTcpChecksumValid(raEms[i].Data, raEms[i].Length), "QuadGateRandAck real TCP csum invalid #" + i);
+                Assert(ep.Ttl == 128 && ep.IpId != 0 && raIds.Add(ep.IpId) && ep.TcpAck == baseAck,
+                    "QuadGateRandAck real header mismatch #" + i);
+                Assert(ep.PayloadLen > 0 && ep.PayloadLen <= DesyncBuilder.MaxNullGateChunk,
+                    "QuadGateRandAck real chunk exceeds 1360B: " + ep.PayloadLen);
+                int rel = unchecked((int)(ep.TcpSeq - baseSeq));
+                Assert(rel >= 0 && rel + ep.PayloadLen <= pqCh.Length,
+                    "QuadGateRandAck real #" + i + " must have zero seqovl (rel=" + rel + ", len=" + ep.PayloadLen + ")");
+                Buffer.BlockCopy(raEms[i].Data, ep.PayloadOffset, raReasm, rel, ep.PayloadLen);
+                for (int j = rel; j < rel + ep.PayloadLen; j++) raCovered[j] = true;
+                if (i == 20) Assert(rel > 0, "QuadGateRandAck must emit tail first");
+                raLastRealSeq = ep.TcpSeq;
+            }
+            Assert(raLastRealSeq == baseSeq, "QuadGateRandAck must emit byte 0 segment LAST");
+            for (int i = 0; i < raCovered.Length; i++)
+                Assert(raCovered[i], "QuadGateRandAck missing byte " + i);
+            Assert(BytesEqual(raReasm, pqCh), "QuadGateRandAck real reassembly mismatch");
+
+            // (3) KernelEngine.MainFilter compiles and REJECTS outbound ip.TTL == 120 0x17 0x03 0x03 (zero post-handshake overhead)
+            AssertFilterCompiles(KernelEngine.MainFilter, "MainFilter_v193");
+            byte[] appPayload = BuildSyntheticTlsRecord(0x17, 200);
+            var aOut = new WinDivertAddress { Outbound = true };
+            byte[] appTtl120 = BuildIpv4Tcp(cli, srv, 56104, 443, baseSeq, baseAck, pshAck, 120, appPayload, tsOpts);
+            byte[] appTtl128 = BuildIpv4Tcp(cli, srv, 56105, 443, baseSeq, baseAck, pshAck, 128, appPayload, tsOpts);
+            Assert(!WinDivertNative.WinDivertHelperEvalFilter(KernelEngine.MainFilter, appTtl120, (uint)appTtl120.Length, ref aOut),
+                "MainFilter must REJECT outbound ip.TTL==120 0x17 0x03 0x03 packet (zero post-handshake overhead)");
+            Assert(!WinDivertNative.WinDivertHelperEvalFilter(KernelEngine.MainFilter, appTtl128, (uint)appTtl128.Length, ref aOut),
+                "MainFilter must reject outbound ip.TTL==128 0x17 0x03 0x03 packet");
+
+            // (4) GgcPhantomRacer v19.3: Strike-1 soft TTL penalty, FlowProven mid-video recovery, paused-tab safety, onClientSilentAbort after Cert+Fin
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint strikeIp = IpUtil.ParseIpv4Be("173.194.164.95");
+                racer.RecordWinningRecipeForTest(strikeIp, 120, 48);
+                racer.OnPostStallCandidate(strikeIp, 443, 120);
+                Assert(racer.IsTtlPenalized(strikeIp, 120, DateTime.UtcNow.Ticks),
+                    "Strike-1 OnPostStallCandidate must immediately soft-penalize stalledTtl");
+                short rt; long rr;
+                Assert(racer.TryGetRecipeForTest(strikeIp, out rt, out rr) && rt == 120,
+                    "Strike-1 OnPostStallCandidate must preserve cached WinningRecipe");
+                var lPool = new TcpListener(IPAddress.Loopback, 0);
+                lPool.Start();
+                try
+                {
+                    int lp = ((IPEndPoint)lPool.LocalEndpoint).Port;
+                    using (var wPen = new TcpClient())
+                    using (var wOk = new TcpClient())
+                    {
+                        var a1 = lPool.AcceptTcpClientAsync();
+                        wPen.Connect(IPAddress.Loopback, lp);
+                        var s1 = a1.Result;
+                        var a2 = lPool.AcceptTcpClientAsync();
+                        wOk.Connect(IPAddress.Loopback, lp);
+                        var s2 = a2.Result;
+                        using (s1)
+                        using (s2)
+                        {
+                            racer.SeedWarmSocketForTest(strikeIp, 443, wOk.Client, 119, 50);
+                            racer.SeedWarmSocketForTest(strikeIp, 443, wPen.Client, 120, 48);
+                            Socket outSock; long outRtt;
+                            Assert(racer.TryCheckoutWarmForTest(strikeIp, 443, 120, out outSock, out outRtt) &&
+                                   ReferenceEquals(outSock, wOk.Client),
+                                "TryCheckoutWarmSocket must skip/close penalized 120 socket and return unpenalized 119 socket");
+                        }
+                    }
+                }
+                finally { lPool.Stop(); }
+            }
+
+            int prevIdleMs = GgcPhantomRacer.IdleExternalBlackholeIdleMsForTest;
+            int prevAbortMs = GgcPhantomRacer.IdleExternalBlackholeAbortMsForTest;
+            int prevEvictMs = GgcPhantomRacer.ClientSilentAbortEvictMsForTest;
+            try
+            {
+                GgcPhantomRacer.IdleExternalBlackholeIdleMsForTest = 100;
+                GgcPhantomRacer.IdleExternalBlackholeAbortMsForTest = 250;
+
+                // FlowProven mid-video recovery: 20000B server data -> 200ms idle -> 2x 400B client writes -> reset
+                using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+                {
+                    RunV191SpliceCase(racer, 1200, false, true, 80, 0, 0, 0, false, (cPeer, sPeer, spliceTask) =>
+                    {
+                        byte[] srvData = new byte[20000];
+                        sPeer.Client.Send(srvData);
+                        byte[] rx = new byte[16384];
+                        cPeer.Client.ReceiveTimeout = 1500;
+                        int got = 0;
+                        while (got < srvData.Length) got += cPeer.Client.Receive(rx);
+                        Thread.Sleep(200);
+                        cPeer.Client.Send(new byte[400]);
+                        Thread.Sleep(20);
+                        cPeer.Client.Send(new byte[400]);
+                        cPeer.Client.ReceiveTimeout = 2000;
+                        bool resetSeen = false;
+                        try
+                        {
+                            if (cPeer.Client.Receive(rx) == 0) resetSeen = true;
+                        }
+                        catch (SocketException) { resetSeen = true; }
+                        Assert(resetSeen, "FlowProven mid-video blackhole after 2x400B client writes must reset");
+                        Assert(spliceTask.Wait(2000), "Mid-video recovery splice task did not exit");
+                        Assert(racer.StalledPostResets == 1,
+                            "Expected StalledPostResets==1 on FlowProven mid-video blackhole, got " + racer.StalledPostResets);
+                    });
+                }
+
+                // Paused-tab safety: FlowProven idle with NO new client write (>=700B) must NOT reset
+                using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+                {
+                    RunV191SpliceCase(racer, 1200, false, true, 80, 0, 0, 0, false, (cPeer, sPeer, spliceTask) =>
+                    {
+                        byte[] srvData = new byte[20000];
+                        sPeer.Client.Send(srvData);
+                        byte[] rx = new byte[16384];
+                        cPeer.Client.ReceiveTimeout = 1500;
+                        int got = 0;
+                        while (got < srvData.Length) got += cPeer.Client.Receive(rx);
+                        Thread.Sleep(500);
+                        Assert(racer.StalledPostResets == 0 && racer.StalledResets == 0,
+                            "Paused-tab FlowProven idle with no new client write must NOT reset");
+                        cPeer.Close();
+                        sPeer.Close();
+                        Assert(spliceTask.Wait(1500), "Paused-tab safety splice task did not exit");
+                    });
+                }
+
+                // onClientSilentAbort after 3.8KB TLS 1.3 Cert+Finished
+                GgcPhantomRacer.ClientSilentAbortEvictMsForTest = 120;
+                using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+                {
+                    bool postStallFired = false;
+                    var lCli = new TcpListener(IPAddress.Loopback, 0);
+                    var lSrv = new TcpListener(IPAddress.Loopback, 0);
+                    lCli.Start(); lSrv.Start();
+                    try
+                    {
+                        int cp = ((IPEndPoint)lCli.LocalEndpoint).Port;
+                        int sp = ((IPEndPoint)lSrv.LocalEndpoint).Port;
+                        using (var cPeer = new TcpClient())
+                        using (var sPeer = new TcpClient())
+                        {
+                            var ac = lCli.AcceptTcpClientAsync();
+                            var asrv = lSrv.AcceptTcpClientAsync();
+                            cPeer.NoDelay = true; sPeer.NoDelay = true;
+                            cPeer.Connect(IPAddress.Loopback, cp);
+                            sPeer.Connect(IPAddress.Loopback, sp);
+                            using (var cSide = ac.Result)
+                            using (var sSide = asrv.Result)
+                            using (var cts = new CancellationTokenSource(4000))
+                            {
+                                byte[] initSh = BuildSyntheticTlsRecord(0x16, 1200);
+                                Task splice = racer.SpliceBidirectionalAsync(
+                                    cSide.Client, sSide.Client, initSh.Length, true, true, 80, cts.Token,
+                                    0, 0, 0, initSh, 0, 0,
+                                    () => { },
+                                    () => { postStallFired = true; });
+                                byte[] certFin = BuildSyntheticTlsRecord(0x16, 3800);
+                                sPeer.Client.Send(certFin);
+                                byte[] rx = new byte[8192];
+                                cPeer.Client.ReceiveTimeout = 1500;
+                                int gotCert = 0;
+                                while (gotCert < certFin.Length) gotCert += cPeer.Client.Receive(rx);
+                                cPeer.Client.Send(new byte[1600]);
+                                Thread.Sleep(GgcPhantomRacer.ClientSilentAbortEvictMsForTest + 100);
+                                cPeer.Close();
+                                sPeer.Close();
+                                Assert(splice.Wait(1500), "onClientSilentAbort Cert+Fin splice task did not exit");
+                                Assert(postStallFired,
+                                    "onClientSilentAbort after 3.8KB TLS 1.3 Cert+Finished must fire onPostStall");
+                            }
+                        }
+                    }
+                    finally { lCli.Stop(); lSrv.Stop(); }
+                }
+            }
+            finally
+            {
+                GgcPhantomRacer.IdleExternalBlackholeIdleMsForTest = prevIdleMs;
+                GgcPhantomRacer.IdleExternalBlackholeAbortMsForTest = prevAbortMs;
+                GgcPhantomRacer.ClientSilentAbortEvictMsForTest = prevEvictMs;
+            }
+
+            // (7) KernelEngine ShouldRejectGgcQuic & HandleOutboundQuicForTest with EnableQuicDesync = false
+            var cfgNoQuic = new NetPulseConfig { EnableQuicDesync = false };
+            using (var ke = new KernelEngine(cfgNoQuic, new StrategyBandit(), new LocalAuthDns()))
+            {
+                uint ggcIp = IpUtil.ParseIpv4Be("74.125.104.200");
+                byte[] quicPkt = BuildIpv4Udp(cli, ggcIp, 56106, 443, 128, new byte[1200]);
+                ParsedPacket qp;
+                Assert(ParsedPacket.TryParse(quicPkt, quicPkt.Length, out qp), "v19.2 GGC QUIC packet parse failed");
+                Assert(ke.ShouldRejectGgcQuic(qp), "ShouldRejectGgcQuic must return true for external GGC IP");
+                var qa = new WinDivertAddress { Outbound = true };
+                Assert(ke.HandleOutboundQuicForTest(IntPtr.Zero, quicPkt, quicPkt.Length, qp, ref qa),
+                    "HandleOutboundQuicForTest must reject GGC QUIC even when EnableQuicDesync is false");
+            }
+
+            // (8) v19.4 HyperGate zero-alloc batch builders parity & checksum checks
+            byte[] bBuf = new byte[32768];
+            var bAddrs = new WinDivertAddress[32];
+            var bBaseAddr = new WinDivertAddress { Outbound = true };
+            int bTotal;
+
+            // (8a) BuildNullGateBatch: IPv4+TS (inOrder=false/true), IPv4-noTS, IPv6+TS
+            byte[] ngNoTs = BuildIpv4Tcp(cli, srv, 56201, 443, baseSeq, baseAck, pshAck, 128, new byte[0], null);
+            ParsedPacket ngNoTsPkt;
+            Assert(ParsedPacket.TryParse(ngNoTs, ngNoTs.Length, out ngNoTsPkt), "v19.4 NullGate noTS parse failed");
+            byte[] ngV6Ts = BuildIpv6TcpWithOpts(56202, 443, baseSeq, baseAck, pshAck, new byte[0], tsOpts);
+            ParsedPacket ngV6TsPkt;
+            Assert(ParsedPacket.TryParse(ngV6Ts, ngV6Ts.Length, out ngV6TsPkt), "v19.4 NullGate v6TS parse failed");
+            byte[][] ngTmpls = { chTmpl, chTmpl, ngNoTs, ngV6Ts };
+            ParsedPacket[] ngPkts = { chTmplPkt, chTmplPkt, ngNoTsPkt, ngV6TsPkt };
+            bool[] ngInOrd = { false, true, false, false };
+            bool[] ngIsV6 = { false, false, false, true };
+            bool[] ngHasTs = { true, true, false, true };
+            for (int c = 0; c < ngTmpls.Length; c++)
+            {
+                int cnt = DesyncBuilder.BuildNullGateBatch(
+                    ngTmpls[c], ngTmpls[c].Length, ngPkts[c], pqCh, 0, pqCh.Length,
+                    ngInOrd[c], true, 6, "www.google.com", bBuf, bAddrs, ref bBaseAddr, out bTotal);
+                Assert(cnt >= 14 && bTotal > 0, "BuildNullGateBatch case " + c + " invalid count=" + cnt);
+                int off = 0, nulls = 0, anchors = 0;
+                ushort prevId = 0;
+                uint expBadAck = ngHasTs[c] ? unchecked(baseAck - 66000u) : unchecked(baseAck + DesyncBuilder.BadAckDelta);
+                byte[] reasm = new byte[pqCh.Length];
+                bool[] have = new bool[pqCh.Length];
+                for (int i = 0; i < cnt; i++)
+                {
+                    int pktLen = ngIsV6[c] ? (40 + IpUtil.ToUInt16Be(bBuf, off + 4)) : IpUtil.ToUInt16Be(bBuf, off + 2);
+                    byte[] slice = new byte[pktLen];
+                    Buffer.BlockCopy(bBuf, off, slice, 0, pktLen);
+                    ParsedPacket ep;
+                    Assert(ParsedPacket.TryParse(slice, slice.Length, out ep), "NullGateBatch parse failed c=" + c + " i=" + i);
+                    if (!ngIsV6[c])
+                    {
+                        Assert(VerifyIpv4HeaderChecksumValid(slice, 0) && VerifyTcpChecksumValidSlice(slice, 0, slice.Length),
+                            "NullGateBatch IPv4 checksum invalid c=" + c + " i=" + i);
+                        Assert(ep.IpId != 0 && (i == 0 || ep.IpId != prevId), "NullGateBatch IP.ID invalid c=" + c + " i=" + i);
+                        prevId = ep.IpId;
+                    }
+                    else
+                    {
+                        Assert(VerifyIpv6TcpChecksumValid(slice, slice.Length), "NullGateBatch IPv6 checksum invalid c=" + c + " i=" + i);
+                    }
+                    if (ep.TcpAck == expBadAck)
+                    {
+                        if (ep.PayloadLen == 4) nulls++;
+                        else if (ep.PayloadLen == 681) anchors++;
+                    }
+                    else
+                    {
+                        int rel = unchecked((int)(ep.TcpSeq - baseSeq));
+                        for (int k = 0; k < ep.PayloadLen; k++)
+                        {
+                            int pos = rel + k;
+                            if (pos < 0) continue;
+                            Assert(pos < pqCh.Length, "NullGateBatch overflow pos=" + pos);
+                            have[pos] = true; reasm[pos] = slice[ep.PayloadOffset + k];
+                        }
+                    }
+                    off += pktLen;
+                }
+                Assert(off == bTotal && nulls == 6 && anchors == 6 && BytesEqual(reasm, pqCh),
+                    "NullGateBatch parity mismatch c=" + c + " nulls=" + nulls + " anchors=" + anchors);
+            }
+
+            // (8b) BuildQuadGateBadSeqBatch
+            int bsCnt = DesyncBuilder.BuildQuadGateBadSeqBatch(
+                chTmpl, chTmpl.Length, chTmplPkt, pqCh, 0, pqCh.Length, 10, pqCh, 44, 32,
+                bBuf, bAddrs, ref bBaseAddr, out bTotal);
+            Assert(bsCnt >= 23 && bTotal > 0, "BuildQuadGateBadSeqBatch expected >=23 packets, got " + bsCnt);
+            {
+                int off = 0;
+                string firstHex = null; bool differs = false;
+                byte[] reasm = new byte[pqCh.Length];
+                bool[] have = new bool[pqCh.Length];
+                uint lastRealSeq = 0;
+                for (int i = 0; i < bsCnt; i++)
+                {
+                    int pktLen = IpUtil.ToUInt16Be(bBuf, off + 2);
+                    byte[] slice = new byte[pktLen];
+                    Buffer.BlockCopy(bBuf, off, slice, 0, pktLen);
+                    ParsedPacket ep;
+                    Assert(ParsedPacket.TryParse(slice, slice.Length, out ep), "QuadGateBadSeqBatch parse failed i=" + i);
+                    Assert(VerifyIpv4HeaderChecksumValid(slice, 0) && VerifyTcpChecksumValidSlice(slice, 0, slice.Length),
+                        "QuadGateBadSeqBatch checksum invalid i=" + i);
+                    Assert(ep.IpId == 0 && ep.TcpAck == baseAck, "QuadGateBadSeqBatch hdr mismatch i=" + i);
+                    if (i < 10)
+                    {
+                        Assert(ep.TcpSeq == badSeq && ep.PayloadLen == 4, "QuadGateBadSeqBatch null mismatch i=" + i);
+                    }
+                    else if (i < 20)
+                    {
+                        string fkSni; int fkSo = 0, fkSl = 0, fkSido = 0, fkSidl = 0, fkTot = 0; bool fkPq;
+                        Assert(ep.TcpSeq == badSeq &&
+                               TlsAndQuicParser.TryParseTlsClientHello(slice, ep.PayloadOffset, ep.PayloadLen,
+                                   out fkSni, out fkSo, out fkSl, out fkSido, out fkSidl, out fkTot, out fkPq) &&
+                               fkSni == "www.google.com" && fkSidl == 32,
+                            "QuadGateBadSeqBatch fake invalid i=" + i);
+                        byte[] gotSid = new byte[32];
+                        Buffer.BlockCopy(slice, fkSido, gotSid, 0, 32);
+                        Assert(BytesEqual(gotSid, realSid), "QuadGateBadSeqBatch fake realSid mismatch i=" + i);
+                        string hx = BitConverter.ToString(slice, ep.PayloadOffset, ep.PayloadLen);
+                        if (firstHex == null) firstHex = hx; else if (hx != firstHex) differs = true;
+                    }
+                    else
+                    {
+                        int rel = unchecked((int)(ep.TcpSeq - baseSeq));
+                        Assert(rel >= 0 && rel + ep.PayloadLen <= pqCh.Length, "QuadGateBadSeqBatch zero-seqovl failed i=" + i);
+                        for (int k = 0; k < ep.PayloadLen; k++) { have[rel + k] = true; reasm[rel + k] = slice[ep.PayloadOffset + k]; }
+                        lastRealSeq = ep.TcpSeq;
+                    }
+                    off += pktLen;
+                }
+                Assert(off == bTotal && differs && lastRealSeq == baseSeq && BytesEqual(reasm, pqCh),
+                    "BuildQuadGateBadSeqBatch parity failed");
+            }
+
+            // (8c) BuildQuadGateRandAckBatch
+            int raCnt = DesyncBuilder.BuildQuadGateRandAckBatch(
+                chTmpl, chTmpl.Length, chTmplPkt, pqCh, 0, pqCh.Length, 10, pqCh, 44, 32,
+                bBuf, bAddrs, ref bBaseAddr, out bTotal);
+            Assert(raCnt >= 23 && bTotal > 0, "BuildQuadGateRandAckBatch expected >=23 packets, got " + raCnt);
+            {
+                int off = 0;
+                var seenIds = new HashSet<ushort>();
+                string firstHex = null; bool differs = false;
+                byte[] reasm = new byte[pqCh.Length];
+                uint lastRealSeq = 0;
+                for (int i = 0; i < raCnt; i++)
+                {
+                    int pktLen = IpUtil.ToUInt16Be(bBuf, off + 2);
+                    byte[] slice = new byte[pktLen];
+                    Buffer.BlockCopy(bBuf, off, slice, 0, pktLen);
+                    ParsedPacket ep;
+                    Assert(ParsedPacket.TryParse(slice, slice.Length, out ep), "QuadGateRandAckBatch parse failed i=" + i);
+                    Assert(VerifyIpv4HeaderChecksumValid(slice, 0) && VerifyTcpChecksumValidSlice(slice, 0, slice.Length),
+                        "QuadGateRandAckBatch checksum invalid i=" + i);
+                    Assert(ep.IpId != 0 && seenIds.Add(ep.IpId), "QuadGateRandAckBatch IP.ID must be unique non-zero i=" + i);
+                    if (i < 20)
+                    {
+                        Assert(ep.TcpSeq == baseSeq && ep.TcpAck == badAck && slice[ep.L4Offset + 20] == 8 && slice[ep.L4Offset + 21] == 10,
+                            "QuadGateRandAckBatch decoy hdr/tsUp mismatch i=" + i);
+                        uint tsVal;
+                        Assert(HasTcpTsVal(slice, ep, out tsVal) && tsVal == origTsVal,
+                            "QuadGateRandAckBatch must keep TSval unchanged i=" + i);
+                        if (i >= 10)
+                        {
+                            string fkSni; int fkSo = 0, fkSl = 0, fkSido = 0, fkSidl = 0, fkTot = 0; bool fkPq;
+                            Assert(TlsAndQuicParser.TryParseTlsClientHello(slice, ep.PayloadOffset, ep.PayloadLen,
+                                       out fkSni, out fkSo, out fkSl, out fkSido, out fkSidl, out fkTot, out fkPq) &&
+                                   fkSni == "www.google.com" && fkSidl == 32,
+                                "QuadGateRandAckBatch fake invalid i=" + i);
+                            byte[] gotSid = new byte[32];
+                            Buffer.BlockCopy(slice, fkSido, gotSid, 0, 32);
+                            Assert(BytesEqual(gotSid, realSid), "QuadGateRandAckBatch fake realSid mismatch i=" + i);
+                            string hx = BitConverter.ToString(slice, ep.PayloadOffset, ep.PayloadLen);
+                            if (firstHex == null) firstHex = hx; else if (hx != firstHex) differs = true;
+                        }
+                    }
+                    else
+                    {
+                        int rel = unchecked((int)(ep.TcpSeq - baseSeq));
+                        Assert(rel >= 0 && rel + ep.PayloadLen <= pqCh.Length, "QuadGateRandAckBatch zero-seqovl failed i=" + i);
+                        Buffer.BlockCopy(slice, ep.PayloadOffset, reasm, rel, ep.PayloadLen);
+                        lastRealSeq = ep.TcpSeq;
+                    }
+                    off += pktLen;
+                }
+                Assert(off == bTotal && differs && lastRealSeq == baseSeq && BytesEqual(reasm, pqCh),
+                    "BuildQuadGateRandAckBatch parity failed");
+            }
+
+            // (8d) BuildQuicMirageWaveV2Batch
+            byte[] quicLadder = KernelEngine.BuildLowTtlQuicLadder(11, 14);
+            byte[] qBase194 = BuildIpv4Udp(cli, IpUtil.ParseIpv4Be("74.125.104.200"), 56203, 443, 128, DecoyRings.BuildQuicV1InitialZeroScid("rr3---sn-ixh7rn76.googlevideo.com"));
+            ParsedPacket qBase194Pkt;
+            Assert(ParsedPacket.TryParse(qBase194, qBase194.Length, out qBase194Pkt), "v19.4 QUIC base parse failed");
+            int qCnt = DesyncBuilder.BuildQuicMirageWaveV2Batch(
+                qBase194, qBase194.Length, qBase194Pkt, quicLadder, quicLadder.Length,
+                bBuf, bAddrs, ref bBaseAddr, out bTotal);
+            Assert(qCnt == quicLadder.Length && bTotal == qCnt * 1228,
+                "BuildQuicMirageWaveV2Batch expected " + quicLadder.Length + "x1228B, got " + qCnt + " total=" + bTotal);
+            for (int i = 0; i < qCnt; i++)
+            {
+                int off = i * 1228;
+                byte[] slice = new byte[1228];
+                Buffer.BlockCopy(bBuf, off, slice, 0, 1228);
+                ParsedPacket ep;
+                Assert(ParsedPacket.TryParse(slice, slice.Length, out ep), "QuicMirageWaveV2Batch parse failed i=" + i);
+                Assert(ep.Ttl == quicLadder[i] && ep.IpId != 0 &&
+                       VerifyIpv4HeaderChecksumValid(slice, 0) && VerifyUdpChecksumValid(slice, ep),
+                    "QuicMirageWaveV2Batch TTL/checksum mismatch i=" + i);
+                byte[] dc, sc; uint ver;
+                Assert(TlsAndQuicParser.TryExtractQuicDcid(slice, ep.PayloadOffset, ep.PayloadLen, out dc, out sc, out ver) &&
+                       BytesEqual(sc, DecoyRings.QuicDecoyMagicScid),
+                    "QuicMirageWaveV2Batch Magic SCID mismatch i=" + i);
+            }
+
+            // (8e) TryWriteIcmpPortUnreachableReply byte-for-byte parity with BuildIcmpPortUnreachableReply
+            byte[] icmpAlloc = DesyncBuilder.BuildIcmpPortUnreachableReply(qBase194, qBase194.Length, qBase194Pkt);
+            byte[] icmpBuf = new byte[256];
+            int icmpLen;
+            Assert(DesyncBuilder.TryWriteIcmpPortUnreachableReply(qBase194, qBase194.Length, qBase194Pkt, icmpBuf, out icmpLen),
+                "TryWriteIcmpPortUnreachableReply failed");
+            Assert(icmpAlloc != null && icmpLen == icmpAlloc.Length, "ICMP length mismatch");
+            byte[] icmpSlice = new byte[icmpLen];
+            Buffer.BlockCopy(icmpBuf, 0, icmpSlice, 0, icmpLen);
+            Assert(BytesEqual(icmpSlice, icmpAlloc), "TryWriteIcmpPortUnreachableReply must match BuildIcmpPortUnreachableReply byte-for-byte");
+
+            // (8f) v19.4.1 WinPulse (overrideTcpWindow=1 + multiSniCut=true) + even 664B max.ru seqovl parity & checksums
+            byte[] ggcPqCh = BuildPqClientHello("rr3---sn-ixh7rn76.googlevideo.com");
+            byte[] wpTmpl = BuildIpv4Tcp(cli, IpUtil.ParseIpv4Be("74.125.104.200"), 56204, 443, baseSeq, baseAck, pshAck, 128, new byte[0], tsOpts);
+            IpUtil.WriteUInt16Be(wpTmpl, 34, 255);
+            Checksums.UpdateIpAndTransportChecksums(wpTmpl, wpTmpl.Length, false, 20, 6, 20, wpTmpl.Length - 20);
+            ParsedPacket wpTmplPkt;
+            Assert(ParsedPacket.TryParse(wpTmpl, wpTmpl.Length, out wpTmplPkt) && wpTmplPkt.TcpWindow == 255,
+                "WinPulse template parse/window failed");
+
+            int wpBatchCnt = DesyncBuilder.BuildNullGateBatch(
+                wpTmpl, wpTmpl.Length, wpTmplPkt, ggcPqCh, 0, ggcPqCh.Length,
+                true, true, 8, "www.google.com", bBuf, bAddrs, ref bBaseAddr, out bTotal,
+                overrideTcpWindow: 1, multiSniCut: true);
+            var wpList = DesyncBuilder.BuildNullGate(
+                wpTmpl, wpTmpl.Length, wpTmplPkt, ggcPqCh, 0, ggcPqCh.Length,
+                true, true, 8, "www.google.com",
+                overrideTcpWindow: 1, multiSniCut: true);
+            Assert(wpBatchCnt == wpList.Count && wpBatchCnt >= 21,
+                "WinPulse batch/list count mismatch: batch=" + wpBatchCnt + " list=" + wpList.Count);
+            byte[] wpReasm = new byte[ggcPqCh.Length];
+            bool[] wpHave = new bool[ggcPqCh.Length];
+            int wpOff = 0, wpDecoys = 0, wpRealSegs = 0;
+            for (int i = 0; i < wpBatchCnt; i++)
+            {
+                int pktLen = IpUtil.ToUInt16Be(bBuf, wpOff + 2);
+                byte[] slice = new byte[pktLen];
+                Buffer.BlockCopy(bBuf, wpOff, slice, 0, pktLen);
+                Assert(pktLen == wpList[i].Length && BytesEqual(slice, wpList[i].Data),
+                    "WinPulse batch vs list mismatch at i=" + i);
+                ParsedPacket ep;
+                Assert(ParsedPacket.TryParse(slice, slice.Length, out ep), "WinPulse parse failed i=" + i);
+                Assert(VerifyIpv4HeaderChecksumValid(slice, 0) && VerifyTcpChecksumValidSlice(slice, 0, slice.Length),
+                    "WinPulse checksum invalid i=" + i);
+                if (i < 16)
+                {
+                    Assert(ep.TcpWindow != 1 && ep.TcpWindow == 255, "WinPulse decoy must preserve original window at i=" + i);
+                    wpDecoys++;
+                }
+                else
+                {
+                    Assert(ep.TcpWindow == 1, "WinPulse real segment must advertise window=1 at i=" + i);
+                    string segAscii = Encoding.ASCII.GetString(slice, ep.PayloadOffset, ep.PayloadLen);
+                    Assert(segAscii.IndexOf("oglevideo", StringComparison.OrdinalIgnoreCase) < 0 &&
+                           segAscii.IndexOf("googlevideo", StringComparison.OrdinalIgnoreCase) < 0,
+                        "WinPulse multi-SNI shred left googlevideo/oglevideo intact at i=" + i);
+                    int rel = unchecked((int)(ep.TcpSeq - baseSeq));
+                    for (int k = 0; k < ep.PayloadLen; k++)
+                    {
+                        int pos = rel + k;
+                        if (pos < 0) continue;
+                        wpHave[pos] = true; wpReasm[pos] = slice[ep.PayloadOffset + k];
+                    }
+                    wpRealSegs++;
+                }
+                wpOff += pktLen;
+            }
+            for (int i = 0; i < wpHave.Length; i++) Assert(wpHave[i], "WinPulse missing byte " + i);
+            Assert(wpOff == bTotal && wpDecoys == 16 && wpRealSegs >= 5 && BytesEqual(wpReasm, ggcPqCh),
+                "WinPulse reassembly/counts invalid: decoys=" + wpDecoys + " real=" + wpRealSegs);
+
+            // Even 664B max.ru seqovl -> odd 665B p1SeqOvl checksum check
+            int maxCnt = DesyncBuilder.BuildNullGateBatch(
+                wpTmpl, wpTmpl.Length, wpTmplPkt, ggcPqCh, 0, ggcPqCh.Length,
+                true, true, 6, "max.ru", bBuf, bAddrs, ref bBaseAddr, out bTotal);
+            Assert(maxCnt >= 15 && bTotal > 0, "max.ru NullGateBatch invalid count=" + maxCnt);
+            int maxOff = 0;
+            for (int i = 0; i < maxCnt; i++)
+            {
+                int pktLen = IpUtil.ToUInt16Be(bBuf, maxOff + 2);
+                Assert(VerifyIpv4HeaderChecksumValid(bBuf, maxOff) && VerifyTcpChecksumValidSlice(bBuf, maxOff, pktLen),
+                    "max.ru NullGateBatch checksum invalid at i=" + i);
+                maxOff += pktLen;
+            }
+            Assert(maxOff == bTotal, "max.ru NullGateBatch totalBytes mismatch");
+
+            // (8g) v19.4.1 Fast domain classifiers + RFC 1624 QuadGate BadSeq/RandAck checksum validity
+            string[] vpnPositive =
+            {
+                "us.geohide.ru", "API.URBAN-VPN.COM", "node.urbanvpn.io", "edge.bunnyvpn.net",
+                "cdn.bunny-vpn.com", "api.clause.su", "go.1vpn.org", "proxy.browsec.com",
+                "my.veepn.com", "dl.planetvpn.ru", "a.hotspotshield.com", "www.hidemy.name",
+                "x.vpn-free.net", "s.resilix.io", "gw.mangoproxy.com", "api.adguard-vpn.com",
+                "us.nordvpn.com", "eu.surfshark.com", "api.mullvad.net", "api.protonvpn.ch",
+                "тест.geohide.ru", "УЗЕЛ.BUNNYVPN.NET"
+            };
+            for (int i = 0; i < vpnPositive.Length; i++)
+                Assert(IpUtil.IsVpnOrProxyInfrastructureHost(vpnPositive[i]),
+                    "IsVpnOrProxyInfrastructureHost must match " + vpnPositive[i]);
+            string[] vpnNegative =
+            {
+                "www.youtube.com", "rr1---sn-xapbiu-ov1e.googlevideo.com", "discord.com",
+                "web.telegram.org", "roblox.com", "www.instagram.com"
+            };
+            for (int i = 0; i < vpnNegative.Length; i++)
+                Assert(!IpUtil.IsVpnOrProxyInfrastructureHost(vpnNegative[i]),
+                    "IsVpnOrProxyInfrastructureHost must reject " + vpnNegative[i]);
+
+            string[] localPositive = { "localhost", "foo.LOCAL", "printer.lan", "nas.home", "svc.internal", "1.in-addr.arpa", "pc.mshome.net" };
+            for (int i = 0; i < localPositive.Length; i++)
+                Assert(IpUtil.IsLocalOrUserExcluded(localPositive[i]),
+                    "IsLocalOrUserExcluded must match " + localPositive[i]);
+            string[] localNegative = { "www.youtube.com", "discord.com", "x.com", "notlocal.com", "planet.org" };
+            for (int i = 0; i < localNegative.Length; i++)
+                Assert(!IpUtil.IsLocalOrUserExcluded(localNegative[i]),
+                    "IsLocalOrUserExcluded must reject " + localNegative[i]);
+
+            Assert(IpUtil.IsGoogleVideoHost("rr1---sn-xapbiu-ov1e.googlevideo.com") &&
+                   IpUtil.IsGoogleVideoHost("RR2---SN-TEST.C.YOUTUBE.COM"),
+                "IsGoogleVideoHost must match googlevideo.com and c.youtube.com");
+            Assert(!IpUtil.IsGoogleVideoHost("www.youtube.com") &&
+                   !IpUtil.IsGoogleVideoHost("short.com") &&
+                   !IpUtil.IsGoogleVideoHost("googlevideo.org"),
+                "IsGoogleVideoHost must reject non-GGC hosts");
+
+            byte[] testSid = new byte[32];
+            for (int i = 0; i < 32; i++) testSid[i] = (byte)(i + 1);
+            int qgBadTotal;
+            int qgBadCnt = DesyncBuilder.BuildQuadGateBadSeqBatch(
+                wpTmpl, wpTmpl.Length, wpTmplPkt, ggcPqCh, 0, ggcPqCh.Length, 10,
+                testSid, 0, 32, bBuf, bAddrs, ref bBaseAddr, out qgBadTotal);
+            Assert(qgBadCnt >= 22 && qgBadTotal > 0, "BuildQuadGateBadSeqBatch invalid count=" + qgBadCnt);
+            int qgOff = 0;
+            for (int i = 0; i < qgBadCnt; i++)
+            {
+                int pktLen = IpUtil.ToUInt16Be(bBuf, qgOff + 2);
+                Assert(VerifyIpv4HeaderChecksumValid(bBuf, qgOff) && VerifyTcpChecksumValidSlice(bBuf, qgOff, pktLen),
+                    "QuadGateBadSeqBatch RFC1624 checksum invalid at i=" + i);
+                qgOff += pktLen;
+            }
+            Assert(qgOff == qgBadTotal, "QuadGateBadSeqBatch totalBytes mismatch");
+
+            int qgRaTotal;
+            int qgRaCnt = DesyncBuilder.BuildQuadGateRandAckBatch(
+                wpTmpl, wpTmpl.Length, wpTmplPkt, ggcPqCh, 0, ggcPqCh.Length, 10,
+                testSid, 0, 32, bBuf, bAddrs, ref bBaseAddr, out qgRaTotal);
+            Assert(qgRaCnt >= 22 && qgRaTotal > 0, "BuildQuadGateRandAckBatch invalid count=" + qgRaCnt);
+            qgOff = 0;
+            for (int i = 0; i < qgRaCnt; i++)
+            {
+                int pktLen = IpUtil.ToUInt16Be(bBuf, qgOff + 2);
+                Assert(VerifyIpv4HeaderChecksumValid(bBuf, qgOff) && VerifyTcpChecksumValidSlice(bBuf, qgOff, pktLen),
+                    "QuadGateRandAckBatch RFC1624 checksum invalid at i=" + i);
+                qgOff += pktLen;
+            }
+            Assert(qgOff == qgRaTotal, "QuadGateRandAckBatch totalBytes mismatch");
+
+            // (8h) FakedDisorderDataNoAck parity/invariants + fast external/local stall helpers + 1004B headers-only anti-disarm
+            int fdTotal;
+            int fdBatchCnt = DesyncBuilder.BuildFakedDisorderDataNoAckBatch(
+                wpTmpl, wpTmpl.Length, wpTmplPkt, ggcPqCh, 0, ggcPqCh.Length,
+                bBuf, bAddrs, ref bBaseAddr, out fdTotal);
+            var fdList = DesyncBuilder.BuildFakedDisorderDataNoAck(
+                wpTmpl, wpTmpl.Length, wpTmplPkt, ggcPqCh, 0, ggcPqCh.Length);
+            Assert(fdBatchCnt == fdList.Count && fdBatchCnt >= 9 && (fdBatchCnt % 3) == 0 && fdTotal > 0,
+                "FakedDisorderDataNoAck count/parity mismatch: batch=" + fdBatchCnt + " list=" + fdList.Count);
+            byte[] fdReasm = new byte[ggcPqCh.Length];
+            bool[] fdHave = new bool[ggcPqCh.Length];
+            var fdIds = new HashSet<ushort>();
+            int fdOff = 0;
+            int fdGroups = fdBatchCnt / 3;
+            int firstRealRel = -1;
+            uint fdLastRealSeq = 0;
+            int lastRealLen = 0;
+            for (int g = 0; g < fdGroups; g++)
+            {
+                byte[][] gSlices = new byte[3][];
+                ParsedPacket[] gPkts = new ParsedPacket[3];
+                for (int k = 0; k < 3; k++)
+                {
+                    int idx = g * 3 + k;
+                    int pktLen = IpUtil.ToUInt16Be(bBuf, fdOff + 2);
+                    byte[] sl = new byte[pktLen];
+                    Buffer.BlockCopy(bBuf, fdOff, sl, 0, pktLen);
+                    Assert(pktLen == fdList[idx].Length && BytesEqual(sl, fdList[idx].Data),
+                        "FakedDisorderDataNoAck batch vs list mismatch at idx=" + idx);
+                    ParsedPacket ep;
+                    Assert(ParsedPacket.TryParse(sl, sl.Length, out ep), "FakedDisorderDataNoAck parse failed idx=" + idx);
+                    Assert(VerifyIpv4HeaderChecksumValid(sl, 0) && VerifyTcpChecksumValidSlice(sl, 0, sl.Length),
+                        "FakedDisorderDataNoAck checksum invalid idx=" + idx);
+                    Assert(ep.Ttl == wpTmplPkt.Ttl && ep.IpId != 0 && fdIds.Add(ep.IpId),
+                        "FakedDisorderDataNoAck TTL/IP.ID mismatch idx=" + idx);
+                    gSlices[k] = sl;
+                    gPkts[k] = ep;
+                    fdOff += pktLen;
+                }
+                Assert(gPkts[1].TcpFlags == pshAck && gPkts[1].TcpAck == baseAck &&
+                       gPkts[1].PayloadLen > 0 && gPkts[1].PayloadLen <= DesyncBuilder.MaxNullGateChunk,
+                    "FakedDisorderDataNoAck real header mismatch group=" + g);
+                for (int fkIdx = 0; fkIdx <= 2; fkIdx += 2)
+                {
+                    ParsedPacket fp = gPkts[fkIdx];
+                    byte[] fs = gSlices[fkIdx];
+                    Assert(fp.TcpFlags == ParsedPacket.FlagPsh && fp.TcpAck == 0u &&
+                           fp.TcpSeq == gPkts[1].TcpSeq && fp.PayloadLen == gPkts[1].PayloadLen,
+                        "FakedDisorderDataNoAck fake header mismatch group=" + g + " k=" + fkIdx);
+                    for (int bi = 0; bi < fp.PayloadLen; bi++)
+                        Assert(fs[fp.PayloadOffset + bi] == 0,
+                            "FakedDisorderDataNoAck fake payload not zero group=" + g + " k=" + fkIdx + " bi=" + bi);
+                }
+                int rel = unchecked((int)(gPkts[1].TcpSeq - baseSeq));
+                Assert(rel >= 0 && rel + gPkts[1].PayloadLen <= ggcPqCh.Length,
+                    "FakedDisorderDataNoAck real range out of bounds group=" + g);
+                if (g == 0) firstRealRel = rel;
+                fdLastRealSeq = gPkts[1].TcpSeq;
+                lastRealLen = gPkts[1].PayloadLen;
+                Buffer.BlockCopy(gSlices[1], gPkts[1].PayloadOffset, fdReasm, rel, gPkts[1].PayloadLen);
+                for (int bi = rel; bi < rel + gPkts[1].PayloadLen; bi++) fdHave[bi] = true;
+            }
+            Assert(fdOff == fdTotal && firstRealRel > 0 && fdLastRealSeq == baseSeq && lastRealLen == 1,
+                "FakedDisorderDataNoAck reverse-order invariant failed");
+            for (int i = 0; i < fdHave.Length; i++) Assert(fdHave[i], "FakedDisorderDataNoAck missing byte " + i);
+            Assert(BytesEqual(fdReasm, ggcPqCh), "FakedDisorderDataNoAck reassembly mismatch");
+
+            Assert(GgcPhantomRacer.ComputeFastExternalFirstPostMs(0) == 750L &&
+                   GgcPhantomRacer.ComputeFastExternalFirstPostMs(78) == 692L &&
+                   GgcPhantomRacer.ComputeFastExternalFirstPostMs(20) == 650L &&
+                   GgcPhantomRacer.ComputeFastExternalFirstPostMs(200) == 950L,
+                "ComputeFastExternalFirstPostMs clamping/formula mismatch");
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint extIp = IpUtil.ParseIpv4Be("74.125.104.231");
+                uint locIp = IpUtil.ParseIpv4Be("95.181.16.12");
+                Assert(racer.ComputeEffectiveExternalFirstPostMs(extIp, 78) == 692, "Initial ext fast ms must be 692");
+                racer.RecordExternalFastPostStall(extIp);
+                Assert(racer.ComputeEffectiveExternalFirstPostMs(extIp, 78) == 692, "Strike 1 ext fast ms must be 692");
+                racer.RecordExternalFastPostStall(extIp);
+                Assert(racer.ComputeEffectiveExternalFirstPostMs(extIp, 78) == 692, "Strike 2 ext fast ms must be 692");
+                racer.RecordExternalFastPostStall(extIp);
+                Assert(racer.ComputeEffectiveExternalFirstPostMs(extIp, 78) == (int)GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(78) &&
+                       GgcPhantomRacer.ComputeAdaptiveExternalPostStallMs(78) == 3580L,
+                    "Strike 3 must widen ext ms to ComputeAdaptiveExternalPostStallMs(78)==3580");
+                racer.RecordExternalFastPostStall(extIp);
+                Assert(racer.ComputeEffectiveExternalFirstPostMs(extIp, 78) == 692, "Strike 4 must reset burst back to 692");
+                racer.RecordExternalFastPostStall(extIp);
+                racer.RecordExternalFastPostStall(extIp);
+                racer.RecordExternalFastPostStall(extIp);
+                Assert(racer.ComputeEffectiveExternalFirstPostMs(extIp, 78) == 3580, "Second strike-3 must widen again");
+                racer.ClearFastStallTracking(extIp);
+                Assert(racer.ComputeEffectiveExternalFirstPostMs(extIp, 78) == 692, "ClearFastStallTracking must reset ext burst");
+
+                Assert(racer.ComputeEffectiveLocalPostMs(locIp) == 0, "Initial local override must be 0");
+                racer.RecordLocalPostStall(locIp);
+                Assert(racer.ComputeEffectiveLocalPostMs(locIp) == 450, "Local repeat-stall override must be 450");
+                racer.ClearFastStallTracking(locIp);
+                Assert(racer.ComputeEffectiveLocalPostMs(locIp) == 0, "ClearFastStallTracking must reset local stall");
+            }
+
+            // 1004B headers-only real-TLS 0x17 record must NOT falsely disarm !established PostWaiting
+            using (var racer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                RunV191SpliceCase(racer, 1200, false, true, 6, 350, 0, 0, true, (cPeer, sPeer, spliceTask) =>
+                {
+                    cPeer.Client.Send(new byte[1600]);
+                    sPeer.Client.ReceiveTimeout = 1500;
+                    byte[] srx = new byte[4096];
+                    int sgot = 0;
+                    while (sgot < 1600) sgot += sPeer.Client.Receive(srx);
+                    Thread.Sleep(30);
+
+                    byte[] hdrOnly = BuildSyntheticTlsRecord(0x17, 1004);
+                    sPeer.Client.Send(hdrOnly);
+                    cPeer.Client.ReceiveTimeout = 1500;
+                    byte[] crx = new byte[4096];
+                    int cgot = 0;
+                    while (cgot < hdrOnly.Length) cgot += cPeer.Client.Receive(crx);
+                    Assert(cgot == 1004, "Expected 1004B headers-only TLS record");
+
+                    bool resetSeen = false;
+                    try
+                    {
+                        int n = cPeer.Client.Receive(crx);
+                        if (n == 0) resetSeen = true;
+                    }
+                    catch (SocketException) { resetSeen = true; }
+                    Assert(resetSeen, "1004B headers-only TLS 0x17 record MUST NOT disarm !established PostWaiting");
+                    Assert(spliceTask.Wait(1500), "1004B headers-only splice task did not exit");
+                    Assert(racer.StalledPostResets == 1,
+                        "Expected StalledPostResets==1 after 1004B headers-only reply, got " + racer.StalledPostResets);
+                });
+            }
+
+            // (8i) ECMP Clean-Port Cache, Lease/Recycle, Warm-Socket Preference, Persistence & Loopback RST Rebind
+            using (var cpRacer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint cpIp = IpUtil.ParseIpv4Be("74.125.104.231");
+                uint cpPriv = IpUtil.ParseIpv4Be("192.168.0.10");
+                int learnedCount = 0;
+                int evictedCount = 0;
+                cpRacer.OnCleanPortLearned = (ip, prt, t) => { if (ip == cpIp) learnedCount++; };
+                cpRacer.OnCleanPortEvicted = (ip, prt) => { if (ip == cpIp) evictedCount++; };
+
+                Assert(!cpRacer.RecordCleanSrcPort(cpPriv, 51243, 122), "Private IP must be rejected");
+                Assert(!cpRacer.RecordCleanSrcPort(cpIp, 80, 122), "Port < 1024 must be rejected");
+                Assert(cpRacer.RecordCleanSrcPort(cpIp, 51243, 122), "First clean port record must return true");
+                Assert(!cpRacer.RecordCleanSrcPort(cpIp, 51243, 122), "Duplicate clean port update must return false");
+                Assert(learnedCount == 1, "OnCleanPortLearned must fire once per new port, got " + learnedCount);
+
+                for (int idx = 0; idx < GgcPhantomRacer.MaxCleanPortsPerIp + 3; idx++)
+                    cpRacer.RecordCleanSrcPort(cpIp, (ushort)(52000 + idx), 118);
+                Assert(cpRacer.CleanPortCountForIpForTest(cpIp) == GgcPhantomRacer.MaxCleanPortsPerIp,
+                    "Clean port list must cap at MaxCleanPortsPerIp=" + GgcPhantomRacer.MaxCleanPortsPerIp);
+
+                ushort leasedP;
+                short leasedTtl;
+                Assert(cpRacer.TryLeaseCleanSrcPort(cpIp, out leasedP, out leasedTtl) && leasedP == 51243 && leasedTtl == 122,
+                    "Highest-win clean port 51243 (TTL=122) must lease first");
+                Assert(cpRacer.IsCleanPortLeasedForTest(cpIp, 51243), "Leased port must report leased");
+                ushort secondP;
+                short secondTtl;
+                Assert(cpRacer.TryLeaseCleanSrcPort(cpIp, out secondP, out secondTtl) && secondP != 51243,
+                    "Double-lease of 51243 must be prevented");
+                cpRacer.ReleaseCleanSrcPort(cpIp, secondP, stalled: false, addressInUse: false, applyRecycleDelay: false);
+
+                cpRacer.ReleaseCleanSrcPort(cpIp, 51243, stalled: false, addressInUse: false, applyRecycleDelay: true);
+                Assert(!cpRacer.IsCleanPortLeasedForTest(cpIp, 51243), "Released port must not be leased");
+                ushort coolP;
+                short coolTtl;
+                Assert(cpRacer.TryLeaseCleanSrcPort(cpIp, out coolP, out coolTtl) && coolP != 51243,
+                    "Recycle cooldown must hold 51243 briefly before reuse");
+                cpRacer.ReleaseCleanSrcPort(cpIp, coolP, stalled: false, addressInUse: false, applyRecycleDelay: false);
+                Thread.Sleep(GgcPhantomRacer.CleanPortRecycleDelayMs + 35);
+                Assert(cpRacer.TryLeaseCleanSrcPort(cpIp, out leasedP, out leasedTtl) && leasedP == 51243,
+                    "Clean port 51243 must become leasable again after recycle delay");
+
+                cpRacer.ReleaseCleanSrcPort(cpIp, 51243, stalled: true, addressInUse: false, applyRecycleDelay: true);
+                Assert(evictedCount == 1, "Eviction callback must fire once on stalled release");
+                Assert(cpRacer.IsBadSrcPort(cpIp, 51243, DateTime.UtcNow.Ticks), "Evicted port must be marked bad");
+                Assert(!cpRacer.RecordCleanSrcPort(cpIp, 51243, 122) || cpRacer.CleanPortCountForIpForTest(cpIp) <= GgcPhantomRacer.MaxCleanPortsPerIp,
+                    "Re-record invariant check");
+                Assert(cpRacer.EvictCleanSrcPort(cpIp, 51243, notifyPersistence: false), "Clean up test port");
+            }
+
+            // Warm-pool preference for BoundCleanPort != 0 and DrainWarmPool lease cleanup
+            using (var wpRacer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint wpIp = IpUtil.ParseIpv4Be("74.125.104.198");
+                var lWp = new TcpListener(IPAddress.Loopback, 0);
+                lWp.Start();
+                try
+                {
+                    int wpPort = ((IPEndPoint)lWp.LocalEndpoint).Port;
+                    using (var ephCli = new TcpClient())
+                    using (var clnCli = new TcpClient())
+                    {
+                        var ae = lWp.AcceptTcpClientAsync();
+                        ephCli.Connect(IPAddress.Loopback, wpPort);
+                        using (var ephSrv = ae.Result)
+                        {
+                            var ac = lWp.AcceptTcpClientAsync();
+                            clnCli.Connect(IPAddress.Loopback, wpPort);
+                            using (var clnSrv = ac.Result)
+                            {
+                                wpRacer.SeedWarmCleanSocketForTest(wpIp, 443, clnCli.Client, 120, 75, 53431);
+                                wpRacer.SeedWarmSocketForTest(wpIp, 443, ephCli.Client, 118, 70);
+                                Assert(wpRacer.IsCleanPortLeasedForTest(wpIp, 53431), "Seeded clean warm socket must hold lease");
+
+                                Socket pickedSock;
+                                long pickedRtt;
+                                ushort pickedClean;
+                                Assert(wpRacer.TryCheckoutWarmWithCleanPortForTest(wpIp, 443, 118, out pickedSock, out pickedRtt, out pickedClean),
+                                    "Warm checkout must succeed");
+                                Assert(pickedClean == 53431 && ReferenceEquals(pickedSock, clnCli.Client),
+                                    "Warm checkout MUST prefer BoundCleanPort!=0 over ephemeral socket even when TTL differs");
+
+                                // Put clean socket back and verify DrainWarmPool releases the lease
+                                wpRacer.SeedWarmCleanSocketForTest(wpIp, 443, clnCli.Client, 120, 75, 53431);
+                                wpRacer.DrainWarmPool();
+                                Assert(!wpRacer.IsCleanPortLeasedForTest(wpIp, 53431),
+                                    "DrainWarmPool must release BoundCleanPort lease");
+                                Assert(wpRacer.WarmPoolReady == 0, "DrainWarmPool must clear WarmPoolReady");
+
+                                // Penalized TTL must reject ephemeral warm socket but preserve BoundCleanPort!=0 warm socket
+                                using (var eph2 = new TcpClient())
+                                using (var cln2 = new TcpClient())
+                                {
+                                    var ae2 = lWp.AcceptTcpClientAsync();
+                                    eph2.Connect(IPAddress.Loopback, wpPort);
+                                    using (var eph2Srv = ae2.Result)
+                                    {
+                                        var ac2 = lWp.AcceptTcpClientAsync();
+                                        cln2.Connect(IPAddress.Loopback, wpPort);
+                                        using (var cln2Srv = ac2.Result)
+                                        {
+                                            wpRacer.OnPostStallCandidate(wpIp, 443, 120);
+                                            Assert(wpRacer.IsTtlPenalized(wpIp, 120, DateTime.UtcNow.Ticks),
+                                                "OnPostStallCandidate must penalize TTL=120");
+                                            wpRacer.SeedWarmSocketForTest(wpIp, 443, eph2.Client, 120, 70);
+                                            Assert(!wpRacer.TryCheckoutWarmWithCleanPortForTest(wpIp, 443, 118, out pickedSock, out pickedRtt, out pickedClean),
+                                                "Penalized ephemeral warm socket must still be rejected");
+                                            wpRacer.SeedWarmCleanSocketForTest(wpIp, 443, cln2.Client, 120, 75, 53431);
+                                            Assert(wpRacer.TryCheckoutWarmWithCleanPortForTest(wpIp, 443, 118, out pickedSock, out pickedRtt, out pickedClean) &&
+                                                   pickedClean == 53431 && ReferenceEquals(pickedSock, cln2.Client),
+                                                "Penalized TTL must NOT discard BoundCleanPort!=0 warm socket");
+                                            wpRacer.ReleaseCleanSrcPort(wpIp, 53431, stalled: false, addressInUse: false, applyRecycleDelay: false);
+                                        }
+                                    }
+                                }
+
+                                // Sibling /24 XOR-folded speculative bind candidates (and bad-port skip)
+                                uint sib232 = IpUtil.ParseIpv4Be("74.125.104.232");
+                                uint dst198 = IpUtil.ParseIpv4Be("74.125.104.198");
+                                uint xorB = (sib232 ^ dst198) & 0xFFu;
+                                ushort exp1 = (ushort)(39683 ^ xorB);
+                                ushort exp2 = (ushort)(39683 ^ (xorB << 8));
+                                wpRacer.RecordCleanSrcPort(sib232, 39683, 120, notifyPersistence: false);
+                                ushort[] sibCands = wpRacer.GetSiblingSpeculativePorts(dst198);
+                                Assert(sibCands.Length == 2 && sibCands[0] == exp1 && sibCands[1] == exp2,
+                                    "GetSiblingSpeculativePorts XOR mismatch");
+                                wpRacer.MarkBadSrcPort(dst198, exp1);
+                                ushort[] sibFiltered = wpRacer.GetSiblingSpeculativePorts(dst198);
+                                Assert(sibFiltered.Length == 1 && sibFiltered[0] == exp2,
+                                    "GetSiblingSpeculativePorts must skip bad ports");
+                            }
+                        }
+                    }
+                }
+                finally { lWp.Stop(); }
+            }
+
+            // StrategyBandit CleanGgcPorts Save/Load round-trip
+            string prevOverride = StrategyBandit.StatePathOverrideForTest;
+            string tmpBanditPath = Path.Combine(Path.GetTempPath(), "netpulse_cleanport_test_" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                StrategyBandit.StatePathOverrideForTest = tmpBanditPath;
+                var bSave = new StrategyBandit();
+                uint gIp1 = IpUtil.ParseIpv4Be("74.125.104.231");
+                uint gIp2 = IpUtil.ParseIpv4Be("74.125.104.198");
+                uint badIp = IpUtil.ParseIpv4Be("192.168.1.5");
+                uint parsedIp; ushort parsedPort; short parsedTtl;
+                Assert(!StrategyBandit.TryParseCleanGgcPortEntry("192.168.1.5:51243:122", out parsedIp, out parsedPort, out parsedTtl),
+                    "TryParseCleanGgcPortEntry must reject non-GGC IP");
+                Assert(!StrategyBandit.TryParseCleanGgcPortEntry("74.125.104.231:80:122", out parsedIp, out parsedPort, out parsedTtl),
+                    "TryParseCleanGgcPortEntry must reject port < 1024");
+                Assert(StrategyBandit.TryParseCleanGgcPortEntry("74.125.104.231:51243:999", out parsedIp, out parsedPort, out parsedTtl) && parsedTtl == 118,
+                    "TryParseCleanGgcPortEntry must normalize unknown TTL to 118");
+                Assert(!bSave.RecordCleanGgcPort(badIp, 51243, 122), "RecordCleanGgcPort must reject non-GGC IP");
+                Assert(!bSave.RecordCleanGgcPort(gIp1, 80, 122), "RecordCleanGgcPort must reject port < 1024");
+                Assert(bSave.RecordCleanGgcPort(gIp1, 51243, 122), "RecordCleanGgcPort gIp1:51243:122");
+                Assert(!bSave.RecordCleanGgcPort(gIp1, 51243, 122), "Duplicate RecordCleanGgcPort must return false");
+                Assert(bSave.RecordCleanGgcPort(gIp1, 51243, 119), "Updated TTL must return true");
+                Assert(bSave.RecordCleanGgcPort(gIp2, 53431, 120), "RecordCleanGgcPort gIp2:53431:120");
+                bSave.Save();
+
+                var bLoad = new StrategyBandit();
+                bLoad.Load();
+                Assert(bLoad.Topology.CleanGgcPorts != null && bLoad.Topology.CleanGgcPorts.Count == 2,
+                    "Loaded CleanGgcPorts expected 2 entries");
+                Assert(bLoad.Topology.CleanGgcPorts.Contains("74.125.104.231:51243:119") &&
+                       bLoad.Topology.CleanGgcPorts.Contains("74.125.104.198:53431:120"),
+                    "Loaded CleanGgcPorts entries mismatch");
+                Assert(bLoad.RemoveCleanGgcPort(gIp1, 51243), "RemoveCleanGgcPort must return true");
+                Assert(!bLoad.RemoveCleanGgcPort(gIp1, 51243), "Second RemoveCleanGgcPort must return false");
+                Assert(bLoad.Topology.CleanGgcPorts.Count == 1, "CleanGgcPorts count must be 1 after removal");
+            }
+            finally
+            {
+                StrategyBandit.StatePathOverrideForTest = prevOverride;
+                try { if (File.Exists(tmpBanditPath)) File.Delete(tmpBanditPath); } catch { }
+            }
+
+            // Real loopback TCP ReuseAddress + AbortWithRst (SO_LINGER(1,0)) + 150ms delay + rebind same port
+            var lRebind = new TcpListener(IPAddress.Loopback, 0);
+            lRebind.Start();
+            try
+            {
+                int srvPort = ((IPEndPoint)lRebind.LocalEndpoint).Port;
+                int chosenSrcPort = 0;
+                using (var s1 = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                {
+                    s1.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                    s1.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                    chosenSrcPort = ((IPEndPoint)s1.LocalEndPoint).Port;
+                    var a1 = lRebind.AcceptTcpClientAsync();
+                    s1.Connect(IPAddress.Loopback, srvPort);
+                    using (var peer1 = a1.Result)
+                    {
+                        s1.LingerState = new LingerOption(true, 0);
+                        s1.Close();
+                    }
+                }
+                Thread.Sleep(150);
+                using (var s2 = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                {
+                    s2.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                    s2.Bind(new IPEndPoint(IPAddress.Loopback, chosenSrcPort));
+                    var a2 = lRebind.AcceptTcpClientAsync();
+                    s2.Connect(IPAddress.Loopback, srvPort);
+                    using (var peer2 = a2.Result)
+                    {
+                        Assert(((IPEndPoint)s2.LocalEndPoint).Port == chosenSrcPort,
+                            "Rebound socket must retain exact srcPort=" + chosenSrcPort);
+                        s2.LingerState = new LingerOption(true, 0);
+                        s2.Close();
+                    }
+                }
+            }
+            finally { lRebind.Stop(); }
+
+            // Zero-TIME_WAIT external close: client FIN must abort upstream server with RST and exit cleanly (<500ms)
+            using (var zRacer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                RunV191SpliceCase(zRacer, 1200, false, true, 80, 0, 0, 0, false, (cPeer, sPeer, spliceTask) =>
+                {
+                    var swZ = Stopwatch.StartNew();
+                    cPeer.Close();
+                    sPeer.Client.ReceiveTimeout = 1000;
+                    bool srvClosedOrReset = false;
+                    byte[] rxZ = new byte[256];
+                    try
+                    {
+                        if (sPeer.Client.Receive(rxZ) == 0) srvClosedOrReset = true;
+                    }
+                    catch (SocketException) { srvClosedOrReset = true; }
+                    swZ.Stop();
+                    Assert(srvClosedOrReset && swZ.ElapsedMilliseconds < 500,
+                        "Zero-TIME_WAIT close must end upstream promptly (<500ms), got " + swZ.ElapsedMilliseconds + "ms");
+                    Assert(spliceTask.Wait(1500), "Zero-TIME_WAIT splice task did not exit");
+                    Assert(zRacer.StalledResets == 0, "Zero-TIME_WAIT close must NOT increment StalledResets");
+                });
+            }
+
+            // Proactive graceful idle keep-alive close: client gets clean FIN (Receive==0), StalledResets==0
+            int prevKeepAliveCloseMs = GgcPhantomRacer.ExternalKeepAliveIdleCloseMsForTest;
+            GgcPhantomRacer.ExternalKeepAliveIdleCloseMsForTest = 250;
+            try
+            {
+                using (var idleRacer = new GgcPhantomRacer(new NetPulseConfig()))
+                {
+                    RunV191SpliceCase(idleRacer, 1200, false, true, 80, 0, 0, 0, false, (cPeer, sPeer, spliceTask) =>
+                    {
+                        byte[] srv20k = new byte[20000];
+                        sPeer.Client.Send(srv20k);
+                        byte[] rxI = new byte[16384];
+                        cPeer.Client.ReceiveTimeout = 1500;
+                        int gotI = 0;
+                        while (gotI < srv20k.Length) gotI += cPeer.Client.Receive(rxI);
+
+                        cPeer.Client.ReceiveTimeout = 1500;
+                        bool cleanFin = false;
+                        try
+                        {
+                            cleanFin = (cPeer.Client.Receive(rxI) == 0);
+                        }
+                        catch (SocketException sex)
+                        {
+                            Assert(false, "Proactive idle close must send clean FIN to client, got SocketException " + sex.SocketErrorCode);
+                        }
+                        Assert(cleanFin, "Proactive idle close must deliver FIN (0 bytes) to client");
+                        Assert(spliceTask.Wait(1500), "Proactive idle close splice task did not exit");
+                        Assert(idleRacer.StalledResets == 0 && idleRacer.StalledPostResets == 0,
+                            "Proactive idle close must NOT increment StalledResets/StalledPostResets");
+                    });
+                }
+            }
+            finally
+            {
+                GgcPhantomRacer.ExternalKeepAliveIdleCloseMsForTest = prevKeepAliveCloseMs;
+            }
+
+            // On-demand idle-lease preemption + ownership-safe release
+            using (var prRacer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint prIp = IpUtil.ParseIpv4Be("74.125.104.202");
+                prRacer.RecordCleanSrcPort(prIp, 18848, 118, notifyPersistence: false);
+                ushort portA;
+                short ttlA;
+                GgcPhantomRacer.CleanPortLease leaseA;
+                Assert(prRacer.TryLeaseCleanSrcPort(prIp, out portA, out ttlA, out leaseA) && portA == 18848 && leaseA != null,
+                    "Flow A must acquire initial lease on 74.125.104.202:18848");
+                bool preemptCalled = false;
+                leaseA.TryPreemptIfIdle = () => { preemptCalled = true; return true; };
+
+                ushort portB;
+                short ttlB;
+                GgcPhantomRacer.CleanPortLease leaseB;
+                Assert(prRacer.TryPreemptIdleCleanPort(prIp, out portB, out ttlB, out leaseB) &&
+                       preemptCalled && portB == 18848 && leaseB != null && !ReferenceEquals(leaseA, leaseB),
+                    "Flow B must preempt idle Flow A and acquire distinct leaseB");
+                Assert(prRacer.CleanPortPreempts == 1, "CleanPortPreempts must equal 1");
+
+                // Late release from Flow A with expectedLease=leaseA must NOT drop leaseB
+                prRacer.ReleaseCleanSrcPort(prIp, 18848, stalled: false, addressInUse: false, applyRecycleDelay: true, expectedLease: leaseA);
+                Assert(prRacer.IsCleanPortLeasedForTest(prIp, 18848),
+                    "Late Flow A release must NOT remove Flow B's active lease");
+
+                // Release by owner leaseB clears the lease
+                prRacer.ReleaseCleanSrcPort(prIp, 18848, stalled: false, addressInUse: false, applyRecycleDelay: false, expectedLease: leaseB);
+                Assert(!prRacer.IsCleanPortLeasedForTest(prIp, 18848),
+                    "Owner leaseB release must clear active lease");
+            }
+
+            // (8j) Occluded-tab & clean-port survival defaults, 2-strike eviction, silent-abort override, ServerWriteBlocked immunity
+            Assert(GgcPhantomRacer.ExternalKeepAliveIdleCloseMsForTest >= 30000,
+                "ExternalKeepAliveIdleCloseMsForTest must be >= 30000ms, got " + GgcPhantomRacer.ExternalKeepAliveIdleCloseMsForTest);
+            Assert(GgcPhantomRacer.CleanPortIdlePreemptMsForTest >= 10000,
+                "CleanPortIdlePreemptMsForTest must be >= 10000ms, got " + GgcPhantomRacer.CleanPortIdlePreemptMsForTest);
+            Assert(GgcPhantomRacer.IdleExternalBlackholeIdleMsForTest >= 2500,
+                "IdleExternalBlackholeIdleMsForTest must be >= 2500ms, got " + GgcPhantomRacer.IdleExternalBlackholeIdleMsForTest);
+            Assert(GgcPhantomRacer.IdleExternalBlackholeAbortMsForTest >= 3000,
+                "IdleExternalBlackholeAbortMsForTest must be >= 3000ms, got " + GgcPhantomRacer.IdleExternalBlackholeAbortMsForTest);
+
+            using (var stRacer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint multiIp = IpUtil.ParseIpv4Be("74.125.104.230");
+                stRacer.RecordCleanSrcPort(multiIp, 31299, 120, notifyPersistence: false);
+                stRacer.RecordCleanSrcPort(multiIp, 31299, 120, notifyPersistence: false); // Wins == 2
+                Assert(!stRacer.RecordCleanPortStallAndShouldEvict(multiIp, 31299),
+                    "Multi-win clean port (Wins>=2) must survive 1st transient stall");
+                stRacer.RecordCleanSrcPort(multiIp, 31299, 120, notifyPersistence: false); // resets ConsecutiveStalls
+                Assert(!stRacer.RecordCleanPortStallAndShouldEvict(multiIp, 31299),
+                    "Re-recorded multi-win clean port must reset ConsecutiveStalls and survive 1st stall again");
+                Assert(stRacer.RecordCleanPortStallAndShouldEvict(multiIp, 31299),
+                    "Multi-win clean port must evict on 2nd consecutive stall");
+
+                stRacer.RecordCleanSrcPort(multiIp, 31300, 120, notifyPersistence: false); // Wins == 1
+                Assert(stRacer.RecordCleanPortStallAndShouldEvict(multiIp, 31300),
+                    "Single-win clean port (Wins==1) must evict on 1st stall");
+            }
+
+            // onClientSilentAbortOverride isolation (tab-switch abort must NOT call onPostStall)
+            int prevSilentMs = GgcPhantomRacer.ClientSilentAbortEvictMsForTest;
+            GgcPhantomRacer.ClientSilentAbortEvictMsForTest = 100;
+            try
+            {
+                using (var ovRacer = new GgcPhantomRacer(new NetPulseConfig()))
+                {
+                    bool postStallHit = false;
+                    bool overrideHit = false;
+                    var lCli = new TcpListener(IPAddress.Loopback, 0);
+                    var lSrv = new TcpListener(IPAddress.Loopback, 0);
+                    lCli.Start(); lSrv.Start();
+                    try
+                    {
+                        int cp = ((IPEndPoint)lCli.LocalEndpoint).Port;
+                        int sp = ((IPEndPoint)lSrv.LocalEndpoint).Port;
+                        using (var cPeer = new TcpClient())
+                        using (var sPeer = new TcpClient())
+                        {
+                            var ac = lCli.AcceptTcpClientAsync();
+                            var asrv = lSrv.AcceptTcpClientAsync();
+                            cPeer.NoDelay = true; sPeer.NoDelay = true;
+                            cPeer.Connect(IPAddress.Loopback, cp);
+                            sPeer.Connect(IPAddress.Loopback, sp);
+                            using (var cSide = ac.Result)
+                            using (var sSide = asrv.Result)
+                            using (var cts = new CancellationTokenSource(4000))
+                            {
+                                Task splice = ovRacer.SpliceBidirectionalAsync(
+                                    cSide.Client, sSide.Client, 1200, false, true, 80, cts.Token,
+                                    0, 0, 0, null, 0, 0,
+                                    null,
+                                    () => { postStallHit = true; },
+                                    null,
+                                    false,
+                                    0,
+                                    null,
+                                    null,
+                                    () => { overrideHit = true; });
+                                cPeer.Client.Send(new byte[1600]);
+                                Thread.Sleep(180);
+                                cPeer.Close();
+                                sPeer.Close();
+                                Assert(splice.Wait(1500), "onClientSilentAbortOverride splice task did not exit");
+                                Assert(overrideHit && !postStallHit,
+                                    "onClientSilentAbortOverride must fire exclusively on silent client abort (override=" + overrideHit + ", postStall=" + postStallHit + ")");
+                            }
+                        }
+                    }
+                    finally { lCli.Stop(); lSrv.Stop(); }
+                }
+            }
+            finally
+            {
+                GgcPhantomRacer.ClientSilentAbortEvictMsForTest = prevSilentMs;
+            }
+
+            // Occluded-tab ServerWriteBlocked==1 immunity (backpressured client must NOT trigger idle close or stall reset)
+            int prevOccKeepAlive = GgcPhantomRacer.ExternalKeepAliveIdleCloseMsForTest;
+            int prevOccIdle = GgcPhantomRacer.IdleExternalBlackholeIdleMsForTest;
+            int prevOccAbort = GgcPhantomRacer.IdleExternalBlackholeAbortMsForTest;
+            GgcPhantomRacer.ExternalKeepAliveIdleCloseMsForTest = 200;
+            GgcPhantomRacer.IdleExternalBlackholeIdleMsForTest = 100;
+            GgcPhantomRacer.IdleExternalBlackholeAbortMsForTest = 200;
+            try
+            {
+                using (var occRacer = new GgcPhantomRacer(new NetPulseConfig()))
+                {
+                    var lCli = new TcpListener(IPAddress.Loopback, 0);
+                    var lSrv = new TcpListener(IPAddress.Loopback, 0);
+                    lCli.Start(); lSrv.Start();
+                    try
+                    {
+                        int cp = ((IPEndPoint)lCli.LocalEndpoint).Port;
+                        int sp = ((IPEndPoint)lSrv.LocalEndpoint).Port;
+                        using (var cPeer = new TcpClient())
+                        using (var sPeer = new TcpClient())
+                        {
+                            cPeer.Client.ReceiveBufferSize = 4096;
+                            var ac = lCli.AcceptTcpClientAsync();
+                            var asrv = lSrv.AcceptTcpClientAsync();
+                            cPeer.NoDelay = true; sPeer.NoDelay = true;
+                            cPeer.Connect(IPAddress.Loopback, cp);
+                            sPeer.Connect(IPAddress.Loopback, sp);
+                            using (var cSide = ac.Result)
+                            using (var sSide = asrv.Result)
+                            using (var cts = new CancellationTokenSource(5000))
+                            {
+                                cSide.Client.SendBufferSize = 4096;
+                                Task splice = occRacer.SpliceBidirectionalAsync(
+                                    cSide.Client, sSide.Client, 1200, false, true, 80, cts.Token,
+                                    0, 250, 0, null, 0, 0, null, null, null, false);
+
+                                const int burstBytes = 2 * 1024 * 1024;
+                                byte[] sendChunk = new byte[65536];
+                                for (int i = 0; i < sendChunk.Length; i++) sendChunk[i] = (byte)(i & 0xFF);
+                                Task sendTask = Task.Run(() =>
+                                {
+                                    int left = burstBytes;
+                                    while (left > 0)
+                                    {
+                                        int take = Math.Min(left, sendChunk.Length);
+                                        int sent = sPeer.Client.Send(sendChunk, 0, take, SocketFlags.None);
+                                        if (sent <= 0) break;
+                                        left -= sent;
+                                    }
+                                });
+
+                                // Wait until PumpAsync enters ServerWriteBlocked and stay occluded past 200ms idle close & 250ms post timeout
+                                Thread.Sleep(150);
+                                cPeer.Client.Send(new byte[1600]);
+                                Thread.Sleep(550);
+                                Assert(!splice.IsCompleted && occRacer.StalledResets == 0 && occRacer.StalledPostResets == 0,
+                                    "Occluded ServerWriteBlocked stream must stay alive with 0 resets");
+
+                                byte[] rx = new byte[65536];
+                                cPeer.Client.ReceiveTimeout = 2000;
+                                int totalRead = 0;
+                                while (totalRead < burstBytes)
+                                {
+                                    int r = cPeer.Client.Receive(rx);
+                                    if (r <= 0) break;
+                                    totalRead += r;
+                                }
+                                Assert(sendTask.Wait(2000), "Occluded sender task did not finish");
+                                Assert(totalRead == burstBytes && occRacer.StalledResets == 0 && occRacer.StalledPostResets == 0,
+                                    "All backpressured bytes must drain cleanly (got=" + totalRead + "/" + burstBytes + ", rst=" + occRacer.StalledResets + ")");
+                                cPeer.Close();
+                                sPeer.Close();
+                                Assert(splice.Wait(1500), "Occluded splice task did not exit");
+                            }
+                        }
+                    }
+                    finally { lCli.Stop(); lSrv.Stop(); }
+                }
+            }
+            finally
+            {
+                GgcPhantomRacer.ExternalKeepAliveIdleCloseMsForTest = prevOccKeepAlive;
+                GgcPhantomRacer.IdleExternalBlackholeIdleMsForTest = prevOccIdle;
+                GgcPhantomRacer.IdleExternalBlackholeAbortMsForTest = prevOccAbort;
+            }
+
+            // (8k) Clean-port 32KB anti-pollution gate, TryLeaseCoolingCleanSrcPort, GetEnhancedSiblingCandidates, cleanGgcPortsV2 upgrade purge
+            Assert(GgcPhantomRacer.CleanPortConfirmBytes == 32768,
+                "CleanPortConfirmBytes must be 32768, got " + GgcPhantomRacer.CleanPortConfirmBytes);
+            Assert(GgcPhantomRacer.CleanPortRecycleDelayMs == 110,
+                "CleanPortRecycleDelayMs must be 110, got " + GgcPhantomRacer.CleanPortRecycleDelayMs);
+
+            // (8k.1) 32KB anti-pollution gate on SpliceBidirectionalAsync
+            using (var gateRacer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                int dataConfirmedCount = 0;
+                int cleanConfirmedCount = 0;
+                var lCli = new TcpListener(IPAddress.Loopback, 0);
+                var lSrv = new TcpListener(IPAddress.Loopback, 0);
+                lCli.Start(); lSrv.Start();
+                try
+                {
+                    int cp = ((IPEndPoint)lCli.LocalEndpoint).Port;
+                    int sp = ((IPEndPoint)lSrv.LocalEndpoint).Port;
+                    using (var cPeer = new TcpClient())
+                    using (var sPeer = new TcpClient())
+                    {
+                        var ac = lCli.AcceptTcpClientAsync();
+                        var asrv = lSrv.AcceptTcpClientAsync();
+                        cPeer.NoDelay = true; sPeer.NoDelay = true;
+                        cPeer.Connect(IPAddress.Loopback, cp);
+                        sPeer.Connect(IPAddress.Loopback, sp);
+                        using (var cSide = ac.Result)
+                        using (var sSide = asrv.Result)
+                        using (var cts = new CancellationTokenSource(5000))
+                        {
+                            Task splice = gateRacer.SpliceBidirectionalAsync(
+                                cSide.Client, sSide.Client, 1200, false, true, 80, cts.Token,
+                                0, 0, 0, null, 0, 0,
+                                null, null,
+                                () => Interlocked.Increment(ref dataConfirmedCount),
+                                false, 0, null, null, null,
+                                () => Interlocked.Increment(ref cleanConfirmedCount));
+
+                            cPeer.Client.Send(new byte[1600]);
+                            byte[] srx = new byte[4096];
+                            int sgot = 0;
+                            sPeer.Client.ReceiveTimeout = 1500;
+                            while (sgot < 1600) sgot += sPeer.Client.Receive(srx);
+
+                            sPeer.Client.Send(new byte[10000]);
+                            byte[] crx = new byte[16384];
+                            int cgot = 0;
+                            cPeer.Client.ReceiveTimeout = 1500;
+                            while (cgot < 10000) cgot += cPeer.Client.Receive(crx);
+                            Thread.Sleep(60);
+                            Assert(Volatile.Read(ref dataConfirmedCount) == 1 && Volatile.Read(ref cleanConfirmedCount) == 0,
+                                "10KB reply must fire onDataConfirmed (1) but NOT onCleanPortConfirmed (0), got data=" +
+                                dataConfirmedCount + " clean=" + cleanConfirmedCount);
+
+                            sPeer.Client.Send(new byte[28000]);
+                            int cgot2 = 0;
+                            while (cgot2 < 28000) cgot2 += cPeer.Client.Receive(crx);
+                            Thread.Sleep(60);
+                            Assert(Volatile.Read(ref cleanConfirmedCount) == 1,
+                                "38KB cumulative reply (>32KB) must fire onCleanPortConfirmed once, got " + cleanConfirmedCount);
+
+                            cPeer.Close();
+                            sPeer.Close();
+                            Assert(splice.Wait(1500), "8k.1 splice task did not exit");
+                        }
+                    }
+                }
+                finally { lCli.Stop(); lSrv.Stop(); }
+            }
+
+            // (8k.2) TryLeaseCoolingCleanSrcPort claims short recycle cooldown and skips 3000ms bind-conflict cooldown
+            using (var coolRacer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint cIp = IpUtil.ParseIpv4Be("74.125.104.231");
+                coolRacer.RecordCleanSrcPort(cIp, 51900, 119, notifyPersistence: false);
+                ushort p0; short t0; GgcPhantomRacer.CleanPortLease l0;
+                Assert(coolRacer.TryLeaseCleanSrcPort(cIp, out p0, out t0, out l0) && p0 == 51900, "Initial lease failed");
+                coolRacer.ReleaseCleanSrcPort(cIp, 51900, stalled: false, addressInUse: false, applyRecycleDelay: true, expectedLease: l0);
+
+                ushort pNo; short tNo; GgcPhantomRacer.CleanPortLease lNo;
+                Assert(!coolRacer.TryLeaseCleanSrcPort(cIp, out pNo, out tNo, out lNo),
+                    "Immediate TryLeaseCleanSrcPort must return false during recycle cooldown");
+
+                ushort pCool; short tCool; GgcPhantomRacer.CleanPortLease lCool; int waitMs;
+                Assert(coolRacer.TryLeaseCoolingCleanSrcPort(cIp, out pCool, out tCool, out lCool, out waitMs) &&
+                       pCool == 51900 && tCool == 119 && lCool != null &&
+                       waitMs > 0 && waitMs <= GgcPhantomRacer.CleanPortCoolingWaitCapMs + 10,
+                    "TryLeaseCoolingCleanSrcPort must claim 51900 with bounded waitMs, got ok/port=" + pCool + " waitMs=" + waitMs);
+                Assert(coolRacer.IsCleanPortLeasedForTest(cIp, 51900),
+                    "Claimed cooling port must be marked leased to prevent double-lease");
+
+                // Release with 3000ms bind-conflict cooldown -> TryLeaseCoolingCleanSrcPort must refuse
+                coolRacer.ReleaseCleanSrcPort(cIp, 51900, stalled: false, addressInUse: true, applyRecycleDelay: false, expectedLease: lCool);
+                Assert(!coolRacer.TryLeaseCoolingCleanSrcPort(cIp, out pCool, out tCool, out lCool, out waitMs),
+                    "TryLeaseCoolingCleanSrcPort must NOT wait on 3000ms bind-conflict cooldown");
+            }
+
+            // (8k.3) GetEnhancedSiblingCandidates: multi-sibling same-port first pass, ^xorByte second pass, bad-port filter
+            using (var enhRacer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint ip234 = IpUtil.ParseIpv4Be("74.125.104.234");
+                uint ip202 = IpUtil.ParseIpv4Be("74.125.104.202");
+                uint ip198 = IpUtil.ParseIpv4Be("74.125.104.198");
+                enhRacer.RecordCleanSrcPort(ip234, 33160, 119, notifyPersistence: false);
+                enhRacer.RecordCleanSrcPort(ip234, 33160, 119, notifyPersistence: false); // Wins=2
+                enhRacer.RecordCleanSrcPort(ip202, 26481, 119, notifyPersistence: false); // Wins=1
+
+                ushort expXor234 = (ushort)(33160 ^ ((234 ^ 198) & 0xFF)); // 33188
+                ushort expXor202 = (ushort)(26481 ^ ((202 ^ 198) & 0xFF));
+                ushort[] enh = enhRacer.GetEnhancedSiblingCandidates(ip198);
+                Assert(enh.Length == 4 &&
+                       enh[0] == 33160 &&
+                       enh[1] == 26481 &&
+                       enh[2] == expXor234 &&
+                       enh[3] == expXor202,
+                    "GetEnhancedSiblingCandidates same-first order mismatch: [" + string.Join(",", enh) + "]");
+
+                enhRacer.MarkBadSrcPort(ip198, 33160);
+                ushort[] enhAfter = enhRacer.GetEnhancedSiblingCandidates(ip198);
+                Assert(Array.IndexOf(enhAfter, (ushort)33160) < 0 && enhAfter.Length == 4 && enhAfter[0] == 26481 && enhAfter[1] == expXor234 && enhAfter[2] == expXor202,
+                    "GetEnhancedSiblingCandidates must skip bad port 33160, got [" + string.Join(",", enhAfter) + "]");
+            }
+
+            // (8k.4) cleanGgcPortsV2 upgrade discards legacy polluted cleanGgcPorts key
+            string prevOv8k = StrategyBandit.StatePathOverrideForTest;
+            string tmpV2Path = Path.Combine(Path.GetTempPath(), "netpulse_cleanv2_" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                StrategyBandit.StatePathOverrideForTest = tmpV2Path;
+                long nowT = DateTime.UtcNow.Ticks;
+                File.WriteAllText(tmpV2Path,
+                    "{\"networkKey\":\"test\",\"cleanGgcPorts\":\"74.125.104.232:41871:119\",\"updatedTicks\":" + nowT + ",\"tcpSavedTicks\":" + nowT + "}",
+                    Encoding.UTF8);
+                var bMig = new StrategyBandit();
+                bMig.Load();
+                Assert(bMig.Topology.CleanGgcPorts == null || bMig.Topology.CleanGgcPorts.Count == 0,
+                    "Legacy cleanGgcPorts must be discarded when cleanGgcPortsV2 is absent");
+            }
+            finally
+            {
+                StrategyBandit.StatePathOverrideForTest = prevOv8k;
+                try { if (File.Exists(tmpV2Path)) File.Delete(tmpV2Path); } catch { }
+            }
+
+            // (8k.5) Micro-yield lease acquisition and early onServerAbortedRelease
+            using (var yieldRacer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint yIp = IpUtil.ParseIpv4Be("74.125.104.199");
+                yieldRacer.RecordCleanSrcPort(yIp, 51905, 119, notifyPersistence: false);
+                ushort yPort;
+                short yTtl;
+                GgcPhantomRacer.CleanPortLease yLease;
+                Assert(yieldRacer.TryLeaseCleanSrcPort(yIp, out yPort, out yTtl, out yLease) && yPort == 51905,
+                    "Must acquire initial lease on 51905 for micro-yield test");
+                var relTask = Task.Run(() =>
+                {
+                    Thread.Sleep(10);
+                    yieldRacer.ReleaseCleanSrcPort(yIp, 51905, stalled: false, addressInUse: false, applyRecycleDelay: true, expectedLease: yLease);
+                });
+                GgcPhantomRacer.CleanPortAcquisition acq = yieldRacer.TryAcquireCleanPortForRaceAsync(yIp, CancellationToken.None).GetAwaiter().GetResult();
+                relTask.GetAwaiter().GetResult();
+                Assert(acq.Port == 51905 && acq.WaitMs > 0 && acq.WaitMs <= GgcPhantomRacer.CleanPortCoolingWaitCapMs + 10,
+                    "TryAcquireCleanPortForRaceAsync must micro-yield and claim 51905 with bounded waitMs, got port=" + acq.Port + " waitMs=" + acq.WaitMs);
+                yieldRacer.ReleaseCleanSrcPort(yIp, acq.Port, stalled: false, addressInUse: false, applyRecycleDelay: false, expectedLease: acq.Lease);
+                Assert(!yieldRacer.IsCleanPortLeasedForTest(yIp, 51905), "51905 must not leak lease after micro-yield cleanup");
+            }
+
+            // (8k.5b) Early onServerAbortedRelease fires once on normal server close and does NOT fire on stall abort
+            using (var relRacer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                int earlyRelNormal = 0;
+                var lCli = new TcpListener(IPAddress.Loopback, 0);
+                var lSrv = new TcpListener(IPAddress.Loopback, 0);
+                lCli.Start(); lSrv.Start();
+                try
+                {
+                    int cp = ((IPEndPoint)lCli.LocalEndpoint).Port;
+                    int sp = ((IPEndPoint)lSrv.LocalEndpoint).Port;
+                    using (var cPeer = new TcpClient())
+                    using (var sPeer = new TcpClient())
+                    {
+                        var ac = lCli.AcceptTcpClientAsync();
+                        var asrv = lSrv.AcceptTcpClientAsync();
+                        cPeer.Connect(IPAddress.Loopback, cp);
+                        sPeer.Connect(IPAddress.Loopback, sp);
+                        using (var cAcc = ac.GetAwaiter().GetResult())
+                        using (var sAcc = asrv.GetAwaiter().GetResult())
+                        using (var cts = new CancellationTokenSource(4000))
+                        {
+                            var spliceTask = relRacer.SpliceBidirectionalAsync(
+                                cAcc.Client, sAcc.Client, 0,
+                                enableStallWatchdog: false, enableGgcPostFailover: true, winTcpRttMs: 70, ct: cts.Token,
+                                localPostTimeoutMsOverride: 0, extPostTimeoutMsOverride: 2000, stallWatchTimeoutMsOverride: 0,
+                                initialServerBuf: null, partialTlsTimeoutMsOverride: 0, fullTlsBoundaryTimeoutMsOverride: 0,
+                                isLocalGgcIp: false,
+                                onServerAbortedRelease: () => Interlocked.Increment(ref earlyRelNormal));
+                            byte[] chunk = new byte[512];
+                            sPeer.GetStream().Write(chunk, 0, chunk.Length);
+                            sPeer.GetStream().Flush();
+                            sPeer.Close();
+                            byte[] drain = new byte[1024];
+                            while (cPeer.GetStream().Read(drain, 0, drain.Length) > 0) { }
+                            spliceTask.GetAwaiter().GetResult();
+                        }
+                    }
+                }
+                finally { lCli.Stop(); lSrv.Stop(); }
+                Assert(earlyRelNormal == 1,
+                    "onServerAbortedRelease must fire once on normal external server close, got " + earlyRelNormal);
+            }
+
+            using (var relRacer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                int earlyRelStall = 0;
+                int postStallFired = 0;
+                var lCli = new TcpListener(IPAddress.Loopback, 0);
+                var lSrv = new TcpListener(IPAddress.Loopback, 0);
+                lCli.Start(); lSrv.Start();
+                try
+                {
+                    int cp = ((IPEndPoint)lCli.LocalEndpoint).Port;
+                    int sp = ((IPEndPoint)lSrv.LocalEndpoint).Port;
+                    using (var cPeer = new TcpClient())
+                    using (var sPeer = new TcpClient())
+                    {
+                        var ac = lCli.AcceptTcpClientAsync();
+                        var asrv = lSrv.AcceptTcpClientAsync();
+                        cPeer.Connect(IPAddress.Loopback, cp);
+                        sPeer.Connect(IPAddress.Loopback, sp);
+                        using (var cAcc = ac.GetAwaiter().GetResult())
+                        using (var sAcc = asrv.GetAwaiter().GetResult())
+                        using (var cts = new CancellationTokenSource(4000))
+                        {
+                            var spliceTask = relRacer.SpliceBidirectionalAsync(
+                                cAcc.Client, sAcc.Client, 0,
+                                enableStallWatchdog: false, enableGgcPostFailover: true, winTcpRttMs: 70, ct: cts.Token,
+                                localPostTimeoutMsOverride: 0, extPostTimeoutMsOverride: 150, stallWatchTimeoutMsOverride: 0,
+                                initialServerBuf: null, partialTlsTimeoutMsOverride: 0, fullTlsBoundaryTimeoutMsOverride: 0,
+                                onPostStall: () => Interlocked.Increment(ref postStallFired),
+                                isLocalGgcIp: false,
+                                onServerAbortedRelease: () => Interlocked.Increment(ref earlyRelStall));
+                            byte[] post = new byte[2048];
+                            cPeer.GetStream().Write(post, 0, post.Length);
+                            cPeer.GetStream().Flush();
+                            spliceTask.GetAwaiter().GetResult();
+                        }
+                    }
+                }
+                finally { lCli.Stop(); lSrv.Stop(); }
+                Assert(postStallFired == 1 && earlyRelStall == 0,
+                    "onServerAbortedRelease must NOT fire on stall abort; postStall=" + postStallFired + " earlyRel=" + earlyRelStall);
+            }
+
+            // (8k.6) BindSpecificLocalPort succeeds across unrelated Established socket without SO_REUSEADDR
+            using (var bindRacer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                var lA = new TcpListener(IPAddress.Loopback, 0);
+                var lB = new TcpListener(IPAddress.Loopback, 0);
+                lA.Start(); lB.Start();
+                Socket sA = null;
+                Socket sB = null;
+                TcpClient accA = null;
+                TcpClient accB = null;
+                try
+                {
+                    int portA = ((IPEndPoint)lA.LocalEndpoint).Port;
+                    int portB = ((IPEndPoint)lB.LocalEndpoint).Port;
+                    var tAccA = lA.AcceptTcpClientAsync();
+                    sA = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                    sA.Connect(IPAddress.Loopback, portA);
+                    accA = tAccA.GetAwaiter().GetResult();
+                    ushort sharedPort = (ushort)((IPEndPoint)sA.LocalEndPoint).Port;
+
+                    var tAccB = lB.AcceptTcpClientAsync();
+                    sB = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                    sB.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                    bindRacer.BindSpecificLocalPort(sB, IPAddress.Loopback, sharedPort);
+                    sB.Connect(IPAddress.Loopback, portB);
+                    accB = tAccB.GetAwaiter().GetResult();
+                    Assert(((IPEndPoint)sB.LocalEndPoint).Port == sharedPort,
+                        "BindSpecificLocalPort must reuse port " + sharedPort + " while unrelated socket is Established");
+                }
+                finally
+                {
+                    if (sB != null)
+                    {
+                        try { sB.LingerState = new LingerOption(true, 0); } catch { }
+                        try { sB.Close(); } catch { }
+                    }
+                    if (accB != null) { try { accB.Close(); } catch { } }
+                    if (sA != null)
+                    {
+                        try { sA.LingerState = new LingerOption(true, 0); } catch { }
+                        try { sA.Close(); } catch { }
+                    }
+                    if (accA != null) { try { accA.Close(); } catch { } }
+                    lA.Stop(); lB.Stop();
+                }
+            }
+
+            // (8k.7) GgcCleanPortRadar pure helpers + ApplyCleanPortRecycleCooldown (100% offline)
+            {
+                string cl;
+                Assert(GgcCleanPortRadar.TryExtractGgcCluster("rr5---sn-ixh7rn76.googlevideo.com", out cl) && cl == "sn-ixh7rn76",
+                    "TryExtractGgcCluster failed for rr5---sn-ixh7rn76.googlevideo.com");
+                Assert(GgcCleanPortRadar.TryExtractGgcCluster("RR12---SN-AJ5GO5-53.GOOGLEVIDEO.COM", out cl) && cl == "sn-aj5go5-53",
+                    "TryExtractGgcCluster failed for uppercase rr12 host");
+                Assert(!GgcCleanPortRadar.TryExtractGgcCluster("www.youtube.com", out cl),
+                    "TryExtractGgcCluster must reject www.youtube.com");
+                Assert(!GgcCleanPortRadar.TryExtractGgcCluster("redirector.googlevideo.com", out cl),
+                    "TryExtractGgcCluster must reject redirector.googlevideo.com");
+                Assert(!GgcCleanPortRadar.TryExtractGgcCluster("rr1---sn-bad!char.googlevideo.com", out cl),
+                    "TryExtractGgcCluster must reject invalid cluster chars");
+
+                Assert(GgcCleanPortRadar.IsOracleCleanResponse(200, 32768), "200 >= 32768 must be clean");
+                Assert(!GgcCleanPortRadar.IsOracleCleanResponse(200, 8192), "200 < 32768 must NOT be clean");
+                Assert(GgcCleanPortRadar.IsOracleCleanResponse(302, 1526), "302 >= 1450 must be clean");
+                Assert(!GgcCleanPortRadar.IsOracleCleanResponse(302, 1326), "302 < 1450 must NOT be clean");
+                Assert(!GgcCleanPortRadar.IsOracleCleanResponse(400, 2000), "400 must NOT be clean");
+                Assert(!GgcCleanPortRadar.IsOracleCleanResponse(403, 2000), "403 must NOT be clean");
+
+                string sampleJson = "{\"streamingData\":{\"formats\":[{\"itag\":18,\"url\":\"https:\\/\\/rr1---sn-xapbiu-ov1e.googlevideo.com\\/videoplayback?expire=1799999999\\u0026mn=sn-xapbiu-ov1e%2Csn-5go7yner\\u0026sig=abc\"}]}}";
+                string extCl;
+                string pq;
+                Assert(GgcCleanPortRadar.TryParseIosPlayerResponse(sampleJson, out extCl, out pq) &&
+                       extCl == "sn-5go7yner" &&
+                       pq.EndsWith("&fallback_count=1&range=0-65535", StringComparison.Ordinal),
+                    "TryParseIosPlayerResponse failed: extCl=" + extCl + " pq=" + pq);
+
+                byte[] chunked = Encoding.ASCII.GetBytes("4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n");
+                string decoded = Encoding.ASCII.GetString(GgcCleanPortRadar.DechunkHttpBody(chunked, 0, chunked.Length));
+                Assert(decoded == "Wikipedia", "DechunkHttpBody mismatch: got " + decoded);
+
+                using (var radRacer = new GgcPhantomRacer(new NetPulseConfig()))
+                {
+                    uint rIp = IpUtil.ParseIpv4Be("74.125.110.169");
+                    radRacer.RecordCleanSrcPort(rIp, 53005, 119, notifyPersistence: false);
+                    radRacer.ApplyCleanPortRecycleCooldown(rIp, 53005);
+                    ushort pOut;
+                    short tOut;
+                    GgcPhantomRacer.CleanPortLease lOut;
+                    int wOut;
+                    Assert(!radRacer.TryLeaseCleanSrcPort(rIp, out pOut, out tOut, out lOut),
+                        "Port under ApplyCleanPortRecycleCooldown must not be immediately leasable");
+                    Assert(radRacer.TryLeaseCoolingCleanSrcPort(rIp, out pOut, out tOut, out lOut, out wOut) &&
+                           pOut == 53005 && wOut > 0 && wOut <= GgcPhantomRacer.CleanPortCoolingWaitCapMs + 10,
+                        "Port under ApplyCleanPortRecycleCooldown must be claimable via TryLeaseCoolingCleanSrcPort, got p=" + pOut + " w=" + wOut);
+                    radRacer.ReleaseCleanSrcPort(rIp, pOut, stalled: false, addressInUse: false, applyRecycleDelay: false, expectedLease: lOut);
+                }
+            }
+
+            // (8k.8) SYN-fail streak, cooldown blocking, SYN-success reset, and hardTimeout eviction
+            using (var synRacer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint sIp = IpUtil.ParseIpv4Be("74.125.111.131");
+                Assert(synRacer.RecordCleanSrcPort(sIp, 26365, 119, notifyPersistence: false),
+                    "8k.8 must register 26365");
+                Assert(!synRacer.RecordCleanPortSynFailAndShouldEvict(sIp, 26365, hardTimeout: false),
+                    "1st soft SYN fail must NOT evict");
+
+                ushort sp;
+                short st;
+                GgcPhantomRacer.CleanPortLease sl;
+                int sw;
+                Assert(synRacer.TryLeaseCleanSrcPort(sIp, out sp, out st, out sl) && sp == 26365,
+                    "8k.8 must lease 26365 before cooldown");
+                synRacer.ReleaseCleanSrcPort(
+                    sIp, 26365, stalled: false, addressInUse: false, applyRecycleDelay: false,
+                    expectedLease: sl, customCooldownMs: GgcPhantomRacer.CleanPortSynFailCooldownMs);
+                Assert(!synRacer.TryLeaseCleanSrcPort(sIp, out sp, out st, out sl),
+                    "Port in CleanPortSynFailCooldownMs must NOT be immediately leasable");
+                Assert(!synRacer.TryLeaseCoolingCleanSrcPort(sIp, out sp, out st, out sl, out sw),
+                    "Port in CleanPortSynFailCooldownMs must NOT be claimable via cooling lease");
+
+                synRacer.RecordCleanPortSynSuccess(sIp, 26365);
+                Assert(!synRacer.RecordCleanPortSynFailAndShouldEvict(sIp, 26365, hardTimeout: false),
+                    "RecordCleanPortSynSuccess must reset streak so next soft fail is #1 (false)");
+                Assert(synRacer.RecordCleanPortSynFailAndShouldEvict(sIp, 26365, hardTimeout: false),
+                    "2nd consecutive soft SYN fail must evict (true)");
+
+                Assert(synRacer.RecordCleanSrcPort(sIp, 41133, 119, notifyPersistence: false),
+                    "8k.8 must register 41133");
+                Assert(synRacer.RecordCleanPortSynFailAndShouldEvict(sIp, 41133, hardTimeout: true),
+                    "hardTimeout SYN fail must evict on 1st failure (true)");
+            }
+
+            // (8k.9) Radar-discovered initialWins: 2 survives 1st stall and evicts on 2nd consecutive stall
+            using (var iwRacer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint iwIp = IpUtil.ParseIpv4Be("173.194.164.213");
+                Assert(iwRacer.RecordCleanSrcPort(iwIp, 53111, 119, notifyPersistence: false, initialWins: 2),
+                    "8k.9 must register 53111 with initialWins=2");
+                Assert(!iwRacer.RecordCleanPortStallAndShouldEvict(iwIp, 53111),
+                    "initialWins=2 port must survive 1st consecutive stall");
+                Assert(iwRacer.RecordCleanPortStallAndShouldEvict(iwIp, 53111),
+                    "initialWins=2 port must evict on 2nd consecutive stall");
+            }
+
+            // (8k.10) GetSnapshotOfCleanPorts returns live entries and excludes evicted entries
+            using (var snapRacer = new GgcPhantomRacer(new NetPulseConfig()))
+            {
+                uint ipA = IpUtil.ParseIpv4Be("74.125.110.167");
+                uint ipB = IpUtil.ParseIpv4Be("74.125.110.168");
+                snapRacer.RecordCleanSrcPort(ipA, 41001, 119, notifyPersistence: false);
+                snapRacer.RecordCleanSrcPort(ipB, 41002, 120, notifyPersistence: false);
+                List<Tuple<uint, ushort, short>> s1 = snapRacer.GetSnapshotOfCleanPorts();
+                Assert(s1.Count == 2, "Snapshot before eviction must have 2 entries, got " + s1.Count);
+                snapRacer.EvictCleanSrcPort(ipA, 41001, notifyPersistence: false);
+                List<Tuple<uint, ushort, short>> s2 = snapRacer.GetSnapshotOfCleanPorts();
+                Assert(s2.Count == 1 && s2[0].Item1 == ipB && s2[0].Item2 == 41002 && s2[0].Item3 == 120,
+                    "Snapshot after eviction must contain only ipB:41002:120, got count=" + s2.Count);
+            }
+        }
+
+        private static byte[] BuildSyntheticTlsRecord(byte contentType, int totalBytes)
+        {
+            int bodyLen = Math.Max(0, totalBytes - 5);
+            byte[] rec = new byte[5 + bodyLen];
+            rec[0] = contentType;
+            rec[1] = 0x03;
+            rec[2] = 0x03;
+            rec[3] = (byte)((bodyLen >> 8) & 0xFF);
+            rec[4] = (byte)(bodyLen & 0xFF);
+            return rec;
+        }
+
+        private static void RunV191SpliceCase(
+            GgcPhantomRacer racer, int initialServerBytes,
+            bool enableStallWatchdog, bool enableGgcPostFailover, long winRttMs,
+            int localLimitMs, int stallWatchLimitMs, int partialTlsLimitMs, bool isLocalGgcIp,
+            Action<TcpClient, TcpClient, Task> body)
+        {
+            var lCli = new TcpListener(IPAddress.Loopback, 0);
+            var lSrv = new TcpListener(IPAddress.Loopback, 0);
+            lCli.Start();
+            lSrv.Start();
+            try
+            {
+                int cp = ((IPEndPoint)lCli.LocalEndpoint).Port;
+                int sp = ((IPEndPoint)lSrv.LocalEndpoint).Port;
+                using (var cPeer = new TcpClient())
+                using (var sPeer = new TcpClient())
+                {
+                    var ac = lCli.AcceptTcpClientAsync();
+                    var asrv = lSrv.AcceptTcpClientAsync();
+                    cPeer.NoDelay = true;
+                    sPeer.NoDelay = true;
+                    cPeer.Connect(IPAddress.Loopback, cp);
+                    sPeer.Connect(IPAddress.Loopback, sp);
+                    using (var cSide = ac.Result)
+                    using (var sSide = asrv.Result)
+                    using (var cts = new CancellationTokenSource(4000))
+                    {
+                        Task splice = racer.SpliceBidirectionalAsync(
+                            cSide.Client, sSide.Client, initialServerBytes,
+                            enableStallWatchdog, enableGgcPostFailover, winRttMs,
+                            cts.Token, localLimitMs, 0, stallWatchLimitMs,
+                            null, partialTlsLimitMs, 0, null, null, null,
+                            isLocalGgcIp: isLocalGgcIp);
+                        body(cPeer, sPeer, splice);
+                    }
+                }
+            }
+            finally
+            {
+                lCli.Stop();
+                lSrv.Stop();
             }
         }
 

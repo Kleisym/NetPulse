@@ -338,9 +338,69 @@ namespace NetPulse.V6
             }
         }
 
+        public static void UpdateIpv4HeaderChecksumAt(byte[] buf, int pktOff, int ipHdrLen)
+        {
+            if (buf == null || pktOff < 0 || ipHdrLen < 20 || pktOff + ipHdrLen > buf.Length) return;
+            buf[pktOff + 10] = 0;
+            buf[pktOff + 11] = 0;
+            ushort ipCsum = OnesComplement16(SumBytes(0, buf, pktOff, ipHdrLen));
+            IpUtil.WriteUInt16Be(buf, pktOff + 10, ipCsum);
+        }
+
         public static void UpdateIpAndTransportChecksumsAt(byte[] buf, int pktOff, int pktLen, int ipHdrLen, byte proto, int l4Len)
         {
             UpdateIpAndTransportChecksumsAt(buf, pktOff, pktLen, false, ipHdrLen, proto, l4Len);
+        }
+
+        public static uint SumBytesPublic(uint sum, byte[] buf, int off, int len)
+        {
+            return SumBytes(sum, buf, off, len);
+        }
+
+        public static void UpdateIpAndTcpChecksumsPrecomputedAt(
+            byte[] buf, int pktOff, int pktLen, bool isIPv6, int ipHdrLen, int tcpHdrLen, int payloadLen, uint precomputedPayloadSum)
+        {
+            if (buf == null || pktOff < 0 || pktLen <= 0 || pktOff + pktLen > buf.Length) return;
+            if (!isIPv6 && ipHdrLen >= 20 && ipHdrLen <= pktLen)
+            {
+                buf[pktOff + 10] = 0;
+                buf[pktOff + 11] = 0;
+                ushort ipCsum = OnesComplement16(SumBytes(0, buf, pktOff, ipHdrLen));
+                IpUtil.WriteUInt16Be(buf, pktOff + 10, ipCsum);
+            }
+
+            int l4Offset = pktOff + ipHdrLen;
+            int l4Len = tcpHdrLen + payloadLen;
+            if (tcpHdrLen < 20 || payloadLen < 0 || ipHdrLen + l4Len > pktLen) return;
+            buf[l4Offset + 16] = 0;
+            buf[l4Offset + 17] = 0;
+            uint sum = PseudoHeaderSum(buf, pktOff, isIPv6, 6, l4Len);
+            sum = SumBytes(sum, buf, l4Offset, tcpHdrLen) + precomputedPayloadSum;
+            ushort csum = OnesComplement16(sum);
+            IpUtil.WriteUInt16Be(buf, l4Offset + 16, csum);
+        }
+
+        public static void UpdateIpAndUdpChecksumsPrecomputedAt(
+            byte[] buf, int pktOff, int pktLen, bool isIPv6, int ipHdrLen, int udpLen, uint precomputedPayloadSum)
+        {
+            if (buf == null || pktOff < 0 || pktLen <= 0 || pktOff + pktLen > buf.Length) return;
+            if (!isIPv6 && ipHdrLen >= 20 && ipHdrLen <= pktLen)
+            {
+                buf[pktOff + 10] = 0;
+                buf[pktOff + 11] = 0;
+                ushort ipCsum = OnesComplement16(SumBytes(0, buf, pktOff, ipHdrLen));
+                IpUtil.WriteUInt16Be(buf, pktOff + 10, ipCsum);
+            }
+
+            int l4Offset = pktOff + ipHdrLen;
+            if (udpLen < 8 || ipHdrLen + udpLen > pktLen) return;
+            buf[l4Offset + 6] = 0;
+            buf[l4Offset + 7] = 0;
+            uint sum = PseudoHeaderSum(buf, pktOff, isIPv6, 17, udpLen);
+            sum = SumBytes(sum, buf, l4Offset, 8) + precomputedPayloadSum;
+            ushort csum = OnesComplement16(sum);
+            if (csum == 0) csum = 0xFFFF;
+            IpUtil.WriteUInt16Be(buf, l4Offset + 6, csum);
         }
 
         public static void UpdateIpAndTransportChecksumsAt(byte[] buf, int pktOff, int pktLen, bool isIPv6, int ipHdrLen, byte proto, int l4Len)
@@ -658,6 +718,92 @@ namespace NetPulse.V6
         }
 
         /// <summary>
+        /// Zero-allocation SLD bounds locator inside a full (or reassembled PQ) TLS ClientHello.
+        /// Reuses pre-parsed (preSniRel, preSniLen) directly when supplied to avoid re-parsing.
+        /// </summary>
+        public static bool TryFindSldBoundsNoAlloc(
+            byte[] buf, int chOff, int chLen, int preSniRel, int preSniLen,
+            out int hostRel, out int sldRel, out int endHostRel)
+        {
+            hostRel = -1;
+            sldRel = -1;
+            endHostRel = -1;
+            if (buf == null || chOff < 0 || chLen <= 0 || chOff + chLen > buf.Length) return false;
+
+            int hRel = -1;
+            int hLen = 0;
+            if (preSniRel >= 0 && preSniLen >= 3 && preSniRel + preSniLen <= chLen)
+            {
+                hRel = preSniRel;
+                hLen = preSniLen;
+            }
+            else
+            {
+                if (chLen < 44 || buf[chOff] != 0x16 || buf[chOff + 1] != 0x03 || buf[chOff + 5] != 0x01)
+                    return false;
+                int end = chOff + chLen;
+                int p = chOff + 5 + 4 + 2 + 32;
+                if (p >= end) return false;
+                int sidLen = buf[p++];
+                if (sidLen > 32 || p + sidLen + 2 > end) return false;
+                p += sidLen;
+                int csLen = IpUtil.ToUInt16Be(buf, p);
+                p += 2 + csLen;
+                if (p + 1 > end) return false;
+                int compLen = buf[p++];
+                p += compLen;
+                if (p + 2 > end) return false;
+                int extTotal = IpUtil.ToUInt16Be(buf, p);
+                p += 2;
+                int extEnd = Math.Min(end, p + extTotal);
+                while (p + 4 <= extEnd)
+                {
+                    ushort extType = IpUtil.ToUInt16Be(buf, p);
+                    int extLen = IpUtil.ToUInt16Be(buf, p + 2);
+                    int body = p + 4;
+                    if (extType == 0x0000 && extLen >= 5 && body + extLen <= extEnd)
+                    {
+                        int hostLen = IpUtil.ToUInt16Be(buf, body + 3);
+                        int candRel = (body - chOff) + 5;
+                        if (hostLen >= 3 && candRel + hostLen <= chLen)
+                        {
+                            hRel = candRel;
+                            hLen = hostLen;
+                            break;
+                        }
+                    }
+                    if (extLen < 0 || body + extLen > extEnd) break;
+                    p = body + extLen;
+                }
+            }
+
+            if (hRel < 0 || hLen < 3) return false;
+            hostRel = hRel;
+            endHostRel = hRel + hLen;
+            int absStart = chOff + hRel;
+            int absEnd = absStart + hLen;
+            int lastDot = -1;
+            for (int i = absEnd - 1; i > absStart; i--)
+            {
+                if (buf[i] == (byte)'.') { lastDot = i; break; }
+            }
+            if (lastDot > absStart)
+            {
+                int prevDot = -1;
+                for (int i = lastDot - 1; i >= absStart; i--)
+                {
+                    if (buf[i] == (byte)'.') { prevDot = i; break; }
+                }
+                sldRel = prevDot >= absStart ? (prevDot + 1 - chOff) : hRel;
+            }
+            else
+            {
+                sldRel = hRel;
+            }
+            return true;
+        }
+
+        /// <summary>
         /// Secondary boundary-split SNI detector for PQ ClientHello Packet 2+:
         /// when the TLS SNI header landed near the tail of Seg 1 and only the domain suffix
         /// starts at the head of Seg 2, locates that ASCII domain span so Seg 2 still cuts the SLD.
@@ -711,16 +857,28 @@ namespace NetPulse.V6
             return null;
         }
 
+        [ThreadStatic]
+        private static char[] t_sniChars;
+
         private static string DecodeAsciiLower(byte[] buf, int off, int len)
         {
-            char[] c = new char[len];
+            char[] c;
+            if (len <= 256)
+            {
+                c = t_sniChars;
+                if (c == null) { c = new char[256]; t_sniChars = c; }
+            }
+            else
+            {
+                c = new char[len];
+            }
             for (int i = 0; i < len; i++)
             {
                 int b = buf[off + i] & 0x7F;
                 if (b >= 'A' && b <= 'Z') b += 32;
                 c[i] = (char)b;
             }
-            return new string(c);
+            return new string(c, 0, len);
         }
 
         /// <summary>
@@ -968,10 +1126,16 @@ namespace NetPulse.V6
         private static readonly byte[] StaticQuicGoogleMagicScid = BuildQuicV1InitialMagicScid("www.google.com");
         private static readonly byte[] StaticTlsGoogle681 = BuildSyntheticTlsCh("www.google.com", 681);
         private static readonly byte[] StaticTlsMax664 = BuildSyntheticTlsCh("max.ru", 664);
+        private static readonly uint StaticQuicGoogleMagicScidSum = Checksums.SumBytesPublic(0, StaticQuicGoogleMagicScid, 0, StaticQuicGoogleMagicScid.Length);
+        private static readonly uint StaticTlsGoogle681Sum = Checksums.SumBytesPublic(0, StaticTlsGoogle681, 0, StaticTlsGoogle681.Length);
+        private static readonly uint StaticTlsMax664Sum = Checksums.SumBytesPublic(0, StaticTlsMax664, 0, StaticTlsMax664.Length);
 
         public static byte[] GetStaticQuicGoogleDecoy() => StaticQuicGoogleMagicScid;
         public static byte[] GetStaticTlsGoogle681() => StaticTlsGoogle681;
         public static byte[] GetStaticTlsMax664() => StaticTlsMax664;
+        public static uint GetStaticQuicGoogleDecoySum() => StaticQuicGoogleMagicScidSum;
+        public static uint GetStaticTlsGoogle681Sum() => StaticTlsGoogle681Sum;
+        public static uint GetStaticTlsMax664Sum() => StaticTlsMax664Sum;
 
         [ThreadStatic] private static Random _rng;
         internal static Random Rng()
@@ -1907,6 +2071,7 @@ namespace NetPulse.V6
         internal const uint BadAckDeltaForTest = BadAckDelta;
         private const int BadTsDelta = -600000;
         private static readonly byte[] NullPrelude4 = { 0, 0, 0, 0 };
+        private static readonly byte[] ZeroFakeBuf = new byte[MaxNullGateChunk];
 
         /// <summary>
         /// Stream-exact, MTU-safe (&lt;=1200B payload), MD5-free TCP TLS desync for ClientHello Segment 1.
@@ -1915,7 +2080,13 @@ namespace NetPulse.V6
         private static readonly byte[] HostFakePadBytes = BuildHostFakePadBytes();
         private static readonly byte[] MaxRuDecoyTemplate = DecoyRings.BuildFakeTlsClientHello("max.ru", null);
         private static readonly byte[] SeqOvlGoogleTemplate = DecoyRings.BuildFakeTlsClientHello("www.google.com", null);
+        private static readonly uint SeqOvlGoogleFixedTailSum =
+            SeqOvlGoogleTemplate != null && SeqOvlGoogleTemplate.Length >= 76
+                ? Checksums.SumBytesPublic(0, SeqOvlGoogleTemplate, 0, 10) +
+                  Checksums.SumBytesPublic(0, SeqOvlGoogleTemplate, 76, SeqOvlGoogleTemplate.Length - 76)
+                : 0u;
         [ThreadStatic] private static uint t_seqOvlPrng;
+        [ThreadStatic] private static int[] t_ngCuts;
 
         internal static uint NextFastPrng()
         {
@@ -2024,7 +2195,30 @@ namespace NetPulse.V6
             quicDummy[28] = 0xC0; quicDummy[29] = 0; quicDummy[30] = 0; quicDummy[31] = 0; quicDummy[32] = 1; quicDummy[33] = 8;
             ParsedPacket qpkt;
             if (ParsedPacket.TryParse(quicDummy, quicDummy.Length, out qpkt))
+            {
                 BuildQuicVersionNegotiationReply(quicDummy, quicDummy.Length, qpkt);
+                byte[] warmBatch = new byte[32768];
+                var warmAddrs = new WinDivertAddress[32];
+                var warmAddr = new WinDivertAddress { Outbound = true };
+                int warmTb;
+                byte[] warmLadder = { 10, 11, 12, 13, 14, 15 };
+                BuildQuicMirageWaveV2Batch(quicDummy, quicDummy.Length, qpkt, warmLadder, warmLadder.Length, warmBatch, warmAddrs, ref warmAddr, out warmTb);
+                byte[] warmIcmp = new byte[256];
+                int warmIcmpLen;
+                TryWriteIcmpPortUnreachableReply(quicDummy, quicDummy.Length, qpkt, warmIcmp, out warmIcmpLen);
+            }
+            if (ParsedPacket.TryParse(raw, total, out pkt))
+            {
+                var warmAddr2 = new WinDivertAddress { Outbound = true };
+                byte[] warmBatch2 = new byte[32768];
+                var warmAddrs2 = new WinDivertAddress[32];
+                int warmTb2;
+                BuildNullGateBatch(raw, total, pkt, ch, 0, ch.Length, false, true, 6, "www.google.com", warmBatch2, warmAddrs2, ref warmAddr2, out warmTb2);
+                BuildNullGateBatch(raw, total, pkt, ch, 0, ch.Length, true, true, 8, "www.google.com", warmBatch2, warmAddrs2, ref warmAddr2, out warmTb2, 1, true);
+                BuildQuadGateBadSeqBatch(raw, total, pkt, ch, 0, ch.Length, 10, ch, 44, 32, warmBatch2, warmAddrs2, ref warmAddr2, out warmTb2);
+                BuildQuadGateRandAckBatch(raw, total, pkt, ch, 0, ch.Length, 10, ch, 44, 32, warmBatch2, warmAddrs2, ref warmAddr2, out warmTb2);
+                BuildFakedDisorderDataNoAckBatch(raw, total, pkt, ch, 0, ch.Length, warmBatch2, warmAddrs2, ref warmAddr2, out warmTb2);
+            }
         }
 
         /// <summary>
@@ -2290,7 +2484,9 @@ namespace NetPulse.V6
             byte[] raw, ParsedPacket pkt, byte[] payload, int pOff, int pLen,
             uint seq, uint ack, byte flags, byte ttl, ushort ipIdDelta, int tsDelta, bool forceZeroIpId,
             ushort overrideTcpWindow, byte[] outBuf, ref int writeOff, WinDivertAddress[] outAddrs,
-            ref int segIdx, ref WinDivertAddress tmpl, bool patchRandomTemplate = false, bool corruptTcpChecksum = false)
+            ref int segIdx, ref WinDivertAddress tmpl, bool patchRandomTemplate = false, bool corruptTcpChecksum = false,
+            bool tsUp = false, byte[] dupSid = null, int dupSidOff = 0, int dupSidLen = 0,
+            bool hasPrecomputedSum = false, uint precomputedPayloadSum = 0u)
         {
             int ipLen = pkt.IpHeaderLen;
             int thl = pkt.L4HeaderLen;
@@ -2304,12 +2500,17 @@ namespace NetPulse.V6
                 Buffer.BlockCopy(payload, pOff, outBuf, baseOff + ipLen + thl, pLen);
                 if (patchRandomTemplate)
                     PatchTemplateRandomInPlace(outBuf, baseOff + ipLen + thl, pLen);
+                if (dupSid != null && dupSidLen == 32 && dupSidOff >= 0 && dupSidOff + 32 <= dupSid.Length &&
+                    pLen >= 76 && outBuf[baseOff + ipLen + thl + 43] == 32)
+                    Buffer.BlockCopy(dupSid, dupSidOff, outBuf, baseOff + ipLen + thl + 44, 32);
             }
 
             if (!pkt.IsIPv6)
             {
                 IpUtil.WriteUInt16Be(outBuf, baseOff + 2, (ushort)total);
-                IpUtil.WriteUInt16Be(outBuf, baseOff + 4, forceZeroIpId ? (ushort)0 : (ushort)(pkt.IpId + ipIdDelta));
+                ushort ipId = unchecked((ushort)(pkt.IpId + ipIdDelta));
+                if (ipId == 0) ipId = 1;
+                IpUtil.WriteUInt16Be(outBuf, baseOff + 4, forceZeroIpId ? (ushort)0 : ipId);
                 outBuf[baseOff + 8] = ttl;
             }
             else
@@ -2323,9 +2524,27 @@ namespace NetPulse.V6
             if (overrideTcpWindow > 0)
                 IpUtil.WriteUInt16Be(outBuf, baseOff + ipLen + 14, overrideTcpWindow);
             IpUtil.WriteUInt16Be(outBuf, baseOff + ipLen + 18, 0);
-            if (tsDelta != 0 && thl > 20)
-                ApplyTsDelta(outBuf, baseOff + ipLen, thl, tsDelta);
-            Checksums.UpdateIpAndTransportChecksumsAt(outBuf, baseOff, total, pkt.IsIPv6, ipLen, 6, thl + pLen);
+            if (thl > 20)
+            {
+                if (tsDelta != 0)
+                    ApplyTsDelta(outBuf, baseOff + ipLen, thl, tsDelta);
+                if (tsUp)
+                    MoveTcpTimestampOptionToFront(outBuf, baseOff + ipLen, thl);
+            }
+            if (patchRandomTemplate && ReferenceEquals(payload, SeqOvlGoogleTemplate) &&
+                pOff == 0 && pLen == SeqOvlGoogleTemplate.Length && pLen >= 76)
+            {
+                uint dynSum = Checksums.SumBytesPublic(SeqOvlGoogleFixedTailSum, outBuf, baseOff + ipLen + thl + 10, 66);
+                Checksums.UpdateIpAndTcpChecksumsPrecomputedAt(outBuf, baseOff, total, pkt.IsIPv6, ipLen, thl, pLen, dynSum);
+            }
+            else if (hasPrecomputedSum)
+            {
+                Checksums.UpdateIpAndTcpChecksumsPrecomputedAt(outBuf, baseOff, total, pkt.IsIPv6, ipLen, thl, pLen, precomputedPayloadSum);
+            }
+            else
+            {
+                Checksums.UpdateIpAndTransportChecksumsAt(outBuf, baseOff, total, pkt.IsIPv6, ipLen, 6, thl + pLen);
+            }
             if (corruptTcpChecksum)
             {
                 outBuf[baseOff + ipLen + 16] ^= 0xFF;
@@ -2334,6 +2553,120 @@ namespace NetPulse.V6
             outAddrs[segIdx++] = tmpl;
             writeOff = baseOff + total;
             return true;
+        }
+
+        private static bool WriteIdenticalIpCloneBatch(
+            byte[] outBuf, int srcOff, int pktLen, ParsedPacket pkt,
+            byte ttl, ushort ipIdDelta, bool forceZeroIpId,
+            ref int writeOff, WinDivertAddress[] outAddrs, ref int segIdx, ref WinDivertAddress tmpl)
+        {
+            if (segIdx >= outAddrs.Length || writeOff + pktLen > outBuf.Length) return false;
+            int baseOff = writeOff;
+            Buffer.BlockCopy(outBuf, srcOff, outBuf, baseOff, pktLen);
+            if (!pkt.IsIPv6)
+            {
+                byte oldTtl = outBuf[baseOff + 8];
+                bool ttlChanged = (ttl != 0 && oldTtl != ttl);
+                bool idChanged = !forceZeroIpId;
+                if (idChanged && !ttlChanged)
+                {
+                    ushort oldId = (ushort)((outBuf[baseOff + 4] << 8) | outBuf[baseOff + 5]);
+                    ushort newId = unchecked((ushort)(pkt.IpId + ipIdDelta));
+                    if (newId == 0) newId = 1;
+                    ushort oldCsum = (ushort)((outBuf[baseOff + 10] << 8) | outBuf[baseOff + 11]);
+                    uint sum = (uint)(~oldCsum & 0xFFFFu) + (uint)(~oldId & 0xFFFFu) + newId;
+                    sum = (sum & 0xFFFFu) + (sum >> 16);
+                    ushort newCsum = (ushort)(~(sum + (sum >> 16)) & 0xFFFFu);
+                    outBuf[baseOff + 4] = (byte)(newId >> 8);
+                    outBuf[baseOff + 5] = (byte)newId;
+                    outBuf[baseOff + 10] = (byte)(newCsum >> 8);
+                    outBuf[baseOff + 11] = (byte)newCsum;
+                }
+                else if (idChanged || ttlChanged)
+                {
+                    ushort newId = unchecked((ushort)(pkt.IpId + ipIdDelta));
+                    if (newId == 0) newId = 1;
+                    ushort oldId = (ushort)((outBuf[baseOff + 4] << 8) | outBuf[baseOff + 5]);
+                    ushort oldCsum = (ushort)((outBuf[baseOff + 10] << 8) | outBuf[baseOff + 11]);
+                    uint sum = (uint)(~oldCsum & 0xFFFFu);
+                    if (idChanged)
+                    {
+                        sum += (uint)(~oldId & 0xFFFFu) + newId;
+                        outBuf[baseOff + 4] = (byte)(newId >> 8);
+                        outBuf[baseOff + 5] = (byte)newId;
+                    }
+                    if (ttlChanged)
+                    {
+                        byte proto = outBuf[baseOff + 9];
+                        ushort oldTp = (ushort)((oldTtl << 8) | proto);
+                        ushort newTp = (ushort)((ttl << 8) | proto);
+                        sum += (uint)(~oldTp & 0xFFFFu) + newTp;
+                        outBuf[baseOff + 8] = ttl;
+                    }
+                    sum = (sum & 0xFFFFu) + (sum >> 16);
+                    ushort newCsum = (ushort)(~(sum + (sum >> 16)) & 0xFFFFu);
+                    outBuf[baseOff + 10] = (byte)(newCsum >> 8);
+                    outBuf[baseOff + 11] = (byte)newCsum;
+                }
+            }
+            else if (ttl != 0)
+            {
+                outBuf[baseOff + 7] = ttl;
+            }
+            outAddrs[segIdx++] = tmpl;
+            writeOff = baseOff + pktLen;
+            return true;
+        }
+
+        private static bool WriteRandomizedGoogleCloneBatch(
+            byte[] outBuf, int srcOff, int pktLen, ParsedPacket pkt,
+            ushort ipIdDelta, bool forceZeroIpId, bool hasRealSid,
+            uint baseFixedTcpSum,
+            ref int writeOff, WinDivertAddress[] outAddrs, ref int segIdx, ref WinDivertAddress tmpl)
+        {
+            if (segIdx >= outAddrs.Length || writeOff + pktLen > outBuf.Length) return false;
+            int baseOff = writeOff;
+            Buffer.BlockCopy(outBuf, srcOff, outBuf, baseOff, pktLen);
+
+            int pBase = baseOff + pkt.IpHeaderLen + pkt.L4HeaderLen;
+            PatchTemplateRandomInPlace(outBuf, pBase, hasRealSid ? 43 : 76);
+
+            // Recompute TCP checksum in O(1) using precomputed fixed sum + only the 66 dynamic bytes [10..75].
+            int tcpOff = baseOff + pkt.IpHeaderLen;
+            uint tSum = Checksums.SumBytesPublic(baseFixedTcpSum, outBuf, pBase + 10, 66);
+            ushort newTcpCsum = Checksums.OnesComplement16(tSum);
+            outBuf[tcpOff + 16] = (byte)(newTcpCsum >> 8);
+            outBuf[tcpOff + 17] = (byte)newTcpCsum;
+
+            if (!pkt.IsIPv6 && !forceZeroIpId)
+            {
+                ushort oldId = (ushort)((outBuf[baseOff + 4] << 8) | outBuf[baseOff + 5]);
+                ushort newId = unchecked((ushort)(pkt.IpId + ipIdDelta));
+                if (newId == 0) newId = 1;
+                ushort oldCsum = (ushort)((outBuf[baseOff + 10] << 8) | outBuf[baseOff + 11]);
+                uint sum = (uint)(~oldCsum & 0xFFFFu) + (uint)(~oldId & 0xFFFFu) + newId;
+                sum = (sum & 0xFFFFu) + (sum >> 16);
+                ushort newCsum = (ushort)(~(sum + (sum >> 16)) & 0xFFFFu);
+                outBuf[baseOff + 4] = (byte)(newId >> 8);
+                outBuf[baseOff + 5] = (byte)newId;
+                outBuf[baseOff + 10] = (byte)(newCsum >> 8);
+                outBuf[baseOff + 11] = (byte)newCsum;
+            }
+            outAddrs[segIdx++] = tmpl;
+            writeOff = baseOff + pktLen;
+            return true;
+        }
+
+        private static uint ComputeBaseFixedTcpSumForGoogleClone(byte[] outBuf, int srcOff, ParsedPacket pkt)
+        {
+            int tcpOff = srcOff + pkt.IpHeaderLen;
+            ushort csum0 = (ushort)((outBuf[tcpOff + 16] << 8) | outBuf[tcpOff + 17]);
+            uint fullSum = (uint)(~csum0 & 0xFFFFu);
+            uint oldDyn66 = Checksums.SumBytesPublic(0, outBuf, tcpOff + pkt.L4HeaderLen + 10, 66);
+            oldDyn66 = (oldDyn66 & 0xFFFFu) + (oldDyn66 >> 16);
+            oldDyn66 = (oldDyn66 & 0xFFFFu) + (oldDyn66 >> 16);
+            uint fixedSum = fullSum + (uint)(~oldDyn66 & 0xFFFFu);
+            return fixedSum;
         }
 
         /// <summary>
@@ -2575,7 +2908,9 @@ namespace NetPulse.V6
             if (!pkt.IsIPv6)
             {
                 IpUtil.WriteUInt16Be(outBuf, baseOff + 2, (ushort)total);
-                IpUtil.WriteUInt16Be(outBuf, baseOff + 4, (ushort)(pkt.IpId + step++));
+                ushort ipId = unchecked((ushort)(pkt.IpId + step++));
+                if (ipId == 0) ipId = 1;
+                IpUtil.WriteUInt16Be(outBuf, baseOff + 4, ipId);
                 outBuf[baseOff + 8] = fullTtl;
             }
             else
@@ -3419,6 +3754,7 @@ namespace NetPulse.V6
 
             ParsedPacket cwPkt = tmplPkt;
             cwPkt.IpId = unchecked((ushort)(tmplPkt.IpId + 2));
+            if (cwPkt.IpId == 0) cwPkt.IpId = 1;
             int cwByte0;
             List<PacketEmission> cw = BuildChronoWave(tmplRaw, tmplLen, cwPkt, fullCh, chOff, chLen, true, false, out cwByte0);
             for (int i = 0; i < cw.Count; i++)
@@ -3605,6 +3941,82 @@ namespace NetPulse.V6
         }
 
         /// <summary>
+        /// Zero-allocation direct-to-batch MirageWave v3.1 QUIC Initial decoy emitter.
+        /// Computes full IP+UDP checksum once on packet #0, then clones with IPv4 header-only updates.
+        /// </summary>
+        public static int BuildQuicMirageWaveV2Batch(
+            byte[] raw, int rawLen, ParsedPacket pkt, byte[] ttlLadder, int ladderCount,
+            byte[] outBatchBuf, WinDivertAddress[] outAddrs, ref WinDivertAddress baseAddr, out int totalBytes)
+        {
+            totalBytes = 0;
+            if (raw == null || rawLen <= 0 || outBatchBuf == null || outAddrs == null ||
+                pkt.TotalLen <= 0 || !pkt.IsUdp || ttlLadder == null || ladderCount <= 0 ||
+                ladderCount > ttlLadder.Length)
+                return 0;
+
+            byte[] staticPayload = DecoyRings.GetStaticQuicGoogleDecoy();
+            bool isStatic = staticPayload != null && staticPayload.Length >= 1200 &&
+                            staticPayload[5] == 8 && staticPayload[14] == 4 &&
+                            staticPayload[15] == 0xC0 && staticPayload[16] == 0x1E &&
+                            staticPayload[17] == 0x51 && staticPayload[18] == 0x7A;
+            byte[] payload = isStatic ? staticPayload : DecoyRings.BuildQuicV1InitialMagicScid("www.google.com");
+
+            int ipLen = pkt.IpHeaderLen;
+            int udpLen = 8 + payload.Length;
+            int total = ipLen + udpLen;
+            if (ladderCount > outAddrs.Length || total * ladderCount > outBatchBuf.Length ||
+                ipLen > rawLen || pkt.L4Offset + 8 > rawLen)
+                return 0;
+
+            WinDivertAddress tmpl = baseAddr;
+            tmpl.Impostor = true;
+            tmpl.IPChecksum = true;
+            tmpl.TCPChecksum = true;
+            tmpl.UDPChecksum = true;
+
+            byte ttl0 = (byte)Math.Max(5, Math.Min(128, (int)ttlLadder[0]));
+            Buffer.BlockCopy(raw, 0, outBatchBuf, 0, ipLen);
+            Buffer.BlockCopy(raw, pkt.L4Offset, outBatchBuf, ipLen, 8);
+            Buffer.BlockCopy(payload, 0, outBatchBuf, ipLen + 8, payload.Length);
+            if (!pkt.IsIPv6)
+            {
+                IpUtil.WriteUInt16Be(outBatchBuf, 2, (ushort)total);
+                ushort ipId0 = unchecked((ushort)(pkt.IpId + 1));
+                if (ipId0 == 0) ipId0 = 1;
+                IpUtil.WriteUInt16Be(outBatchBuf, 4, ipId0);
+                outBatchBuf[8] = ttl0;
+            }
+            else
+            {
+                IpUtil.WriteUInt16Be(outBatchBuf, 4, (ushort)((ipLen - 40) + udpLen));
+                outBatchBuf[7] = ttl0;
+            }
+            IpUtil.WriteUInt16Be(outBatchBuf, ipLen + 4, (ushort)udpLen);
+            if (isStatic)
+                Checksums.UpdateIpAndUdpChecksumsPrecomputedAt(outBatchBuf, 0, total, pkt.IsIPv6, ipLen, udpLen, DecoyRings.GetStaticQuicGoogleDecoySum());
+            else
+                Checksums.UpdateIpAndTransportChecksumsAt(outBatchBuf, 0, total, pkt.IsIPv6, ipLen, 17, udpLen);
+
+            int segIdx = 0;
+            int writeOff = total;
+            outAddrs[segIdx++] = tmpl;
+
+            for (int i = 1; i < ladderCount; i++)
+            {
+                byte ttlI = (byte)Math.Max(5, Math.Min(128, (int)ttlLadder[i]));
+                if (!WriteIdenticalIpCloneBatch(outBatchBuf, 0, total, pkt, ttlI, (ushort)(i + 1), false,
+                        ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                {
+                    totalBytes = 0;
+                    return 0;
+                }
+            }
+
+            totalBytes = writeOff;
+            return segIdx;
+        }
+
+        /// <summary>
         /// Colexit QuantumWave QUIC Mirage: emits valid-checksum 1200B www.google.com QUIC v1 Initial decoys
         /// with fresh random DCIDs and Impostor-compensated alternating TTLs before forwarding the real packet.
         /// </summary>
@@ -3641,7 +4053,8 @@ namespace NetPulse.V6
         public static List<PacketEmission> BuildNullGate(
             byte[] tmplRaw, int tmplLen, ParsedPacket tmplPkt,
             byte[] fullCh, int chOff, int chLen,
-            bool inOrder, bool usePaws, int repeats, string decoySni)
+            bool inOrder, bool usePaws, int repeats, string decoySni,
+            ushort overrideTcpWindow = 0, bool multiSniCut = false, int preSniRel = -1, int preSniLen = 0)
         {
             if (tmplRaw == null || tmplLen <= 0 || tmplLen > tmplRaw.Length || tmplPkt.TotalLen <= 0 || !tmplPkt.IsTcp ||
                 tmplPkt.IpHeaderLen < 20 || tmplPkt.IpHeaderLen > tmplLen ||
@@ -3653,14 +4066,16 @@ namespace NetPulse.V6
                 ? DecoyRings.GetStaticTlsMax664()
                 : DecoyRings.GetStaticTlsGoogle681();
             bool hasTs = HasTcpTimestampOption(tmplRaw, tmplPkt.L4Offset, tmplPkt.L4HeaderLen);
-            uint decoyAck = unchecked(tmplPkt.TcpAck - 66000u);
+            uint decoyAck = (usePaws && hasTs)
+                ? unchecked(tmplPkt.TcpAck - 66000u)
+                : unchecked(tmplPkt.TcpAck + BadAckDelta);
             int tsDelta = (usePaws && hasTs) ? BadTsDelta : 0;
             bool doTsUp = (usePaws && hasTs);
             byte pshAck = (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh);
             byte fullTtl = tmplPkt.Ttl >= 32 ? tmplPkt.Ttl : (byte)128;
             int reps = Math.Max(2, Math.Min(10, repeats));
             ushort step = 1;
-            var list = new List<PacketEmission>(reps * 2 + 8);
+            var list = new List<PacketEmission>(reps * 2 + 10);
 
             for (int i = 0; i < reps; i++)
             {
@@ -3677,20 +4092,9 @@ namespace NetPulse.V6
                     NextNonZeroIpIdStep(tmplPkt, ref step), tsDelta, false, true, 0, false, doTsUp));
             }
 
-            int sniExtRel, hostRel, sldRel, endHostRel;
-            string parsedSni;
-            bool hasSni = TlsAndQuicParser.TryFindTlsSniCutPoints(
-                fullCh, chOff, chLen, out sniExtRel, out hostRel, out sldRel, out endHostRel, out parsedSni);
-            int mid = 1;
-            if (chLen == 2)
-            {
-                mid = 2;
-            }
-            else if (chLen > 2)
-            {
-                int rawMid = hasSni ? (sldRel + 2) : (chLen / 2);
-                mid = Math.Max(2, Math.Min(chLen - 1, rawMid));
-            }
+            int[] cuts = t_ngCuts;
+            if (cuts == null) { cuts = new int[4]; t_ngCuts = cuts; }
+            int cutCount = ComputeNullGateCutsNoAlloc(fullCh, chOff, chLen, multiSniCut, preSniRel, preSniLen, cuts);
 
             byte[] p1SeqOvl = new byte[fk.Length + 1];
             Buffer.BlockCopy(fk, 0, p1SeqOvl, 0, fk.Length);
@@ -3702,22 +4106,44 @@ namespace NetPulse.V6
                 list.Add(BuildTcpPkt(
                     tmplRaw, tmplPkt, p1SeqOvl, 0, p1SeqOvl.Length,
                     p1Seq, tmplPkt.TcpAck, pshAck, fullTtl,
-                    NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, true));
+                    NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, true, overrideTcpWindow));
                 if (chLen > 1)
-                    EmitNullGateRangeChunked(tmplRaw, tmplPkt, fullCh, chOff, 1, mid, pshAck, fullTtl, ref step, list);
-                if (mid < chLen)
-                    EmitNullGateRangeChunked(tmplRaw, tmplPkt, fullCh, chOff, mid, chLen, pshAck, fullTtl, ref step, list);
+                {
+                    int start = 1;
+                    for (int ci = 0; ci < cutCount; ci++)
+                    {
+                        int c = cuts[ci];
+                        if (c > start)
+                        {
+                            EmitNullGateRangeChunked(tmplRaw, tmplPkt, fullCh, chOff, start, c, pshAck, fullTtl, ref step, list, overrideTcpWindow);
+                            start = c;
+                        }
+                    }
+                    if (start < chLen)
+                        EmitNullGateRangeChunked(tmplRaw, tmplPkt, fullCh, chOff, start, chLen, pshAck, fullTtl, ref step, list, overrideTcpWindow);
+                }
             }
             else
             {
-                if (mid < chLen)
-                    EmitNullGateRangeChunked(tmplRaw, tmplPkt, fullCh, chOff, mid, chLen, pshAck, fullTtl, ref step, list);
                 if (chLen > 1)
-                    EmitNullGateRangeChunked(tmplRaw, tmplPkt, fullCh, chOff, 1, mid, pshAck, fullTtl, ref step, list);
+                {
+                    int end = chLen;
+                    for (int ci = cutCount - 1; ci >= 0; ci--)
+                    {
+                        int c = cuts[ci];
+                        if (c < end)
+                        {
+                            EmitNullGateRangeChunked(tmplRaw, tmplPkt, fullCh, chOff, c, end, pshAck, fullTtl, ref step, list, overrideTcpWindow);
+                            end = c;
+                        }
+                    }
+                    if (end > 1)
+                        EmitNullGateRangeChunked(tmplRaw, tmplPkt, fullCh, chOff, 1, end, pshAck, fullTtl, ref step, list, overrideTcpWindow);
+                }
                 list.Add(BuildTcpPkt(
                     tmplRaw, tmplPkt, p1SeqOvl, 0, p1SeqOvl.Length,
                     p1Seq, tmplPkt.TcpAck, pshAck, fullTtl,
-                    NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, true));
+                    NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, true, overrideTcpWindow));
             }
 
             return list;
@@ -3731,9 +4157,51 @@ namespace NetPulse.V6
             return s;
         }
 
+        private static int ComputeNullGateCutsNoAlloc(
+            byte[] fullCh, int chOff, int chLen, bool multiSniCut, int preSniRel, int preSniLen, int[] outCuts)
+        {
+            if (chLen <= 2) return 0;
+            int hostRel, sldRel, endHostRel;
+            bool hasSni = TlsAndQuicParser.TryFindSldBoundsNoAlloc(
+                fullCh, chOff, chLen, preSniRel, preSniLen, out hostRel, out sldRel, out endHostRel);
+            int count = 0;
+            if (!multiSniCut || !hasSni)
+            {
+                int rawMid = hasSni ? (sldRel + 2) : (chLen / 2);
+                int mid = Math.Max(2, Math.Min(chLen - 1, rawMid));
+                outCuts[count++] = mid;
+                return count;
+            }
+            int c1 = sldRel + 2;
+            int c2 = (sldRel + 6 < endHostRel) ? (sldRel + 6) : -1;
+            int c3 = (endHostRel - 2 > sldRel + 2) ? (endHostRel - 2) : -1;
+            InsertSortedCutRange(outCuts, ref count, c1, 2, chLen - 1);
+            if (c2 > 0) InsertSortedCutRange(outCuts, ref count, c2, 2, chLen - 1);
+            if (c3 > 0) InsertSortedCutRange(outCuts, ref count, c3, 2, chLen - 1);
+            if (count == 0)
+                outCuts[count++] = Math.Max(2, Math.Min(chLen - 1, chLen / 2));
+            return count;
+        }
+
+        private static void InsertSortedCutRange(int[] arr, ref int count, int val, int minVal, int maxVal)
+        {
+            int c = Math.Max(minVal, Math.Min(maxVal, val));
+            if (count >= arr.Length) return;
+            int idx = count;
+            for (int i = 0; i < count; i++)
+            {
+                if (arr[i] == c) return;
+                if (arr[i] > c) { idx = i; break; }
+            }
+            for (int i = count; i > idx; i--) arr[i] = arr[i - 1];
+            arr[idx] = c;
+            count++;
+        }
+
         private static void EmitNullGateRangeChunked(
             byte[] tmplRaw, ParsedPacket tmplPkt, byte[] fullCh, int chOff,
-            int start, int end, byte flags, byte ttl, ref ushort step, List<PacketEmission> list)
+            int start, int end, byte flags, byte ttl, ref ushort step, List<PacketEmission> list,
+            ushort overrideTcpWindow = 0)
         {
             int pos = start;
             while (pos < end)
@@ -3742,9 +4210,689 @@ namespace NetPulse.V6
                 list.Add(BuildTcpPkt(
                     tmplRaw, tmplPkt, fullCh, chOff + pos, take,
                     unchecked(tmplPkt.TcpSeq + (uint)pos), tmplPkt.TcpAck,
-                    flags, ttl, NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, true));
+                    flags, ttl, NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, true, overrideTcpWindow));
                 pos += take;
             }
+        }
+
+        private static void EmitQuadGateRangeChunked(
+            byte[] tmplRaw, ParsedPacket tmplPkt, byte[] fullCh, int chOff,
+            int start, int end, byte flags, byte ttl, bool forceZeroIpId, ref ushort step, List<PacketEmission> list)
+        {
+            int pos = start;
+            while (pos < end)
+            {
+                int take = Math.Min(MaxNullGateChunk, end - pos);
+                list.Add(BuildTcpPkt(
+                    tmplRaw, tmplPkt, fullCh, chOff + pos, take,
+                    unchecked(tmplPkt.TcpSeq + (uint)pos), tmplPkt.TcpAck,
+                    flags, ttl, NextNonZeroIpIdStep(tmplPkt, ref step), 0, forceZeroIpId, true));
+                pos += take;
+            }
+        }
+
+        private static int ComputeQuadGateMidCut(byte[] fullCh, int chOff, int chLen)
+        {
+            int hostRel, sldRel, endHostRel;
+            bool hasSni = TlsAndQuicParser.TryFindSldBoundsNoAlloc(
+                fullCh, chOff, chLen, -1, 0, out hostRel, out sldRel, out endHostRel);
+            if (chLen == 2) return 2;
+            if (chLen > 2)
+            {
+                int rawMid = hasSni ? (sldRel + 2) : (chLen / 2);
+                return Math.Max(2, Math.Min(chLen - 1, rawMid));
+            }
+            return 1;
+        }
+
+        private static bool WriteNullGateSeqOvlByte0Batch(
+            byte[] tmplRaw, ParsedPacket tmplPkt, byte[] fk, uint fkSum, byte realByte0,
+            uint p1Seq, byte flags, byte ttl, ushort ipIdDelta, ushort overrideTcpWindow,
+            byte[] outBuf, ref int writeOff, WinDivertAddress[] outAddrs, ref int segIdx, ref WinDivertAddress tmpl)
+        {
+            int ipLen = tmplPkt.IpHeaderLen;
+            int thl = tmplPkt.L4HeaderLen;
+            int pLen = fk.Length + 1;
+            int total = ipLen + thl + pLen;
+            if (segIdx >= outAddrs.Length || writeOff + total > outBuf.Length) return false;
+            int baseOff = writeOff;
+            Buffer.BlockCopy(tmplRaw, 0, outBuf, baseOff, ipLen);
+            Buffer.BlockCopy(tmplRaw, tmplPkt.L4Offset, outBuf, baseOff + ipLen, thl);
+            Buffer.BlockCopy(fk, 0, outBuf, baseOff + ipLen + thl, fk.Length);
+            outBuf[baseOff + ipLen + thl + fk.Length] = realByte0;
+            if (!tmplPkt.IsIPv6)
+            {
+                IpUtil.WriteUInt16Be(outBuf, baseOff + 2, (ushort)total);
+                ushort ipId = unchecked((ushort)(tmplPkt.IpId + ipIdDelta));
+                if (ipId == 0) ipId = 1;
+                IpUtil.WriteUInt16Be(outBuf, baseOff + 4, ipId);
+                outBuf[baseOff + 8] = ttl;
+            }
+            else
+            {
+                IpUtil.WriteUInt16Be(outBuf, baseOff + 4, (ushort)((ipLen - 40) + thl + pLen));
+                outBuf[baseOff + 7] = ttl;
+            }
+            IpUtil.WriteUInt32Be(outBuf, baseOff + ipLen + 4, p1Seq);
+            IpUtil.WriteUInt32Be(outBuf, baseOff + ipLen + 8, tmplPkt.TcpAck);
+            outBuf[baseOff + ipLen + 13] = flags;
+            if (overrideTcpWindow > 0)
+                IpUtil.WriteUInt16Be(outBuf, baseOff + ipLen + 14, overrideTcpWindow);
+            IpUtil.WriteUInt16Be(outBuf, baseOff + ipLen + 18, 0);
+            uint p1Sum = fkSum + ((fk.Length & 1) == 1 ? (uint)realByte0 : ((uint)realByte0 << 8));
+            Checksums.UpdateIpAndTcpChecksumsPrecomputedAt(outBuf, baseOff, total, tmplPkt.IsIPv6, ipLen, thl, pLen, p1Sum);
+            outAddrs[segIdx++] = tmpl;
+            writeOff = baseOff + total;
+            return true;
+        }
+
+        private static bool WriteNullGateRangeChunkedBatch(
+            byte[] tmplRaw, ParsedPacket tmplPkt, byte[] fullCh, int chOff,
+            int start, int end, byte flags, byte ttl, bool forceZeroIpId, ref ushort step,
+            byte[] outBuf, ref int writeOff, WinDivertAddress[] outAddrs, ref int segIdx, ref WinDivertAddress tmpl,
+            ushort overrideTcpWindow = 0)
+        {
+            int pos = start;
+            while (pos < end)
+            {
+                int take = Math.Min(MaxNullGateChunk, end - pos);
+                if (!WriteTcpPktBatch(
+                        tmplRaw, tmplPkt, fullCh, chOff + pos, take,
+                        unchecked(tmplPkt.TcpSeq + (uint)pos), tmplPkt.TcpAck,
+                        flags, ttl, NextNonZeroIpIdStep(tmplPkt, ref step), 0, forceZeroIpId, overrideTcpWindow,
+                        outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                    return false;
+                pos += take;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Zero-allocation direct-to-batch Colexit NullGate / WinPulse emitter for WinDivertSendEx.
+        /// Clones repeated NullPrelude4 and static Mirage Anchor packets with IPv4 header-only checksum updates.
+        /// </summary>
+        public static int BuildNullGateBatch(
+            byte[] tmplRaw, int tmplLen, ParsedPacket tmplPkt,
+            byte[] fullCh, int chOff, int chLen,
+            bool inOrder, bool usePaws, int repeats, string decoySni,
+            byte[] outBatchBuf, WinDivertAddress[] outAddrs, ref WinDivertAddress baseAddr, out int totalBytes,
+            ushort overrideTcpWindow = 0, bool multiSniCut = false, int preSniRel = -1, int preSniLen = 0)
+        {
+            totalBytes = 0;
+            if (tmplRaw == null || tmplLen <= 0 || tmplLen > tmplRaw.Length || outBatchBuf == null || outAddrs == null ||
+                tmplPkt.TotalLen <= 0 || !tmplPkt.IsTcp ||
+                tmplPkt.IpHeaderLen < 20 || tmplPkt.IpHeaderLen > tmplLen ||
+                tmplPkt.L4Offset < 0 || tmplPkt.L4HeaderLen < 20 || tmplPkt.L4Offset + tmplPkt.L4HeaderLen > tmplLen ||
+                fullCh == null || chOff < 0 || chLen <= 0 || chOff + chLen > fullCh.Length)
+                return 0;
+
+            bool isMax = (decoySni == "max.ru");
+            byte[] fk = isMax ? DecoyRings.GetStaticTlsMax664() : DecoyRings.GetStaticTlsGoogle681();
+            uint fkSum = isMax ? DecoyRings.GetStaticTlsMax664Sum() : DecoyRings.GetStaticTlsGoogle681Sum();
+            bool hasTs = HasTcpTimestampOption(tmplRaw, tmplPkt.L4Offset, tmplPkt.L4HeaderLen);
+            uint decoyAck = (usePaws && hasTs)
+                ? unchecked(tmplPkt.TcpAck - 66000u)
+                : unchecked(tmplPkt.TcpAck + BadAckDelta);
+            int tsDelta = (usePaws && hasTs) ? BadTsDelta : 0;
+            bool doTsUp = (usePaws && hasTs);
+            byte pshAck = (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh);
+            byte fullTtl = tmplPkt.Ttl >= 32 ? tmplPkt.Ttl : (byte)128;
+            int reps = Math.Max(2, Math.Min(10, repeats));
+            ushort step = 1;
+            int writeOff = 0;
+            int segIdx = 0;
+
+            WinDivertAddress tmpl = baseAddr;
+            tmpl.Impostor = true;
+            tmpl.IPChecksum = true;
+            tmpl.TCPChecksum = true;
+            tmpl.UDPChecksum = true;
+
+            int nullSrcOff = writeOff;
+            if (!WriteTcpPktBatch(
+                    tmplRaw, tmplPkt, NullPrelude4, 0, NullPrelude4.Length,
+                    tmplPkt.TcpSeq, decoyAck, pshAck, fullTtl,
+                    NextNonZeroIpIdStep(tmplPkt, ref step), tsDelta, false, 0,
+                    outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl, false, false, doTsUp,
+                    null, 0, 0, true, 0u))
+                return 0;
+            int nullPktLen = writeOff - nullSrcOff;
+            for (int i = 1; i < reps; i++)
+            {
+                if (!WriteIdenticalIpCloneBatch(outBatchBuf, nullSrcOff, nullPktLen, tmplPkt, 0,
+                        NextNonZeroIpIdStep(tmplPkt, ref step), false, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                    return 0;
+            }
+
+            int fkSrcOff = writeOff;
+            if (!WriteTcpPktBatch(
+                    tmplRaw, tmplPkt, fk, 0, fk.Length,
+                    tmplPkt.TcpSeq, decoyAck, pshAck, fullTtl,
+                    NextNonZeroIpIdStep(tmplPkt, ref step), tsDelta, false, 0,
+                    outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl, false, false, doTsUp,
+                    null, 0, 0, true, fkSum))
+                return 0;
+            int fkPktLen = writeOff - fkSrcOff;
+            for (int i = 1; i < reps; i++)
+            {
+                if (!WriteIdenticalIpCloneBatch(outBatchBuf, fkSrcOff, fkPktLen, tmplPkt, 0,
+                        NextNonZeroIpIdStep(tmplPkt, ref step), false, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                    return 0;
+            }
+
+            int[] cuts = t_ngCuts;
+            if (cuts == null) { cuts = new int[4]; t_ngCuts = cuts; }
+            int cutCount = ComputeNullGateCutsNoAlloc(fullCh, chOff, chLen, multiSniCut, preSniRel, preSniLen, cuts);
+            uint p1Seq = unchecked(tmplPkt.TcpSeq - (uint)fk.Length);
+            if (inOrder)
+            {
+                if (!WriteNullGateSeqOvlByte0Batch(tmplRaw, tmplPkt, fk, fkSum, fullCh[chOff], p1Seq, pshAck, fullTtl,
+                        NextNonZeroIpIdStep(tmplPkt, ref step), overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                    return 0;
+                if (chLen > 1)
+                {
+                    int start = 1;
+                    for (int ci = 0; ci < cutCount; ci++)
+                    {
+                        int c = cuts[ci];
+                        if (c > start)
+                        {
+                            if (!WriteNullGateRangeChunkedBatch(tmplRaw, tmplPkt, fullCh, chOff, start, c, pshAck, fullTtl, false, ref step,
+                                    outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl, overrideTcpWindow))
+                                return 0;
+                            start = c;
+                        }
+                    }
+                    if (start < chLen && !WriteNullGateRangeChunkedBatch(tmplRaw, tmplPkt, fullCh, chOff, start, chLen, pshAck, fullTtl, false, ref step,
+                            outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl, overrideTcpWindow))
+                        return 0;
+                }
+            }
+            else
+            {
+                if (chLen > 1)
+                {
+                    int end = chLen;
+                    for (int ci = cutCount - 1; ci >= 0; ci--)
+                    {
+                        int c = cuts[ci];
+                        if (c < end)
+                        {
+                            if (!WriteNullGateRangeChunkedBatch(tmplRaw, tmplPkt, fullCh, chOff, c, end, pshAck, fullTtl, false, ref step,
+                                    outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl, overrideTcpWindow))
+                                return 0;
+                            end = c;
+                        }
+                    }
+                    if (end > 1 && !WriteNullGateRangeChunkedBatch(tmplRaw, tmplPkt, fullCh, chOff, 1, end, pshAck, fullTtl, false, ref step,
+                            outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl, overrideTcpWindow))
+                        return 0;
+                }
+                if (!WriteNullGateSeqOvlByte0Batch(tmplRaw, tmplPkt, fk, fkSum, fullCh[chOff], p1Seq, pshAck, fullTtl,
+                        NextNonZeroIpIdStep(tmplPkt, ref step), overrideTcpWindow, outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                    return 0;
+            }
+
+            totalBytes = writeOff;
+            return segIdx;
+        }
+
+        private static byte[] BuildFastGoogleDecoyClone(byte[] realSid)
+        {
+            if (realSid != null && realSid.Length != 32)
+                return DecoyRings.BuildFakeTlsClientHello("www.google.com", realSid);
+            byte[] fk = (byte[])SeqOvlGoogleTemplate.Clone();
+            PatchTemplateRandomInPlace(fk, 0, fk.Length);
+            if (realSid != null && fk.Length >= 76 && fk[43] == 32)
+                Buffer.BlockCopy(realSid, 0, fk, 44, 32);
+            return fk;
+        }
+
+        /// <summary>
+        /// Zero-allocation direct-to-batch Colexit QuadGate BadSeq emitter for WinDivertSendEx.
+        /// Uses SeqOvlGoogleTemplate + XorShift32 randomization + in-place 32B SessionId copy.
+        /// </summary>
+        public static int BuildQuadGateBadSeqBatch(
+            byte[] tmplRaw, int tmplLen, ParsedPacket tmplPkt,
+            byte[] fullCh, int chOff, int chLen, int repeats,
+            byte[] realSidSrc, int realSidOff, int realSidLen,
+            byte[] outBatchBuf, WinDivertAddress[] outAddrs, ref WinDivertAddress baseAddr, out int totalBytes)
+        {
+            totalBytes = 0;
+            if (tmplRaw == null || tmplLen <= 0 || tmplLen > tmplRaw.Length || outBatchBuf == null || outAddrs == null ||
+                tmplPkt.TotalLen <= 0 || !tmplPkt.IsTcp ||
+                tmplPkt.IpHeaderLen < 20 || tmplPkt.IpHeaderLen > tmplLen ||
+                tmplPkt.L4Offset < 0 || tmplPkt.L4HeaderLen < 20 || tmplPkt.L4Offset + tmplPkt.L4HeaderLen > tmplLen ||
+                fullCh == null || chOff < 0 || chLen <= 0 || chOff + chLen > fullCh.Length ||
+                (realSidLen > 0 && realSidLen != 32))
+                return 0;
+
+            byte fullTtl = tmplPkt.Ttl >= 32 ? tmplPkt.Ttl : (byte)128;
+            byte pshAck = (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh);
+            int reps = Math.Max(2, Math.Min(12, repeats));
+            uint badSeq = unchecked(tmplPkt.TcpSeq - 10000u);
+            ushort step = 1;
+            int writeOff = 0;
+            int segIdx = 0;
+
+            WinDivertAddress tmpl = baseAddr;
+            tmpl.Impostor = true;
+            tmpl.IPChecksum = true;
+            tmpl.TCPChecksum = true;
+            tmpl.UDPChecksum = true;
+
+            int nullSrcOff = writeOff;
+            if (!WriteTcpPktBatch(
+                    tmplRaw, tmplPkt, NullPrelude4, 0, NullPrelude4.Length,
+                    badSeq, tmplPkt.TcpAck, pshAck, fullTtl,
+                    NextNonZeroIpIdStep(tmplPkt, ref step), 0, true, 0,
+                    outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl,
+                    false, false, false, null, 0, 0, true, 0u))
+                return 0;
+            int nullPktLen = writeOff - nullSrcOff;
+            for (int i = 1; i < reps; i++)
+            {
+                if (!WriteIdenticalIpCloneBatch(outBatchBuf, nullSrcOff, nullPktLen, tmplPkt, 0,
+                        NextNonZeroIpIdStep(tmplPkt, ref step), true, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                    return 0;
+            }
+
+            byte[] fkTmpl = SeqOvlGoogleTemplate;
+            int fkSrcOff = writeOff;
+            if (!WriteTcpPktBatch(
+                    tmplRaw, tmplPkt, fkTmpl, 0, fkTmpl.Length,
+                    badSeq, tmplPkt.TcpAck, pshAck, fullTtl,
+                    NextNonZeroIpIdStep(tmplPkt, ref step), 0, true, 0,
+                    outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl,
+                    true, false, false, realSidSrc, realSidOff, realSidLen))
+                return 0;
+            int fkPktLen = writeOff - fkSrcOff;
+            bool hasRealSid = realSidSrc != null && realSidLen == 32;
+            uint baseFixedTcpSum = ComputeBaseFixedTcpSumForGoogleClone(outBatchBuf, fkSrcOff, tmplPkt);
+            for (int i = 1; i < reps; i++)
+            {
+                if (!WriteRandomizedGoogleCloneBatch(
+                        outBatchBuf, fkSrcOff, fkPktLen, tmplPkt,
+                        NextNonZeroIpIdStep(tmplPkt, ref step), true, hasRealSid, baseFixedTcpSum,
+                        ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                    return 0;
+            }
+
+            int mid = ComputeQuadGateMidCut(fullCh, chOff, chLen);
+            if (mid < chLen && !WriteNullGateRangeChunkedBatch(tmplRaw, tmplPkt, fullCh, chOff, mid, chLen, pshAck, fullTtl, true, ref step,
+                    outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                return 0;
+            if (chLen > 1 && !WriteNullGateRangeChunkedBatch(tmplRaw, tmplPkt, fullCh, chOff, 1, Math.Min(mid, chLen), pshAck, fullTtl, true, ref step,
+                    outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                return 0;
+            if (!WriteTcpPktBatch(
+                    tmplRaw, tmplPkt, fullCh, chOff, 1,
+                    tmplPkt.TcpSeq, tmplPkt.TcpAck, pshAck, fullTtl,
+                    NextNonZeroIpIdStep(tmplPkt, ref step), 0, true, 0,
+                    outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                return 0;
+
+            totalBytes = writeOff;
+            return segIdx;
+        }
+
+        /// <summary>
+        /// Zero-allocation direct-to-batch Colexit QuadGate RandAck emitter for WinDivertSendEx.
+        /// Uses SeqOvlGoogleTemplate + XorShift32 randomization + in-place 32B SessionId copy + TS-to-front.
+        /// </summary>
+        public static int BuildQuadGateRandAckBatch(
+            byte[] tmplRaw, int tmplLen, ParsedPacket tmplPkt,
+            byte[] fullCh, int chOff, int chLen, int repeats,
+            byte[] realSidSrc, int realSidOff, int realSidLen,
+            byte[] outBatchBuf, WinDivertAddress[] outAddrs, ref WinDivertAddress baseAddr, out int totalBytes)
+        {
+            totalBytes = 0;
+            if (tmplRaw == null || tmplLen <= 0 || tmplLen > tmplRaw.Length || outBatchBuf == null || outAddrs == null ||
+                tmplPkt.TotalLen <= 0 || !tmplPkt.IsTcp ||
+                tmplPkt.IpHeaderLen < 20 || tmplPkt.IpHeaderLen > tmplLen ||
+                tmplPkt.L4Offset < 0 || tmplPkt.L4HeaderLen < 20 || tmplPkt.L4Offset + tmplPkt.L4HeaderLen > tmplLen ||
+                fullCh == null || chOff < 0 || chLen <= 0 || chOff + chLen > fullCh.Length ||
+                (realSidLen > 0 && realSidLen != 32))
+                return 0;
+
+            bool hasTs = HasTcpTimestampOption(tmplRaw, tmplPkt.L4Offset, tmplPkt.L4HeaderLen);
+            uint decoyAck = hasTs
+                ? unchecked(tmplPkt.TcpAck - 66000u)
+                : unchecked(tmplPkt.TcpAck + BadAckDelta);
+            bool doTsUp = hasTs;
+            byte fullTtl = tmplPkt.Ttl >= 32 ? tmplPkt.Ttl : (byte)128;
+            byte pshAck = (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh);
+            int reps = Math.Max(2, Math.Min(12, repeats));
+            ushort step = 1;
+            int writeOff = 0;
+            int segIdx = 0;
+
+            WinDivertAddress tmpl = baseAddr;
+            tmpl.Impostor = true;
+            tmpl.IPChecksum = true;
+            tmpl.TCPChecksum = true;
+            tmpl.UDPChecksum = true;
+
+            int nullSrcOff = writeOff;
+            if (!WriteTcpPktBatch(
+                    tmplRaw, tmplPkt, NullPrelude4, 0, NullPrelude4.Length,
+                    tmplPkt.TcpSeq, decoyAck, pshAck, fullTtl,
+                    NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, 0,
+                    outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl, false, false, doTsUp,
+                    null, 0, 0, true, 0u))
+                return 0;
+            int nullPktLen = writeOff - nullSrcOff;
+            for (int i = 1; i < reps; i++)
+            {
+                if (!WriteIdenticalIpCloneBatch(outBatchBuf, nullSrcOff, nullPktLen, tmplPkt, 0,
+                        NextNonZeroIpIdStep(tmplPkt, ref step), false, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                    return 0;
+            }
+
+            byte[] fkTmpl = SeqOvlGoogleTemplate;
+            int fkSrcOff = writeOff;
+            if (!WriteTcpPktBatch(
+                    tmplRaw, tmplPkt, fkTmpl, 0, fkTmpl.Length,
+                    tmplPkt.TcpSeq, decoyAck, pshAck, fullTtl,
+                    NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, 0,
+                    outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl,
+                    true, false, doTsUp, realSidSrc, realSidOff, realSidLen))
+                return 0;
+            int fkPktLen = writeOff - fkSrcOff;
+            bool hasRealSid = realSidSrc != null && realSidLen == 32;
+            uint baseFixedTcpSum = ComputeBaseFixedTcpSumForGoogleClone(outBatchBuf, fkSrcOff, tmplPkt);
+            for (int i = 1; i < reps; i++)
+            {
+                if (!WriteRandomizedGoogleCloneBatch(
+                        outBatchBuf, fkSrcOff, fkPktLen, tmplPkt,
+                        NextNonZeroIpIdStep(tmplPkt, ref step), false, hasRealSid, baseFixedTcpSum,
+                        ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                    return 0;
+            }
+
+            int mid = ComputeQuadGateMidCut(fullCh, chOff, chLen);
+            if (mid < chLen && !WriteNullGateRangeChunkedBatch(tmplRaw, tmplPkt, fullCh, chOff, mid, chLen, pshAck, fullTtl, false, ref step,
+                    outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                return 0;
+            if (chLen > 1 && !WriteNullGateRangeChunkedBatch(tmplRaw, tmplPkt, fullCh, chOff, 1, Math.Min(mid, chLen), pshAck, fullTtl, false, ref step,
+                    outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                return 0;
+            if (!WriteTcpPktBatch(
+                    tmplRaw, tmplPkt, fullCh, chOff, 1,
+                    tmplPkt.TcpSeq, tmplPkt.TcpAck, pshAck, fullTtl,
+                    NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, 0,
+                    outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                return 0;
+
+            totalBytes = writeOff;
+            return segIdx;
+        }
+
+        /// <summary>
+        /// Colexit v19.3 QuadGate BadSeq: emits Null-Prelude (4x 0x00) + randomized www.google.com TLS 1.3 ClientHellos
+        /// (echoing realSid) at (seq - 10000) with valid ACK, unchanged TSval, and IP.ID = 0, followed by a clean
+        /// 3-piece reverse SNI-split disorder of the real ClientHello at full TTL (zero seqovl, IP.ID = 0, byte 0 last).
+        /// </summary>
+        public static List<PacketEmission> BuildQuadGateBadSeq(
+            byte[] tmplRaw, int tmplLen, ParsedPacket tmplPkt,
+            byte[] fullCh, int chOff, int chLen,
+            int repeats, byte[] realSid)
+        {
+            if (tmplRaw == null || tmplLen <= 0 || tmplLen > tmplRaw.Length || tmplPkt.TotalLen <= 0 || !tmplPkt.IsTcp ||
+                tmplPkt.IpHeaderLen < 20 || tmplPkt.IpHeaderLen > tmplLen ||
+                tmplPkt.L4Offset < 0 || tmplPkt.L4HeaderLen < 20 || tmplPkt.L4Offset + tmplPkt.L4HeaderLen > tmplLen ||
+                fullCh == null || chOff < 0 || chLen <= 0 || chOff + chLen > fullCh.Length)
+                return new List<PacketEmission>(0);
+
+            byte fullTtl = tmplPkt.Ttl >= 32 ? tmplPkt.Ttl : (byte)128;
+            byte pshAck = (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh);
+            int reps = Math.Max(2, Math.Min(12, repeats));
+            uint badSeq = unchecked(tmplPkt.TcpSeq - 10000u);
+            ushort step = 1;
+            var list = new List<PacketEmission>(reps * 2 + 8);
+
+            for (int i = 0; i < reps; i++)
+            {
+                list.Add(BuildTcpPkt(
+                    tmplRaw, tmplPkt, NullPrelude4, 0, NullPrelude4.Length,
+                    badSeq, tmplPkt.TcpAck, pshAck, fullTtl,
+                    NextNonZeroIpIdStep(tmplPkt, ref step), 0, true, true, 0, false, false));
+            }
+            for (int i = 0; i < reps; i++)
+            {
+                byte[] fk = BuildFastGoogleDecoyClone(realSid);
+                list.Add(BuildTcpPkt(
+                    tmplRaw, tmplPkt, fk, 0, fk.Length,
+                    badSeq, tmplPkt.TcpAck, pshAck, fullTtl,
+                    NextNonZeroIpIdStep(tmplPkt, ref step), 0, true, true, 0, false, false));
+            }
+
+            int mid = ComputeQuadGateMidCut(fullCh, chOff, chLen);
+            if (mid < chLen)
+                EmitQuadGateRangeChunked(tmplRaw, tmplPkt, fullCh, chOff, mid, chLen, pshAck, fullTtl, true, ref step, list);
+            if (chLen > 1)
+                EmitQuadGateRangeChunked(tmplRaw, tmplPkt, fullCh, chOff, 1, Math.Min(mid, chLen), pshAck, fullTtl, true, ref step, list);
+            list.Add(BuildTcpPkt(
+                tmplRaw, tmplPkt, fullCh, chOff, 1,
+                tmplPkt.TcpSeq, tmplPkt.TcpAck, pshAck, fullTtl,
+                NextNonZeroIpIdStep(tmplPkt, ref step), 0, true, true, 0, false, false));
+
+            return list;
+        }
+
+        /// <summary>
+        /// Colexit v19.3 QuadGate RandAck: emits Null-Prelude (4x 0x00) + randomized www.google.com TLS 1.3 ClientHellos
+        /// (echoing realSid) with negative bad-ACK (ack - 66000) and TS-to-front WITHOUT PAWS TSval shift, followed by a
+        /// clean 3-piece reverse SNI-split disorder of the real ClientHello at full TTL (zero seqovl, distinct non-zero IP.IDs).
+        /// </summary>
+        public static List<PacketEmission> BuildQuadGateRandAck(
+            byte[] tmplRaw, int tmplLen, ParsedPacket tmplPkt,
+            byte[] fullCh, int chOff, int chLen,
+            int repeats, byte[] realSid)
+        {
+            if (tmplRaw == null || tmplLen <= 0 || tmplLen > tmplRaw.Length || tmplPkt.TotalLen <= 0 || !tmplPkt.IsTcp ||
+                tmplPkt.IpHeaderLen < 20 || tmplPkt.IpHeaderLen > tmplLen ||
+                tmplPkt.L4Offset < 0 || tmplPkt.L4HeaderLen < 20 || tmplPkt.L4Offset + tmplPkt.L4HeaderLen > tmplLen ||
+                fullCh == null || chOff < 0 || chLen <= 0 || chOff + chLen > fullCh.Length)
+                return new List<PacketEmission>(0);
+
+            bool hasTs = HasTcpTimestampOption(tmplRaw, tmplPkt.L4Offset, tmplPkt.L4HeaderLen);
+            uint decoyAck = hasTs
+                ? unchecked(tmplPkt.TcpAck - 66000u)
+                : unchecked(tmplPkt.TcpAck + BadAckDelta);
+            bool doTsUp = hasTs;
+            byte fullTtl = tmplPkt.Ttl >= 32 ? tmplPkt.Ttl : (byte)128;
+            byte pshAck = (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh);
+            int reps = Math.Max(2, Math.Min(12, repeats));
+            ushort step = 1;
+            var list = new List<PacketEmission>(reps * 2 + 8);
+
+            for (int i = 0; i < reps; i++)
+            {
+                list.Add(BuildTcpPkt(
+                    tmplRaw, tmplPkt, NullPrelude4, 0, NullPrelude4.Length,
+                    tmplPkt.TcpSeq, decoyAck, pshAck, fullTtl,
+                    NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, true, 0, false, doTsUp));
+            }
+            for (int i = 0; i < reps; i++)
+            {
+                byte[] fk = BuildFastGoogleDecoyClone(realSid);
+                list.Add(BuildTcpPkt(
+                    tmplRaw, tmplPkt, fk, 0, fk.Length,
+                    tmplPkt.TcpSeq, decoyAck, pshAck, fullTtl,
+                    NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, true, 0, false, doTsUp));
+            }
+
+            int mid = ComputeQuadGateMidCut(fullCh, chOff, chLen);
+            if (mid < chLen)
+                EmitQuadGateRangeChunked(tmplRaw, tmplPkt, fullCh, chOff, mid, chLen, pshAck, fullTtl, false, ref step, list);
+            if (chLen > 1)
+                EmitQuadGateRangeChunked(tmplRaw, tmplPkt, fullCh, chOff, 1, Math.Min(mid, chLen), pshAck, fullTtl, false, ref step, list);
+            list.Add(BuildTcpPkt(
+                tmplRaw, tmplPkt, fullCh, chOff, 1,
+                tmplPkt.TcpSeq, tmplPkt.TcpAck, pshAck, fullTtl,
+                NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, true, 0, false, false));
+
+            return list;
+        }
+
+        private static bool WriteFakedDisorderRangeChunkedBatch(
+            byte[] tmplRaw, ParsedPacket tmplPkt, byte[] fullCh, int chOff,
+            int start, int end, byte pshAck, byte fakeNoAck, byte ttl, ref ushort step,
+            byte[] outBuf, ref int writeOff, WinDivertAddress[] outAddrs, ref int segIdx, ref WinDivertAddress tmpl)
+        {
+            int pos = start;
+            while (pos < end)
+            {
+                int take = Math.Min(MaxNullGateChunk, end - pos);
+                uint segSeq = unchecked(tmplPkt.TcpSeq + (uint)pos);
+                if (!WriteTcpPktBatch(
+                        tmplRaw, tmplPkt, ZeroFakeBuf, 0, take,
+                        segSeq, 0u, fakeNoAck, ttl, NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, 0,
+                        outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl,
+                        false, false, false, null, 0, 0, true, 0u))
+                    return false;
+                if (!WriteTcpPktBatch(
+                        tmplRaw, tmplPkt, fullCh, chOff + pos, take,
+                        segSeq, tmplPkt.TcpAck, pshAck, ttl, NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, 0,
+                        outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                    return false;
+                if (!WriteTcpPktBatch(
+                        tmplRaw, tmplPkt, ZeroFakeBuf, 0, take,
+                        segSeq, 0u, fakeNoAck, ttl, NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, 0,
+                        outBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl,
+                        false, false, false, null, 0, 0, true, 0u))
+                    return false;
+                pos += take;
+            }
+            return true;
+        }
+
+        private static void EmitFakedDisorderRangeChunked(
+            byte[] tmplRaw, ParsedPacket tmplPkt, byte[] fullCh, int chOff,
+            int start, int end, byte pshAck, byte fakeNoAck, byte ttl, ref ushort step, List<PacketEmission> list)
+        {
+            int pos = start;
+            while (pos < end)
+            {
+                int take = Math.Min(MaxNullGateChunk, end - pos);
+                uint segSeq = unchecked(tmplPkt.TcpSeq + (uint)pos);
+                list.Add(BuildTcpPkt(
+                    tmplRaw, tmplPkt, ZeroFakeBuf, 0, take,
+                    segSeq, 0u, fakeNoAck, ttl, NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, true));
+                list.Add(BuildTcpPkt(
+                    tmplRaw, tmplPkt, fullCh, chOff + pos, take,
+                    segSeq, tmplPkt.TcpAck, pshAck, ttl, NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, true));
+                list.Add(BuildTcpPkt(
+                    tmplRaw, tmplPkt, ZeroFakeBuf, 0, take,
+                    segSeq, 0u, fakeNoAck, ttl, NextNonZeroIpIdStep(tmplPkt, ref step), 0, false, true));
+                pos += take;
+            }
+        }
+
+        /// <summary>
+        /// Zero-allocation direct-to-batch Colexit FakedDisorder DataNoAck emitter for WinDivertSendEx.
+        /// Wraps every reverse SNI-split ClientHello chunk with leading and trailing 0x00-filled PSH-only (no ACK)
+        /// fakes at the exact same SEQ so servers silently drop fakes while DPI sees overwritten bytes.
+        /// </summary>
+        public static int BuildFakedDisorderDataNoAckBatch(
+            byte[] tmplRaw, int tmplLen, ParsedPacket tmplPkt,
+            byte[] fullCh, int chOff, int chLen,
+            byte[] outBatchBuf, WinDivertAddress[] outAddrs, ref WinDivertAddress baseAddr, out int totalBytes,
+            int preSniRel = -1, int preSniLen = 0)
+        {
+            totalBytes = 0;
+            if (tmplRaw == null || tmplLen <= 0 || tmplLen > tmplRaw.Length || outBatchBuf == null || outAddrs == null ||
+                tmplPkt.TotalLen <= 0 || !tmplPkt.IsTcp ||
+                tmplPkt.IpHeaderLen < 20 || tmplPkt.IpHeaderLen > tmplLen ||
+                tmplPkt.L4Offset < 0 || tmplPkt.L4HeaderLen < 20 || tmplPkt.L4Offset + tmplPkt.L4HeaderLen > tmplLen ||
+                fullCh == null || chOff < 0 || chLen <= 0 || chOff + chLen > fullCh.Length)
+                return 0;
+
+            byte fullTtl = tmplPkt.Ttl >= 32 ? tmplPkt.Ttl : (byte)128;
+            byte pshAck = (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh);
+            byte fakeNoAck = ParsedPacket.FlagPsh;
+            ushort step = 1;
+            int writeOff = 0;
+            int segIdx = 0;
+
+            WinDivertAddress tmpl = baseAddr;
+            tmpl.Impostor = true;
+            tmpl.IPChecksum = true;
+            tmpl.TCPChecksum = true;
+            tmpl.UDPChecksum = true;
+
+            int[] cuts = t_ngCuts;
+            if (cuts == null) { cuts = new int[4]; t_ngCuts = cuts; }
+            int cutCount = ComputeNullGateCutsNoAlloc(fullCh, chOff, chLen, false, preSniRel, preSniLen, cuts);
+
+            if (chLen > 1)
+            {
+                int end = chLen;
+                for (int ci = cutCount - 1; ci >= 0; ci--)
+                {
+                    int c = cuts[ci];
+                    if (c < end)
+                    {
+                        if (!WriteFakedDisorderRangeChunkedBatch(tmplRaw, tmplPkt, fullCh, chOff, c, end, pshAck, fakeNoAck, fullTtl, ref step,
+                                outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                            return 0;
+                        end = c;
+                    }
+                }
+                if (end > 1 && !WriteFakedDisorderRangeChunkedBatch(tmplRaw, tmplPkt, fullCh, chOff, 1, end, pshAck, fakeNoAck, fullTtl, ref step,
+                        outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                    return 0;
+            }
+            if (!WriteFakedDisorderRangeChunkedBatch(tmplRaw, tmplPkt, fullCh, chOff, 0, 1, pshAck, fakeNoAck, fullTtl, ref step,
+                    outBatchBuf, ref writeOff, outAddrs, ref segIdx, ref tmpl))
+                return 0;
+
+            totalBytes = writeOff;
+            return segIdx;
+        }
+
+        /// <summary>
+        /// Allocating fallback matching BuildFakedDisorderDataNoAckBatch byte-for-byte.
+        /// </summary>
+        public static List<PacketEmission> BuildFakedDisorderDataNoAck(
+            byte[] tmplRaw, int tmplLen, ParsedPacket tmplPkt,
+            byte[] fullCh, int chOff, int chLen,
+            int preSniRel = -1, int preSniLen = 0)
+        {
+            if (tmplRaw == null || tmplLen <= 0 || tmplLen > tmplRaw.Length || tmplPkt.TotalLen <= 0 || !tmplPkt.IsTcp ||
+                tmplPkt.IpHeaderLen < 20 || tmplPkt.IpHeaderLen > tmplLen ||
+                tmplPkt.L4Offset < 0 || tmplPkt.L4HeaderLen < 20 || tmplPkt.L4Offset + tmplPkt.L4HeaderLen > tmplLen ||
+                fullCh == null || chOff < 0 || chLen <= 0 || chOff + chLen > fullCh.Length)
+                return new List<PacketEmission>(0);
+
+            byte fullTtl = tmplPkt.Ttl >= 32 ? tmplPkt.Ttl : (byte)128;
+            byte pshAck = (byte)(ParsedPacket.FlagAck | ParsedPacket.FlagPsh);
+            byte fakeNoAck = ParsedPacket.FlagPsh;
+            ushort step = 1;
+            var list = new List<PacketEmission>(15);
+
+            int[] cuts = t_ngCuts;
+            if (cuts == null) { cuts = new int[4]; t_ngCuts = cuts; }
+            int cutCount = ComputeNullGateCutsNoAlloc(fullCh, chOff, chLen, false, preSniRel, preSniLen, cuts);
+
+            if (chLen > 1)
+            {
+                int end = chLen;
+                for (int ci = cutCount - 1; ci >= 0; ci--)
+                {
+                    int c = cuts[ci];
+                    if (c < end)
+                    {
+                        EmitFakedDisorderRangeChunked(tmplRaw, tmplPkt, fullCh, chOff, c, end, pshAck, fakeNoAck, fullTtl, ref step, list);
+                        end = c;
+                    }
+                }
+                if (end > 1)
+                    EmitFakedDisorderRangeChunked(tmplRaw, tmplPkt, fullCh, chOff, 1, end, pshAck, fakeNoAck, fullTtl, ref step, list);
+            }
+            EmitFakedDisorderRangeChunked(tmplRaw, tmplPkt, fullCh, chOff, 0, 1, pshAck, fakeNoAck, fullTtl, ref step, list);
+            return list;
         }
 
         public static List<PacketEmission> BuildVoiceDecoys(byte[] raw, int rawLen, ParsedPacket pkt, int autoTtl)
@@ -4068,6 +5216,39 @@ namespace NetPulse.V6
             return BuildInboundSwappedUdp(req, pkt, vn, 60);
         }
 
+        public static bool TryWriteIcmpPortUnreachableReply(byte[] req, int reqLen, ParsedPacket pkt, byte[] outBuf, out int outLen, byte icmpCode = 3)
+        {
+            outLen = 0;
+            if (req == null || outBuf == null || pkt.TotalLen <= 0 || pkt.IsIPv6) return false;
+            int copyLen = Math.Min(reqLen, pkt.IpHeaderLen + 8);
+            int total = 20 + 8 + copyLen;
+            if (copyLen < 0 || total > outBuf.Length || copyLen > req.Length) return false;
+            outBuf[0] = 0x45;
+            outBuf[1] = 0;
+            IpUtil.WriteUInt16Be(outBuf, 2, (ushort)total);
+            IpUtil.WriteUInt16Be(outBuf, 4, 0x5A5E);
+            outBuf[6] = 0;
+            outBuf[7] = 0;
+            outBuf[8] = 60;
+            outBuf[9] = 1;
+            outBuf[10] = 0;
+            outBuf[11] = 0;
+            Buffer.BlockCopy(req, 16, outBuf, 12, 4);
+            Buffer.BlockCopy(req, 12, outBuf, 16, 4);
+            outBuf[20] = 3;
+            outBuf[21] = icmpCode;
+            outBuf[22] = 0;
+            outBuf[23] = 0;
+            outBuf[24] = 0;
+            outBuf[25] = 0;
+            outBuf[26] = 0;
+            outBuf[27] = 0;
+            Buffer.BlockCopy(req, 0, outBuf, 28, copyLen);
+            Checksums.UpdateIpAndTransportChecksums(outBuf, total, false, 20, 1, 20, total - 20);
+            outLen = total;
+            return true;
+        }
+
         public static byte[] BuildIcmpPortUnreachableReply(byte[] req, int reqLen, ParsedPacket pkt, byte icmpCode = 3)
         {
             if (req == null || pkt.TotalLen <= 0 || pkt.IsIPv6) return null;
@@ -4176,7 +5357,9 @@ namespace NetPulse.V6
             if (!pkt.IsIPv6)
             {
                 IpUtil.WriteUInt16Be(outp, 2, (ushort)total);
-                IpUtil.WriteUInt16Be(outp, 4, (ushort)(pkt.IpId + ipIdDelta));
+                ushort ipId = unchecked((ushort)(pkt.IpId + ipIdDelta));
+                if (ipId == 0) ipId = 1;
+                IpUtil.WriteUInt16Be(outp, 4, ipId);
                 outp[8] = ttl;
             }
             else
@@ -4211,7 +5394,9 @@ namespace NetPulse.V6
             if (!pkt.IsIPv6)
             {
                 IpUtil.WriteUInt16Be(outp, 2, (ushort)total);
-                IpUtil.WriteUInt16Be(outp, 4, forceZeroIpId ? (ushort)0 : (ushort)(pkt.IpId + ipIdDelta));
+                ushort ipId = unchecked((ushort)(pkt.IpId + ipIdDelta));
+                if (ipId == 0) ipId = 1;
+                IpUtil.WriteUInt16Be(outp, 4, forceZeroIpId ? (ushort)0 : ipId);
                 outp[8] = ttl;
             }
             else

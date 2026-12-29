@@ -30,8 +30,8 @@ namespace NetPulse.V6
     {
         private const string SingleInstanceMutexName = @"Global\NetPulseV7SingleInstance";
         private const string FocusEventName = @"Global\NetPulseV7FocusEvent";
-        private const string AppVersion = "19.0.0.0";
-        private const string EngineTag = "Colexit v19.0 · NullGate";
+        private const string AppVersion = "19.4.0.0";
+        private const string EngineTag = "Colexit v19.4 · HyperGate";
         private const int AttachParentProcess = -1;
 
         private static readonly string AppDataDir = Path.Combine(
@@ -62,7 +62,24 @@ namespace NetPulse.V6
         private static CoexistenceReport _lastCoex = new CoexistenceReport();
         private static int _probeInFlight;
         private static int _shutdownDone;
+        private static int _cleanPortSaveScheduled;
         private static DateTime _startUtc;
+
+        private static void ScheduleCoalescedBanditSave()
+        {
+            if (Interlocked.CompareExchange(ref _cleanPortSaveScheduled, 1, 0) != 0)
+                return;
+            Task.Run(async () =>
+            {
+                try { await Task.Delay(1200).ConfigureAwait(false); } catch { }
+                Interlocked.Exchange(ref _cleanPortSaveScheduled, 0);
+                try
+                {
+                    if (_bandit != null) _bandit.Save();
+                }
+                catch { }
+            });
+        }
         private static volatile bool _running;
         private static System.Threading.Timer _coexistGuardTimer;
         private static System.Threading.Timer _coexScanTimer;
@@ -148,7 +165,7 @@ namespace NetPulse.V6
                 try { _config.AutoStart = NetTuner.IsWindowsAutoStartEnabled(); } catch { }
                 NetTuner.EnableHighResTimers();
 
-                RingLog.AppendStartupLog("Starting NetPulse v19.0 Colexit NullGate (" + AppVersion + ", pid=" + Process.GetCurrentProcess().Id +
+                RingLog.AppendStartupLog("Starting NetPulse v19.4 Colexit HyperGate (" + AppVersion + ", pid=" + Process.GetCurrentProcess().Id +
                     ", mode=" + _config.Mode + ", min=" + _config.StartMinimized + ")");
 
                 _bandit = new StrategyBandit();
@@ -166,6 +183,16 @@ namespace NetPulse.V6
                 _tgBridge.UpdateRelayUri(_config.RelayUri ?? "");
 
                 _ggcRacer = new GgcPhantomRacer(_config);
+                _ggcRacer.OnCleanPortLearned = (ip, port, ttl) =>
+                {
+                    if (_bandit != null && _bandit.RecordCleanGgcPort(ip, port, ttl))
+                        ScheduleCoalescedBanditSave();
+                };
+                _ggcRacer.OnCleanPortEvicted = (ip, port) =>
+                {
+                    if (_bandit != null && _bandit.RemoveCleanGgcPort(ip, port))
+                        ScheduleCoalescedBanditSave();
+                };
 
                 _kernel = new KernelEngine(_config, _bandit, _dns, _tgBridge, _ggcRacer);
                 _probes = new ProbeService(_config, _dns);
@@ -376,7 +403,12 @@ namespace NetPulse.V6
                 try { _ggcRacer.Start(); } catch (Exception ex) { RingLog.Info("GgcPhantomRacer: " + ex.Message); }
             }
             try { if (_kernel != null) _kernel.SeedLocalGgcIps(topo != null ? topo.LocalGgcIps : null); } catch { }
+            try { if (_ggcRacer != null && topo != null && topo.CleanGgcPorts != null) _ggcRacer.SeedCleanSrcPorts(topo.CleanGgcPorts); } catch { }
             try { _running = _kernel.Start(); } catch (Exception ex) { _running = false; RingLog.Info("KernelEngine: " + ex.Message); }
+            if (_running && _config.EnableGgcPhantomRace && _ggcRacer != null)
+            {
+                try { _ggcRacer.StartCleanPortRadar(); } catch (Exception ex) { RingLog.Info("GgcCleanPortRadar: " + ex.Message); }
+            }
 
             try { _dns.PreWarmTldsAsync(); } catch { }
             try { _dns.PreWarmServiceZonesAsync(); } catch { }
@@ -410,7 +442,7 @@ namespace NetPulse.V6
                 }
             }
 
-            RingLog.Info(string.Format("Colexit v19.0 · NullGate {0} · Единый прозрачный режим (без прокси)",
+            RingLog.Info(string.Format("Colexit v19.4 · HyperGate {0} · Единый прозрачный режим (без прокси)",
                 _running ? "активен" : "ожидание"));
         }
 
@@ -428,12 +460,16 @@ namespace NetPulse.V6
                         try { _ggcRacer.Start(); } catch (Exception ex) { RingLog.Info("GgcPhantomRacer: " + ex.Message); }
                     }
                     try { _running = _kernel.Start(); } catch { _running = false; }
+                    if (_running && _config.EnableGgcPhantomRace && _ggcRacer != null)
+                    {
+                        try { _ggcRacer.StartCleanPortRadar(); } catch (Exception ex) { RingLog.Info("GgcCleanPortRadar: " + ex.Message); }
+                    }
                     if (_running && CountOtherNetpulses() > 0)
                     {
                         _conflictPaused = 1;
                         _kernel.SetL4Paused(true);
                     }
-                    RingLog.Info(_running ? "Защита включена (Colexit v19.0 · NullGate)" : "Запуск ядра не удался");
+                    RingLog.Info(_running ? "Защита включена (Colexit v19.4 · HyperGate)" : "Запуск ядра не удался");
                 }
                 else
                 {
@@ -452,7 +488,7 @@ namespace NetPulse.V6
             _config.Mode = BypassMode.Auto;
             try { _kernel.UpdateMode(BypassMode.Auto); } catch { }
             SaveConfig(_config);
-            RingLog.Info("Единый авто-режим Colexit v19.0 · NullGate активен");
+            RingLog.Info("Единый авто-режим Colexit v19.4 · HyperGate активен");
         }
 
         private static void SetNetBoost(bool enabled)
@@ -638,7 +674,7 @@ namespace NetPulse.V6
             CoexistenceScanTick();
             if (count > 0)
             {
-                RingLog.Info("Закрыто других экземпляров NetPulse: " + count + " — трафик на v19.0");
+                RingLog.Info("Закрыто других экземпляров NetPulse: " + count + " — трафик на v19.4");
                 TriggerProbesAsync(false);
             }
             return count;
@@ -871,7 +907,7 @@ namespace NetPulse.V6
                 }
                 catch { }
             }
-            Console.Error.WriteLine("Status unavailable (NetPulse v19.0 not running)");
+            Console.Error.WriteLine("Status unavailable (NetPulse v19.4 not running)");
             return 1;
         }
 

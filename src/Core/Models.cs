@@ -6,11 +6,11 @@ using System.Reflection;
 using System.Text;
 using System.Threading;
 
-[assembly: AssemblyTitle("NetPulse v19.0.0 — Colexit NullGate")]
-[assembly: AssemblyDescription("Proprietary Colexit v19.0 NullGate: Null-Prelude + 681B/664B synthetic TLS 1.3 Mirage Anchor + PAWS/BadAck/tsUp + seqovl=681 + 3-socket ECMP-resilient GGC racer + 0ms GGC DNS/QUIC handoff")]
+[assembly: AssemblyTitle("NetPulse v19.4.0 — Colexit HyperGate")]
+[assembly: AssemblyDescription("Proprietary Colexit v19.4 HyperGate: Split-Plane GGC HTTP/3 MirageWave + TCP 950ms failover, zero-alloc direct-to-batch kernel, sub-microsecond fast-path")]
 [assembly: AssemblyProduct("NetPulse Colexit")]
-[assembly: AssemblyVersion("19.0.0.0")]
-[assembly: AssemblyFileVersion("19.0.0.0")]
+[assembly: AssemblyVersion("19.4.0.0")]
+[assembly: AssemblyFileVersion("19.4.0.0")]
 
 namespace NetPulse.V6
 {
@@ -99,6 +99,7 @@ namespace NetPulse.V6
         public int EstimatedTspuHop = 11;
         public int ActiveMtu = 1500;
         public List<string> LocalGgcIps = new List<string>();
+        public List<string> CleanGgcPorts = new List<string>();
         public bool DirectQuicBlocked = true;
         public bool HasDnsPoisoning = false;
         public bool Has16KbThrottle = false;
@@ -147,8 +148,8 @@ namespace NetPulse.V6
         public bool VpnSymbiosisActive;
         public string VpnSymbiosisName = "";
         public string ActiveDefaultInterface = "";
-        public string Version = "19.0.0.0";
-        public string EngineModeTag = "Colexit v19.0 · NullGate";
+        public string Version = "19.4.0.0";
+        public string EngineModeTag = "Colexit v19.4 · HyperGate";
         public bool NetBoostActive;
         public bool BrowserGuardActive;
         public bool BrowserRestartHint;
@@ -673,7 +674,9 @@ namespace NetPulse.V6
 
         public static bool IsGoogleVideoHost(string host)
         {
-            if (string.IsNullOrEmpty(host)) return false;
+            if (string.IsNullOrEmpty(host) || host.Length < 13) return false;
+            char last = host[host.Length - 1];
+            if (last != 'm' && last != 'M') return false;
             return IsAsciiHostSuffix(host, "googlevideo.com") ||
                    IsAsciiHostSuffix(host, "c.youtube.com");
         }
@@ -756,15 +759,25 @@ namespace NetPulse.V6
         public static bool IsLocalOrUserExcluded(string host)
         {
             if (string.IsNullOrEmpty(host)) return false;
-            if (IsUserExcludedDomain(host)) return true;
-            if (IsUserBypassDomain(host)) return false;
-            return IsAsciiHostSuffix(host, "localhost") ||
-                   IsAsciiHostSuffix(host, "local") ||
-                   IsAsciiHostSuffix(host, "lan") ||
-                   IsAsciiHostSuffix(host, "home") ||
-                   IsAsciiHostSuffix(host, "internal") ||
-                   IsAsciiHostSuffix(host, "arpa") ||
-                   IsAsciiHostSuffix(host, "mshome.net");
+            if (_customExclude.Length > 0 && IsUserExcludedDomain(host)) return true;
+            if (_customBypass.Length > 0 && IsUserBypassDomain(host)) return false;
+            char last = host[host.Length - 1];
+            if (last >= 'A' && last <= 'Z') last = (char)(last | 0x20);
+            switch (last)
+            {
+                case 't':
+                    return IsAsciiHostSuffix(host, "localhost") || IsAsciiHostSuffix(host, "mshome.net");
+                case 'l':
+                    return IsAsciiHostSuffix(host, "local") || IsAsciiHostSuffix(host, "internal");
+                case 'n':
+                    return IsAsciiHostSuffix(host, "lan");
+                case 'e':
+                    return IsAsciiHostSuffix(host, "home");
+                case 'a':
+                    return IsAsciiHostSuffix(host, "arpa");
+                default:
+                    return false;
+            }
         }
 
         public static bool IsPureDomesticOrSkipForDesync(string host)
@@ -782,6 +795,75 @@ namespace NetPulse.V6
         public static bool IsVpnOrProxyInfrastructureHost(string host)
         {
             if (string.IsNullOrEmpty(host)) return false;
+            int len = host.Length;
+            for (int i = 0; i < len; i++)
+            {
+                char raw = host[i];
+                if (raw > 127)
+                    return IsVpnOrProxyInfrastructureHostSlow(host);
+                char c = (raw >= 'A' && raw <= 'Z') ? (char)(raw | 0x20) : raw;
+                if (i + 3 >= len) continue;
+                switch (c)
+                {
+                    case 'g':
+                        if (MatchAsciiLowerAt(host, i, "geohide")) return true;
+                        break;
+                    case 'u':
+                        if (MatchAsciiLowerAt(host, i, "urban-vpn") || MatchAsciiLowerAt(host, i, "urbanvpn")) return true;
+                        break;
+                    case 'b':
+                        if (MatchAsciiLowerAt(host, i, "bunnyvpn") || MatchAsciiLowerAt(host, i, "bunny-vpn") || MatchAsciiLowerAt(host, i, "browsec")) return true;
+                        break;
+                    case 'c':
+                        if (MatchAsciiLowerAt(host, i, "clause.su")) return true;
+                        break;
+                    case '1':
+                        if (MatchAsciiLowerAt(host, i, "1vpn")) return true;
+                        break;
+                    case 'v':
+                        if (MatchAsciiLowerAt(host, i, "veepn") || MatchAsciiLowerAt(host, i, "vpn-free")) return true;
+                        break;
+                    case 'p':
+                        if (MatchAsciiLowerAt(host, i, "planetvpn") || MatchAsciiLowerAt(host, i, "protonvpn")) return true;
+                        break;
+                    case 'h':
+                        if (MatchAsciiLowerAt(host, i, "hotspotshield") || MatchAsciiLowerAt(host, i, "hidemy")) return true;
+                        break;
+                    case 'r':
+                        if (MatchAsciiLowerAt(host, i, "resilix")) return true;
+                        break;
+                    case 'm':
+                        if (MatchAsciiLowerAt(host, i, "mangoproxy") || MatchAsciiLowerAt(host, i, "mullvad")) return true;
+                        break;
+                    case 'a':
+                        if (MatchAsciiLowerAt(host, i, "adguard-vpn")) return true;
+                        break;
+                    case 'n':
+                        if (MatchAsciiLowerAt(host, i, "nordvpn")) return true;
+                        break;
+                    case 's':
+                        if (MatchAsciiLowerAt(host, i, "surfshark")) return true;
+                        break;
+                }
+            }
+            return false;
+        }
+
+        private static bool MatchAsciiLowerAt(string s, int start, string lowerTok)
+        {
+            int tLen = lowerTok.Length;
+            if (start + tLen > s.Length) return false;
+            for (int k = 1; k < tLen; k++)
+            {
+                char raw = s[start + k];
+                char c = (raw >= 'A' && raw <= 'Z') ? (char)(raw | 0x20) : raw;
+                if (c != lowerTok[k]) return false;
+            }
+            return true;
+        }
+
+        private static bool IsVpnOrProxyInfrastructureHostSlow(string host)
+        {
             for (int i = 0; i < VpnOrProxyHostTokens.Length; i++)
             {
                 if (host.IndexOf(VpnOrProxyHostTokens[i], StringComparison.OrdinalIgnoreCase) >= 0)

@@ -22,7 +22,7 @@ namespace NetPulse.V6
         private const int TargetWarmPerDc = 3;
         private const int TargetWarmMediaPerDc = 2;
         private const int MaxPoolSize = 16;
-        private const int PoolMaxAgeMs = 25000;
+        private const int PoolMaxAgeMs = 45000;
         private const int PoolMaintIntervalMs = 5000;
         private const int PooledZeroReplyTimeoutMs = 450;
         private const int DirectZeroReplyTimeoutMs = 8000;
@@ -94,11 +94,24 @@ namespace NetPulse.V6
         private long _failovers;
         private long _activePipes;
         private long _natFlows;
+        private readonly Action _touchTrafficAction;
+        private long _lastTrafficSw;
         private int _poolRrCursor = -1;
         private int _poolMaintRunning;
         private volatile bool _running;
         private volatile bool _proxyEnabled = true;
         private volatile bool _vpnSymbiosisPaused;
+
+        private void TouchTraffic()
+        {
+            Volatile.Write(ref _lastTrafficSw, Stopwatch.GetTimestamp());
+        }
+
+        private bool IsTrafficIdle()
+        {
+            long lastTraffic = Volatile.Read(ref _lastTrafficSw);
+            return lastTraffic > 0 && ((Stopwatch.GetTimestamp() - lastTraffic) > 600L * Stopwatch.Frequency);
+        }
 
         public void SetVpnSymbiosisPaused(bool paused)
         {
@@ -147,6 +160,7 @@ namespace NetPulse.V6
             _onFocusRequested = onFocusRequested;
             _onShutdownRequested = onShutdownRequested;
             _onTabRequested = onTabRequested;
+            _touchTrafficAction = TouchTraffic;
             for (int dc = 1; dc <= 5; dc++)
             {
                 _dcPools[dc] = new ConcurrentStack<PooledWs>();
@@ -476,6 +490,7 @@ namespace NetPulse.V6
                         RelaySpec relay = GetActiveRelay();
                         if (IsTelegramHostOrIp(host) && relay == null)
                         {
+                            TouchTraffic();
                             int dc = DetectDc(host);
                             if (!IpUtil.IsTelegramWssSupportedDc(dc))
                             {
@@ -579,6 +594,7 @@ namespace NetPulse.V6
                     RelaySpec relay = GetActiveRelay();
                     if (IsTelegramHostOrIp(host) && relay == null)
                     {
+                        TouchTraffic();
                         int dc = DetectDc(host);
                         if (!IpUtil.IsTelegramWssSupportedDc(dc))
                         {
@@ -636,6 +652,7 @@ namespace NetPulse.V6
 
                     client.NoDelay = true;
                     ConfigureSocketBuffersAndKeepAlive(client.Client);
+                    TouchTraffic();
                     if (isNat) Interlocked.Increment(ref _natFlows);
 
                     RelaySpec relay = GetActiveRelay();
@@ -672,8 +689,8 @@ namespace NetPulse.V6
                 s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
                 byte[] ka = new byte[12];
                 BitConverter.GetBytes((uint)1).CopyTo(ka, 0);      // on/off
-                BitConverter.GetBytes((uint)15000).CopyTo(ka, 4);  // idle 15s
-                BitConverter.GetBytes((uint)2000).CopyTo(ka, 8);   // interval 2s
+                BitConverter.GetBytes((uint)45000).CopyTo(ka, 4);  // idle 45s
+                BitConverter.GetBytes((uint)5000).CopyTo(ka, 8);   // interval 5s
                 s.IOControl(IOControlCode.KeepAliveValues, ka, null);
             }
             catch { }
@@ -1102,9 +1119,12 @@ namespace NetPulse.V6
             public long LastClientWriteSw;
             public long LastServerReadSw;
             public int ClientClosed;
+            public Action OnTraffic;
 
             public void RecordClientWrite()
             {
+                Action cb = OnTraffic;
+                if (cb != null) cb();
                 long now = Stopwatch.GetTimestamp();
                 long curWrite = Interlocked.Read(ref LastClientWriteSw);
                 long curRead = Interlocked.Read(ref LastServerReadSw);
@@ -1114,6 +1134,8 @@ namespace NetPulse.V6
 
             public void RecordServerRead()
             {
+                Action cb = OnTraffic;
+                if (cb != null) cb();
                 Interlocked.Exchange(ref LastServerReadSw, Stopwatch.GetTimestamp());
             }
         }
@@ -1248,7 +1270,7 @@ namespace NetPulse.V6
                     ClientReplayBuffer activeReplay = (attempt == 0 && fromPool) ? replay : null;
                     uint maskSeed = NextMaskSeed();
                     long[] serverDataBytes = new long[1];
-                    var sessionState = new WsSessionState();
+                    var sessionState = new WsSessionState { OnTraffic = _touchTrafficAction };
                     using (var splitter = hasMtProtoInit ? new MtProtoStreamSplitter(protoTag, encKey, encIv) : null)
                     {
                         try
@@ -1416,6 +1438,7 @@ namespace NetPulse.V6
             using (var writeLock = new SemaphoreSlim(1, 1))
             {
                 Timer watchdog = null;
+                int switchedToSteady = 0;
                 watchdog = new Timer(_ =>
                 {
                     try
@@ -1423,7 +1446,19 @@ namespace NetPulse.V6
                         long srvBytes = Interlocked.Read(ref serverDataBytes[0]);
                         if (srvBytes > 0)
                         {
-                            try { watchdog?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+                            if (Interlocked.CompareExchange(ref switchedToSteady, 1, 0) == 0)
+                            {
+                                try { watchdog?.Change(2000, 2000); } catch { }
+                                return;
+                            }
+                            long steadyCw = Interlocked.Read(ref state.LastClientWriteSw);
+                            long steadySr = Interlocked.Read(ref state.LastServerReadSw);
+                            if (steadyCw > 0 && steadyCw > steadySr &&
+                                ((Stopwatch.GetTimestamp() - steadyCw) * 1000L / Stopwatch.Frequency) >= 25000L)
+                            {
+                                try { wsStream.Close(); } catch { }
+                                try { if (clientSock != null) clientSock.Close(); } catch { }
+                            }
                             return;
                         }
                         long cw = Interlocked.Read(ref state.LastClientWriteSw);
@@ -1860,8 +1895,18 @@ namespace NetPulse.V6
             try
             {
                 var conn = cli.ConnectAsync(targetIp, port);
-                var done = await Task.WhenAny(conn, Task.Delay(3500, ct)).ConfigureAwait(false);
-                if (done != conn) { cli.Close(); return null; }
+                Task done;
+                using (var dCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    done = await Task.WhenAny(conn, Task.Delay(3500, dCts.Token)).ConfigureAwait(false);
+                    dCts.Cancel();
+                }
+                if (done != conn)
+                {
+                    var _ = conn.ContinueWith(t => { var ig = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                    cli.Close();
+                    return null;
+                }
                 await conn.ConfigureAwait(false);
                 return cli;
             }
@@ -1875,7 +1920,18 @@ namespace NetPulse.V6
             try
             {
                 var conn = cli.ConnectAsync(relay.Host, relay.Port);
-                if (await Task.WhenAny(conn, Task.Delay(3500, ct)).ConfigureAwait(false) != conn) { cli.Close(); return null; }
+                Task done;
+                using (var dCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    done = await Task.WhenAny(conn, Task.Delay(3500, dCts.Token)).ConfigureAwait(false);
+                    dCts.Cancel();
+                }
+                if (done != conn)
+                {
+                    var _ = conn.ContinueWith(t => { var ig = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                    cli.Close();
+                    return null;
+                }
                 await conn.ConfigureAwait(false);
                 NetworkStream ns = cli.GetStream();
 
@@ -1971,10 +2027,14 @@ namespace NetPulse.V6
                     PrunePool(_dcMediaPools[dc]);
                 }
 
+                bool idleScaled = IsTrafficIdle();
+                int chatTarget = idleScaled ? 1 : TargetWarmPerDc;
+                int mediaTarget = idleScaled ? 0 : TargetWarmMediaPerDc;
+
                 // Round-robin starting bucket so DC2/DC4 chat & media share refill permits fairly under congestion.
                 int[] dcs = { 2, 4, 2, 4 };
                 bool[] medias = { false, false, true, true };
-                int[] targets = { TargetWarmPerDc, TargetWarmPerDc, TargetWarmMediaPerDc, TargetWarmMediaPerDc };
+                int[] targets = { chatTarget, chatTarget, mediaTarget, mediaTarget };
                 int start = (Interlocked.Increment(ref _poolRrCursor) & 0x7FFFFFFF) % 4;
                 bool progressed = true;
                 while (progressed && (PoolReady + TotalInFlight()) < MaxPoolSize && !ct.IsCancellationRequested && !_vpnSymbiosisPaused)
@@ -2010,7 +2070,7 @@ namespace NetPulse.V6
             if (!_bgPoolDialGate.Wait(0)) return false;
             if (!_dialGate.Wait(0))
             {
-                _bgPoolDialGate.Release();
+                try { _bgPoolDialGate.Release(); } catch { }
                 return false;
             }
             int[] flightArr = isMedia ? _inFlightMediaByDc : _inFlightByDc;
@@ -2043,9 +2103,10 @@ namespace NetPulse.V6
                 finally
                 {
                     Interlocked.Decrement(ref flightArr[dcId]);
-                    _dialGate.Release();
-                    _bgPoolDialGate.Release();
-                    int bucketTarget = isMedia ? TargetWarmMediaPerDc : TargetWarmPerDc;
+                    try { _dialGate.Release(); } catch { }
+                    try { _bgPoolDialGate.Release(); } catch { }
+                    bool idleScaled = IsTrafficIdle();
+                    int bucketTarget = isMedia ? (idleScaled ? 0 : TargetWarmMediaPerDc) : (idleScaled ? 1 : TargetWarmPerDc);
                     if (dialedOk && _running && _proxyEnabled && !_vpnSymbiosisPaused && !ct.IsCancellationRequested &&
                         (dcId == 2 || dcId == 4) &&
                         (targetPool.Count + Volatile.Read(ref flightArr[dcId])) < bucketTarget)

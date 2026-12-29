@@ -32,6 +32,8 @@ namespace NetPulse.V6
             public long LastUsedTicks;
             public long LastRotatedTicks;
             public long PinnedCleanUntilTicks;
+            public long LastDropTicks;
+            public long LastRecoveryProbeTicks;
         }
 
         private sealed class QuicSubnetState
@@ -76,6 +78,8 @@ namespace NetPulse.V6
         };
 
         private const int MaxEntries = 4096;
+        private const int MaxLocalGgcIps = 16;
+        private const int MaxCleanGgcPorts = 384;
         private const int RotateAfterConsecDrops = 2;
         private const int RotateAfterConsecDropsLearned = 4;
         private const int QuicAliveMinutes = 60;
@@ -182,13 +186,13 @@ namespace NetPulse.V6
             return TcpStrategyId.SeqOvlMicroDisorder;
         }
 
-        internal void UpdateServerHopEstimateByKey(uint s24Key, byte synAckTtl)
+        internal void UpdateServerHopEstimateByKey(uint s24Key, byte synAckTtl, long nowTicks = 0)
         {
             if (s24Key == 0 || synAckTtl == 0) return;
             int initTtl = synAckTtl <= 64 ? 64 : (synAckTtl <= 128 ? 128 : 255);
             int hops = initTtl - synAckTtl;
             if (hops < 1 || hops > 40) return;
-            long now = DateTime.UtcNow.Ticks;
+            long now = nowTicks != 0 ? nowTicks : DateTime.UtcNow.Ticks;
 
             HopEntry existing;
             if (_serverHopsBySlash24.TryGetValue(s24Key, out existing) && existing != null)
@@ -215,7 +219,7 @@ namespace NetPulse.V6
                 st.ConsecDrops = 0;
                 st.LastUsedTicks = now;
                 st.LastRotatedTicks = now;
-                st.PinnedCleanUntilTicks = now + TimeSpan.FromMinutes(60).Ticks;
+                st.PinnedCleanUntilTicks = now + TimeSpan.FromMinutes(15).Ticks;
                 if (wasFakeAtSeq && prev != cleanStrat)
                     Interlocked.Increment(ref _rotationsCount);
             }
@@ -227,7 +231,7 @@ namespace NetPulse.V6
             return EstimateServerHopsByKey(IpUtil.Slash24(dstIp));
         }
 
-        internal int EstimateServerHopsByKey(uint s24Key)
+        internal int EstimateServerHopsByKey(uint s24Key, long nowTicks = 0)
         {
             HopEntry e;
             if (s24Key != 0 && _serverHopsBySlash24.TryGetValue(s24Key, out e) && e != null)
@@ -235,14 +239,14 @@ namespace NetPulse.V6
                 int h = Volatile.Read(ref e.Hops);
                 if (h >= 1)
                 {
-                    Volatile.Write(ref e.LastUsedTicks, DateTime.UtcNow.Ticks);
+                    Volatile.Write(ref e.LastUsedTicks, nowTicks != 0 ? nowTicks : DateTime.UtcNow.Ticks);
                     return h;
                 }
             }
             return Math.Max(8, Topology.EstimatedTspuHop + 4);
         }
 
-        internal bool TryGetLearnedServerHopsByKey(uint s24Key, out int hops)
+        internal bool TryGetLearnedServerHopsByKey(uint s24Key, out int hops, long nowTicks = 0)
         {
             hops = 0;
             HopEntry e;
@@ -250,7 +254,7 @@ namespace NetPulse.V6
                 return false;
             int h = Volatile.Read(ref e.Hops);
             if (h < 1) return false;
-            Volatile.Write(ref e.LastUsedTicks, DateTime.UtcNow.Ticks);
+            Volatile.Write(ref e.LastUsedTicks, nowTicks != 0 ? nowTicks : DateTime.UtcNow.Ticks);
             hops = h;
             return true;
         }
@@ -279,9 +283,24 @@ namespace NetPulse.V6
             if (t != null) t.UpdatedUtc = utc;
         }
 
-        private int ResolveFakeTtlByKey(uint s24Key, int attemptIndex)
+        internal void SetLastRotatedTicksForTest(uint dstIp, long ticksUtc)
         {
-            int serverHops = EstimateServerHopsByKey(s24Key);
+            uint key = IpUtil.Slash24(dstIp);
+            TcpSubnetState st;
+            if (key != 0 && _tcpBySlash24.TryGetValue(key, out st) && st != null)
+            {
+                lock (st)
+                {
+                    st.LastRotatedTicks = ticksUtc;
+                }
+            }
+        }
+
+        internal int GetMaxLocalGgcIpsForTest => MaxLocalGgcIps;
+
+        private int ResolveFakeTtlByKey(uint s24Key, int attemptIndex, long nowTicks = 0)
+        {
+            int serverHops = EstimateServerHopsByKey(s24Key, nowTicks);
             int delta = TcpFakeTtlDeltas[Math.Abs(attemptIndex % TcpFakeTtlDeltas.Length)];
             int t = serverHops - delta;
             if (serverHops <= 5)
@@ -307,23 +326,23 @@ namespace NetPulse.V6
             return SelectTcpStrategyByKey(IpUtil.Slash24(dstIp), mode, attemptIndex, out fakeTtl, IpUtil.IsGoogleVideoIp(dstIp));
         }
 
-        internal TcpStrategyId SelectTcpStrategyByKey(uint s24Key, BypassMode mode, int attemptIndex, out int fakeTtl, bool isGgc = false)
+        internal TcpStrategyId SelectTcpStrategyByKey(uint s24Key, BypassMode mode, int attemptIndex, out int fakeTtl, bool isGgc = false, long nowTicks = 0)
         {
             fakeTtl = 10;
             if (s24Key == 0) return TcpStrategyId.PlainPassthrough;
             if (mode == BypassMode.Relay || mode == BypassMode.Gaming) return TcpStrategyId.PlainPassthrough;
             if (mode == BypassMode.WhitelistSni)
             {
-                fakeTtl = ResolveFakeTtlByKey(s24Key, attemptIndex);
+                fakeTtl = ResolveFakeTtlByKey(s24Key, attemptIndex, nowTicks);
                 return TcpStrategyId.WhitelistSniPhantom;
             }
 
             TcpStrategyId[] order = isGgc ? TcpGgcRotationOrder : TcpRotationOrder;
             TcpStrategyId chosen;
             TcpSubnetState st;
+            long now = nowTicks != 0 ? nowTicks : DateTime.UtcNow.Ticks;
             if (_tcpBySlash24.TryGetValue(s24Key, out st) && st != null)
             {
-                long now = DateTime.UtcNow.Ticks;
                 TcpStrategyId effActive;
                 bool pinnedClean;
                 if (attemptIndex <= 0)
@@ -331,6 +350,33 @@ namespace NetPulse.V6
                     Volatile.Write(ref st.LastUsedTicks, now);
                     effActive = st.Active;
                     pinnedClean = Volatile.Read(ref st.PinnedCleanUntilTicks) > now;
+                    long rotTicks = Volatile.Read(ref st.LastRotatedTicks);
+                    if (rotTicks == 0) rotTicks = Volatile.Read(ref st.LastUsedTicks);
+                    long probeTicks = Volatile.Read(ref st.LastRecoveryProbeTicks);
+                    long recoveryTicks = TimeSpan.FromMinutes(20).Ticks;
+                    if (effActive != order[0] &&
+                        !pinnedClean &&
+                        rotTicks > 0 &&
+                        (now - rotTicks) >= recoveryTicks &&
+                        (now - probeTicks) >= recoveryTicks)
+                    {
+                        lock (st)
+                        {
+                            long lockedRot = st.LastRotatedTicks > 0 ? st.LastRotatedTicks : st.LastUsedTicks;
+                            if (st.Active != order[0] &&
+                                st.PinnedCleanUntilTicks <= now &&
+                                lockedRot > 0 &&
+                                (now - lockedRot) >= recoveryTicks &&
+                                (now - st.LastRecoveryProbeTicks) >= recoveryTicks)
+                            {
+                                st.PinnedCleanUntilTicks = 0;
+                                st.LastRecoveryProbeTicks = now;
+                                return order[0];
+                            }
+                            effActive = st.Active;
+                            pinnedClean = st.PinnedCleanUntilTicks > now;
+                        }
+                    }
                 }
                 else
                 {
@@ -373,7 +419,7 @@ namespace NetPulse.V6
                 chosen != TcpStrategyId.ColexitCleanDisorder &&
                 chosen != TcpStrategyId.ColexitChronoWave)
             {
-                fakeTtl = ResolveFakeTtlByKey(s24Key, attemptIndex);
+                fakeTtl = ResolveFakeTtlByKey(s24Key, attemptIndex, now);
             }
             return chosen;
         }
@@ -426,15 +472,17 @@ namespace NetPulse.V6
             RecordTcpOutcomeByKey(IpUtil.Slash24(dstIp), strat, verifiedBidirectional, isShDrop, IpUtil.IsGoogleVideoIp(dstIp));
         }
 
-        internal void RecordTcpOutcomeByKey(uint s24Key, TcpStrategyId strat, bool verifiedBidirectional, bool isShDrop, bool isGgc = false)
+        internal void RecordTcpOutcomeByKey(uint s24Key, TcpStrategyId strat, bool verifiedBidirectional, bool isShDrop, bool isGgc = false, long nowTicks = 0)
         {
             if (s24Key == 0) return;
             TcpStrategyId[] order = isGgc ? TcpGgcRotationOrder : TcpRotationOrder;
-            long now = DateTime.UtcNow.Ticks;
+            long now = nowTicks != 0 ? nowTicks : DateTime.UtcNow.Ticks;
             TcpSubnetState st;
             if (!_tcpBySlash24.TryGetValue(s24Key, out st) || st == null)
             {
-                TcpStrategyId initStrat = (isGgc && Array.IndexOf(TcpGgcRotationOrder, strat) < 0) ? TcpGgcRotationOrder[0] : strat;
+                TcpStrategyId initStrat = (isShDrop && !verifiedBidirectional)
+                    ? order[0]
+                    : ((isGgc && Array.IndexOf(TcpGgcRotationOrder, strat) < 0) ? TcpGgcRotationOrder[0] : strat);
                 var created = new TcpSubnetState { Active = initStrat, LastUsedTicks = now };
                 st = _tcpBySlash24.GetOrAdd(s24Key, created);
             }
@@ -445,7 +493,15 @@ namespace NetPulse.V6
                 {
                     if (st.PinnedCleanUntilTicks > now && IsFakeAtSeqStrategy(strat))
                         return;
-                    st.Active = (isGgc && Array.IndexOf(TcpGgcRotationOrder, strat) < 0) ? TcpGgcRotationOrder[0] : strat;
+                    if (st.Active == order[0] && strat != order[0] &&
+                        st.VerifiedWins >= 2 && st.ConsecDrops < RotateAfterConsecDrops)
+                    {
+                        st.Active = order[0];
+                    }
+                    else
+                    {
+                        st.Active = (isGgc && Array.IndexOf(TcpGgcRotationOrder, strat) < 0) ? TcpGgcRotationOrder[0] : strat;
+                    }
                     st.VerifiedWins++;
                     st.ConsecDrops = 0;
                 }
@@ -453,6 +509,10 @@ namespace NetPulse.V6
                 {
                     // Ignore late drops from stale strategies so parallel flows never cascade a healthy /24.
                     if (strat != st.Active) return;
+                    if (st.VerifiedWins >= 3 && st.LastDropTicks > 0 &&
+                        (now - st.LastDropTicks) < TimeSpan.FromMilliseconds(1500).Ticks)
+                        return;
+                    st.LastDropTicks = now;
                     st.ConsecDrops++;
                     int threshold = st.VerifiedWins > 0 ? RotateAfterConsecDropsLearned : RotateAfterConsecDrops;
                     if (st.ConsecDrops >= threshold)
@@ -593,9 +653,86 @@ namespace NetPulse.V6
                     if (string.Equals(t.LocalGgcIps[i], norm, StringComparison.Ordinal))
                         return false;
                 }
-                if (t.LocalGgcIps.Count >= 4) return false;
+                if (t.LocalGgcIps.Count >= MaxLocalGgcIps) return false;
                 t.LocalGgcIps.Add(norm);
                 return true;
+            }
+        }
+
+        internal static bool TryParseCleanGgcPortEntry(string raw, out uint ipBe, out ushort port, out short ttl)
+        {
+            ipBe = 0;
+            port = 0;
+            ttl = 118;
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            string[] parts = raw.Trim().Split(':');
+            if (parts.Length != 3) return false;
+            uint parsedIp = IpUtil.ParseIpv4Be(parts[0].Trim());
+            if (parsedIp == 0 || !IpUtil.IsGoogleVideoIp(parsedIp)) return false;
+            int parsedPort;
+            if (!int.TryParse(parts[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedPort) ||
+                parsedPort < 1024 || parsedPort > 65535)
+                return false;
+            int parsedTtl;
+            if (!int.TryParse(parts[2].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedTtl))
+                parsedTtl = 118;
+            short normTtl = (parsedTtl == 118 || parsedTtl == 119 || parsedTtl == 120 || parsedTtl == 122)
+                ? (short)parsedTtl
+                : (short)118;
+            ipBe = parsedIp;
+            port = (ushort)parsedPort;
+            ttl = normTtl;
+            return true;
+        }
+
+        public bool RecordCleanGgcPort(uint ipBe, ushort port, short ttl)
+        {
+            if (ipBe == 0 || port < 1024 || !IpUtil.IsGoogleVideoIp(ipBe)) return false;
+            short normTtl = (ttl == 118 || ttl == 119 || ttl == 120 || ttl == 122) ? ttl : (short)118;
+            string prefix = IpUtil.FormatIpv4Be(ipBe) + ":" + port.ToString(CultureInfo.InvariantCulture) + ":";
+            string full = prefix + normTtl.ToString(CultureInfo.InvariantCulture);
+            lock (_persistLock)
+            {
+                IspTopology t = Topology;
+                if (t == null) return false;
+                if (t.CleanGgcPorts == null) t.CleanGgcPorts = new List<string>();
+                for (int i = 0; i < t.CleanGgcPorts.Count; i++)
+                {
+                    string cur = t.CleanGgcPorts[i];
+                    if (string.Equals(cur, full, StringComparison.Ordinal))
+                        return false;
+                    if (cur != null && cur.StartsWith(prefix, StringComparison.Ordinal))
+                    {
+                        t.CleanGgcPorts[i] = full;
+                        return true;
+                    }
+                }
+                if (t.CleanGgcPorts.Count >= MaxCleanGgcPorts)
+                    t.CleanGgcPorts.RemoveAt(0);
+                t.CleanGgcPorts.Add(full);
+                return true;
+            }
+        }
+
+        public bool RemoveCleanGgcPort(uint ipBe, ushort port)
+        {
+            if (ipBe == 0 || port < 1024) return false;
+            string prefix = IpUtil.FormatIpv4Be(ipBe) + ":" + port.ToString(CultureInfo.InvariantCulture) + ":";
+            lock (_persistLock)
+            {
+                IspTopology t = Topology;
+                if (t == null || t.CleanGgcPorts == null) return false;
+                bool removed = false;
+                for (int i = t.CleanGgcPorts.Count - 1; i >= 0; i--)
+                {
+                    string cur = t.CleanGgcPorts[i];
+                    if (cur != null && cur.StartsWith(prefix, StringComparison.Ordinal))
+                    {
+                        t.CleanGgcPorts.RemoveAt(i);
+                        removed = true;
+                    }
+                }
+                return removed;
             }
         }
 
@@ -610,10 +747,10 @@ namespace NetPulse.V6
                     if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                     var sb = new StringBuilder(1024);
                     IspTopology t = Topology;
-                    var ggcList = new List<string>(4);
+                    var ggcList = new List<string>(MaxLocalGgcIps);
                     if (t.LocalGgcIps != null)
                     {
-                        for (int i = 0; i < t.LocalGgcIps.Count && ggcList.Count < 4; i++)
+                        for (int i = 0; i < t.LocalGgcIps.Count && ggcList.Count < MaxLocalGgcIps; i++)
                         {
                             uint ipBe = IpUtil.ParseIpv4Be(t.LocalGgcIps[i]);
                             if (ipBe == 0 || IpUtil.IsPrivateOrLoopback(ipBe) || IpUtil.IsGoogleVideoIp(ipBe) ||
@@ -624,12 +761,29 @@ namespace NetPulse.V6
                         }
                     }
                     string localGgcCsv = string.Join(",", ggcList.ToArray());
+                    var cleanPortList = new List<string>(MaxCleanGgcPorts);
+                    if (t.CleanGgcPorts != null)
+                    {
+                        for (int i = 0; i < t.CleanGgcPorts.Count && cleanPortList.Count < MaxCleanGgcPorts; i++)
+                        {
+                            uint cIp;
+                            ushort cPort;
+                            short cTtl;
+                            if (!TryParseCleanGgcPortEntry(t.CleanGgcPorts[i], out cIp, out cPort, out cTtl))
+                                continue;
+                            string norm = IpUtil.FormatIpv4Be(cIp) + ":" +
+                                cPort.ToString(CultureInfo.InvariantCulture) + ":" +
+                                cTtl.ToString(CultureInfo.InvariantCulture);
+                            if (!cleanPortList.Contains(norm)) cleanPortList.Add(norm);
+                        }
+                    }
+                    string cleanGgcCsv = string.Join(",", cleanPortList.ToArray());
                     sb.Append("{\n");
                     sb.AppendFormat(CultureInfo.InvariantCulture,
-                        "  \"networkKey\":\"{0}\",\"adapterId\":\"{1}\",\"adapterName\":\"{2}\",\"localIp\":\"{3}\",\"gatewayIp\":\"{4}\",\"coreHop\":{5},\"tspuHop\":{6},\"mtu\":{7},\"localGgcIps\":\"{8}\",\"updatedTicks\":{9},\"tcpSavedTicks\":{10},\n",
+                        "  \"networkKey\":\"{0}\",\"adapterId\":\"{1}\",\"adapterName\":\"{2}\",\"localIp\":\"{3}\",\"gatewayIp\":\"{4}\",\"coreHop\":{5},\"tspuHop\":{6},\"mtu\":{7},\"localGgcIps\":\"{8}\",\"cleanGgcPortsV2\":\"{9}\",\"updatedTicks\":{10},\"tcpSavedTicks\":{11},\n",
                         JsonLite.Escape(t.NetworkKey), JsonLite.Escape(t.AdapterId), JsonLite.Escape(t.AdapterName),
                         JsonLite.Escape(t.LocalIp), JsonLite.Escape(t.GatewayIp),
-                        t.CoreMaxHop, t.EstimatedTspuHop, t.ActiveMtu, JsonLite.Escape(localGgcCsv), t.UpdatedUtc.Ticks, DateTime.UtcNow.Ticks);
+                        t.CoreMaxHop, t.EstimatedTspuHop, t.ActiveMtu, JsonLite.Escape(localGgcCsv), JsonLite.Escape(cleanGgcCsv), t.UpdatedUtc.Ticks, DateTime.UtcNow.Ticks);
                     sb.Append("  \"quic\":[\n");
                     long now = DateTime.UtcNow.Ticks;
                     bool first = true;
@@ -654,17 +808,21 @@ namespace NetPulse.V6
                     }
                     sb.Append("\n  ],\n  \"tcp\":[\n");
                     first = true;
+                    long tcpIdleCutoff = now - TimeSpan.FromMinutes(60).Ticks;
                     foreach (var kv in _tcpBySlash24)
                     {
                         var st = kv.Value;
                         if (st == null) continue;
                         int tVal, wins;
+                        long lastUsed;
                         lock (st)
                         {
                             tVal = (int)st.Active;
                             wins = st.VerifiedWins;
+                            lastUsed = st.LastUsedTicks;
                         }
                         if (wins <= 0 || tVal < 1 || tVal > (int)TcpStrategyId.ColexitNullGateBadAck) continue;
+                        if (tVal != (int)TcpRotationOrder[0] && lastUsed < tcpIdleCutoff) continue;
                         if (!first) sb.Append(",\n");
                         first = false;
                         sb.AppendFormat(CultureInfo.InvariantCulture, "    {{\"s24\":{0},\"strat\":{1},\"wins\":{2}}}", kv.Key, tVal, wins);
@@ -718,7 +876,7 @@ namespace NetPulse.V6
                             IspTopology cur = Topology ?? new IspTopology();
                             if (cur.LocalGgcIps == null) cur.LocalGgcIps = new List<string>();
                             string[] parts = legacyGgcCsv.Split(',');
-                            for (int i = 0; i < parts.Length && cur.LocalGgcIps.Count < 4; i++)
+                            for (int i = 0; i < parts.Length && cur.LocalGgcIps.Count < MaxLocalGgcIps; i++)
                             {
                                 uint ipBe = IpUtil.ParseIpv4Be(parts[i].Trim());
                                 if (ipBe == 0 || IpUtil.IsPrivateOrLoopback(ipBe) || IpUtil.IsGoogleVideoIp(ipBe) ||
@@ -747,7 +905,7 @@ namespace NetPulse.V6
                     if (!string.IsNullOrEmpty(localGgcCsv))
                     {
                         string[] parts = localGgcCsv.Split(',');
-                        for (int i = 0; i < parts.Length && t.LocalGgcIps.Count < 4; i++)
+                        for (int i = 0; i < parts.Length && t.LocalGgcIps.Count < MaxLocalGgcIps; i++)
                         {
                             uint ipBe = IpUtil.ParseIpv4Be(parts[i].Trim());
                             if (ipBe == 0 || IpUtil.IsPrivateOrLoopback(ipBe) || IpUtil.IsGoogleVideoIp(ipBe) ||
@@ -768,6 +926,26 @@ namespace NetPulse.V6
                     long nowTicks = DateTime.UtcNow.Ticks;
                     long tcpSavedTicks = ReadJsonLong(json, "tcpSavedTicks", updTicks);
                     bool tcpStateStale = tcpSavedTicks > 0 && (nowTicks - tcpSavedTicks) > TimeSpan.FromHours(24).Ticks;
+                    if (!tcpStateStale)
+                    {
+                        string cleanGgcCsv = ReadJsonString(json, "cleanGgcPortsV2", "");
+                        if (!string.IsNullOrEmpty(cleanGgcCsv))
+                        {
+                            string[] parts = cleanGgcCsv.Split(',');
+                            for (int i = 0; i < parts.Length && t.CleanGgcPorts.Count < MaxCleanGgcPorts; i++)
+                            {
+                                uint cIp;
+                                ushort cPort;
+                                short cTtl;
+                                if (!TryParseCleanGgcPortEntry(parts[i], out cIp, out cPort, out cTtl))
+                                    continue;
+                                string norm = IpUtil.FormatIpv4Be(cIp) + ":" +
+                                    cPort.ToString(CultureInfo.InvariantCulture) + ":" +
+                                    cTtl.ToString(CultureInfo.InvariantCulture);
+                                if (!t.CleanGgcPorts.Contains(norm)) t.CleanGgcPorts.Add(norm);
+                            }
+                        }
+                    }
                     long aliveExp = nowTicks + TimeSpan.FromMinutes(QuicAliveMinutes).Ticks;
                     foreach (string obj in ExtractArrayObjects(json, "quic"))
                     {
@@ -932,6 +1110,32 @@ namespace NetPulse.V6
                 FromCache = false,
                 UpdatedUtc = DateTime.UtcNow
             };
+            if (cur != null && cur.NetworkKey == netKey && cur.LocalGgcIps != null && cur.LocalGgcIps.Count > 0)
+            {
+                lock (_persistLock)
+                {
+                    for (int i = 0; i < cur.LocalGgcIps.Count && prof.LocalGgcIps.Count < MaxLocalGgcIps; i++)
+                    {
+                        string ip = cur.LocalGgcIps[i];
+                        if (!string.IsNullOrEmpty(ip) && !prof.LocalGgcIps.Contains(ip))
+                            prof.LocalGgcIps.Add(ip);
+                    }
+                }
+            }
+            if (cur != null && cur.NetworkKey == netKey &&
+                string.Equals(cur.LocalIp, localIp, StringComparison.Ordinal) &&
+                cur.CleanGgcPorts != null && cur.CleanGgcPorts.Count > 0)
+            {
+                lock (_persistLock)
+                {
+                    for (int i = 0; i < cur.CleanGgcPorts.Count && prof.CleanGgcPorts.Count < MaxCleanGgcPorts; i++)
+                    {
+                        string entry = cur.CleanGgcPorts[i];
+                        if (!string.IsNullOrEmpty(entry) && !prof.CleanGgcPorts.Contains(entry))
+                            prof.CleanGgcPorts.Add(entry);
+                    }
+                }
+            }
             Volatile.Write(ref _topology, prof);
             Save();
             return prof;

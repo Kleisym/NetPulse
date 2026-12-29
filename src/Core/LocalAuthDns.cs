@@ -36,6 +36,7 @@ namespace NetPulse.V6
             public double EwmaMs = 80.0;
             public long CooldownUntilSw;
             public int ConsecFails;
+            public long LastUpdatedSw;
         }
 
         private sealed class NsEntry
@@ -119,7 +120,7 @@ namespace NetPulse.V6
         private const int NsCooldownSec = 30;
         private const int RealNxTtlSec = 60;
         private const int FailCooldownSec = 8;
-        private const int UdpHopBudgetMs = 95;
+        private const int UdpHopBudgetMs = 180;
         private const int TcpHopBudgetMs = 550;
         private const short OwnSocketTtl = 117;
 
@@ -179,9 +180,8 @@ namespace NetPulse.V6
 
         public LocalAuthDns()
         {
-            long seedExp = Stopwatch.GetTimestamp() + EcsZoneTtlSec * Stopwatch.Frequency;
-            _ecsRequiredZones["rbxcdn.com"] = seedExp;
-            _ecsRequiredZones["workbuddy.ai"] = seedExp;
+            _ecsRequiredZones["rbxcdn.com"] = long.MaxValue;
+            _ecsRequiredZones["workbuddy.ai"] = long.MaxValue;
         }
 
         internal static bool IsGoogleOrYouTubeCdnHost(string host)
@@ -262,49 +262,55 @@ namespace NetPulse.V6
                     }
                     if (staleTlds.Count == 0 && staleZones.Count == 0) return;
 
-                    using (var gate = new SemaphoreSlim(4, 4))
+                    var gate = new SemaphoreSlim(4, 4);
+                    var tasks = new List<Task>(staleZones.Count + staleTlds.Count);
+                    for (int i = 0; i < staleZones.Count; i++)
                     {
-                        var tasks = new List<Task>(staleTlds.Count + staleZones.Count);
-                        for (int i = 0; i < staleTlds.Count; i++)
+                        string zoneHost = staleZones[i];
+                        tasks.Add(Task.Run(() =>
                         {
-                            string tldHost = staleTlds[i];
-                            tasks.Add(Task.Run(() =>
+                            if (_disposed) return;
+                            bool acquired = false;
+                            try { acquired = gate.Wait(2500); } catch { return; }
+                            if (!acquired) return;
+                            try
                             {
-                                if (_disposed || !gate.Wait(2000)) return;
-                                try
-                                {
-                                    if (_disposed) return;
-                                    long deadlineSw = Stopwatch.GetTimestamp() + (long)(1200 * (Stopwatch.Frequency / 1000.0));
-                                    bool pref = Volatile.Read(ref _udp53DegradedUntilSw) > Stopwatch.GetTimestamp();
-                                    ParsedDns msg = QueryHop(RootServers, tldHost, 1, null, deadlineSw, ref pref);
-                                    if (msg != null && !string.IsNullOrEmpty(msg.DelegatedZone) && msg.NsNames.Count > 0)
-                                        CollectReferralServers(msg, msg.DelegatedZone, deadlineSw, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase), ref pref);
-                                }
-                                catch { }
-                                finally { try { gate.Release(); } catch { } }
-                            }));
-                        }
-                        for (int i = 0; i < staleZones.Count; i++)
-                        {
-                            string zoneHost = staleZones[i];
-                            tasks.Add(Task.Run(() =>
-                            {
-                                if (_disposed || !gate.Wait(2500)) return;
-                                try
-                                {
-                                    if (_disposed) return;
-                                    long dl = Stopwatch.GetTimestamp() + (long)(1600 * (Stopwatch.Frequency / 1000.0));
-                                    bool pref = Volatile.Read(ref _udp53DegradedUntilSw) > Stopwatch.GetTimestamp();
-                                    uint igTtl; bool igNx, igNoData;
-                                    WalkIterative(zoneHost, 1, dl, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-                                        out igTtl, out igNx, out igNoData, ref pref, null);
-                                }
-                                catch { }
-                                finally { try { gate.Release(); } catch { } }
-                            }));
-                        }
-                        try { Task.WaitAll(tasks.ToArray(), 5000); } catch { }
+                                if (_disposed) return;
+                                long dl = Stopwatch.GetTimestamp() + (long)(1600 * (Stopwatch.Frequency / 1000.0));
+                                bool pref = Volatile.Read(ref _udp53DegradedUntilSw) > Stopwatch.GetTimestamp();
+                                uint igTtl; bool igNx, igNoData;
+                                WalkIterative(zoneHost, 1, dl, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                                    out igTtl, out igNx, out igNoData, ref pref, null);
+                            }
+                            catch { }
+                            finally { try { gate.Release(); } catch { } }
+                        }));
                     }
+                    for (int i = 0; i < staleTlds.Count; i++)
+                    {
+                        string tldHost = staleTlds[i];
+                        tasks.Add(Task.Run(() =>
+                        {
+                            if (_disposed) return;
+                            bool acquired = false;
+                            try { acquired = gate.Wait(2000); } catch { return; }
+                            if (!acquired) return;
+                            try
+                            {
+                                if (_disposed) return;
+                                long deadlineSw = Stopwatch.GetTimestamp() + (long)(1200 * (Stopwatch.Frequency / 1000.0));
+                                bool pref = Volatile.Read(ref _udp53DegradedUntilSw) > Stopwatch.GetTimestamp();
+                                ParsedDns msg = QueryHop(RootServers, tldHost, 1, null, deadlineSw, ref pref);
+                                if (msg != null && !string.IsNullOrEmpty(msg.DelegatedZone) && msg.NsNames.Count > 0)
+                                    CollectReferralServers(msg, msg.DelegatedZone, deadlineSw, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase), ref pref);
+                            }
+                            catch { }
+                            finally { try { gate.Release(); } catch { } }
+                        }));
+                    }
+                    Task[] taskArr = tasks.ToArray();
+                    try { Task.WaitAll(taskArr, 5000); } catch { }
+                    Task.WhenAll(taskArr).ContinueWith(_ => { try { gate.Dispose(); } catch { } }, TaskScheduler.Default);
                 }
                 finally
                 {
@@ -361,31 +367,32 @@ namespace NetPulse.V6
             if (Interlocked.Exchange(ref _serviceZonesWarmed, 1) != 0) return;
             Task.Run(() =>
             {
-                using (var gate = new SemaphoreSlim(6, 6))
+                var gate = new SemaphoreSlim(6, 6);
+                var tasks = new Task[WarmServiceZones.Length];
+                for (int i = 0; i < WarmServiceZones.Length; i++)
                 {
-                    var tasks = new Task[WarmServiceZones.Length];
-                    for (int i = 0; i < WarmServiceZones.Length; i++)
+                    string zoneHost = WarmServiceZones[i];
+                    tasks[i] = Task.Run(() =>
                     {
-                        string zoneHost = WarmServiceZones[i];
-                        tasks[i] = Task.Run(() =>
+                        if (_disposed) return;
+                        bool acquired = false;
+                        try { acquired = gate.Wait(2000); } catch { return; }
+                        if (!acquired) return;
+                        try
                         {
                             if (_disposed) return;
-                            if (!gate.Wait(2000)) return;
-                            try
-                            {
-                                if (_disposed) return;
-                                long dl = Stopwatch.GetTimestamp() + (long)(1600 * (Stopwatch.Frequency / 1000.0));
-                                bool pref = Volatile.Read(ref _udp53DegradedUntilSw) > Stopwatch.GetTimestamp();
-                                uint igTtl; bool igNx, igNoData;
-                                WalkIterative(zoneHost, 1, dl, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-                                    out igTtl, out igNx, out igNoData, ref pref, null);
-                            }
-                            catch { }
-                            finally { try { gate.Release(); } catch { } }
-                        });
-                    }
-                    try { Task.WaitAll(tasks, 4000); } catch { }
+                            long dl = Stopwatch.GetTimestamp() + (long)(1600 * (Stopwatch.Frequency / 1000.0));
+                            bool pref = Volatile.Read(ref _udp53DegradedUntilSw) > Stopwatch.GetTimestamp();
+                            uint igTtl; bool igNx, igNoData;
+                            WalkIterative(zoneHost, 1, dl, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                                out igTtl, out igNx, out igNoData, ref pref, null);
+                        }
+                        catch { }
+                        finally { try { gate.Release(); } catch { } }
+                    });
                 }
+                try { Task.WaitAll(tasks, 4000); } catch { }
+                Task.WhenAll(tasks).ContinueWith(_ => { try { gate.Dispose(); } catch { } }, TaskScheduler.Default);
             });
         }
 
@@ -439,9 +446,8 @@ namespace NetPulse.V6
             _nsIps.Clear();
             _nsHealth.Clear();
             _ecsRequiredZones.Clear();
-            long seedExp = Stopwatch.GetTimestamp() + EcsZoneTtlSec * Stopwatch.Frequency;
-            _ecsRequiredZones["rbxcdn.com"] = seedExp;
-            _ecsRequiredZones["workbuddy.ai"] = seedExp;
+            _ecsRequiredZones["rbxcdn.com"] = long.MaxValue;
+            _ecsRequiredZones["workbuddy.ai"] = long.MaxValue;
             _ownUdpPorts.Clear();
             Interlocked.Exchange(ref _preWarmed, 0);
             Interlocked.Exchange(ref _serviceZonesWarmed, 0);
@@ -457,6 +463,9 @@ namespace NetPulse.V6
 
         internal int PreWarmedFlagForTest => Volatile.Read(ref _preWarmed);
         internal int ServiceZonesWarmedFlagForTest => Volatile.Read(ref _serviceZonesWarmed);
+        internal int CacheCountForTest => _cache.Count;
+        internal bool HasCacheKeyForTest(string host, ushort qtype) =>
+            _cache.ContainsKey(NormalizeHost(host) + ":" + qtype);
         internal bool HasEcsZoneForTest(string zone) => _ecsRequiredZones.ContainsKey(zone);
         internal bool HasPositiveCacheForTest(string host, ushort qtype)
         {
@@ -986,13 +995,19 @@ namespace NetPulse.V6
             if (norm.Length == 0 || ips == null || ips.Length == 0) return;
             uint safeTtl = Math.Max((uint)MinSuccessTtlSec, Math.Min(1800u, ttlSec));
             long now = DateTime.UtcNow.Ticks;
-            if (_cache.Count >= MaxCacheEntries) EvictOldestQuarter(_cache, ref _evicting, e => e != null ? e.LastUsedUtcTicks : 0L, e => e != null ? e.ExpiresUtcTicks : 0L);
+            long expiresTicks = now + TimeSpan.FromSeconds(safeTtl).Ticks;
+            long hardExpiresTicks = Math.Max(expiresTicks + TimeSpan.FromHours(6).Ticks, now + TimeSpan.FromHours(6).Ticks);
+            if (_cache.Count >= MaxCacheEntries)
+                EvictOldestQuarter(_cache, ref _evicting, MaxCacheEntries,
+                    e => e != null ? e.LastUsedUtcTicks : 0L,
+                    e => e != null ? (e.HardExpiresUtcTicks > 0 ? e.HardExpiresUtcTicks : e.ExpiresUtcTicks) : 0L,
+                    e => e != null && e.IsPinnedSeed);
             _cache[norm + ":1"] = new CacheEntry
             {
                 Addresses = ips,
                 TtlSeconds = safeTtl,
-                ExpiresUtcTicks = now + TimeSpan.FromSeconds(safeTtl).Ticks,
-                HardExpiresUtcTicks = now + TimeSpan.FromMinutes(SwrHardTtlMin).Ticks,
+                ExpiresUtcTicks = expiresTicks,
+                HardExpiresUtcTicks = hardExpiresTicks,
                 LastUsedUtcTicks = now,
                 IsFailed = false,
                 IsAuthNx = false,
@@ -2115,7 +2130,8 @@ namespace NetPulse.V6
                     Interlocked.Exchange(ref cached.LastUsedUtcTicks, now);
                     if (markRescued) cached.IsRescued = true;
                     remTtl = SwrWireTtlSec;
-                    TriggerBackgroundSwrRefresh(key, host, qtype, markRescued || cached.IsRescued, cached);
+                    if (!cached.IsPinnedSeed)
+                        TriggerBackgroundSwrRefresh(key, host, qtype, markRescued || cached.IsRescued, cached);
                     return cached.Addresses;
                 }
                 CacheEntry ig;
@@ -2208,8 +2224,17 @@ namespace NetPulse.V6
             bool ecsEligible = qtype == 1 && !IsGoogleOrYouTubeCdnHost(host) && !IpUtil.IsBypassDirectRuDomain(host);
             string zone2 = ecsEligible ? GetZone2(host) : "";
             long ecsExp;
-            bool skipStage1 = ecsEligible && zone2.Length > 0 &&
-                              _ecsRequiredZones.TryGetValue(zone2, out ecsExp) && ecsExp > Stopwatch.GetTimestamp();
+            bool skipStage1 = false;
+            if (ecsEligible && zone2.Length > 0 && _ecsRequiredZones.TryGetValue(zone2, out ecsExp))
+            {
+                long nowSwEcs = Stopwatch.GetTimestamp();
+                if (ecsExp > nowSwEcs)
+                {
+                    skipStage1 = true;
+                    if (ecsExp != long.MaxValue)
+                        _ecsRequiredZones[zone2] = nowSwEcs + EcsZoneTtlSec * Stopwatch.Frequency;
+                }
+            }
 
             IPAddress[] ips = WalkIterative(
                 host, qtype, deadlineSw, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
@@ -2231,9 +2256,14 @@ namespace NetPulse.V6
                 {
                     ips = ecsIps;
                     minTtl = ecsTtl;
+                    walkAuthNx = false;
                     walkNoData = false;
                     if (zone2.Length > 0)
-                        _ecsRequiredZones[zone2] = Stopwatch.GetTimestamp() + EcsZoneTtlSec * Stopwatch.Frequency;
+                    {
+                        long existingExp;
+                        if (!_ecsRequiredZones.TryGetValue(zone2, out existingExp) || existingExp != long.MaxValue)
+                            _ecsRequiredZones[zone2] = Stopwatch.GetTimestamp() + EcsZoneTtlSec * Stopwatch.Frequency;
+                    }
                 }
                 else
                 {
@@ -2414,7 +2444,7 @@ namespace NetPulse.V6
 
                     // Never send EDNS0 Client Subnet to Root (".") or top-level TLD servers (e.g. "com").
                     byte[] hopEcs = ecsOverride != null
-                        ? (zone != "." ? ecsOverride : null)
+                        ? (zone != "." && zone.IndexOf('.') > 0 ? ecsOverride : null)
                         : (sendRealEcs && zone != "." && zone.IndexOf('.') > 0 ? Volatile.Read(ref _localIspSlash24) : null);
                     bool cfClearedEcs = false;
                     if (ecsOverride != null && IpUtil.IsAsciiHostSuffix(target, "cloudfront.net"))
@@ -2652,6 +2682,7 @@ namespace NetPulse.V6
 
         private void MarkUdpDegraded()
         {
+            Volatile.Write(ref _udpConsecFails, 0);
             Interlocked.Exchange(ref _udp53DegradedUntilSw, Stopwatch.GetTimestamp() + UdpDegradedSec * Stopwatch.Frequency);
         }
 
@@ -2663,6 +2694,8 @@ namespace NetPulse.V6
                 h = _nsHealth.GetOrAdd(srv, _ => new NsHealth());
             lock (h)
             {
+                long nowSw = Stopwatch.GetTimestamp();
+                h.LastUpdatedSw = nowSw;
                 if (ok)
                 {
                     double clamped = Math.Max(1.0, Math.Min(2000.0, rttMs));
@@ -2674,26 +2707,49 @@ namespace NetPulse.V6
                 {
                     h.ConsecFails++;
                     if (h.ConsecFails >= 2)
-                        h.CooldownUntilSw = Stopwatch.GetTimestamp() + NsCooldownSec * Stopwatch.Frequency;
+                        h.CooldownUntilSw = nowSw + NsCooldownSec * Stopwatch.Frequency;
                 }
             }
+        }
+
+        private struct RankedServer
+        {
+            public IPAddress Ip;
+            public bool IsCool;
+            public double Ewma;
         }
 
         private IPAddress[] OrderServersForHop(IPAddress[] servers)
         {
             if (servers == null || servers.Length <= 1) return servers;
             long nowSw = Stopwatch.GetTimestamp();
-            var ranked = new List<IPAddress>(servers);
-            ranked.Sort((a, b) =>
+            long decayThresholdSw = 300L * Stopwatch.Frequency;
+            var snap = new RankedServer[servers.Length];
+            for (int i = 0; i < servers.Length; i++)
             {
-                NsHealth ha, hb;
-                bool aCool = _nsHealth.TryGetValue(a, out ha) && ha.CooldownUntilSw > nowSw;
-                bool bCool = _nsHealth.TryGetValue(b, out hb) && hb.CooldownUntilSw > nowSw;
-                if (aCool != bCool) return aCool ? 1 : -1;
-                double ea = ha != null ? ha.EwmaMs : 80.0;
-                double eb = hb != null ? hb.EwmaMs : 80.0;
-                return ea.CompareTo(eb);
+                IPAddress ip = servers[i];
+                bool isCool = false;
+                double ewma = 80.0;
+                NsHealth h;
+                if (_nsHealth.TryGetValue(ip, out h) && h != null)
+                {
+                    lock (h)
+                    {
+                        isCool = h.CooldownUntilSw > nowSw;
+                        ewma = h.EwmaMs;
+                        if (h.LastUpdatedSw > 0 && (nowSw - h.LastUpdatedSw) > decayThresholdSw)
+                            ewma = (ewma + 80.0) * 0.5;
+                    }
+                }
+                snap[i] = new RankedServer { Ip = ip, IsCool = isCool, Ewma = ewma };
+            }
+            Array.Sort(snap, (a, b) =>
+            {
+                if (a.IsCool != b.IsCool) return a.IsCool ? 1 : -1;
+                return a.Ewma.CompareTo(b.Ewma);
             });
+            var ranked = new List<IPAddress>(snap.Length);
+            for (int i = 0; i < snap.Length; i++) ranked.Add(snap[i].Ip);
             return OrderIpsBySlash16Diversity(ranked, Math.Min(6, ranked.Count));
         }
 
@@ -3468,7 +3524,10 @@ namespace NetPulse.V6
         {
             long now = DateTime.UtcNow.Ticks;
             if (_cache.Count >= MaxCacheEntries)
-                EvictOldestQuarter(_cache, ref _evicting, e => e != null ? e.LastUsedUtcTicks : 0L, e => e != null ? e.ExpiresUtcTicks : 0L);
+                EvictOldestQuarter(_cache, ref _evicting, MaxCacheEntries,
+                    e => e != null ? e.LastUsedUtcTicks : 0L,
+                    e => e != null ? (e.HardExpiresUtcTicks > 0 ? e.HardExpiresUtcTicks : e.ExpiresUtcTicks) : 0L,
+                    e => e != null && e.IsPinnedSeed);
             bool ok = ips != null && ips.Length > 0;
             bool keepRescued = ok && isRescued;
             if (ok && !keepRescued)
@@ -3504,16 +3563,16 @@ namespace NetPulse.V6
             if (map.Count >= MaxNsCacheEntries)
             {
                 if (ReferenceEquals(map, _zoneNs))
-                    EvictOldestQuarter(map, ref _evictingZoneNs, e => e != null ? e.LastUsedUtcTicks : 0L, e => e != null ? e.ExpiresUtcTicks : 0L);
+                    EvictOldestQuarter(map, ref _evictingZoneNs, MaxNsCacheEntries, e => e != null ? e.LastUsedUtcTicks : 0L, e => e != null ? e.ExpiresUtcTicks : 0L);
                 else
-                    EvictOldestQuarter(map, ref _evictingNsIps, e => e != null ? e.LastUsedUtcTicks : 0L, e => e != null ? e.ExpiresUtcTicks : 0L);
+                    EvictOldestQuarter(map, ref _evictingNsIps, MaxNsCacheEntries, e => e != null ? e.LastUsedUtcTicks : 0L, e => e != null ? e.ExpiresUtcTicks : 0L);
             }
             map[zone] = new NsEntry { Addresses = ips, ExpiresUtcTicks = now + TimeSpan.FromHours(4).Ticks, LastUsedUtcTicks = now };
         }
 
         private static void EvictOldestQuarter<TVal>(
-            ConcurrentDictionary<string, TVal> map, ref int evictFlag,
-            Func<TVal, long> ts, Func<TVal, long> expiresTs = null)
+            ConcurrentDictionary<string, TVal> map, ref int evictFlag, int maxCap,
+            Func<TVal, long> ts, Func<TVal, long> expiresTs = null, Func<TVal, bool> isProtected = null)
         {
             if (Interlocked.CompareExchange(ref evictFlag, 1, 0) != 0) return;
             try
@@ -3523,14 +3582,20 @@ namespace NetPulse.V6
                     long now = DateTime.UtcNow.Ticks;
                     foreach (var kv in map)
                     {
+                        if (isProtected != null && isProtected(kv.Value)) continue;
                         long exp = expiresTs(kv.Value);
                         if (exp > 0 && exp <= now) { TVal ig; map.TryRemove(kv.Key, out ig); }
                     }
                 }
                 int count = map.Count;
-                if (count < MaxNsCacheEntries / 2) return;
+                if (count < (maxCap * 3) / 4) return;
                 var snap = new List<KeyValuePair<string, long>>(count);
-                foreach (var kv in map) snap.Add(new KeyValuePair<string, long>(kv.Key, ts(kv.Value)));
+                foreach (var kv in map)
+                {
+                    if (isProtected != null && isProtected(kv.Value)) continue;
+                    snap.Add(new KeyValuePair<string, long>(kv.Key, ts(kv.Value)));
+                }
+                if (snap.Count == 0) return;
                 snap.Sort((a, b) => a.Value.CompareTo(b.Value));
                 int drop = Math.Max(1, snap.Count / 4);
                 for (int i = 0; i < drop; i++) { TVal ig; map.TryRemove(snap[i].Key, out ig); }
