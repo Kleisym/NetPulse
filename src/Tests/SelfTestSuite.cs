@@ -1905,7 +1905,7 @@ namespace NetPulse.V6
             Assert(ProbeService.InstagramProbeHost == "www.instagram.com",
                 "InstagramProbeHost must be www.instagram.com, got " + ProbeService.InstagramProbeHost);
             var snap = new EngineSnapshot();
-            Assert(snap.Version == "19.4.3.0", "EngineSnapshot.Version must be 19.4.3.0, got " + snap.Version);
+            Assert(snap.Version == "19.4.4.0", "EngineSnapshot.Version must be 19.4.4.0, got " + snap.Version);
             Assert(snap.EngineModeTag.Contains("19.4"), "EngineModeTag must reference 19.4, got " + snap.EngineModeTag);
             Assert(snap.EdgeRedirects != null, "EdgeRedirects list must be initialized");
         }
@@ -8985,6 +8985,94 @@ namespace NetPulse.V6
                     Assert(slot.BaseSeq == 9001u && slot.ServerNextSeq == 0u && slot.SynAckTtl == 0 &&
                            (fl & KernelEngine.SynFlagSynAck) == 0 && (fl & KernelEngine.SynFlagRacer) != 0,
                         "8k.14 port reuse must reset ServerNextSeq and SynAck flag");
+                }
+            }
+
+            // (8k.15) Long-uptime (18h+) anti-degradation: foreground-aware GameShield, 24h CleanPort TTL + SYN refresh, GameShield floor preservation & proven mid-video TTL immunity
+            {
+                long freq = Stopwatch.Frequency;
+                long t0 = 1000L * freq;
+                long lastFg = 0L;
+                string reason;
+
+                Assert(!GameActivityMonitor.EvaluateGameActive(false, "", "RobloxPlayerBeta", "browser", t0, ref lastFg, out reason),
+                    "8k.15 backgrounded RobloxPlayerBeta with browser foreground must NOT lock GameShield ON");
+                Assert(GameActivityMonitor.EvaluateGameActive(false, "", "RobloxPlayerBeta", "RobloxPlayerBeta", t0, ref lastFg, out reason) &&
+                       reason == "RobloxPlayerBeta" && lastFg == t0,
+                    "8k.15 foreground RobloxPlayerBeta must activate GameShield");
+                Assert(GameActivityMonitor.EvaluateGameActive(false, "", "RobloxPlayerBeta", "browser", t0 + 5L * freq, ref lastFg, out reason),
+                    "8k.15 15s grace must keep GameShield ON during quick alt-tab");
+                Assert(!GameActivityMonitor.EvaluateGameActive(false, "", "RobloxPlayerBeta", "browser", t0 + 20L * freq, ref lastFg, out reason),
+                    "8k.15 GameShield must disengage once browser stays foreground past grace");
+                Assert(GameActivityMonitor.EvaluateGameActive(true, "", "", "browser", t0 + 30L * freq, ref lastFg, out reason) &&
+                       reason == "D3D-Fullscreen",
+                    "8k.15 D3D-Fullscreen must keep GameShield ON");
+                Assert(GameActivityMonitor.EvaluateGameActive(false, "EasyAntiCheat_EOSSys", "", "browser", t0 + 30L * freq, ref lastFg, out reason) &&
+                       reason == "AC:EasyAntiCheat_EOSSys",
+                    "8k.15 transient anti-cheat must keep GameShield ON");
+
+                Assert(GgcPhantomRacer.CleanPortTtlMinutes >= 1440,
+                    "8k.15 CleanPortTtlMinutes must be >= 1440 (24h)");
+
+                using (var r15 = new GgcPhantomRacer(new NetPulseConfig()))
+                {
+                    uint ip15 = IpUtil.ParseIpv4Be("74.125.104.198");
+                    r15.RecordCleanSrcPort(ip15, 42001, 119, notifyPersistence: false, initialWins: 3);
+                    r15.RecordCleanSrcPort(ip15, 42002, 119, notifyPersistence: false, initialWins: 2);
+                    r15.RecordCleanSrcPort(ip15, 42003, 119, notifyPersistence: false, initialWins: 1);
+
+                    long nearExpiry = DateTime.UtcNow.Ticks + TimeSpan.FromMinutes(10).Ticks;
+                    r15.SetCleanPortExpiryForTest(ip15, 42001, nearExpiry);
+                    r15.RecordCleanPortSynSuccess(ip15, 42001);
+                    long refreshed = r15.GetCleanPortExpiryForTest(ip15, 42001);
+                    Assert(refreshed > DateTime.UtcNow.Ticks + TimeSpan.FromHours(20).Ticks,
+                        "8k.15 RecordCleanPortSynSuccess must extend ExpiresTicks toward 24h");
+
+                    long expired = DateTime.UtcNow.Ticks - TimeSpan.FromMinutes(5).Ticks;
+                    r15.SetCleanPortExpiryForTest(ip15, 42001, expired);
+                    r15.SetCleanPortExpiryForTest(ip15, 42002, expired);
+                    r15.SetCleanPortExpiryForTest(ip15, 42003, expired);
+                    try
+                    {
+                        GameActivityMonitor.GameActiveOverrideForTest = true;
+                        r15.MaintainWarmPoolForTest();
+                        var keptGame = r15.GetSnapshotOfCleanPorts();
+                        Assert(keptGame.Count == 2,
+                            "8k.15 GameShield must preserve & grace-extend top 2 proven ports, got " + keptGame.Count);
+                        Assert(r15.GetCleanPortExpiryForTest(ip15, 42001) > DateTime.UtcNow.Ticks &&
+                               r15.GetCleanPortExpiryForTest(ip15, 42002) > DateTime.UtcNow.Ticks &&
+                               r15.GetCleanPortExpiryForTest(ip15, 42003) == 0,
+                            "8k.15 GameShield must keep 42001/42002 leasable and trim excess expired 42003");
+
+                        r15.SetCleanPortExpiryForTest(ip15, 42001, expired);
+                        r15.SetCleanPortExpiryForTest(ip15, 42002, expired);
+                        GameActivityMonitor.GameActiveOverrideForTest = false;
+                        r15.MaintainWarmPoolForTest();
+                        Assert(r15.GetCleanPortExpiryForTest(ip15, 42001) == 0 &&
+                               r15.GetCleanPortExpiryForTest(ip15, 42002) == 0,
+                            "8k.15 outside GameShield expired ports must be pruned normally");
+                    }
+                    finally
+                    {
+                        GameActivityMonitor.GameActiveOverrideForTest = null;
+                    }
+
+                    uint ipPen = IpUtil.ParseIpv4Be("74.125.110.134");
+                    r15.OnPostStallCandidate(ipPen, 443, 119, penalizeTtl: false);
+                    Assert(!r15.IsTtlPenalized(ipPen, 119, DateTime.UtcNow.Ticks),
+                        "8k.15 proven mid-video idle reset (penalizeTtl: false) must NOT poison winning TTL");
+                    r15.OnPostStallCandidate(ipPen, 443, 119, penalizeTtl: true);
+                    Assert(r15.IsTtlPenalized(ipPen, 119, DateTime.UtcNow.Ticks),
+                        "8k.15 unproven stall (penalizeTtl: true) must still penalize TTL");
+                }
+
+                using (var ke15 = new KernelEngine(new NetPulseConfig(), new StrategyBandit(), null))
+                {
+                    uint localGgcIp = IpUtil.ParseIpv4Be("95.181.16.12");
+                    ke15.RegisterLocalGgcIp(localGgcIp);
+                    long localExp = ke15.GetLocalGgcIpExpiryForTest(localGgcIp);
+                    Assert(localExp > DateTime.UtcNow.Ticks + TimeSpan.FromHours(20).Ticks,
+                        "8k.15 _localGgcIps expiry must be >= 24h (got ticks=" + localExp + ")");
                 }
             }
         }

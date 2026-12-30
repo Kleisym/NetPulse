@@ -6,11 +6,11 @@ using System.Reflection;
 using System.Text;
 using System.Threading;
 
-[assembly: AssemblyTitle("NetPulse v19.4.3 — Colexit HyperGate")]
+[assembly: AssemblyTitle("NetPulse v19.4.4 — Colexit HyperGate")]
 [assembly: AssemblyDescription("Proprietary Colexit v19.4 HyperGate: Split-Plane GGC HTTP/3 MirageWave + TCP 950ms failover, zero-alloc direct-to-batch kernel, sub-microsecond fast-path")]
 [assembly: AssemblyProduct("NetPulse Colexit")]
-[assembly: AssemblyVersion("19.4.3.0")]
-[assembly: AssemblyFileVersion("19.4.3.0")]
+[assembly: AssemblyVersion("19.4.4.0")]
+[assembly: AssemblyFileVersion("19.4.4.0")]
 
 namespace NetPulse.V6
 {
@@ -148,7 +148,7 @@ namespace NetPulse.V6
         public bool VpnSymbiosisActive;
         public string VpnSymbiosisName = "";
         public string ActiveDefaultInterface = "";
-        public string Version = "19.4.3.0";
+        public string Version = "19.4.4.0";
         public string EngineModeTag = "Colexit v19.4 · HyperGate";
         public bool NetBoostActive;
         public bool BrowserGuardActive;

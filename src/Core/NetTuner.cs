@@ -16,15 +16,35 @@ namespace NetPulse.V6
     {
         private const int QunsRunningD3dFullscreen = 3;
         private const long CacheTtlMs = 3000;
+        internal const long ForegroundGameGraceMs = 15000;
+        private const uint ProcessQueryLimitedInformation = 0x1000u;
 
         [DllImport("shell32.dll")]
         private static extern int SHQueryUserNotificationState(out int pquns);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
 
         internal static bool? GameActiveOverrideForTest { get; set; }
 
         private static volatile bool _cachedActive;
         private static volatile string _cachedReason = "";
         private static long _lastCheckSw;
+        private static long _lastForegroundGameSw;
         private static int _refreshing;
         private static int _lastLoggedActive;
 
@@ -50,6 +70,74 @@ namespace NetPulse.V6
             }
         }
 
+        private static string TryGetForegroundProcessName()
+        {
+            IntPtr hProc = IntPtr.Zero;
+            try
+            {
+                IntPtr hwnd = GetForegroundWindow();
+                if (hwnd == IntPtr.Zero) return "";
+                uint fgPid;
+                GetWindowThreadProcessId(hwnd, out fgPid);
+                if (fgPid == 0) return "";
+                hProc = OpenProcess(ProcessQueryLimitedInformation, false, fgPid);
+                if (hProc == IntPtr.Zero) return "";
+                var sb = new StringBuilder(260);
+                int size = sb.Capacity;
+                if (!QueryFullProcessImageNameW(hProc, 0u, sb, ref size) || size <= 0)
+                    return "";
+                string fullPath = sb.ToString(0, size);
+                return Path.GetFileNameWithoutExtension(fullPath) ?? "";
+            }
+            catch
+            {
+                return "";
+            }
+            finally
+            {
+                if (hProc != IntPtr.Zero) { try { CloseHandle(hProc); } catch { } }
+            }
+        }
+
+        internal static bool EvaluateGameActive(
+            bool d3dFullscreen,
+            string transientAc,
+            string runningGameName,
+            string foregroundProcessName,
+            long nowSw,
+            ref long lastForegroundGameSw,
+            out string reason)
+        {
+            if (d3dFullscreen)
+            {
+                reason = "D3D-Fullscreen";
+                return true;
+            }
+            if (!string.IsNullOrEmpty(transientAc))
+            {
+                reason = "AC:" + transientAc;
+                return true;
+            }
+            if (!string.IsNullOrEmpty(foregroundProcessName) &&
+                WinDivertNative.IsKnownGameProcessName(foregroundProcessName))
+            {
+                lastForegroundGameSw = nowSw;
+                reason = foregroundProcessName;
+                return true;
+            }
+            if (!string.IsNullOrEmpty(runningGameName) && lastForegroundGameSw != 0)
+            {
+                long elapsedMs = (nowSw - lastForegroundGameSw) * 1000L / Stopwatch.Frequency;
+                if (elapsedMs >= 0 && elapsedMs < ForegroundGameGraceMs)
+                {
+                    reason = runningGameName;
+                    return true;
+                }
+            }
+            reason = "";
+            return false;
+        }
+
         private static void RefreshIfStale()
         {
             long nowSw = Stopwatch.GetTimestamp();
@@ -61,41 +149,32 @@ namespace NetPulse.V6
             try
             {
                 Volatile.Write(ref _lastCheckSw, nowSw);
-                bool active = false;
-                string reason = "";
-
+                bool d3dFullscreen = false;
                 try
                 {
                     int quns;
                     if (SHQueryUserNotificationState(out quns) == 0 && quns == QunsRunningD3dFullscreen)
-                    {
-                        active = true;
-                        reason = "D3D-Fullscreen";
-                    }
+                        d3dFullscreen = true;
                 }
                 catch { }
 
-                if (!active)
+                string ac = d3dFullscreen ? "" : WinDivertNative.DetectTransientGameAntiCheats();
+                string runningGameName = "";
+                string fgName = "";
+                if (!d3dFullscreen && string.IsNullOrEmpty(ac))
                 {
-                    string ac = WinDivertNative.DetectTransientGameAntiCheats();
-                    if (!string.IsNullOrEmpty(ac))
+                    fgName = TryGetForegroundProcessName();
+                    if (string.IsNullOrEmpty(fgName) || !WinDivertNative.IsKnownGameProcessName(fgName))
                     {
-                        active = true;
-                        reason = "AC:" + ac;
+                        int ignoredOthers;
+                        WinDivertNative.ScanProcessesToolhelp32(out ignoredOthers, out runningGameName);
                     }
                 }
 
-                if (!active)
-                {
-                    int ignoredOthers;
-                    string gameName;
-                    WinDivertNative.ScanProcessesToolhelp32(out ignoredOthers, out gameName);
-                    if (!string.IsNullOrEmpty(gameName))
-                    {
-                        active = true;
-                        reason = gameName;
-                    }
-                }
+                long lastFg = Volatile.Read(ref _lastForegroundGameSw);
+                string reason;
+                bool active = EvaluateGameActive(d3dFullscreen, ac, runningGameName, fgName, nowSw, ref lastFg, out reason);
+                Volatile.Write(ref _lastForegroundGameSw, lastFg);
 
                 _cachedReason = reason;
                 _cachedActive = active;

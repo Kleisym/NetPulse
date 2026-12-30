@@ -31,7 +31,7 @@ namespace NetPulse.V6
     {
         private const string SingleInstanceMutexName = @"Global\NetPulseV7SingleInstance";
         private const string FocusEventName = @"Global\NetPulseV7FocusEvent";
-        private const string AppVersion = "19.4.3.0";
+        private const string AppVersion = "19.4.4.0";
         private const string EngineTag = "Colexit v19.4 · HyperGate";
         private const int AttachParentProcess = -1;
 

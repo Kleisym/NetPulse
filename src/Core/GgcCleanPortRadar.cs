@@ -37,7 +37,7 @@ namespace NetPulse.V6
         private const int PlayerConnectTimeoutMs = 4000;
         private const int PlayerReadTimeoutMs = 5000;
         private const int PlayerMaxResponseBytes = 524288;
-        private const int ClusterUrlTtlMinutes = 180;
+        private const int ClusterUrlTtlMinutes = 240;
         private const int OnDemandIpCooldownSec = 30;
         private const int OnDemandClusterFetchCooldownSec = 60;
         private const int MinProbePort = 16000;
@@ -877,7 +877,7 @@ namespace NetPulse.V6
             {
                 if (GameActivityMonitor.IsGameActive)
                 {
-                    try { await Task.Delay(30000, ct).ConfigureAwait(false); }
+                    try { await Task.Delay(10000, ct).ConfigureAwait(false); }
                     catch { break; }
                     continue;
                 }
@@ -1074,7 +1074,9 @@ namespace NetPulse.V6
 
         private void StartBackgroundClusterHunt(string targetCluster, string targetHost, uint targetIpBe, int desiredCount)
         {
-            if (GameActivityMonitor.IsGameActive) return;
+            bool gameActiveAtStart = GameActivityMonitor.IsGameActive;
+            bool urgentZeroPorts = _racer != null && _racer.CountLiveCleanPortsForIp(targetIpBe) == 0;
+            if (gameActiveAtStart && !urgentZeroPorts) return;
             long nowTicks = DateTime.UtcNow.Ticks;
             long lastHunt;
             if (_lastClusterHuntTicks.TryGetValue(targetCluster, out lastHunt) &&
@@ -1089,27 +1091,29 @@ namespace NetPulse.V6
                 try
                 {
                     SignedClusterUrl found = null;
-                    int total = SeedVideoIds.Length;
+                    int total = gameActiveAtStart ? Math.Min(12, SeedVideoIds.Length) : SeedVideoIds.Length;
+                    int maxConc = gameActiveAtStart ? 1 : 3;
+                    int paceMs = gameActiveAtStart ? 100 : 25;
                     int startIdx = Interlocked.Add(ref _seedCursor, 6);
-                    using (var gate = new SemaphoreSlim(3, 3))
+                    using (var gate = new SemaphoreSlim(maxConc, maxConc))
                     {
                         var tasks = new List<Task>(total);
                         for (int i = 0; i < total; i++)
                         {
-                            string vid = SeedVideoIds[(startIdx + i) % total];
+                            string vid = SeedVideoIds[(startIdx + i) % SeedVideoIds.Length];
                             tasks.Add(Task.Run(async () =>
                             {
                                 bool held = false;
                                 try
                                 {
-                                    if (Volatile.Read(ref found) != null || GameActivityMonitor.IsGameActive || ct.IsCancellationRequested) return;
+                                    if (Volatile.Read(ref found) != null || (!urgentZeroPorts && GameActivityMonitor.IsGameActive) || ct.IsCancellationRequested) return;
                                     await gate.WaitAsync(ct).ConfigureAwait(false);
                                     held = true;
-                                    if (Volatile.Read(ref found) != null || GameActivityMonitor.IsGameActive || ct.IsCancellationRequested) return;
+                                    if (Volatile.Read(ref found) != null || (!urgentZeroPorts && GameActivityMonitor.IsGameActive) || ct.IsCancellationRequested) return;
                                     SignedClusterUrl got = await FetchIosClusterUrlAsync(vid, ct).ConfigureAwait(false);
                                     if (got != null && string.Equals(got.Cluster, targetCluster, StringComparison.OrdinalIgnoreCase))
                                         Interlocked.CompareExchange(ref found, got, null);
-                                    try { await Task.Delay(25, ct).ConfigureAwait(false); } catch { }
+                                    try { await Task.Delay(paceMs, ct).ConfigureAwait(false); } catch { }
                                 }
                                 catch { }
                                 finally
@@ -1124,28 +1128,37 @@ namespace NetPulse.V6
                     SignedClusterUrl hit = Volatile.Read(ref found);
                     if (hit == null)
                         _clusterUrls.TryGetValue(targetCluster, out hit);
-                    if (hit != null && !ct.IsCancellationRequested && !_racer.IsPausedOrVpnSymbiosis && !GameActivityMonitor.IsGameActive)
+                    bool allowScan = hit != null && !ct.IsCancellationRequested && !_racer.IsPausedOrVpnSymbiosis &&
+                                     (urgentZeroPorts || !GameActivityMonitor.IsGameActive);
+                    if (allowScan)
                     {
-                        StartOrJoinIpScan(targetHost, targetIpBe, hit.PathAndQuery, desiredCount, MaxOnDemandBatches, OnDemandBatchPorts, isOnDemand: false);
-                        for (int rr = 1; rr <= 5 && !ct.IsCancellationRequested; rr++)
+                        bool quietScan = GameActivityMonitor.IsGameActive;
+                        StartOrJoinIpScan(targetHost, targetIpBe, hit.PathAndQuery, desiredCount,
+                            quietScan ? 2 : MaxOnDemandBatches,
+                            quietScan ? OnDemandGameBatchPorts : OnDemandBatchPorts,
+                            isOnDemand: quietScan);
+                        if (!quietScan)
                         {
-                            string sh = "rr" + rr + "---" + targetCluster + ".googlevideo.com";
-                            try
+                            for (int rr = 1; rr <= 5 && !ct.IsCancellationRequested; rr++)
                             {
-                                IPAddress[] addrs = await Dns.GetHostAddressesAsync(sh).ConfigureAwait(false);
-                                for (int a = 0; a < addrs.Length; a++)
+                                string sh = "rr" + rr + "---" + targetCluster + ".googlevideo.com";
+                                try
                                 {
-                                    if (addrs[a].AddressFamily != AddressFamily.InterNetwork) continue;
-                                    uint sip = IpUtil.ToUInt32Be(addrs[a].GetAddressBytes(), 0);
-                                    if (sip == 0 || !IpUtil.IsGoogleVideoIp(sip)) continue;
-                                    _ipToHostCluster[sip] = Tuple.Create(sh, targetCluster);
-                                    if (sip == targetIpBe) continue;
-                                    if (_racer.CountLiveCleanPortsForIp(sip) < TargetCleanPortsPerIp)
-                                        StartOrJoinIpScan(sh, sip, hit.PathAndQuery, TargetCleanPortsPerIp, MaxStartupBatches, StartupBatchPorts, isOnDemand: false);
-                                    break;
+                                    IPAddress[] addrs = await Dns.GetHostAddressesAsync(sh).ConfigureAwait(false);
+                                    for (int a = 0; a < addrs.Length; a++)
+                                    {
+                                        if (addrs[a].AddressFamily != AddressFamily.InterNetwork) continue;
+                                        uint sip = IpUtil.ToUInt32Be(addrs[a].GetAddressBytes(), 0);
+                                        if (sip == 0 || !IpUtil.IsGoogleVideoIp(sip)) continue;
+                                        _ipToHostCluster[sip] = Tuple.Create(sh, targetCluster);
+                                        if (sip == targetIpBe) continue;
+                                        if (_racer.CountLiveCleanPortsForIp(sip) < TargetCleanPortsPerIp)
+                                            StartOrJoinIpScan(sh, sip, hit.PathAndQuery, TargetCleanPortsPerIp, MaxStartupBatches, StartupBatchPorts, isOnDemand: false);
+                                        break;
+                                    }
                                 }
+                                catch { }
                             }
-                            catch { }
                         }
                     }
                 }

@@ -73,7 +73,7 @@ namespace NetPulse.V6
         private const int BgPoolDialTimeoutMs = 1500;
         internal const int MaxCleanPortsPerIp = 8;
         private const int MaxCleanPortIps = 128;
-        private const int CleanPortTtlMinutes = 240;
+        internal const int CleanPortTtlMinutes = 1440;
         private const int BadSrcPortTtlMinutes = 10;
         private const int MaxBadSrcPorts = 1024;
         internal const int CleanPortRecycleDelayMs = 110;
@@ -649,6 +649,7 @@ namespace NetPulse.V6
         internal void RecordCleanPortSynSuccess(uint targetIpBe, ushort port)
         {
             if (targetIpBe == 0 || port < 1024) return;
+            long expTicks = DateTime.UtcNow.Ticks + TimeSpan.FromMinutes(CleanPortTtlMinutes).Ticks;
             lock (_cleanPortsLock)
             {
                 List<CleanPortEntry> list;
@@ -659,10 +660,45 @@ namespace NetPulse.V6
                     if (list[i].Port == port)
                     {
                         list[i].ConsecutiveSynFails = 0;
+                        if (list[i].ExpiresTicks < expTicks)
+                            list[i].ExpiresTicks = expTicks;
                         return;
                     }
                 }
             }
+        }
+
+        internal void SetCleanPortExpiryForTest(uint targetIpBe, ushort port, long expiresTicks)
+        {
+            lock (_cleanPortsLock)
+            {
+                List<CleanPortEntry> list;
+                if (!_cleanPortsByIp.TryGetValue(targetIpBe, out list) || list == null)
+                    return;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i].Port == port)
+                    {
+                        list[i].ExpiresTicks = expiresTicks;
+                        return;
+                    }
+                }
+            }
+        }
+
+        internal long GetCleanPortExpiryForTest(uint targetIpBe, ushort port)
+        {
+            lock (_cleanPortsLock)
+            {
+                List<CleanPortEntry> list;
+                if (!_cleanPortsByIp.TryGetValue(targetIpBe, out list) || list == null)
+                    return 0;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i].Port == port) return list[i].ExpiresTicks;
+                }
+            }
+            return 0;
         }
 
         internal bool RecordCleanPortSynFailAndShouldEvict(uint targetIpBe, ushort port, bool hardTimeout = false)
@@ -1457,7 +1493,29 @@ namespace NetPulse.V6
 
         internal void MaintainWarmPoolForTest()
         {
-            MaintainWarmPool();
+            bool prevRunning = _running;
+            CancellationTokenSource prevCts = _cts;
+            bool createdCts = false;
+            try
+            {
+                if (prevCts == null)
+                {
+                    _cts = new CancellationTokenSource();
+                    createdCts = true;
+                }
+                _running = true;
+                MaintainWarmPool();
+            }
+            finally
+            {
+                _running = prevRunning;
+                if (createdCts)
+                {
+                    CancellationTokenSource tmp = _cts;
+                    _cts = prevCts;
+                    try { tmp.Dispose(); } catch { }
+                }
+            }
         }
 
         internal void SetWarmTargetLastUsedForTest(uint ipBe, ushort port, long ticks)
@@ -1537,7 +1595,16 @@ namespace NetPulse.V6
                         if (l == null) { emptyCleanIps.Add(kv.Key); continue; }
                         for (int i = l.Count - 1; i >= 0; i--)
                         {
-                            if (l[i].ExpiresTicks <= nowTicks) l.RemoveAt(i);
+                            if (l[i].ExpiresTicks <= nowTicks)
+                            {
+                                // Never wipe the last 2 proven clean ports on an IP while GameShield prevents radar re-discovery.
+                                if (gameActive && l[i].Wins >= 1 && l.Count <= 2)
+                                {
+                                    l[i].ExpiresTicks = nowTicks + TimeSpan.FromMinutes(30).Ticks;
+                                    continue;
+                                }
+                                l.RemoveAt(i);
+                            }
                         }
                         if (l.Count == 0) emptyCleanIps.Add(kv.Key);
                     }
@@ -1793,10 +1860,10 @@ namespace NetPulse.V6
             _localRecentStallSw.TryRemove(targetIpBe, out igSw);
         }
 
-        internal void OnPostStallCandidate(uint targetIpBe, ushort dstPort, short stalledTtl)
+        internal void OnPostStallCandidate(uint targetIpBe, ushort dstPort, short stalledTtl, bool penalizeTtl = true)
         {
             if (targetIpBe == 0) return;
-            if (stalledTtl > 0)
+            if (penalizeTtl && stalledTtl > 0)
                 _penalizedTtls[((ulong)targetIpBe << 16) | (ushort)stalledTtl] = DateTime.UtcNow.Ticks + TimeSpan.FromSeconds(30).Ticks;
             long nowSw = Stopwatch.GetTimestamp();
             long prevSw;
@@ -2669,7 +2736,8 @@ namespace NetPulse.V6
                             : ((isGgcFlow && realGgcSni)
                                 ? (Action)(() =>
                                 {
-                                    if (Volatile.Read(ref flowProvenFlag) == 0)
+                                    bool wasProven = Volatile.Read(ref flowProvenFlag) != 0;
+                                    if (!wasProven)
                                     {
                                         if (IpUtil.IsGoogleVideoIp(targetIp) && winSrcPort >= 1024)
                                         {
@@ -2689,7 +2757,7 @@ namespace NetPulse.V6
                                         }
                                         RecordExternalFastPostStall(targetIp);
                                     }
-                                    OnPostStallCandidate(targetIp, origDstPort, winTtl);
+                                    OnPostStallCandidate(targetIp, origDstPort, winTtl, penalizeTtl: !wasProven);
                                 })
                                 : null);
                         Action onClientSilentAbortExternal = (!isLocalGgcIp && isGgcFlow && realGgcSni)

@@ -5909,6 +5909,12 @@ namespace NetPulse.V6
             return _localGgcIps.TryGetValue(ipBe, out exp) && exp > ApproxUtcTicks();
         }
 
+        internal long GetLocalGgcIpExpiryForTest(uint ipBe)
+        {
+            long exp;
+            return _localGgcIps.TryGetValue(ipBe, out exp) ? exp : 0L;
+        }
+
         internal bool RegisterLocalGgcIp(uint ipBe, bool awaitHotSwap = false)
         {
             Volatile.Write(ref _approxUtcTicks, DateTime.UtcNow.Ticks);
@@ -5948,7 +5954,7 @@ namespace NetPulse.V6
                 IpUtil.IsGoogleFrontendIp(ipBe) || IpUtil.IsTelegramDcIpv4(ipBe))
                 return false;
             long nowTicks = DateTime.UtcNow.Ticks;
-            long exp = nowTicks + TimeSpan.FromHours(4).Ticks;
+            long exp = nowTicks + TimeSpan.FromHours(24).Ticks;
             long existing;
             if (_localGgcIps.TryGetValue(ipBe, out existing))
             {
@@ -6136,7 +6142,11 @@ namespace NetPulse.V6
                             RegisterNonGgcSkippedFlow(MakeOutKey(pkt), batchTicks);
                     }
                     else if (IsLocalGgcIp(pkt.IPv4Dst))
+                    {
+                        if (pkt.Syn && !pkt.Ack)
+                            _localGgcIps[pkt.IPv4Dst] = batchTicks + TimeSpan.FromHours(24).Ticks;
                         consumed = HandleGgcOutboundNat(handle, buf, len, pkt, ref addr, natBatchBuf, natBatchAddrs, batchTicks, 0, true, false);
+                    }
                     else if (IsPromotedAccelIp(pkt.IPv4Dst))
                         consumed = HandleGgcOutboundNat(handle, buf, len, pkt, ref addr, natBatchBuf, natBatchAddrs, batchTicks, 0, true, false);
                 }
